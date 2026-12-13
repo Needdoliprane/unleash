@@ -1,6 +1,6 @@
 # M2 — Exécutions, modèles et processus
 
-Le jalon M2 (`F003` `agent-runtime`, `F011` `terminal-pool`, `F012` `model-api-router`) est réévalué sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` (schéma courant SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 33`, banc Docker Linux `unleash-bench-m4b-20261125`). Son statut de jalon est rouvert (`blocked`, voir [g0003-m2](../.claude/state/goals/g0003-m2/goal.md) et `A06-007`) : le clôturé historique `e4b6c70227f4abf2859927760f10fce42e9b9f3f` (publication #7, `CURRENT_SCHEMA_VERSION = 23`, `34/39 passed` produit par l'ancien `gen_m2_evidence.py`) est remplacé par la réconciliation clause par clause des `39` preuves `EV-*` ci-dessous.
+Le jalon M2 (`F003` `agent-runtime`, `F011` `terminal-pool`, `F012` `model-api-router`) est réévalué sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` (schéma courant SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 33`, banc Docker Linux `unleash-bench-m4b-20261125`). Son statut de jalon est rouvert (`blocked`, voir [g0003-m2](../../.claude/state/goals/g0003-m2/goal.md) et `A06-007`) : le clôturé historique `e4b6c70227f4abf2859927760f10fce42e9b9f3f` (publication #7, `CURRENT_SCHEMA_VERSION = 23`, `34/39 passed` produit par l'ancien `gen_m2_evidence.py`) est remplacé par la réconciliation clause par clause des `39` preuves `EV-*` ci-dessous.
 
 ## Parcours validés et renforcements `g0011` (Pistes A, B, C)
 

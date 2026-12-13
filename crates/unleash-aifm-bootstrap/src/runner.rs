@@ -386,6 +386,10 @@ async fn run_worker_claim_start_internal(
         &report,
     )
     .await?;
+    let inputs = MaterializedWorkflowBundleV1::pinned_run_inputs(
+        state.materialized_bundle.as_deref(),
+        pinned_workflow.raw_digest,
+    )?;
 
     if clock_now_secs() >= report.expires_at {
         return Err(BootstrapError::AifmRejected {
@@ -457,6 +461,7 @@ async fn run_worker_claim_start_internal(
         claim_id,
         report.revision,
         observe_timeout,
+        inputs,
     )
     .await?;
 
@@ -1021,6 +1026,7 @@ async fn execute_single_pinned_run(
     claim_id: Uuid,
     aifm_revision: i64,
     observe_timeout: Duration,
+    inputs: Option<Map<String, Value>>,
 ) -> Result<(String, Sha256Digest), BootstrapError> {
     let scope_ref =
         assign_local_mission_scope(ipc, validated, pinned_workflow, admission_uuid, claim_id)
@@ -1034,6 +1040,7 @@ async fn execute_single_pinned_run(
         claim_id,
         aifm_revision,
         scope_ref,
+        inputs,
     )
     .await?;
     observe_and_verify_pinned_run(
@@ -1135,6 +1142,7 @@ async fn create_and_start_pinned_run(
     claim_id: Uuid,
     aifm_revision: i64,
     scope_ref: Sha256Digest,
+    inputs: Option<Map<String, Value>>,
 ) -> Result<(), BootstrapError> {
     let auth_gen = ipc.hello().authority_generation;
     let project_id = pinned_workflow.project_id;
@@ -1153,7 +1161,7 @@ async fn create_and_start_pinned_run(
             pinned_workflow.workflow_id, aifm_revision, pinned_workflow.local_version
         ),
         scope_ref,
-        inputs: None,
+        inputs,
     };
     let create_payload_val =
         serde_json::to_value(create_payload).map_err(|err| BootstrapError::IntegrityViolation {
@@ -2686,6 +2694,35 @@ async fn suspend_pod1_with_checkpoint(
     })
 }
 
+fn completion_counts(output: &WorkerStepOutput) -> Result<(u64, u64), BootstrapError> {
+    if output.steps_completed > output.steps_total {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: "steps_completed dépasse steps_total avant clôture du run".into(),
+        });
+    }
+    Ok((output.steps_completed, output.steps_total))
+}
+
+#[test]
+fn t_adr25_m37_completion_counts_are_exact_even_for_empty_work() {
+    for (steps_completed, steps_total) in [(0, 0), (0, 3), (3, 3), (25, 25), (4, 3)] {
+        let output = WorkerStepOutput {
+            steps_completed,
+            steps_total,
+            ..WorkerStepOutput::default()
+        };
+        let counts = completion_counts(&output);
+        if steps_completed > steps_total {
+            assert!(matches!(
+                counts,
+                Err(BootstrapError::IntegrityViolation { .. })
+            ));
+        } else {
+            assert_eq!(counts.unwrap(), (steps_completed, steps_total));
+        }
+    }
+}
+
 async fn complete_v2_step_with_artifacts(
     http_client: &AifmHttpClient,
     mission_kind: MissionKind,
@@ -2693,6 +2730,7 @@ async fn complete_v2_step_with_artifacts(
     output: WorkerStepOutput,
     next_event_seq: &std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<WorkerV2CompletionReport, BootstrapError> {
+    let (steps_completed, steps_total) = completion_counts(&output)?;
     let mut receipts = Vec::with_capacity(output.artifacts.len());
     let mut recovered_artifacts = 0_usize;
 
@@ -2741,8 +2779,8 @@ async fn complete_v2_step_with_artifacts(
         100,
         None,
         Some(counters_map(&[
-            ("steps_completed", output.steps_completed.max(1)),
-            ("steps_total", output.steps_total.max(1)),
+            ("steps_completed", steps_completed),
+            ("steps_total", steps_total),
             ("llm_calls", output.llm_calls),
             ("artifacts_deposited", artifacts_u64),
             ("tool_calls", output.tool_calls),
@@ -3609,7 +3647,7 @@ pub struct WorkerBatchOptions {
     pub shard_id: Uuid,
     /// Identifiant `pod_uid` optionnel (`^[A-Za-z0-9._:-]{8,128}$`).
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement (combiné de manière monotone avec celui de C12).
+    /// Index local optionnel. Une avance sur le curseur de C12 exige une réconciliation.
     pub resume_after_index: Option<u32>,
 }
 
@@ -3636,6 +3674,114 @@ pub struct WorkerBatchOutcome {
     pub receipt: WorkerBatchReportReceipt,
 }
 
+fn shard_resume_cursor(
+    committed: Option<u32>,
+    local: Option<u32>,
+) -> Result<Option<u32>, BootstrapError> {
+    if local > committed {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("curseur local en avance sur C12, réconciliation requise"),
+        });
+    }
+    Ok(committed)
+}
+
+// T-F018-001 / ADR-26 : seul C12 confirme l’index commité.
+#[test]
+fn adr26_m37_resume_never_skips_an_uncommitted_item() {
+    for (committed, local) in [(None, 0), (Some(0), 1)] {
+        assert!(matches!(
+            shard_resume_cursor(committed, Some(local)),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+    }
+    for local in [None, Some(0), Some(1)] {
+        assert_eq!(shard_resume_cursor(Some(1), local).unwrap(), Some(1));
+    }
+    assert_eq!(shard_resume_cursor(None, None).unwrap(), None);
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShardCheckpoint {
+    last_committed_index: u32,
+    breaker: crate::v2::BatchCircuitBreakerState,
+}
+
+fn load_shard_breaker(
+    path: &Path,
+    cursor: Option<u32>,
+) -> Result<crate::v2::BatchCircuitBreakerState, BootstrapError> {
+    let checkpoint = crate::journal::read_verified_private_state_file(path)?
+        .map(|raw| serde_json::from_str::<ShardCheckpoint>(&raw))
+        .transpose()
+        .map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("état coupe-circuit shard corrompu : {err}"),
+        })?;
+    match (cursor, checkpoint) {
+        (None, None) => Ok(crate::v2::BatchCircuitBreakerState::default()),
+        (Some(index), Some(saved)) if saved.last_committed_index == index => {
+            let state = saved.breaker;
+            let committed = index.saturating_add(1);
+            if state.hard_failures <= state.executed_samples
+                && (state.executed_samples == committed
+                    || (state.tripped && (1..committed).contains(&state.executed_samples)))
+            {
+                return Ok(state);
+            }
+            Err(BootstrapError::IntegrityViolation {
+                reason: String::from("compteurs du coupe-circuit incohérents"),
+            })
+        }
+        _ => Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "coupe-circuit absent ou désaligné avec C12, réconciliation requise",
+            ),
+        }),
+    }
+}
+
+// T-F018-001, T-F018-010 / ADR-26 : perte du disque local ou reçu plus récent.
+#[test]
+fn adr26_m37_resume_requires_breaker_for_the_committed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cb.json");
+    let fresh = load_shard_breaker(&path, None).unwrap();
+    assert_eq!(fresh.executed_samples, 0);
+    assert!(load_shard_breaker(&path, Some(0)).is_err());
+    let state = crate::v2::BatchCircuitBreakerState {
+        executed_samples: 1,
+        hard_failures: 1,
+        tripped: true,
+    };
+    let receipt = WorkerItemCommitReceipt {
+        schema_version: crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2.into(),
+        correlation_id: Uuid::new_v4().to_string(),
+        shard_id: Uuid::new_v4().to_string(),
+        item_index: 0,
+        last_committed_index: 0,
+    };
+    checkpoint_shard_commit(&receipt, &path, &state).unwrap();
+    assert_eq!(load_shard_breaker(&path, Some(0)).unwrap(), state);
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+    assert!(load_shard_breaker(&path, None).is_err());
+    let skipped = WorkerItemCommitReceipt {
+        item_index: 1,
+        last_committed_index: 1,
+        ..receipt
+    };
+    checkpoint_shard_commit(&skipped, &path, &state).unwrap();
+    assert_eq!(load_shard_breaker(&path, Some(1)).unwrap(), state);
+    let inconsistent = crate::v2::BatchCircuitBreakerState {
+        tripped: false,
+        ..state
+    };
+    checkpoint_shard_commit(&skipped, &path, &inconsistent).unwrap();
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+    std::fs::write(&path, b"{").unwrap();
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+}
+
 fn checkpoint_shard_commit(
     receipt: &WorkerItemCommitReceipt,
     path: &Path,
@@ -3649,13 +3795,17 @@ fn checkpoint_shard_commit(
             ),
         });
     }
-    crate::journal::save_private_json_state(path, cb_state, "coupe-circuit du shard")?;
+    let checkpoint = ShardCheckpoint {
+        last_committed_index: receipt.last_committed_index,
+        breaker: *cb_state,
+    };
+    crate::journal::save_private_json_state(path, &checkpoint, "coupe-circuit du shard")?;
     Ok(receipt.last_committed_index)
 }
 
 #[test]
 fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
-    let dir = unleash_testkit::local_test_dir("cb-order").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let state = crate::v2::BatchCircuitBreakerState::default();
     for last in [1, 3, 999] {
         let path = dir.path().join(format!("{last}.json"));
@@ -3678,7 +3828,7 @@ fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
 
 #[test]
 fn adr26_m16_checkpoint_requires_durable_breaker_state() {
-    let dir = unleash_testkit::local_test_dir("cb-fault").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cb.json");
     let receipt = crate::v2::decode_item_commit_receipt_strict(
         &serde_json::to_vec(&json!({
@@ -3699,10 +3849,7 @@ fn adr26_m16_checkpoint_requires_durable_breaker_state() {
     assert!(checkpoint_shard_commit(&receipt, &path, &state).is_err());
     std::fs::remove_dir(&path).unwrap();
     assert_eq!(checkpoint_shard_commit(&receipt, &path, &state).unwrap(), 9);
-    let raw = crate::journal::read_verified_private_state_file(&path)
-        .unwrap()
-        .unwrap();
-    let restored: crate::v2::BatchCircuitBreakerState = serde_json::from_str(&raw).unwrap();
+    let restored = load_shard_breaker(&path, Some(9)).unwrap();
     assert_eq!(restored, state);
 }
 
@@ -3711,6 +3858,9 @@ fn adr26_m16_checkpoint_requires_durable_breaker_state() {
 /// 2. exécution item par item strictement après `resume_after_index` (avec coupe-circuit et
 ///    interdiction de réessayer `OutcomeUnknown`) + `POST /internal/v1/worker-missions/item-commit` ;
 /// 3. `POST /internal/v1/worker-missions/batch-report` avec vérification `X-AIFM-Receipt-SHA256`.
+///
+/// Une erreur de l’exécuteur interrompt le lot avant le commit de l’item concerné.
+/// Les issues métier, y compris les effets incertains, sont des dispositions explicites.
 ///
 /// # Errors
 /// Retourne [`BootstrapError`] si la configuration, le shard, un commit d'item ou le rapport final
@@ -3726,7 +3876,7 @@ pub async fn run_worker_batch_shard<F, C>(
     clock_unix_secs: C,
 ) -> Result<WorkerBatchOutcome, BootstrapError>
 where
-    F: FnMut(&BatchShardItem) -> ItemDisposition,
+    F: FnMut(&BatchShardItem) -> Result<ItemDisposition, BootstrapError>,
     C: Fn() -> i64,
 {
     let (validated, material) = cfg.validate_and_load()?;
@@ -3755,12 +3905,8 @@ where
         .fetch_shard_context(&shard_idem, &shard_req)
         .await?;
 
-    let effective_resume = match (shard_ctx.resume_after_index, options.resume_after_index) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let effective_resume =
+        shard_resume_cursor(shard_ctx.resume_after_index, options.resume_after_index)?;
 
     let spec = &shard_ctx.shard;
     let total_items =
@@ -3786,17 +3932,7 @@ where
             validated.mission.mission_id.hyphenated(),
             options.shard_id.hyphenated()
         ));
-    let mut cb_state = if effective_resume.is_some()
-        && let Some(raw) = crate::journal::read_verified_private_state_file(&cb_state_path)?
-    {
-        serde_json::from_str::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
-            BootstrapError::IntegrityViolation {
-                reason: format!("état coupe-circuit shard corrompu : {err}"),
-            }
-        })?
-    } else {
-        crate::v2::BatchCircuitBreakerState::default()
-    };
+    let mut cb_state = load_shard_breaker(&cb_state_path, effective_resume)?;
     if cb_state.is_open_for(spec) {
         cb_state.tripped = true;
     }
@@ -3821,7 +3957,7 @@ where
             skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
             ItemDisposition::SkippedCircuitOpen
         } else {
-            let disp = item_executor(item);
+            let disp = item_executor(item)?;
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);

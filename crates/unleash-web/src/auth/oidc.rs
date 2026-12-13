@@ -177,19 +177,15 @@ fn is_viewer_role_name(role: &str, cfg: &OidcAuthConfig) -> bool {
 
 /// Détermine si les rôles OIDC vérifiés cantonnent la session en lecture seule (`CDX-UNL-008`).
 ///
-/// Retourne `true` dès que l'utilisateur est admis exclusivement via un ou plusieurs rôles
-/// lecture seule (`read_only_roles` ou rôles `viewer` standards) sans rôle opérateur/admin.
+/// Un groupe de connexion ou un rôle de realm courant ne confère pas de droit
+/// d’écriture à un lecteur. Seuls les rôles Unleash de gestion admis le permettent.
 fn is_oidc_session_read_only(roles: &BTreeSet<String>, cfg: &OidcAuthConfig) -> bool {
-    let admitted: Vec<&str> = if cfg.allowed_roles.is_empty() {
-        roles.iter().map(String::as_str).collect()
-    } else {
-        cfg.allowed_roles
-            .iter()
-            .filter(|allowed| roles.contains(allowed.as_str()))
-            .map(String::as_str)
-            .collect()
-    };
-    !admitted.is_empty() && admitted.iter().all(|role| is_viewer_role_name(role, cfg))
+    let operator = roles.iter().any(|role| {
+        matches!(role.as_str(), "unleash-operator" | "unleash-admin")
+            && (cfg.allowed_roles.is_empty() || cfg.allowed_roles.contains(role))
+            && !is_viewer_role_name(role, cfg)
+    });
+    !operator && roles.iter().any(|role| is_viewer_role_name(role, cfg))
 }
 
 /// Client OIDC BFF complet avec cache discovery/JWKS et magasin borné de transactions PKCE.
@@ -1326,6 +1322,40 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn m37_viewer_keeps_read_only_access_with_incidental_roles_and_groups() {
+        let mut cfg: OidcAuthConfig = serde_json::from_value(serde_json::json!({
+            "issuer_url":"https://idp.example.com", "client_id":"web",
+            "read_only_roles":["audit"]
+        }))
+        .unwrap();
+        for reader in ["viewer", "unleash-viewer", "audit"] {
+            let mut roles = extract_roles_from_claims(
+                &serde_json::json!({
+                    "resource_access":{"web":{"roles":[reader]}},
+                    "realm_access":{"roles":["offline_access","default-roles"]},
+                    "groups":["employees"]
+                }),
+                "web",
+            );
+            cfg.allowed_roles.clear();
+            assert!(is_oidc_session_read_only(&roles, &cfg));
+            cfg.allowed_roles = vec![reader.to_owned(), "employees".into()];
+            assert!(is_oidc_session_read_only(&roles, &cfg));
+            cfg.allowed_roles = vec!["employees".into()];
+            assert!(is_oidc_session_read_only(&roles, &cfg));
+            roles.insert("unleash-operator".to_owned());
+            assert!(is_oidc_session_read_only(&roles, &cfg));
+            cfg.allowed_roles.push("unleash-operator".into());
+            assert!(!is_oidc_session_read_only(&roles, &cfg));
+        }
+        let admin = BTreeSet::from(["unleash-admin".into(), "viewer".into()]);
+        cfg.allowed_roles = vec!["unleash-admin".into()];
+        assert!(!is_oidc_session_read_only(&admin, &cfg));
+        cfg.read_only_roles.push("unleash-admin".into());
+        assert!(is_oidc_session_read_only(&admin, &cfg));
+    }
 
     #[test]
     fn validate_strict_https_url_rejects_fragments_and_link_local_ips() {

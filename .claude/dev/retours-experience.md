@@ -198,3 +198,13 @@ Un outil de nettoyage a réutilisé la variable du catalogue Chromium pour numé
 ## RETEX-024 — Reprendre le contrôle du même terminal après échéance
 
 Le terminal Beta continuait à tourner après expiration de son bail. Le rejet de la saisie ancienne était attendu. La demande explicite « Prendre le contrôle » par son titulaire a pourtant échoué au même contrôle du Store. Un autre terminal au bail neuf répondait normalement. Vérifier la réacquisition sur le processus qui a connu l’échéance, puis relire son identité, la nouvelle révision de contrôle, le journal et l’écho d’une saisie volontaire. Le [journal de qualification](../state/goals/g0016-gui-ux-redesign-v2/journal.md#5-décembre--bail-expiré-sur-le-pty-vivant) conserve les témoins initiaux et le résultat de la correction.
+
+## RETEX-025 — Vérifier les assertions asynchrones du renderer
+
+Le 13 décembre 2026, les tests de session puis de flux Web ont utilisé des
+callbacks `waitFor` retournant implicitement une assertion de type `void`.
+Vitest les accepte et ESLint les refuse. Écrire ces callbacks avec un bloc,
+puis lancer ESLint sur les fichiers touchés avant la suite complète.
+Le [journal du mandat 37](../../HANDOFF.md#mandat-37--reprise-sse-et-validations-du-renderer)
+consigne la correction de trois callbacks, le contrôle sans avertissement
+et les vingt cas du pont Web réussis.

@@ -1,5 +1,7 @@
 # Journal g0004-m3
 
+> Les chemins de preuves en texte simple désignent des pièces historiques absentes du dépôt livré. Le journal conserve leur emplacement et les observations de leur auteur.
+
 ## 23 novembre 2026 — Lecture Workflows sur le contrat `GetRun`
 
 ROOT, UUID `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, réserve `task/g0004-m3/workflow-run-view` à partir de `a4b5ed0`. Écrivain unique sur les chemins renderer de cette tranche dans le checkout canonique. Le programme continue pendant l’attente du banc M2 selon le protocole des jalons. Les requêtes `ListWorkflows` et `ListRuns` restent proposées. `ListProjects` et `GetRun` sont routées par le daemon et l’hôte GUI existants. Le contrat de décision reste dans le daemon. Le test IPC Rust `t_f005_creates_one_prepared_run_and_replays_its_wire_receipt` vérifie déjà cette projection dans le périmètre CreateRun, sans qualifier le renderer.
@@ -226,7 +228,7 @@ ROOT fixe la variante fermée du rapport de validation sur la même base, dans `
 
 Le premier validateur relève un lien cassé, corrigé vers le profil canonique des opérations. La revue Spec de `cdec33b` accepte le raccord et les valeurs de la fixture. La revue Standards relève une projection de catalogue décalée et deux plafonds v1 que le schéma v1.2 laissait passer. ROOT synchronise les 17 descriptions des deux groupes touchés et impose au profil v1 au moins un agent simultané et zéro action simultanée. Les contre-cas Python sont ajoutés. Standards examine le delta et l’accepte. Le validateur statique ne couvrait pas la concordance des descriptions. Le test dédié préserve cette règle au prochain changement.
 
-Le candidat `task/g0004-m3/workflow-validation-contract@bdaff490199cb2fff93e7b1989cb54647908b58c` a l’arbre `7f94a87a4bbb33c111a08c336758e2f6d34a3196`. `git diff --check` passe. `regen.py` génère 413 fichiers manifestés et 432 empreintes. Le [validateur final](../../../evidence/g0004-m3/f006-publication/20261124-validation-report/validate-reviewed.log) vérifie 27 schémas, 46 documents et 3 834 liens, avec 0 erreur et 0 avertissement. La suite Python corrigée, les contrats du compilateur et le writer restent à qualifier.
+Le candidat `task/g0004-m3/workflow-validation-contract@bdaff490199cb2fff93e7b1989cb54647908b58c` a l’arbre `7f94a87a4bbb33c111a08c336758e2f6d34a3196`. `git diff --check` passe. `regen.py` génère 413 fichiers manifestés et 432 empreintes. Le validateur final (`../../../evidence/g0004-m3/f006-publication/20261124-validation-report/validate-reviewed.log`) vérifie 27 schémas, 46 documents et 3 834 liens, avec 0 erreur et 0 avertissement. La suite Python corrigée, les contrats du compilateur et le writer restent à qualifier.
 
 Les deux tests Rust se composent sans conflit dans l’arbre reproductible `81ed21b7d75fbbbc6b66aa80489ce9917fda80d3`. Les blobs de test `ebcdb10` et `a1a5c9e` sont identiques aux refs d’origine. Le verrou Cargo `8de09f4` est identique à celui du banc F005. Après sa reprise, utiliser le même registre et target avec un export frais de l’arbre et une seule compilation. Le filtre `cargo test --locked --offline --no-fail-fast -p unleash-daemon --test t_f006_workflow_draft_ipc --test t_f006_publication_ipc` enregistre les deux résultats. Lancer aussi en Docker Python 3.12 et jsonschema sur `bdaff49` avec `python -m unittest discover -s tools/design-package -p 'test_workflow_*_contract.py' -v`. Le banc Docker reste indisponible au relevé Hector de 07:38 UTC. Les essais restent `not_run`.
 
@@ -238,9 +240,9 @@ Pour T-F006-002 et T-F006-007, `bdaff49` expose déjà `unleash_protocol::parse_
 
 Deux revues indépendantes confirment le périmètre exact. Spec `/root/m3_composition_spec`, Terra 6.1 ultra, vérifie les opérations, les révisions et les exigences. Standards `/root/m3_composition_standards`, Sol 6.1 ultra, vérifie les variantes fermées, les huit fixtures, le routage et les dérivés. ROOT retient les 19 chemins documentaires et d’outillage de `bdaff490199cb2fff93e7b1989cb54647908b58c`, arbre `aca95609dd4ec7261d2352809804933a3113f4b2`. Les deux nouveaux fichiers de test Python conservent leurs blobs sur `bdaff49`. Les suites Python et socket de cette tranche restent `not_run`.
 
-Le premier export a omis deux cibles de liens du suivi M2 et le validateur a rendu 13 erreurs. Reprise sur le même arbre avec les blobs suivis `e1e7bd0` et `1a4a373`. La régénération reproduit le manifest et les 432 empreintes à l’octet. Le validateur sort à 0 avec 0 erreur, 0 avertissement, 413 fichiers, 27 schémas, 46 documents et 3 834 liens. `git diff --check` réussit. Pour une prochaine validation sur export partiel, reprendre les cibles de liens suivies hors manifest. [Reçu de validation](../../../evidence/g0004-m3/f006-publication/20261124-documentary-integration/receipt.json)
+Le premier export a omis deux cibles de liens du suivi M2 et le validateur a rendu 13 erreurs. Reprise sur le même arbre avec les blobs suivis `e1e7bd0` et `1a4a373`. La régénération reproduit le manifest et les 432 empreintes à l’octet. Le validateur sort à 0 avec 0 erreur, 0 avertissement, 413 fichiers, 27 schémas, 46 documents et 3 834 liens. `git diff --check` réussit. Pour une prochaine validation sur export partiel, reprendre les cibles de liens suivies hors manifest. Reçu de validation (`../../../evidence/g0004-m3/f006-publication/20261124-documentary-integration/receipt.json`)
 
-ROOT intègre `ff63b390a1a5d78c94d0409ef1f028b34b3654dc` dans `goal/g0004-m3` par le merge `966fa7dbee0ee61bc9a338d5b6b2432eccf114f5`, sur `167fcf9`. Le checkout M2 est toujours seul, à `a4b5ed0`, et son index est vide de changements préparés. La branche `task/g0004-m3/f006-documentary` a été supprimée par `git branch -d` après vérification de son ascendance dans M3. Sa ref est absente. Les branches candidates qui portent les tests restent utilisables. [Reçu d’intégration](../../../evidence/g0004-m3/f006-publication/20261124-documentary-integration/integration.json)
+ROOT intègre `ff63b390a1a5d78c94d0409ef1f028b34b3654dc` dans `goal/g0004-m3` par le merge `966fa7dbee0ee61bc9a338d5b6b2432eccf114f5`, sur `167fcf9`. Le checkout M2 est toujours seul, à `a4b5ed0`, et son index est vide de changements préparés. La branche `task/g0004-m3/f006-documentary` a été supprimée par `git branch -d` après vérification de son ascendance dans M3. Sa ref est absente. Les branches candidates qui portent les tests restent utilisables. Reçu d’intégration (`../../../evidence/g0004-m3/f006-publication/20261124-documentary-integration/integration.json`)
 
 ### 24 novembre 2026 — Lecture des brouillons dérivés
 
@@ -248,7 +250,7 @@ ROOT intègre `ff63b390a1a5d78c94d0409ef1f028b34b3654dc` dans `goal/g0004-m3` pa
 
 Le premier arbre `cac2e78` passe le validateur documentaire. Spec `/root/m3_composition_spec`, Terra 6.1 ultra, constate que la contrainte de requête s’applique aussi aux références de rapport et demande de propager le parcours dans la parité. ROOT limite la garde à `kind=workflow_draft_revision`. Le catalogue relie `ReadArtifact` et PAR-WORKFLOWS-02 dans les deux sens et l’entrée de métadonnées Rust reprend cet ordre. Spec et Standards `/root/m3_composition_standards`, Sol 6.1 ultra, confirment le correctif `18a2951`. Les variantes de rapport, d’export et de contexte conservent leur contrat en cours de définition. La preuve finale contrôle la compatibilité de la référence de rapport et les refus de forme de la variante brouillon.
 
-Le candidat `task/g0004-m3/workflow-derived-source-contract@5a883a8e1d9805b112c1a17c029223c032f84b3c` porte l’arbre `1627940fa0e6ffd9cd5bee028f76487877617b43`. Le dossier est régénéré avec 417 fichiers et 436 empreintes. Le validateur contrôle 27 schémas, 50 documents et 3 843 liens, avec 0 erreur et 0 avertissement. Les quatre nouvelles fixtures concordent avec la commande de création et les octets canoniques de la version. Les deux revues couvrent les entrées de la régénération et le delta Rust d’une ligne. [Reçu final](../../../evidence/g0004-m3/f006-publication/20261124-derived-source-contract/receipt-final.json) · [Branche du candidat](../../../evidence/g0004-m3/f006-publication/20261124-derived-source-contract/candidate-ref.json)
+Le candidat `task/g0004-m3/workflow-derived-source-contract@5a883a8e1d9805b112c1a17c029223c032f84b3c` porte l’arbre `1627940fa0e6ffd9cd5bee028f76487877617b43`. Le dossier est régénéré avec 417 fichiers et 436 empreintes. Le validateur contrôle 27 schémas, 50 documents et 3 843 liens, avec 0 erreur et 0 avertissement. Les quatre nouvelles fixtures concordent avec la commande de création et les octets canoniques de la version. Les deux revues couvrent les entrées de la régénération et le delta Rust d’une ligne. Reçu final (`../../../evidence/g0004-m3/f006-publication/20261124-derived-source-contract/receipt-final.json`) · Branche du candidat (`../../../evidence/g0004-m3/f006-publication/20261124-derived-source-contract/candidate-ref.json`)
 
 Le premier contrôle à exécuter sur cet arbre est `cargo test --locked --offline -p unleash-protocol --test test_operations_catalog` dans Docker. Il vérifie la bijection catalogue et Rust. Le test Rust, le raccord de `ReadArtifact` et les essais T-F006-010 sur le socket restent ouverts. La branche candidate est conservée pour la qualification, sans worktree rattaché.
 
@@ -260,13 +262,13 @@ Pour contrôler une variante ajoutée à une opération partagée, vérifier aus
 
 ## 26 novembre 2026 — Reprise du raccord IPC de GLM
 
-Le Clippy Docker sur `cf4536c9bc6c879e211b9ccab76d9da13ceb905d` termine à 101 avec 16 diagnostics dans `start_assignment_tests.rs`. ROOT confie ce seul fichier à `/root/m2_resumption`, Sol 6.1 ultra pour comparer les scénarios d’affectation des deux jalons. Les branches M2 `4558667`, `bd4df2897` et `9cf7923` contiennent des scénarios supplémentaires. Le portage cible donc les deux littéraux, les douze accès JSON et les deux attentes de lint du raccord M3. Les quatre tests et leurs 50 assertions sont conservés. [Diagnostic Docker](../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-C-cf4536c.log#L77)
+Le Clippy Docker sur `cf4536c9bc6c879e211b9ccab76d9da13ceb905d` termine à 101 avec 16 diagnostics dans `start_assignment_tests.rs`. ROOT confie ce seul fichier à `/root/m2_resumption`, Sol 6.1 ultra pour comparer les scénarios d’affectation des deux jalons. Les branches M2 `4558667`, `bd4df2897` et `9cf7923` contiennent des scénarios supplémentaires. Le portage cible donc les deux littéraux, les douze accès JSON et les deux attentes de lint du raccord M3. Les quatre tests et leurs 50 assertions sont conservés. Diagnostic Docker (`../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-C-cf4536c.log#L77`)
 
 ROOT fige `f9d4cb6f40bd1026261726be2c5a3c26bffe027e`. `git diff --check` rend 0 et la relecture statique ne relève aucun défaut. Dans le banc M3, exécuter d’abord `cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests --all-features -- -D warnings` via `bench.sh run`, puis reprendre le filtre IPC de découverte des runs. Ces deux contrôles restent `not_run` sur la nouvelle pointe.
 
-Le rechargement historique de `m3dev` pointe sur `f4465ad03eaab92b4ae9faed161c06cdfce7d5c8`. La campagne B donne un succès IPC pour `ListRuns`, un succès IPC et trois succès Store pour le brouillon manuel avec texte UTF-8, refus hors projet et redémarrage. La campagne se termine à 101 sur d’autres étapes. Les deux fichiers de test du brouillon et `workflow_draft.rs` restent identiques sur `f9d4cb6`. Les raccords communs du daemon et du writer ont évolué depuis la campagne B. Les contrôles ciblés de la nouvelle pointe restent à exécuter. [Rechargement](../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-B-resync-f4465ad.log) · [Sortie B](../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-B-f4465ad.log)
+Le rechargement historique de `m3dev` pointe sur `f4465ad03eaab92b4ae9faed161c06cdfce7d5c8`. La campagne B donne un succès IPC pour `ListRuns`, un succès IPC et trois succès Store pour le brouillon manuel avec texte UTF-8, refus hors projet et redémarrage. La campagne se termine à 101 sur d’autres étapes. Les deux fichiers de test du brouillon et `workflow_draft.rs` restent identiques sur `f9d4cb6`. Les raccords communs du daemon et du writer ont évolué depuis la campagne B. Les contrôles ciblés de la nouvelle pointe restent à exécuter. Rechargement (`../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-B-resync-f4465ad.log`) · Sortie B (`../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-B-f4465ad.log`)
 
-Le plan K1 place la migration des brouillons en V023 à la composition, après la V022 de sauvegarde déjà présente dans `task/g0003-m2/backup-terminal@0690ad7`. L’essai de migration historique du brouillon porte sur V021 vers V022. La future transition doit couvrir les deux migrations en séquence. Le raccord `6b6da25` concerne la chaîne d’idempotence de publication. Le compilateur, la preuve de publication nominale et les oracles de concurrence restent ouverts. [Plan M3](../../../evidence/g0000-v1/plans/20261125/M3-tranches.md)
+Le plan K1 place la migration des brouillons en V023 à la composition, après la V022 de sauvegarde déjà présente dans `task/g0003-m2/backup-terminal@0690ad7`. L’essai de migration historique du brouillon porte sur V021 vers V022. La future transition doit couvrir les deux migrations en séquence. Le raccord `6b6da25` concerne la chaîne d’idempotence de publication. Le compilateur, la preuve de publication nominale et les oracles de concurrence restent ouverts. Plan M3 (`../../../evidence/g0000-v1/plans/20261125/M3-tranches.md`)
 
 Les relecteurs indépendants Spec et Standards examinent `7affd06` et `6b6da25`. Ils convergent sur la garde du port Store de création de brouillon. Le digest et le reçu proviennent de l’enveloppe tandis que la transaction écrit le projet, l’identité et les octets préparés. Le raccord IPC produit ces données depuis la même entrée. Le writer doit vérifier leur concordance pour chaque appel. Les deux revues conservent ouverte la preuve du conflit d’idempotence de publication sur la pointe actuelle.
 
@@ -274,7 +276,7 @@ Les relecteurs indépendants Spec et Standards examinent `7affd06` et `6b6da25`.
 
 ## 26 novembre — Validation des brouillons en IPC
 
-Le rouge de publication sur `3743fa8` atteint l’assertion de conflit d’idempotence et termine à 101. Le transfert `m3dev` juste avant cet essai porte ce SHA. `6b6da25`, ancêtre de `ef51421`, raccorde ce chemin. La publication nominale renvoie encore `NotFound`. La validation durable, la lecture du rapport et la lecture de version restent des prérequis de la publication. [Transfert](../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-resync-3743fa8.log) · [Sortie Docker du conflit](../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-r2-rouge-s3-publication.log)
+Le rouge de publication sur `3743fa8` atteint l’assertion de conflit d’idempotence et termine à 101. Le transfert `m3dev` juste avant cet essai porte ce SHA. `6b6da25`, ancêtre de `ef51421`, raccorde ce chemin. La publication nominale renvoie encore `NotFound`. La validation durable, la lecture du rapport et la lecture de version restent des prérequis de la publication. Transfert (`../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-resync-3743fa8.log`) · Sortie Docker du conflit (`../../../evidence/g0004-m3/ipc-raccords-20261124/20261125-r2-rouge-s3-publication.log`)
 
 ROOT ajoute sur le worktree M3 un cas de T-F006-002 dans le test IPC des brouillons. `3f82445` crée le brouillon texte exact avec clé dupliquée et teste la validation depuis un catalogue local. Les deux revues relèvent que la lecture du rapport pouvait suffire avec un reçu resté `Accepted`. `fe26680203c45c26815730db4d2cf5fb0d28b2d8` exige le reçu durable `Completed`, sa référence `workflow-validation:<id>`, le watermark de la lecture ainsi que la référence fermée du catalogue. Il vérifie le rapport invalide, son lien au projet et aux octets du brouillon et le diagnostic `DuplicateKey` sur `/nom`. Le contrôle statique des fixtures confirme le hash du texte, les deux clés `/nom` et les trois références de commande et de lecture.
 
@@ -304,7 +306,7 @@ cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f006_workflow_d
 
 ROOT fusionne `7dcd988` et `5a883a8` dans le checkout existant `g0004-m3-ipc-raccords`. `task/g0004-m3/ipc-raccords@ec923ffc7cef71b69cd4c749b01ba342f9ba75ed` conserve leurs deux parents et l’arbre prédit `fae4d781f19703b9e8af60f2a72e4a266fc58a15`. Le delta reprend à l’octet les 17 chemins du contrat par rapport à `966fa7d`. Le blob du test socket reste `36a1f14d65b6065467ee3884d31d3a37877709bc`. Le seul changement Rust du contrat associe `ReadArtifact` à `PAR-WORKFLOWS-02`.
 
-`/root/m3_composition_spec` confirme l’accord du refus `NotFoundOrHidden` et de la relecture du brouillon absent avec le contrat de référence exacte. `/root/m3_composition_standards` accepte le delta borné et l’identité du test. La régénération restitue le même arbre. Le validateur rend 0 erreur et 0 avertissement sur 417 fichiers, 436 empreintes, 27 schémas, 50 documents et 3 843 liens. Le checkout est propre. [Reçu de composition](../../../evidence/g0004-m3/f006-publication/20261127-derived-contract-composition/composition.json)
+`/root/m3_composition_spec` confirme l’accord du refus `NotFoundOrHidden` et de la relecture du brouillon absent avec le contrat de référence exacte. `/root/m3_composition_standards` accepte le delta borné et l’identité du test. La régénération restitue le même arbre. Le validateur rend 0 erreur et 0 avertissement sur 417 fichiers, 436 empreintes, 27 schémas, 50 documents et 3 843 liens. Le checkout est propre. Reçu de composition (`../../../evidence/g0004-m3/f006-publication/20261127-derived-contract-composition/composition.json`)
 
 Après coordination et prévol RETEX-004, transférer une seule fois `ec923ffc7cef71b69cd4c749b01ba342f9ba75ed` avec `bench.sh source` sous une étiquette neuve. Réutiliser ce répertoire avec `UNLEASH_BENCH_SOURCE_LABEL` pour chaque journal de `bench.sh cargo`. Conserver le SHA du transfert et le terminal de chaque étape. Les deux exécutables F006 utilisent le même appel avec `--no-fail-fast`, afin de conserver le résultat du cas de publication même si un cas de brouillon échoue. Les commandes ci-dessous sont celles du banc.
 
@@ -1608,7 +1610,7 @@ expliquent les précédents arrêts de preuve. Les huit passages à 320,
 390, 768 et 1440 px avec les thèmes clair et sombre rendent 0, avec
 pagination, version v1, clavier, focus visible, préférence de mouvement
 réduit et largeur du document égale à celle du viewport. Le conteneur
-éphémère est retiré. [Capture à 390 px](../../../evidence/g0004-m3/20261127-renderer-workflow-refresh-codex2/workflows-390.png)
+éphémère est retiré. Capture à 390 px (`../../../evidence/g0004-m3/20261127-renderer-workflow-refresh-codex2/workflows-390.png`)
 
 ROOT intègre `goal/g0004-m3@50bbfe70ecb0526fae499b1a46e7f3f866a133ae`.
 Les entrées sous `apps/gui-renderer` sont identiques à `f9caee3`. Les
@@ -2147,8 +2149,8 @@ Rustfmt signale un seul découpage d’import. `/root/m3_report_cas_spec`
 remet `8fb8d510fadb562aa78fb9605dc41d5bdbbebe31`.
 Après nouveau transfert du SHA, `cargo +1.94.1 fmt --all -- --check`
 rend 0. Le texte de l’assertion et la production sont inchangés.
-[Compilation](../../../evidence/g0004-m3/nov27-validation-command/8b361f2-capability-red-tmpfs.log)
-· [Rustfmt](../../../evidence/g0004-m3/nov27-validation-command/8fb8d51-fmt-tmpfs.log)
+Compilation (`../../../evidence/g0004-m3/nov27-validation-command/8b361f2-capability-red-tmpfs.log`)
+· Rustfmt (`../../../evidence/g0004-m3/nov27-validation-command/8fb8d51-fmt-tmpfs.log`)
 
 ### 28 novembre — Parcours Overview et Workflows intégré à M3
 
@@ -7365,7 +7367,7 @@ vivante de M2 dans le Store, avec le même hash sur `InvocationQueued`
 et la cause `NodeActivated`. Le partage éventuel de `ipc.rs` avec
 MySQL sera coordonné avant édition. La clôture F008 et la place
 libérée sont des critères ouverts.
-[Premier rouge métier](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-9830ee8.log)
+Premier rouge métier (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-9830ee8.log`)
 
 #### Raccord du rôle et du profil F005 à la composition M2/M3
 
@@ -7493,7 +7495,7 @@ zéro ignoré, terminal 101. L’origine du changement de révision
 reste à établir. ROOT confie ce diagnostic en lecture seule à
 Astra 6.2 Max `/root/m2_smb_reconcile_astra`, même mandat et
 checkout. La sortie métier du worker reste non vérifiée.
-[Résultat du témoin](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-composition-1c85c09.log)
+Résultat du témoin (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-composition-1c85c09.log`)
 
 Astra relève que l’observateur lancé après `AssignTask` peut
 encore écrire quand le test lit le jeton. La transaction précise
@@ -7578,7 +7580,7 @@ la V4 privée déjà acceptée par le worker. Le daemon et le permis
 choisissent encore V3. La collecte et la vérification de forme
 restent à relier à ce canal. Ces deux corrections sont disjointes
 et le parcours F005 doit être repris sur leur composition.
-[Banc F005](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-observation-0b5a7cc.log)
+Banc F005 (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-observation-0b5a7cc.log`)
 
 ROOT réserve `task/g0004-m3/native-worker-wire` depuis
 `0b5a7cc` dans `g0003-m2-npm-advisories`, à restituer à
@@ -7605,14 +7607,14 @@ de modèles visent des champs retirés de `DaemonRuntimeState`. L’unitaire
 V4 n’a pas démarré. ROOT confie l’alignement de cette seule fixture
 au propriétaire du canal et lance séparément le parcours F005 sur
 le candidat Store `88d74a9`.
-[Compilation du témoin V4](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-v4-red-7776796.log)
+Compilation du témoin V4 (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-v4-red-7776796.log`)
 
 Le banc compile le worker et le daemon sur `88d74a9`. Le filtre
 `t_f005_001_executes_the_pinned_native_skill_on_its_admitted_attempt`
 franchit l’observation, l’inventaire et l’admission. Le témoin
 échoue à la collecte de la sortie liée à l’invocation et à
 la tentative (un échec, zéro ignoré, code 101).
-[Résultat du parcours](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-inventory-88d74a9.log)
+Résultat du parcours (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-inventory-88d74a9.log`)
 
 Les deux revues statiques sont rendues. Standards accepte les
 trois modules, avec les primitives internes hors du périmètre.
@@ -7632,7 +7634,7 @@ compile sur `b9f8676` et échoue sur son oracle de sélection.
 Le bootstrap produit V3 pour un skill natif épinglé qui attend
 V4 (un échec, zéro ignoré, code 101). ROOT transmet le rouge
 à Astra pour la correction du canal et du permis privés.
-[Résultat V4](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-v4-red-b9f8676.log)
+Résultat V4 (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-v4-red-b9f8676.log`)
 
 Le candidat de canal privé est `43b2d85`. Dans la branche
 Store séparée, `4956b68` exerce deux règles locales prévues
@@ -7662,8 +7664,8 @@ le DDL ordonné jusqu’à son dernier usage. Les deux horloges
 d’admission rejoignent le schéma de création. La séquence
 suivante couvre la vérification de restauration avant
 écriture, les fixtures et la suppression du runner.
-[Refus SQLite sur le code actuel](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-existing-open-red-482f41e.log)
-[Catalogue extrait](../../../evidence/g0004-m3/current-db-schema-20261128/sqlite-current-v030-install-order.sql)
+Refus SQLite sur le code actuel (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-existing-open-red-482f41e.log`)
+Catalogue extrait (`../../../evidence/g0004-m3/current-db-schema-20261128/sqlite-current-v030-install-order.sql`)
 
 Les deux filtres MySQL sur `abd8023` s’exécutent sur deux
 schémas TLS jetables. Ils échouent sur le registre de migration
@@ -7680,7 +7682,7 @@ catalogue altéré en mode WAL produit deux annexes (quatre
 fichiers contre deux). Les autres suites et lints n’ont pas
 démarré. Sol est propriétaire de la correction. Astra
 `/root/m2_admission_compatibility` diagnostique le préflight
-en lecture seule. [Campagne SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-7dde23d.log)
+en lecture seule. Campagne SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-7dde23d.log`)
 
 Après revue indépendante, le paquet est régénéré avec
 `sync.py`, `index.py` et `regen.py`. Le validateur exact
@@ -7708,8 +7710,8 @@ vérifie contenu principal et WAL existant, catalogue, état
 d’autorité et absence de mutation applicative. SQLite gère
 ses fichiers auxiliaires de lecture. Le témoin vérifie cette
 distinction. Pas de copie du produit au démarrage.
-[Essais de restauration](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-restore-7dde23d.log)
-[Observation du WAL](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-readonly-wal-probe-7dde23d.log)
+Essais de restauration (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-restore-7dde23d.log`)
+Observation du WAL (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-readonly-wal-probe-7dde23d.log`)
 
 Les 20 tests documentaires passent après intégration de
 `776e0e0`. La précision de l’oracle est intégrée dans
@@ -7726,7 +7728,7 @@ Le WAL non checkpointé reste intact dans le refus éprouvé.
 Rustfmt passe. Clippy strict atteint le nouveau module et
 rejette quatre `unwrap()` dans ses helpers. Sol corrige ces
 quatre appels sans toucher aux oracles ni au produit.
-[Campagne à 14 essais](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-0fa98fa.log)
+Campagne à 14 essais (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-0fa98fa.log`)
 
 Le correctif de fixture `658e0b630dc3738d2353d4375d150f8f8327ff19`
 modifie seulement `t_f002_005_schema_open.rs`. Le même jeu de
@@ -7735,7 +7737,7 @@ un terminal 0 sous Rust 1.94.1 dans Docker. ROOT rend à Sol
 `/root/m2_spec_c2` le même checkout pour le témoin F002/F018
 de refus dès la validation du snapshot. Le test doit établir
 que la racine cible, la lignée et les reçus restent intacts.
-[Qualification SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-658e0b6.log)
+Qualification SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-schema-658e0b6.log`)
 
 Astra remet `a31caba0e7428b786790cbeb2b961101e74f8d5a`
 sur la branche MySQL. La DDL de création est complète et
@@ -7776,7 +7778,7 @@ le contrôle à la validation de la sauvegarde avant cette
 en lecture seule les derniers consommateurs SQLite
 de l’ancienne chaîne et les oracles à reporter sur le
 schéma courant.
-[Rouge de restauration](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-restore-schema-red-42a23b6.log)
+Rouge de restauration (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-restore-schema-red-42a23b6.log`)
 
 SQLite `309f3b957c8c3f74d79a97107efda467b7a68243` rend
 verts les 15 essais ciblés. La validation précède l’écriture
@@ -7789,7 +7791,7 @@ le rejeu d’une sauvegarde valide, réserve sur le catalogue
 d’une cible existante que la restauration peut remplacer.
 Sol conserve le worktree et reprend cette réserve ainsi
 que le retrait des DDL et oracles exclusivement historiques.
-[Qualification SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-309f3b9.log)
+Qualification SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-309f3b9.log`)
 
 ROOT construit le renderer MySQL en Docker avec pnpm
 10.34.9 et le store local. Sur `c362386`, trois filtres
@@ -7809,14 +7811,14 @@ ROOT lance ensuite Clippy strict sur la bibliothèque Store
 et les suites SQLite d’ouverture et de restauration
 sur `309f3b9`, terminal 0. Le formatage du seul appel
 de fixture est remis à Sol avec la ligne exacte.
-[Clippy restauration](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-309f3b9-clippy.log)
+Clippy restauration (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-309f3b9-clippy.log`)
 
 `2a5bbb6e24edcffeb51f3b2a6e1ef3857adf47f6` ne modifie que
 la présentation de cet appel. `git diff --check` et
 Rustfmt `cargo +1.94.1 fmt -p unleash-store -- --check`
 passent. Les quinze preuves et Clippy de `309f3b9`
 s’appliquent au code identique de la restauration.
-[Rustfmt](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-fmt-2a5bbb6.log)
+Rustfmt (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-schema-fmt-2a5bbb6.log`)
 
 Le candidat MySQL `ce82d5d` vérifie le catalogue natif
 depuis une seule définition SQL. Rust 1.94.1 dans Docker
@@ -7840,7 +7842,7 @@ sur le résultat d’activation à la place du refus attendu
 (0/1/0, terminal 101). Sol remet `1abe69b` qui qualifie
 la cible en lecture avant usage de sa lignée et effets.
 ROOT reprend les contrôles sur ce SHA.
-[Progression SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-existing-target-red-bd43037.log)
+Progression SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-existing-target-red-bd43037.log`)
 
 ROOT affecte à Sol `/root/m2_standards_c2` la conversion des
 trois fixtures F003/F005/F006 dans `g0006-m5-gui-socle` sur
@@ -7867,7 +7869,7 @@ passent (3/0/0, terminal 0). Le parcours réel emploie une fixture
 locale sans modèle, lie la sortie à la tentative et vérifie
 son contenu attendu. Le port vers les branches courantes
 des jalons et ses régressions restent à valider.
-[Parcours F005 Docker](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-composed-bde70df.log)
+Parcours F005 Docker (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-composed-bde70df.log`)
 
 Astra isole le port des huit fichiers F005 et le producteur de
 bundle M2 dans `abee156`. La fusion du raccord historique
@@ -7912,7 +7914,7 @@ ROOT porte les deux seuls hunks Rustfmt dans `61c6f28`, tests inchangés.
 Sol remet `a02a0c8` pour F003/F005/F006 et convertit séparément deux
 suites de fixtures F012. Le formatage et les lints de la composition
 SQLite restent à mesurer avant une intégration.
-[Essais SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-existing-target-1abe69b.log)
+Essais SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-restore-existing-target-1abe69b.log`)
 
 ROOT retire la branche intégrée `task/g0004-m3/mysql-current-schema`
 sans force. Le checkout prêté revient propre sur
@@ -7935,8 +7937,8 @@ F012 adaptées sur `2870c87` passent 31 cas, zéro échec et
 zéro ignoré. Il reste deux hunks de formatage sur ces suites.
 ROOT confie à Sol leur réunion dans la branche SQLite
 avant la qualification de la composition complète.
-[Réservations et brouillons](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-core-fixtures-89acb03.log)
-· [Suites F012](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-f012-current-fixtures-2870c87.log)
+Réservations et brouillons (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-core-fixtures-89acb03.log`)
+· Suites F012 (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-f012-current-fixtures-2870c87.log`)
 
 ### Composition SQLite et réouverture du profil F012
 
@@ -7946,14 +7948,14 @@ engagement atomique, sauvegarde, restauration et classification, les
 deux suites F012 et les filtres exacts de réouverture F003, F005 et F006
 donnent 69 réussites, zéro échec et zéro ignoré. Rustfmt Store et Clippy
 strict sur la bibliothèque et les six cibles choisies passent, terminal 0.
-[Journal Docker](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-sqlite-compose-2348c05.log)
+Journal Docker (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-sqlite-compose-2348c05.log`)
 
 Sur `352394798792f104b29f1989f74cdaa44f8a0601`, le seul changement est
 le témoin unitaire `t_f012_013_reopening_current_schema_preserves_profile_without_mandate`.
 Le profil exact est relu, aucun mandat n’est créé et les clés étrangères
 restent valides. Le filtre exact donne 1/0/0, Rustfmt et Clippy
 strict `unleash-store --lib --tests` passent, terminal 0.
-[Journal du filtre](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-f012-mandat-3523947.log)
+Journal du filtre (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-f012-mandat-3523947.log`)
 
 ROOT affecte les trois lectures conditionnelles d’ancien schéma dans
 `backup.rs`, `backup_requests.rs` et `events.rs` à
@@ -7980,7 +7982,7 @@ passent, terminal 0. La revue `/root/m2_admission_compatibility`
 confirme les requêtes et le DDL. Sol retire les branches V028 en aval
 du contrôle courant sur le même checkout. Le retrait préserve
 les historiques consultables avec les données du schéma courant.
-[Banc des lectures directes](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-direct-schema-queries-1563004.log)
+Banc des lectures directes (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-direct-schema-queries-1563004.log`)
 
 La revue repère une base d’origine lisible dont le catalogue peut
 diverger. La restauration qualifie le snapshot et la cible. Elle
@@ -8002,7 +8004,7 @@ renvoie 0/1/0, terminal 101. Le produit accepte une source lisible au
 catalogue divergent et crée la cible avec couverture `Complete`.
 Astra reçoit la correction de la frontière de validation avant toute
 écriture de suivi et la conservation du chemin de la source illisible.
-[Rouge de restauration](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-source-schema-red-b6e1d42.log)
+Rouge de restauration (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-source-schema-red-b6e1d42.log`)
 
 Sol remet `868497d735e3ad82ecb90968414180f79a0c6006`.
 Le seuil V028 disparaît de la publication et de la préparation de run.
@@ -8014,7 +8016,7 @@ ROOT qualifie les suites de plan, brouillon et publication sur le socket.
 Les suites de plan et brouillon comptent 13 et 12 réussites. Les cinq
 cas `t_f006_009_` du daemon passent. 30/0/0, Rustfmt demande un seul
 hunk et termine à 1. Sol le reporte à l’identique sur `c5a805e`.
-[Banc de publication](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-publication-868497d.log)
+Banc de publication (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-current-publication-868497d.log`)
 Astra remet la qualification de la source avant le rejeu ou l’écriture
 sur `7a88811`. ROOT vérifie les deux deltas disjoints et prépare leur
 qualification commune sur le même banc.
@@ -8025,7 +8027,7 @@ du lot source à l’identique. Dans Docker ARM64, Rust 1.94.1, les suites
 de création, sauvegarde et restauration, plan, brouillon, capsule et
 cinq cas publication sur socket rendent 42/0/0. Rustfmt Store et
 Clippy strict `--lib --tests` terminent à 0.
-[Banc de la composition](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-schema-restoration-composed-f82f2e7.log)
+Banc de la composition (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-schema-restoration-composed-f82f2e7.log`)
 
 La revue `/root/m2_admission_compatibility` demande un témoin
 de source avec catalogue divergent dans un WAL non checkpointé.
@@ -8105,7 +8107,7 @@ ROOT reconstruit le renderer hors ligne et le worker du même SHA dans
 Docker. Les trois filtres nommés du parcours précédent passent à nouveau,
 3/0/0. Rustfmt relève onze hunks dans trois fichiers, terminal 1.
 Clippy demeure à exécuter sur le candidat formaté.
-[Banc du port](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-current-port-9b7bd17.log)
+Banc du port (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-worker-current-port-9b7bd17.log`)
 
 `/root/m3_skill_emit_spec` (`01a221e8-1c8a-73d1-a4f2-2c7ae070a48f`)
 et `/root/m3_skill_emit_standards` (`01a221e8-55e5-70a3-9186-e4083b92fd0c`)
@@ -8136,7 +8138,7 @@ Les deux affectations IPC possèdent le document propre à leur bundle.
 Le premier tour choisit la plus récente. Le défaut est observé
 avec l’horloge manuelle, sans worker ni renouvellement injecté.
 Astra corrige la progression par invocation sur le même checkout.
-[Rouge à deux affectations](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f003-two-assignments-red-ca129dc.log)
+Rouge à deux affectations (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f003-two-assignments-red-ca129dc.log`)
 
 Le témoin seul `0bafdffbe4fcdf2dda52d55323d0fdfe1a2f0f3f`
 avance l’horloge de la fixture de 60 001 ms après la mise en file.
@@ -8151,7 +8153,7 @@ porte sur la décision d’admission et sa boucle d’observation. ROOT lance
 la qualification Docker des deux cas sur ce commit. Le checkout du lot
 est propre, Astra a libéré l’écriture et le résultat du correctif reste
 à relever.
-[Rouge à expiration](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f003-attestation-expired-red-0bafdff.log)
+Rouge à expiration (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f003-attestation-expired-red-0bafdff.log`)
 
 Sur `dfa21ee`, les deux régressions passent dans la suite de six cas.
 Le témoin de redémarrage échoue sur la preuve synthétique dépourvue
@@ -8160,7 +8162,7 @@ de profil épinglé. `eb9e3be` vérifie le refus de l’ancienne époque et
 de la preuve synthétique, puis une seule admission avec la preuve de la
 bonne époque. Le même filtre Linux Docker `-p unleash-daemon --lib
 start_assignment_tests::` rend 6/0/0. Le banc poursuit la requalification
-du worker Rust, du formatage et de Clippy. [Campagne sur le correctif et la fixture](../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f005-admission-worker-eb9e3be.log)
+du worker Rust, du formatage et de Clippy. Campagne sur le correctif et la fixture (`../../../evidence/g0004-m3/f005-native-skill-execution-20261128/docker-f005-admission-worker-eb9e3be.log`)
 
 Le même banc reconstruit le worker Rust et passe les trois filtres F005,
 dont l’exécution du skill épinglé par le worker réel de fixture. Total
@@ -8185,7 +8187,7 @@ de fermeture pouvait être réactivé avant un commit en échec. Astra
 jusqu’au succès du commit de suivi. Une réactivation différée conserve
 le résultat déjà engagé. La panne précise de commit reste à qualifier.
 ROOT porte ce delta sur `3f551dc0f5b57d1f03ea8cf136101254945bb23a`.
-[Campagne SQLite](../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-source-wal-fix-07a91d9.log)
+Campagne SQLite (`../../../evidence/g0004-m3/current-db-schema-20261128/docker-sqlite-source-wal-fix-07a91d9.log`)
 
 Le candidat `3f551dc` passe la suite de restauration, Rustfmt et Clippy
 dans Docker, terminal 0. `/root/m3_recovery_entry_spec` confirme l’ordre
@@ -8211,7 +8213,7 @@ la tâche et le reçu sont relus après redémarrage. L’assertion signale
 « verdict d’entrée durable absent après rejeu ». ROOT rend le même
 checkout à l’agent pour le port du témoin sur `250288d` suivi du vrai
 évaluateur et de l’engagement du verdict avec StartRun.
-[Rouge métier](../../../evidence/g0004-m3/f008-entry-contract-20261128/docker-entry-contract-red-74e3bb4.log)
+Rouge métier (`../../../evidence/g0004-m3/f008-entry-contract-20261128/docker-entry-contract-red-74e3bb4.log`)
 
 ### 28 novembre — Exécution du worker F005 intégrée
 
@@ -8317,7 +8319,7 @@ binaire du même arbre. Les deux commandes Cargo utilisent
 Le build du binaire rend 0 et le test atteint `AssignTask`. Zéro réussi,
 un échec, zéro ignoré, 13 filtrés, 5,67 s. L’assertion signale
 l’absence de tentative native après cinq secondes, terminal 101.
-[Trace](../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-red-a4e99ab.log)
+Trace (`../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-red-a4e99ab.log`)
 
 ROOT confie le raccord de ce résultat à `/root/m3_skill_emit_spec`
 sur la même branche. Le worker vient de la configuration du daemon.
@@ -8353,7 +8355,7 @@ cargo +1.94.1 clippy --locked --offline -p unleash-store --lib -- -D warnings
 cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --test t_f006_publish_workflow_ipc -- -D warnings
 ```
 
-Terminal 0. [Sortie du banc](../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-5ed049e.log)
+Terminal 0. Sortie du banc (`../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-5ed049e.log`)
 
 `/root/m3_skill_emit_standards` (`01a221e8-55e5-70a3-9186-e4083b92fd0c`)
 rend HOLD sur le fond. Après reprise, la republication d’attestations
@@ -8386,7 +8388,7 @@ terminal 101. Le deuxième témoin sur
 La preuve est valide à la première lecture et périme ensuite avec la même
 révision. Le plan vide arrive sans signal, 0/1/0, 15 filtrés, terminal 101.
 Les deux contrôles emploient l’image et le registre communs, chacun au
-SHA exact. [File au réveil](../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-queued-red-eecb27a.log) · [Expiration](../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-expired-red-2c16fe0.log)
+SHA exact. File au réveil (`../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-queued-red-eecb27a.log`) · Expiration (`../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-expired-red-2c16fe0.log`)
 
 Le candidat `4622ba0392acf5e7b7292f8e285896b00e544433` réévalue un
 snapshot expiré et reprend le tour après 50 ms si des lectures utiles
@@ -8417,7 +8419,7 @@ suite IPC en 12,39 s. Le même verrou couvre le binaire et les
 Store et Clippy daemon stricts rendent 0. La recette et le registre
 local restent ceux de `5ed049e`. Terminal du banc 0, journal
 `52551e3a50c5e656f259b052de3c0c9dd0849f386b9a524a06ea8532a867f878`.
-[Vérification exacte](../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-7f2e1d9.log)
+Vérification exacte (`../../../evidence/g0004-m3/f005-automatic-worker-20261128/docker-worker-7f2e1d9.log`)
 
 ROOT fusionne sur `goal/g0004-m3@dac791110ba354981c761953ac46231290f1265d`,
 arbre `36c1106d9565389255cab8c517a09487f3c12f7e` identique au candidat.
@@ -8609,7 +8611,7 @@ ROOT prête `g0006-m5-tui-overview` depuis `task/g0006-m5/tui-overview@a86b83d`,
 
 ### Rouge de la fin normale d’une séquence native
 
-Sur `cb7a456e19fb23e97f49b9391b7daf1264a9b37f`, `cargo +1.94.1 build --locked --offline -p unleash-agent-worker --bin unleash-agent-worker` et la compilation du témoin réussissent avec le registre SQLx verrouillé du banc. Avec `UNLEASH_TEST_AGENT_WORKER_BIN=/cargo-target/debug/unleash-agent-worker`, le filtre exact `cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f006_publish_workflow_ipc t_f008_006_native_sequence_observes_normal_completion -- --ignored --exact` atteint le verdict puis échoue sur `GetRun`. État `running` au lieu de `succeeded`, un échec, 17 filtrés et terminal 101. [Journal du contrôle](../../../evidence/g0004-m3/native-output-completion/red-cb7a456.log#L1)
+Sur `cb7a456e19fb23e97f49b9391b7daf1264a9b37f`, `cargo +1.94.1 build --locked --offline -p unleash-agent-worker --bin unleash-agent-worker` et la compilation du témoin réussissent avec le registre SQLx verrouillé du banc. Avec `UNLEASH_TEST_AGENT_WORKER_BIN=/cargo-target/debug/unleash-agent-worker`, le filtre exact `cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f006_publish_workflow_ipc t_f008_006_native_sequence_observes_normal_completion -- --ignored --exact` atteint le verdict puis échoue sur `GetRun`. État `running` au lieu de `succeeded`, un échec, 17 filtrés et terminal 101. Journal du contrôle (`../../../evidence/g0004-m3/native-output-completion/red-cb7a456.log#L1`)
 
 Astra reprend le writer sur ce rouge. La réservation couvre l’extraction de fixture `tests/support/workflow_sequence.rs` et la transition d’étape au démarrage dans `crates/unleash-store/src/admission/worker.rs`. Le prochain résultat est la clôture causale sur le même filtre, avec vérification de la sortie réelle du worker et des gardes.
 
@@ -8621,7 +8623,7 @@ ROOT répète la construction du worker et l’essai exact
 `t_f008_006_native_sequence_observes_normal_completion` sur `16de306`.
 Le banc réutilise le renderer après comparaison du diff d’entrées. Un essai
 réussi, zéro échec ou ignoré, 17 filtrés et terminal 0.
-[Contrôle du nominal](../../../evidence/g0004-m3/native-output-completion/green-16de306.log#L55)
+Contrôle du nominal (`../../../evidence/g0004-m3/native-output-completion/green-16de306.log#L55`)
 
 La revue Spec demande de borner la projection de `success_when` à ses
 entrées prises en charge, ou de lire les entrées et faits épinglés. Elle
@@ -8642,14 +8644,14 @@ La préparation du premier worker rend `Identity` à
 interrompt ensuite le test avec terminal 101. Le scénario de refus de
 clôture reste à atteindre. Astra reprend la précondition de la fixture
 et sa fermeture, avec la vérification d’identité et l’oracle métier
-conservés. [Résultat](../../../evidence/g0004-m3/native-output-completion/red-worker-continuity-18351c1.log#L488)
+conservés. Résultat (`../../../evidence/g0004-m3/native-output-completion/red-worker-continuity-18351c1.log#L488`)
 
 Astra engage le boot observé avant l’admission et met le propriétaire
 du Store hors du runtime Tokio. Sur `d324f8a37a02a904b4edaf194f47a658f4f245cd`,
 le témoin atteint le scénario. A est sorti, sa tentative relue en
 réconciliation et son bail et sa place restent détenus. Le démarrage
 du worker B échoue avec `ProcessExitUnconfirmed`. Un échec,
-53 filtrés, terminal 101. [Rouge métier](../../../evidence/g0004-m3/native-output-completion/red-worker-continuity-d324f8a.log#L29)
+53 filtrés, terminal 101. Rouge métier (`../../../evidence/g0004-m3/native-output-completion/red-worker-continuity-d324f8a.log#L29`)
 
 `f456bc704cb0f70224f826618bf0b1c9c1deaacb` modifie uniquement
 `worker_launch.rs`. Après observation de la sortie normale et
@@ -8683,7 +8685,7 @@ et `t_f008_006_native_sequence_observes_normal_completion`, dans
 53 et 17 filtrés. Clippy `-p unleash-daemon -p unleash-store --lib
 -- -D warnings` réussit. Cargo est verrouillé hors ligne et utilise
 le registre SQLx du banc. Terminal 0.
-[Contrôle au SHA formaté](../../../evidence/g0004-m3/native-output-completion/green-worker-continuity-b90623b.log#L23)
+Contrôle au SHA formaté (`../../../evidence/g0004-m3/native-output-completion/green-worker-continuity-b90623b.log#L23`)
 
 La branche de tâche reste le candidat. Astra prépare le témoin
 d’une garde `success_when` fausse sur la sortie validée : verdict
@@ -8700,7 +8702,7 @@ La compilation échoue sur `Uuid::as_uuid` dans le témoin, terminal
 banc partagé. Le témoin exige `pass` sur les sorties et un seul
 événement `RunTerminated` avec `DONE_NOT_MET`. Après réouverture
 et rejeu, il compare le verdict, l’événement et la révision.
-[Compilation du témoin initial](../../../evidence/g0004-m3/native-output-completion/negative-done-587d154.log#L444)
+Compilation du témoin initial (`../../../evidence/g0004-m3/native-output-completion/negative-done-587d154.log#L444`)
 
 Sur `1ea5780`, le vrai worker observe le verdict `pass` et la tâche
 réussit. La garde du run évaluée sur la sortie donne `failed` et un
@@ -8711,7 +8713,7 @@ passent, terminal 0. ROOT réutilise la copie `m3-native-output-completion`
 et le renderer à entrées identiques. Ce témoin porte sur une sortie
 de tâche validée. Les projections `/input` et `/facts` et la garde de
 révision gardent leurs preuves propres.
-[Sortie du témoin](../../../evidence/g0004-m3/native-output-completion/negative-done-1ea5780.log#L26)
+Sortie du témoin (`../../../evidence/g0004-m3/native-output-completion/negative-done-1ea5780.log#L26`)
 
 ### Clôture F008 liée à la révision du run
 
@@ -8762,7 +8764,7 @@ terminal 101. L’auteur a identifié un binding de fixture dont le
 plafond vide invalide le document au redécodage. Il corrige ce seul
 témoin en reprenant la définition du nominal. La vérification de
 révision reste à établir.
-[Sortie](../../../evidence/g0004-m3/native-output-completion/red-run-revision-d8b0061.log#L73)
+Sortie (`../../../evidence/g0004-m3/native-output-completion/red-run-revision-d8b0061.log#L73`)
 
 `ceed85b0d67c357185eee6e2988176643d854ef3` reprend le seul rôle
 `developer` et les règles épinglées du nominal. Le vrai worker
@@ -8771,7 +8773,7 @@ encore `running`, obtenue par une commande de la fixture. Le
 même filtre exact s’exécute sous Docker. Sur ce SHA, il échoue
 comme attendu avec un `Ok(EventCursor)` au lieu d’un conflit de
 révision. Un test exécuté, un échec, terminal 101.
-[Rouge de révision](../../../evidence/g0004-m3/native-output-completion/red-run-revision-ceed85b.log#L502)
+Rouge de révision (`../../../evidence/g0004-m3/native-output-completion/red-run-revision-ceed85b.log#L502`)
 
 Le même writer reprend `sequence.rs`. Le snapshot doit épingler
 la révision de la garde. La transaction compare la révision avant
@@ -8867,7 +8869,7 @@ attendu. Un échec, 55 cas filtrés et terminal 101. Astra reprend
 le lecteur du verdict et son contrôle writer. Le rejeu causal
 déjà engagé et les deux intervalles de validité restent dans
 les critères de qualification.
-[Rouge métier](../../../evidence/g0004-m3/completion-verdict-revision/red-83b8647.log)
+Rouge métier (`../../../evidence/g0004-m3/completion-verdict-revision/red-83b8647.log`)
 
 ## 29 novembre — Tranche « verdict de clôture F008 » intégrée au jalon
 

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tests d'intégration de l'élection de leader HA-Active (`coordination.k8s.io/v1` `Lease`).
-//!
-//! Prouve les garanties exigées par `ovtp-ops/docs/ha-contract.md` §2.2 et Mandat Actif 23 §1.4 :
-//! - au plus **un seul** leader actif à chaque instant entre deux réplicas `unleash-daemon`,
-//! - **zéro** double déclenchement de workflow/cron sur 20 ticks,
-//! - bascule automatique en **< 15 s** (15 000 ms) sur perte brutale du leader avec clôture
-//!   monotone incrémentée (`fence`),
-//! - refus fail-closed (`LeaseError::StaleFence`) de l'ancien leader ralenti après bascule,
-//! - bascule quasi-instantanée sur libération volontaire `SIGTERM`.
+//! Simulation en mémoire des transitions de bail avec deux candidats.
+//! Aucun Pod, bail Kubernetes réel ou signal système n’intervient ici.
+//! La fenêtre de bascule est mesurée sur une horloge simulée.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,6 +17,18 @@ use std::sync::Arc;
 use unleash_daemon::ha_leader::{
     InMemoryLeaseStore, LeaderElector, LeadershipStatus, LeaseError, LeaseTiming,
 };
+
+#[test]
+fn m37_active_lease_cannot_silently_start_as_a_local_writer() {
+    use std::ffi::OsStr;
+    use unleash_daemon::ha_leader::validate_daemon_ha_mode;
+
+    assert!(validate_daemon_ha_mode(None).is_ok());
+    assert!(matches!(
+        validate_daemon_ha_mode(Some(OsStr::new("active_lease"))),
+        Err(unleash_daemon::DaemonError::InvalidConfiguration(_))
+    ));
+}
 
 #[test]
 fn t_m23_ha_leader_election_failover_under_15s_and_zero_double_trigger() {

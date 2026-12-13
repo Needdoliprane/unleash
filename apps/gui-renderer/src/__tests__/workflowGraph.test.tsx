@@ -308,6 +308,30 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     expect(overlaid.edges).toEqual(graph.edges);
   });
 
+  it("M37 rattache chaque action identifiée à sa feuille, une seule fois", () => {
+    const graph = buildWorkflowGraph({
+      body: { id: "root", kind: "sequence", steps: [{ id: "row", kind: "action" }] },
+    });
+    if (!graph) throw new Error("Graphe attendu");
+    const observed = overlayRunObservations(graph, {
+      state: "succeeded",
+      steps: [{ step_id: "s", definition_node_id: "root", state: "succeeded" }],
+      replay_workers: [{ replay_worker_id: "w", step_id: "s", state: "ended" }],
+      replay_actions: ["one", "two"].map((action_id) => ({
+        action_id,
+        step_id: "s",
+        replay_worker_id: "w",
+        definition_node_id: "row",
+        state: "observed_success",
+      })),
+    });
+    const root = observed.nodes.find((node) => node.id === "/body");
+    const leaf = observed.nodes.find((node) => node.id === "/body/steps/0");
+    expect(root?.observation).toMatchObject({ instances: 1, workers: 1, actions: 0 });
+    expect(leaf?.observation).toMatchObject({ instances: 0, workers: 1, actions: 2 });
+    expect(leaf?.state).toBe("observed_success");
+  });
+
   it("raccorde une action réelle à son identifiant AST sans analyser une clé fournisseur", () => {
     const graph = buildWorkflowGraph({ body: { id: "observe", kind: "action" } });
     if (!graph) throw new Error("Graphe attendu");

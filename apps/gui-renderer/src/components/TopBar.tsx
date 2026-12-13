@@ -155,7 +155,12 @@ export function TopBar(props: Props) {
   );
 
   const remoteSession = props.remoteSession ?? null;
-  const connectionPrefix = remoteSession?.remote_mode ? "Connexion distante" : "Connexion locale";
+  const readOnly = remoteSession?.read_only === true;
+  const connectionPrefix = readOnly
+    ? "Lecture seule"
+    : remoteSession?.remote_mode
+      ? "Connexion distante"
+      : "Connexion locale";
   const connectionTitle = remoteSession
     ? remoteSession.remote_mode
       ? "Instance Web distante"
@@ -227,6 +232,7 @@ export function TopBar(props: Props) {
             className="shell-icon-button"
             aria-label="Nouveau projet"
             title="Nouveau projet"
+            disabled={readOnly}
             onClick={props.onCreate}
           >
             <ShellIcon name="plus" />
@@ -260,7 +266,7 @@ export function TopBar(props: Props) {
               className="shell-icon-button"
               aria-label="Ajouter un espace de travail"
               title="Ajouter un espace de travail"
-              disabled={!projectId}
+              disabled={!projectId || readOnly}
               onClick={props.onCreateWorkspace}
             >
               <ShellIcon name="plus" />
@@ -311,7 +317,11 @@ export function TopBar(props: Props) {
             {remoteSession ? (
               <span>Authentification · {formatWebAuthModeLabel(remoteSession.auth_mode)}</span>
             ) : null}
-            {resolvedActor ? <span>Opérateur · {resolvedActor.displayName}</span> : null}
+            {resolvedActor ? (
+              <span>
+                {readOnly ? "Lecture seule" : "Opérateur"} · {resolvedActor.displayName}
+              </span>
+            ) : null}
             {remoteSession?.auth_mode === "trusted_proxy" ? (
               <span>Session gérée par le proxy frontal</span>
             ) : remoteSession?.auth_mode === "persistent_confined_ui" ? (

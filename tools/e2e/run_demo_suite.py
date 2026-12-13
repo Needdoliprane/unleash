@@ -563,24 +563,10 @@ def _probe_partner_http_status(url: str, timeout_s: float = 2.0) -> int | None:
 
 def select_live_sqlite_db(data_dir: Path) -> Path | None:
     """Sélectionne la base SQLite d'autorité active du daemon (unleash-authority.db), jamais un snapshot backup ou index."""
-    for canonical in ("unleash-authority.db", "unleash.sqlite3"):
-        cand = data_dir / canonical
-        if cand.is_file():
-            return cand
-    excluded_dirs = {"backups", "backup", "restore", "restores", "knowledge", "tmp"}
-    candidates: list[Path] = []
-    for pat in ("*.db", "*.sqlite3", "*.sqlite"):
-        for p in data_dir.rglob(pat):
-            if not p.is_file() or p.name.endswith(("-wal", "-shm")):
-                continue
-            rel_parts = set(p.relative_to(data_dir).parts[:-1])
-            if rel_parts & excluded_dirs:
-                continue
-            candidates.append(p)
-    if not candidates:
+    candidate = data_dir / "unleash-authority.db"
+    if candidate.is_symlink() or not candidate.is_file():
         return None
-    candidates.sort(key=lambda p: (len(p.relative_to(data_dir).parts), p.name))
-    return candidates[0]
+    return candidate
 
 
 def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuardV11Server):
@@ -593,25 +579,20 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
         return select_live_sqlite_db(data_dir)
 
     def _query_counts_by_col(conn: sqlite3.Connection, table: str, col: str) -> dict[str, int]:
-        try:
-            cur = conn.execute(f'SELECT "{col}", COUNT(*) FROM "{table}" GROUP BY "{col}"')
-            return {str(k): int(v) for k, v in cur.fetchall()}
-        except sqlite3.Error:
-            return {}
+        cur = conn.execute(f'SELECT [{col}], COUNT(*) FROM "{table}" GROUP BY [{col}]')
+        return {str(k): int(v) for k, v in cur.fetchall()}
 
-    def _query_scalar(conn: sqlite3.Connection, sql: str, default: int = 0) -> int:
-        try:
-            row = conn.execute(sql).fetchone()
-            return int(row[0]) if row and row[0] is not None else default
-        except sqlite3.Error:
-            return default
+    def _query_scalar(conn: sqlite3.Connection, sql: str) -> int:
+        return int(conn.execute(sql).fetchone()[0])
 
     def _probe() -> dict[str, Any]:
         db_path = _find_sqlite_db()
         sqlite_tables: dict[str, Any] = {}
         if db_path is not None:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=3.0)
             try:
+                # Même instant de lecture pour les workers, réservations et événements.
+                conn.execute("BEGIN")
                 runs_by_state = _query_counts_by_col(conn, "workflow_runs", "state")
                 rw_by_state = _query_counts_by_col(conn, "replay_workers", "state")
                 active_rw = sum(
@@ -619,13 +600,10 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
                     if k not in ("ended", "failed", "fenced")
                 )
                 cap_held_by_owner: dict[str, int] = {}
-                try:
-                    for owner_type, cnt in conn.execute(
-                        "SELECT owner_type, COUNT(*) FROM capacity_reservations WHERE state IN ('held', 'reconciling') GROUP BY owner_type"
-                    ).fetchall():
-                        cap_held_by_owner[str(owner_type)] = int(cnt)
-                except sqlite3.Error:
-                    pass
+                for owner_type, cnt in conn.execute(
+                    "SELECT owner_type, COUNT(*) FROM capacity_reservations WHERE state IN ('held', 'reconciling') GROUP BY owner_type"
+                ).fetchall():
+                    cap_held_by_owner[str(owner_type)] = int(cnt)
                 # Les baux terminal/process longue durée peuvent être ouverts en cours de démo 07 ;
                 # toute réservation workflow/agent/replay/probe doit retomber à 0 une fois terminée.
                 non_terminal_held = sum(
@@ -634,22 +612,19 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
                 )
                 budget_by_state = _query_counts_by_col(conn, "budget_reservations", "state")
                 cursors: list[dict[str, Any]] = []
-                try:
-                    for step_id, run_id, item_count, next_index, batch_start, phase in conn.execute(
-                        "SELECT step_id, run_id, item_count, next_index, batch_start, phase FROM for_each_cursors ORDER BY run_id, step_id LIMIT 50"
-                    ).fetchall():
-                        cursors.append(
-                            {
-                                "step_id": str(step_id),
-                                "run_id": str(run_id),
-                                "item_count": int(item_count),
-                                "next_index": int(next_index),
-                                "batch_start": int(batch_start),
-                                "phase": str(phase),
-                            }
-                        )
-                except sqlite3.Error:
-                    pass
+                for step_id, run_id, item_count, next_index, batch_start, phase in conn.execute(
+                    "SELECT step_id, run_id, item_count, next_index, batch_start, phase FROM for_each_cursors ORDER BY run_id, step_id LIMIT 50"
+                ).fetchall():
+                    cursors.append(
+                        {
+                            "step_id": str(step_id),
+                            "run_id": str(run_id),
+                            "item_count": int(item_count),
+                            "next_index": int(next_index),
+                            "batch_start": int(batch_start),
+                            "phase": str(phase),
+                        }
+                    )
                 sqlite_tables = {
                     "projects": _query_scalar(conn, "SELECT COUNT(*) FROM projects"),
                     "workflow_drafts": _query_scalar(conn, "SELECT COUNT(*) FROM workflow_drafts"),
@@ -1371,19 +1346,10 @@ def canonical_sha256(obj: Any) -> str:
 
 
 def find_writable_sqlite_db(data_root: Path) -> Path:
-    for candidate in (
-        data_root / "unleash-authority.db",
-        data_root / "unleash.sqlite",
-        data_root / "ledger.sqlite",
-        data_root / "store.sqlite",
-    ):
-        if candidate.is_file():
-            return candidate
-    for pattern in ("*.db", "*.sqlite", "*.sqlite3"):
-        found = sorted(data_root.rglob(pattern))
-        if found:
-            return found[0]
-    raise FileNotFoundError(f"Aucune base SQLite trouvée sous {data_root}")
+    db_path = select_live_sqlite_db(data_root)
+    if db_path is None:
+        raise FileNotFoundError("Base SQLite d’autorité locale absente")
+    return db_path
 
 
 def seed_demo_sqlite_projections(
@@ -1398,7 +1364,7 @@ def seed_demo_sqlite_projections(
     Exécuté uniquement lorsque `unleashd` est proprement arrêté (jamais concurrent au writer).
     """
     db_path = find_writable_sqlite_db(data_root)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=rw", uri=True)
     try:
         con.execute("PRAGMA foreign_keys = ON")
         principal_row = con.execute(
@@ -1482,7 +1448,7 @@ def query_sql_principal(data_root: Path) -> str | None:
         db = find_writable_sqlite_db(data_root)
     except FileNotFoundError:
         return None
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
     try:
         row = con.execute(
             "SELECT principal_id FROM principals WHERE state='active' "

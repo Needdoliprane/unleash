@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "a989512e10e372f8822fa125b3578c31aa1a81fe938eeb3c4a398502ed7bcac3",
+  "source_tree_digest": "0ec2e86f94d38d3bfa1deb8e1a9b6b84358467352a0816cb40a09d35ec0af4f9",
   "files": [
     {
       "path": "INDEX.md",
@@ -456,8 +456,8 @@
     },
     {
       "path": "architecture/storage-model.md",
-      "sha256": "8903daf647a2a155466a7d02f5fb0f7f24e9525d01dcc3e7f46630971382c0e5",
-      "bytes": 23358,
+      "sha256": "a6aee059880cec0db74aacc0ceb31857178cdd4840150545c0a461be87bc3dcf",
+      "bytes": 24194,
       "media_type": "text/markdown"
     },
     {
@@ -936,8 +936,8 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "4da838f5a31723866ba5b1bdecfd5a7f35f203a697b28756bb3d9af9228dc273",
-      "bytes": 41850,
+      "sha256": "86f391c440db36663f34150398c9999f9b62eed1cfe84c4ff6c7617b5e699649",
+      "bytes": 42426,
       "media_type": "text/markdown"
     },
     {
@@ -1764,8 +1764,8 @@
     },
     {
       "path": "features/F006-workflow-compiler/tests.md",
-      "sha256": "4c155903924a953ffd3bc9acfd63b5424f10de6bf5ae4d3d0562e17175b5ee24",
-      "bytes": 5695,
+      "sha256": "9dcecccd77fe2e003b4e56a3f37f57813dfc607d3dc6b0c071ad7f5cc9e7c2b4",
+      "bytes": 6399,
       "media_type": "text/markdown"
     },
     {
@@ -2862,8 +2862,8 @@
     },
     {
       "path": "specs/remote-web-ui.md",
-      "sha256": "baea1b994146f60c1ef593e65afb0c13773f682bd80a877937bc39d13320bc9d",
-      "bytes": 12728,
+      "sha256": "429c9cb84b559657313c022cc7ff00f47125a2e414c786e014d88f68f4c65173",
+      "bytes": 14010,
       "media_type": "text/markdown"
     },
     {
@@ -2916,8 +2916,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "1eb0b5309806e91ea5af66539032acb17c0a973f6d943dde5fd2c1813bb83dce",
-      "bytes": 15193,
+      "sha256": "766a5a2d4dff295d9636054672d0ea44ebdceaf31ca72bceca772cb38823d192",
+      "bytes": 17512,
       "media_type": "text/markdown"
     },
     {
@@ -3000,8 +3000,8 @@
     },
     {
       "path": "testing/test-strategy.md",
-      "sha256": "5959e9d2f008a067c57e3514d88908da85dfd45b4f663ef23c48d6d4aab51d3e",
-      "bytes": 8934,
+      "sha256": "6c999e8c09de72ab5ffdd5d14808e4cc1e211e1d0032bb5f2141471361a7083b",
+      "bytes": 9271,
       "media_type": "text/markdown"
     },
     {
