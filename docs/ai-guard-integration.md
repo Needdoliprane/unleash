@@ -77,6 +77,8 @@ Après un résultat connu du proxy, le journal conserve l’événement final et
 
 `resume_after_index` désigne un élément du shard reçu. Dès le décodage, un index supérieur ou égal à sa longueur est refusé.
 
+Le worker reprend après le dernier élément confirmé par C12. Si `--resume-after-index` dépasse ce curseur ou si C12 n’a encore rien confirmé, une avance locale suspend la reprise avant tout appel à l’exécuteur. Réconciliez les reçus avec C12 avant de relancer le shard.
+
 Pour une page CDR, `X-AIFM-Receipt-SHA256` couvre la réponse JSON. Le manifeste engage séparément les octets PNG décodés. Les deux contrôles doivent réussir.
 
 La réponse `shard-context` doit contenir `resume_after_index`. C12 indique explicitement `null` pour une première exécution. Si le champ manque, le worker refuse le contexte avant de traiter le lot.

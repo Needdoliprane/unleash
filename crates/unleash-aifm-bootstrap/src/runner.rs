@@ -3609,7 +3609,7 @@ pub struct WorkerBatchOptions {
     pub shard_id: Uuid,
     /// Identifiant `pod_uid` optionnel (`^[A-Za-z0-9._:-]{8,128}$`).
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement (combiné de manière monotone avec celui de C12).
+    /// Index local optionnel. Une avance sur le curseur de C12 exige une réconciliation.
     pub resume_after_index: Option<u32>,
 }
 
@@ -3634,6 +3634,33 @@ pub struct WorkerBatchOutcome {
     pub report: BatchShardReport,
     /// Reçu vérifié retourné par `/batch-report`.
     pub receipt: WorkerBatchReportReceipt,
+}
+
+fn shard_resume_cursor(
+    committed: Option<u32>,
+    local: Option<u32>,
+) -> Result<Option<u32>, BootstrapError> {
+    if local > committed {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("curseur local en avance sur C12, réconciliation requise"),
+        });
+    }
+    Ok(committed)
+}
+
+// T-F018-001 / ADR-26 : seul C12 confirme l’index commité.
+#[test]
+fn adr26_m37_resume_never_skips_an_uncommitted_item() {
+    for (committed, local) in [(None, 0), (Some(0), 1)] {
+        assert!(matches!(
+            shard_resume_cursor(committed, Some(local)),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+    }
+    for local in [None, Some(0), Some(1)] {
+        assert_eq!(shard_resume_cursor(Some(1), local).unwrap(), Some(1));
+    }
+    assert_eq!(shard_resume_cursor(None, None).unwrap(), None);
 }
 
 fn checkpoint_shard_commit(
@@ -3755,12 +3782,8 @@ where
         .fetch_shard_context(&shard_idem, &shard_req)
         .await?;
 
-    let effective_resume = match (shard_ctx.resume_after_index, options.resume_after_index) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let effective_resume =
+        shard_resume_cursor(shard_ctx.resume_after_index, options.resume_after_index)?;
 
     let spec = &shard_ctx.shard;
     let total_items =

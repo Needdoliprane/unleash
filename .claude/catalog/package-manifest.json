@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "a989512e10e372f8822fa125b3578c31aa1a81fe938eeb3c4a398502ed7bcac3",
+  "source_tree_digest": "17e06e0a95db78517a6f30cfc4af7bf539b830bac2542963f40b1b85cae8f75a",
   "files": [
     {
       "path": "INDEX.md",
@@ -2916,8 +2916,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "1eb0b5309806e91ea5af66539032acb17c0a973f6d943dde5fd2c1813bb83dce",
-      "bytes": 15193,
+      "sha256": "f48c4a46753f608e17a9be24ad9202deb57352884df16e0373f8ed668db9b8b6",
+      "bytes": 15424,
       "media_type": "text/markdown"
     },
     {

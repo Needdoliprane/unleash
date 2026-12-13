@@ -95,7 +95,7 @@ pub struct WorkerRunArgs {
     /// Identifiant `pod_uid` optionnel pour l'exécution shard `--shard-id`.
     #[arg(long, requires = "shard_id")]
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement pour reprise monotone `--shard-id`.
+    /// Index local de reprise du shard. Toute avance sur C12 exige une réconciliation.
     #[arg(long, requires = "shard_id")]
     pub resume_after_index: Option<u32>,
     /// Fichier JSON optionnel de dispositions par item pour `--shard-id`.
@@ -229,7 +229,7 @@ pub struct WorkerBatchArgs {
     /// Identifiant `pod_uid` optionnel du worker (`^[A-Za-z0-9._:-]{8,128}$`).
     #[arg(long)]
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement (reprise monotone at-most-once).
+    /// Index local de reprise du shard. Toute avance sur C12 exige une réconciliation.
     #[arg(long)]
     pub resume_after_index: Option<u32>,
     /// Fichier JSON optionnel (hors `.claude/`) décrivant les dispositions par `item_index`
