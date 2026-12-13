@@ -9,6 +9,7 @@ export type RuntimeContextValue = {
   readonly runtimeMode: AppRuntimeMode;
   readonly remoteSession: WebAuthStatus | null;
   readonly persistentWorkspace: PersistentWorkspaceStatus | null;
+  readonly scribePublicUrl?: string | null;
   readonly allowLocalApiKeys: boolean;
   readonly hasNativeSecretChannel: boolean;
   readonly hasAifmConfigured: boolean;
@@ -26,6 +27,7 @@ const DEFAULT_RUNTIME_CONTEXT: RuntimeContextValue = {
   runtimeMode: "tauri",
   remoteSession: null,
   persistentWorkspace: null,
+  scribePublicUrl: null,
   allowLocalApiKeys: true,
   hasNativeSecretChannel: true,
   hasAifmConfigured: false,

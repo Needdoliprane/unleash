@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
+import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
 
 test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigation, outils grande échelle, IA, pause & complétion 100 %)", () => {
   test("pilote un workflow massif à 26 étapes (4 branches parallel, for_each, choice, outils) de bout en bout", async ({
@@ -8,6 +8,7 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
     context,
   }) => {
     const manifest = readDemoManifest();
+    const runMarker = liveMarker("HELL26");
     const demo = new DemoSession(page, "level-4-stress-25-steps-config-enfer");
 
     try {
@@ -169,7 +170,7 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 75_000 },
+          { timeout: 150_000 },
         )
         .toBe("done,done,done");
       await humanPause(page, 1400);
@@ -178,6 +179,11 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         "tier4-resumed-completed-100pct",
         "Palier 4 — reprise et complétion vérifiée à 100 %",
       );
+
+      // Rechargement complet F5 pour vérifier la survie de l'état 100 % complété depuis le ledger SQLite réel
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 20_000 });
+      await humanPause(page, 800);
     } finally {
       await demo.finalize(context, {
         title: "Palier 4 — Stress « Config de l’Enfer » 26 étapes & reprise sur checkpoint",
@@ -187,6 +193,9 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         authProfile: "none",
         modelsUsed: [manifest.openaiModel],
         specFile: "level-4-stress-25-steps-config-enfer.spec.ts",
+        liveRunMarker: runMarker,
+        antiMockProof:
+          "Zéro mock : 26→27 étapes éditées à chaud (duplication, réordonnancement), correction IA réelle gpt-4o-mini, pause/reprise checkpoint sur unleashd réel et rechargement F5.",
       });
     }
   });

@@ -4,22 +4,39 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-13T13:12:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T16:52:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (alignée en fast-forward avec `main` sur la clôture Mandat Actif 23 §1.4 Haute Disponibilité K8s `HA-Warm-Recovery` + `HA-Active` + épinglage digest OCI `sha-af6720d7@sha256:0e61e549…` ; aucun tag `v*` créé)
-- **SHA Git de départ (Mandat Actif 23)** : `1a432692`
-- **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`, CI `container-image` `#49101269807` 6/6 PASS, Docker Scout `0C/0H fixable`, SBOM + SLSA `mode=max`, miroité bit-à-bit sur Harbor DEV et qualifié live sur K8s DEV & QA)
-- **État `git status`** : `[DONE]` Mandat Actif 23 §1.4 clôturé — 100 % des portes locales, CI GitHub Actions `af6720d7` (`ci` `#49101269735` 5/5 PASS + `container-image` `#49101269807` 6/6 PASS + Docker Scout `0C/0H fixable`), bascule digest OCI DEV/QA (`sha-af6720d7@sha256:0e61e549…`), recette live QA (`verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**, `verify-k8s-ha.py --audit-only` **`0 GAP`**, `verify-k8s-ha.py --pod-kill --target unleash` **PASS**) et promotion fast-forward `dev` → `main` complètes
+- **Branche active** : `dev` (intégration `--no-ff` de `feat/m30-playwright-e2e-demos` — **Mandat Actif 30** : campagne E2E Playwright Web exhaustive 100 % boutons & interconnexions + 17 vidéos démo H.264 vitesse humaine `01..13` & `level-1..4` sous `/Volumes/Home/MacStudioData/demo/unleash/`)
+- **SHA Git de départ (Mandat Actif 30)** : `fbfbd827e5fc97dc00bb0cd44d23f366544fa987`
+- **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`)
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 30 intégré sur `dev` et poussé sur `origin/dev` : 100 % portes locales Rust/Frontend/Python/SPDX/SBOM/Dossier + Playwright E2E live `18/18` + `17/17` vidéos H.264 `demo.mp4` + matrice déploiements `10/10` PASS ; promotion `dev -> main` conditionnée à `ci` + `container-image` (`ci-gate` + Docker Scout `0C/0H fixable`) 100 % verts (zéro tag `v*`).
 
 ### Runs CI / Pipelines asynchrones
-- `ci` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269735 — `DONE` (`5/5 success` : `Rust ubuntu-latest`, `Rust macos-latest`, `GUI Renderer`, `cargo-deny`, `Dossier de conception`).
-- `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success` : `CI Gate` 5/5 + `Container Image linux/amd64 -> GHCR + Docker Hub` + Docker Scout `0C/0H fixable` pré- et post-push + SBOM/SLSA `mode=max`, digest `sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`).
-- `ci` sur `dev@50dae3a2` : https://github.com/Needdoliprane/unleash/actions/runs/49039404971 — `DONE` (`5/5 success` après rerun).
-- `container-image` sur `dev@50dae3a2` : https://github.com/Needdoliprane/unleash/actions/runs/49039405012 — `DONE (failure)` sur `nominal_generation_adopts_owned_listener` (`32.41s > 30s` sous contention macOS), corrigé définitivement dans `af6720d7`.
-- `ci` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293860 — `DONE` (`5/5 success`).
-- `container-image` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293878 — `DONE` (`6/6 success`).
+- `ci` (`dev`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108370699 — `EN ATTENTE CI`
+- `ci` (`main`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108596077 — `EN ATTENTE CI`
+- `container-image` (`main`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108596188 — `EN ATTENTE CI`
+- `ci` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269735 — `DONE` (`5/5 success`).
+- `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0aw. **`2026-12-13T16:52:00+01:00` — `[EN ATTENTE CI]` Mandat Actif 30 (Unleash) : Campagne E2E Playwright Web Exhaustive (100 % Boutons, Zéro Mock, Workflows 15–26 Étapes) & 17 Vidéos Démo Stylées 2026 (`01..13`, `level-1..4`, `buttons-coverage.md`, `INDEX.md`, `deployments-matrix.md`)** :
+     - **Correctifs RED → GREEN & évolutions livrés** :
+       1. `OVPT_SCRIBE_PUBLIC_URL` → `#doc/<doc_id>` câblé dans `crates/unleash-web/src/{auth/mod.rs,server.rs}` (`WebAuthStatus`) et `apps/gui-renderer/src/spaces/KnowledgeSpace.tsx` (+ test unitaire `knowledgeScribeLink.test.tsx`).
+       2. `crates/unleash-daemon/src/provider_probe_generation_service/tests.rs` : passage des 2 tests Q09 loopback en `new_multi_thread().worker_threads(2)` (correctif racine de l'échec CI `#49108596188` sur `main@fbfbd827`).
+       3. `crates/unleash-platform/src/keyring.rs` + `tools/e2e/run_deployments_matrix.py` : support trousseau macOS isolé `UNLEASH_MACOS_KEYCHAIN_PATH` + activation automatique dans `run_deployments_matrix.py::main()` (correctif racine du `TimeoutError` ACL macOS sur la condition `10 Integrations`).
+       4. `apps/gui-renderer/e2e/demos/demoHelper.ts` : priorité `/opt/homebrew/bin/ffmpeg` (`libx264`) pour encodage H.264 `yuv420p` (`demo.mp4`), `liveMarker(tag)` (`OVPT-UNLEASH-LIVE-...`) et section anti-mock dans chaque `summary.md`.
+       5. `apps/gui-renderer/e2e/06-m30-clumsy-workflow-stale-csv-viewer.spec.ts` : zéro `page.route(...)` ; déclenchement serveur réel `STALE_EVIDENCE` (`StartRun` avec `expected_preview_digest` périmé + en-têtes `Origin`/`Sec-Fetch-Site`/`X-Unleash-CSRF`), double-clic Démarrer, CSV vide (0 ligne) & mal formé, titres Unicode/emojis, `F5`, refus réel anonyme `401/403` et OIDC `unleash-viewer` `403`.
+       6. Nouveaux parcours V1 : `12-worker-persistant-ui-confine-proxy-aiguard.spec.ts` (`Élodie Martin` UTF-8, projet + workflow, pause `SIGTERM` / reprise gen 2 + `F5`, coupure immédiate SSE/HTML `403` sur `intrus-ent-b`) et `13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee.spec.ts` (santé réelle `aifm-v1-local` `:8443` & `ai-guard-live` `:18787`, CDR Knowledge Studio + lien `Ouvrir dans Scribe` `#doc/doc-finops-cdr-2026`, vraie question OpenAI `gpt-4o-mini` dans le Chat, catalogue de 7 workflows métiers AIFM dans `run_demo_suite.py`, `F5`).
+       7. Enrichissement `01`, `03`, `04` (CSV vide enregistré/validé + FinOps horodaté + `F5`), `08` (GuardPort v1.1 Phase 2 Allow 1 effet + Phase 2 Deny 0 effet + kill-switch offline), `11`, `level-4` (26→27 étapes éditées à chaud, IA `gpt-4o-mini`, pause/reprise 450 lots 100 % + `F5`).
+     - **Preuves Complètes Réellement Exécutées (100 % PASS, zéro mock)** :
+       - **Rust complet** : `cargo fmt --all -- --check` **OK**, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` **0 warning**, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` **0 warning**, `cargo deny --all-features check` **`advisories ok, bans ok, licenses ok, sources ok`**, `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4` **100 % PASS (22 crates + intégration + doctests)**.
+       - **Frontend (`apps/gui-renderer`)** : `format:check`, `eslint --max-warnings 0`, `tsc --noEmit`, Vitest **`69/69` fichiers (`553/553` tests PASS)**, `vite build` (`3.56s`).
+       - **Playwright E2E live** (`https://unleash.ovpt.localhost:17432` + Keycloak `ovtp-ops` + `persistent-confined-ui`) : **`18/18 PASS`** (`0` erreur console, `0` mock).
+       - **17 Vidéos Démo Stylées 2026 (`/Volumes/Home/MacStudioData/demo/unleash/`)** : **`17/17 PASS`** (`01..13` + `level-1..4`, toutes en H.264 `demo.mp4`), `INDEX.md` (`36/36` liens valides, `0` lien mort), `buttons-coverage.md` (**`92/92`** contrôles Web cartographiés et prouvés), inspection visuelle `read_file` effectuée (`01`, `03`, `04`, `08`, `12`, `13`, `level-4`), contrôle Zero-Leak `INV-052` **`0` fuite**.
+       - **Matrice des 10 Conditions de Déploiement (`deployments-matrix.md`)** : **`10/10 PASS`** en un seul passage (Local `none`/`password`/`OTP`/`OIDC`, Compose local `23/23`, SQLite, MySQL ADR-21, NATS ADR-26, K8s DEV `10/10` + QA `11/11` + QuickTest `9/9+9/9`, Intégrations Autonome + GuardPort v1.1 live 4 cas + 6 suites Cargo).
+       - **Hygiène Python / Dossier / Supply Chain** : `unittest discover -s tools` **`77/77 OK` (`skipped=1`)**, `generate_sbom.py --check-spdx --check` **OK (`1279/1279`, `missing: 0`)**, `validate.py .` **`0 errors`** (`4267` liens locaux, `CHECKSUMS 601/601`).
+     - **Promotion Git** : intégration `--no-ff` sur `dev` + push `origin/dev`. `main` retenue jusqu'à validation verte de `ci` + `container-image` (`ci-gate` + Docker Scout `0C/0H fixable`) sur `origin/dev` (zéro tag `v*`).
 
 0av. **`2026-12-13T13:12:00+01:00` — `[DONE]` Clôture CI `af6720d7` + Bascule Digest OCI DEV/QA/prod-ha (`sha-af6720d7@sha256:0e61e549…`) + Qualification Live QA & Promotion `dev` → `main`** :
      - **Correctif CI permanent (`af6720d7`)** : `nominal_generation_adopts_owned_listener` mesuré à `32.41 s` (> plafond `30 s`) sur macOS → plafond porté au maximum contractuel `GenerationProbe` (`60_000 ms`, listener fixture `90 s`) dans `crates/unleash-daemon/src/provider_service_evaluation/tests.rs`, `--test-threads=2` sur l'étape fixture de `.github/workflows/ci.yml`, `timeout: 5_000` sur le `findByText` initial de `apps/gui-renderer/src/__tests__/load.test.tsx`.

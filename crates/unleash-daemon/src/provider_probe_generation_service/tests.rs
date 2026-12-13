@@ -1948,7 +1948,8 @@ fn assert_q09_refusal_case(
     expected_show_calls: usize,
 ) -> TestResult {
     let http_chat = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let (addr, show_calls, chat_calls, srv) =
@@ -2118,7 +2119,8 @@ fn assert_q09_attested_success_metrics(store: &UnleashStore, probe: ProviderProb
 
 fn assert_q09_attested_success_for(use_localhost: bool) -> TestResult {
     let (show_wire, chat_wire) = q09_show_and_chat_wires();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let (addr, show_calls, chat_calls, srv) =

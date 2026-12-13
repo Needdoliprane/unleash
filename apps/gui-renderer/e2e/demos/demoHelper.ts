@@ -50,6 +50,10 @@ export type DemoManifest = {
   readonly allowedDocsDir?: string;
   readonly reconcileAutoEntry?: string;
   readonly authMode: string;
+  readonly binsDir?: string;
+  readonly distDir?: string;
+  readonly scribePublicUrl?: string;
+  readonly aifmDocId?: string;
 };
 
 export type CapturedStep = {
@@ -124,6 +128,10 @@ export function readDemoManifest(): DemoManifest {
       ? { reconcileAutoEntry: rec.reconcileAutoEntry }
       : {}),
     authMode: typeof rec.authMode === "string" ? rec.authMode : defaults.authMode,
+    ...(typeof rec.binsDir === "string" ? { binsDir: rec.binsDir } : {}),
+    ...(typeof rec.distDir === "string" ? { distDir: rec.distDir } : {}),
+    ...(typeof rec.scribePublicUrl === "string" ? { scribePublicUrl: rec.scribePublicUrl } : {}),
+    ...(typeof rec.aifmDocId === "string" ? { aifmDocId: rec.aifmDocId } : {}),
   };
 }
 
@@ -189,10 +197,29 @@ const LEAK_PATTERNS: readonly RegExp[] = [
   /\beyJ[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\b/,
 ];
 
+export function liveMarker(tag: string): string {
+  const now = new Date();
+  const stamp = now
+    .toISOString()
+    .replace(/[-:TZ.]/g, "")
+    .slice(0, 14);
+  const safeTag = tag.toUpperCase().replace(/[^A-Z0-9-]+/g, "-");
+  return `OVPT-UNLEASH-LIVE-${safeTag}-${stamp}`;
+}
+
 function resolveFfmpegExecutable(): string | null {
   const explicit = process.env.PLAYWRIGHT_FFMPEG_PATH?.trim();
   if (explicit && existsSync(explicit)) {
     return explicit;
+  }
+  for (const sysCand of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) {
+    if (existsSync(sysCand)) {
+      return sysCand;
+    }
+  }
+  const which = spawnSync("which", ["ffmpeg"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) {
+    return which.stdout.trim();
   }
   const cacheDir = join(homedir(), "Library", "Caches", "ms-playwright");
   if (existsSync(cacheDir)) {
@@ -203,10 +230,6 @@ function resolveFfmpegExecutable(): string | null {
         if (existsSync(cand)) return cand;
       }
     }
-  }
-  const which = spawnSync("which", ["ffmpeg"], { encoding: "utf8" });
-  if (which.status === 0 && which.stdout.trim()) {
-    return which.stdout.trim();
   }
   return null;
 }
@@ -346,6 +369,9 @@ export class DemoSession {
       readonly modelsUsed: readonly string[];
       readonly specFile: string;
       readonly skipErrorCheck?: boolean;
+      readonly liveRunMarker?: string;
+      readonly antiMockProof?: string;
+      readonly bugsFixed?: readonly string[];
     },
   ): Promise<void> {
     if (!opts.skipErrorCheck) {
@@ -433,6 +459,11 @@ export class DemoSession {
       `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
       `- **Vidéo** : [${videoLink === "./demo.mp4" ? "demo.mp4" : "demo.webm"}](${videoLink}) (\`1440×900\`, \`${String(sizeKiB)} KiB\`)`,
       `- **Commande de rejeu Playwright** : \`${replayCmd}\``,
+      `- **Marqueur live horodaté** : \`${opts.liveRunMarker ?? liveMarker(this.slug.slice(0, 18))}\``,
+      `- **Preuve anti-mock (Zéro mock)** : ${opts.antiMockProof ?? "Exécution réelle contre unleashd + unleash-web + ledger SQLite durable (aucun page.route mock API/LLM), 0 erreur console JS, 0 erreur HTTP inattendue."}`,
+      ...(opts.bugsFixed && opts.bugsFixed.length > 0
+        ? [`- **Correctifs RED → GREEN vérifiés** : ${opts.bugsFixed.join(" ; ")}`]
+        : []),
       "- **Politique Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe capturé ni affiché.",
       "",
       "## Captures clés (`steps/`)",

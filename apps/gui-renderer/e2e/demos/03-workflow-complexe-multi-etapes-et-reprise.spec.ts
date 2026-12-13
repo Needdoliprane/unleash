@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
+import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
 
 test.describe("Demo 03 — Workflow Complexe 22 Étapes (« Config de l'Enfer ») & Reprise", () => {
   test("paliers Intermédiaire -> Complet -> 22 étapes ajusté à la vue, Aide IA OpenAI réelle, pause puis reprise jusqu'à Terminé", async ({
     browser,
   }) => {
     const manifest = readDemoManifest();
+    const marker = liveMarker("WF22");
     expect(manifest.complexDraftId, "complexDraftId requis dans DemoManifest").toBeTruthy();
     expect(manifest.pauseRunId, "pauseRunId requis dans DemoManifest").toBeTruthy();
 
@@ -180,20 +181,25 @@ test.describe("Demo 03 — Workflow Complexe 22 Étapes (« Config de l'Enfer »
         )
         .toBe("done,done,done");
       await humanPause(page, 1500);
+      // Persistance F5 après complétion du lot 450
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 25_000 });
       await demo.captureStep(
         5,
         "batch-450-resumed-completed",
-        "Reprise après pause réussie — 450 lots Terminé",
+        "Reprise après pause réussie — 450 lots Terminé et vérifié après F5",
       );
 
       await demo.finalize(context, {
         title: "03 — Workflow Complexe 22 Étapes (« Config de l'Enfer ») & Reprise",
         promise:
-          "Montée en complexité sur 3 paliers jusqu'à un graphe 22 étapes (parallel/choice/for_each), revue par Aide IA OpenAI réelle, interruption déterministe sur checkpoint et reprise d'un lot 450 éléments jusqu'à Terminé.",
+          "Montée en complexité sur 3 paliers jusqu'à un graphe 22 étapes (parallel/choice/for_each), revue par Aide IA OpenAI réelle, interruption déterministe sur checkpoint et reprise d'un lot 450 éléments jusqu'à Terminé (persisté après F5).",
         deploymentMode: "Local natif (unleashd + DurableReplayPort)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [manifest.openaiModel],
         specFile: "03-workflow-complexe-multi-etapes-et-reprise.spec.ts",
+        liveRunMarker: marker,
+        antiMockProof: `Graphe réel 22 étapes + Aide IA OpenAI ${manifest.openaiModel} réelle + exécution réelle 450 lots (Pause checkpoint -> Reprise -> Terminé -> F5) sur unleashd SQLite (${marker}).`,
       });
     } finally {
       await context.close();

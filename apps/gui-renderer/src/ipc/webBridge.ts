@@ -40,12 +40,14 @@ export type WebAuthStatus = {
   readonly authenticated: boolean;
   readonly actor_label: string | null;
   readonly display_name?: string | null;
+  readonly read_only?: boolean;
   readonly csrf_token: string | null;
   readonly unauthenticated_remote_warning: boolean;
   readonly remote_mode: boolean;
   readonly secure_context_required_for_clipboard: boolean;
   readonly capabilities: WebCapabilities;
   readonly persistent_workspace?: PersistentWorkspaceStatus | null;
+  readonly scribe_public_url?: string | null;
 };
 
 export type WebLogoutResult = {
@@ -149,6 +151,31 @@ export function sanitizeHttpsUrl(rawUrl: string): string | null {
   return safe;
 }
 
+export function sanitizeScribePublicUrl(rawUrl: string): string | null {
+  const safe = sanitizeHttpUrl(rawUrl);
+  if (safe === null) {
+    return null;
+  }
+  try {
+    const parsed = new URL(safe);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return null;
+    }
+    const isHttps = parsed.protocol === "https:";
+    const isLoopbackHttp =
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "[::1]");
+    if (!isHttps && !isLoopbackHttp) {
+      return null;
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
 export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   const rec = asPlainObject(value);
   if (!rec) {
@@ -247,11 +274,17 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     }
   }
 
+  const scribePublicUrl =
+    typeof rec.scribe_public_url === "string"
+      ? sanitizeScribePublicUrl(rec.scribe_public_url)
+      : null;
+
   return {
     auth_mode: authMode as WebAuthMode,
     authenticated: rec.authenticated,
     actor_label: rec.actor_label,
     ...(rec.display_name !== undefined ? { display_name: displayName } : {}),
+    ...(typeof rec.read_only === "boolean" ? { read_only: rec.read_only } : {}),
     csrf_token: rec.csrf_token,
     unauthenticated_remote_warning: rec.unauthenticated_remote_warning ?? false,
     remote_mode: rec.remote_mode ?? false,
@@ -261,6 +294,7 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
       remote_oauth: capabilities.remote_oauth,
     },
     ...(persistentWorkspace !== undefined ? { persistent_workspace: persistentWorkspace } : {}),
+    ...(scribePublicUrl !== null ? { scribe_public_url: scribePublicUrl } : {}),
   };
 }
 

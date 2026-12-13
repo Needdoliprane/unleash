@@ -114,10 +114,43 @@ def guard_hmac_hex(key: bytes, domain: bytes, obj: Any) -> str:
     return hmac.new(key, payload, hashlib.sha256).hexdigest()
 
 
-def security_store(account: str, secret_val: str) -> None:
+def create_isolated_macos_keychain(tmp_root: Path) -> Path:
+    """Crée un trousseau macOS temporaire déverrouillé (zéro écriture dans login.keychain-db, zéro popup OS)."""
+    kc_path = tmp_root / "unleash-demo-ephemeral.keychain-db"
+    kc_pw = secrets.token_hex(24)
+    script = (
+        f'create-keychain -p "{kc_pw}" "{kc_path}"\n'
+        f'set-keychain-settings "{kc_path}"\n'
+        f'unlock-keychain -p "{kc_pw}" "{kc_path}"\n'
+    )
+    subprocess.run(
+        ["/usr/bin/security", "-i"],
+        input=script,
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    os.chmod(kc_path, 0o600)
+    return kc_path
+
+
+def security_store(
+    account: str,
+    secret_val: str,
+    *,
+    trusted_apps: tuple[str, ...] | None = None,
+) -> None:
     b64 = base64.b64encode(secret_val.encode("utf-8")).decode("ascii")
     wrapped_hex = ("ovpt-b64v1:" + b64).encode("ascii").hex()
-    cmd = f"add-generic-password -U -a {account} -s ovpt.unleash -X {wrapped_hex}\n"
+    kc_env = os.environ.get("UNLEASH_MACOS_KEYCHAIN_PATH", "").strip()
+    kc_suffix = f' "{kc_env}"' if kc_env else ""
+    apps = trusted_apps if trusted_apps is not None else (
+        str((DEFAULT_BINS_DIR / "unleashd").resolve()),
+        "/usr/bin/security",
+    )
+    t_flags = " ".join(f'-T "{app}"' for app in apps if app and Path(app).exists())
+    cmd = f"add-generic-password -U -a {account} -s ovpt.unleash {t_flags} -X {wrapped_hex}{kc_suffix}\n"
     subprocess.run(
         ["/usr/bin/security", "-i"],
         input=cmd,
@@ -129,7 +162,9 @@ def security_store(account: str, secret_val: str) -> None:
 
 
 def security_delete(account: str) -> None:
-    cmd = f"delete-generic-password -a {account} -s ovpt.unleash\n"
+    kc_env = os.environ.get("UNLEASH_MACOS_KEYCHAIN_PATH", "").strip()
+    kc_suffix = f' "{kc_env}"' if kc_env else ""
+    cmd = f"delete-generic-password -a {account} -s ovpt.unleash{kc_suffix}\n"
     subprocess.run(
         ["/usr/bin/security", "-i"],
         input=cmd,
@@ -358,6 +393,21 @@ class WebClient:
             return exc.code, hdrs, val
 
 
+def _start_pipe_drainer(pipe: Any, sink: list[str], *, max_lines: int = 2000) -> None:
+    if pipe is None:
+        return
+
+    def _drain() -> None:
+        try:
+            for line in pipe:
+                if len(sink) < max_lines:
+                    sink.append(line)
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain, daemon=True).start()
+
+
 class DaemonInstance:
     def __init__(self, bins_dir: Path, data_root: Path, rdv_dir: Path, cwd: Path):
         self.bins_dir = bins_dir
@@ -366,8 +416,12 @@ class DaemonInstance:
         self.cwd = cwd
         self.proc: subprocess.Popen[str] | None = None
         self.ready: dict[str, Any] = {}
+        self._stdout_lines: list[str] = []
+        self._stderr_lines: list[str] = []
 
     def start(self) -> dict[str, Any]:
+        self._stdout_lines = []
+        self._stderr_lines = []
         self.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.rdv_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.data_root, 0o700)
@@ -387,14 +441,16 @@ class DaemonInstance:
             text=True,
             cwd=str(self.cwd),
         )
+        _start_pipe_drainer(self.proc.stderr, self._stderr_lines)
         deadline = time.time() + 20
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                err = self.proc.stderr.read() if self.proc.stderr else ""
+                err = "".join(self._stderr_lines)
                 raise RuntimeError(f"unleashd s'est arrêté prématurément ({self.proc.returncode}): {err}")
             line = self.proc.stdout.readline().strip() if self.proc.stdout else ""
             if line.startswith("{"):
                 self.ready = json.loads(line)
+                _start_pipe_drainer(self.proc.stdout, self._stdout_lines)
                 return self.ready
             time.sleep(0.05)
         raise TimeoutError("Timeout en attente de --ready-json de unleashd")
@@ -430,8 +486,12 @@ class WebServerInstance:
         self.dist_dir = dist_dir
         self.cwd = cwd
         self.proc: subprocess.Popen[str] | None = None
+        self._stdout_lines: list[str] = []
+        self._stderr_lines: list[str] = []
 
     def start(self, wait_url: str | None = None, *, client: WebClient | None = None) -> None:
+        self._stdout_lines = []
+        self._stderr_lines = []
         args = [str(self.bins_dir / "unleash"), "--socket", self.socket_path, "web", "serve"]
         if self.config_path:
             args.extend(["--config", str(self.config_path)])
@@ -448,11 +508,13 @@ class WebServerInstance:
             text=True,
             cwd=str(self.cwd),
         )
+        _start_pipe_drainer(self.proc.stdout, self._stdout_lines)
+        _start_pipe_drainer(self.proc.stderr, self._stderr_lines)
         if wait_url and client:
             for _ in range(60):
                 if self.proc.poll() is not None:
-                    out = self.proc.stdout.read() if self.proc.stdout else ""
-                    err = self.proc.stderr.read() if self.proc.stderr else ""
+                    out = "".join(self._stdout_lines)
+                    err = "".join(self._stderr_lines)
                     raise RuntimeError(f"unleash web serve arrêté ({self.proc.returncode}): {err} {out}")
                 try:
                     st, _, _ = client.request("GET", "/api/v1/auth/status")
@@ -464,19 +526,16 @@ class WebServerInstance:
             raise TimeoutError(f"unleash web serve injoignable sur {wait_url}")
 
     def stop(self) -> tuple[str, str]:
-        out, err = "", ""
         if self.proc:
             if self.proc.poll() is None:
                 self.proc.terminate()
                 try:
-                    out, err = self.proc.communicate(timeout=8)
+                    self.proc.wait(timeout=8)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
-                    out, err = self.proc.communicate(timeout=5)
-            else:
-                out, err = self.proc.communicate()
+                    self.proc.wait(timeout=5)
             self.proc = None
-        return out, err
+        return "".join(self._stdout_lines), "".join(self._stderr_lines)
 
 
 class LiveGuardV11Server:
@@ -1521,7 +1580,11 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
         )
         guard_sec_id = str(uuid.uuid4())
         guard_opaque = f"os-secret:{guard_sec_id}"
-        security_store(guard_opaque, bundle_json)
+        security_store(
+            guard_opaque,
+            bundle_json,
+            trusted_apps=(str((bins_dir / "unleashd").resolve()), "/usr/bin/security"),
+        )
         created_accounts.append(guard_opaque)
 
         imp_id = str(uuid.uuid4())
@@ -1814,33 +1877,43 @@ def main(argv: list[str] | None = None) -> int:
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     results: list[ConditionResult] = []
+    prev_kc_env = os.environ.get("UNLEASH_MACOS_KEYCHAIN_PATH")
     with tempfile.TemporaryDirectory(prefix="unleash-matrix.", dir="/tmp") as td:
         tmp_root = Path(td)
+        if sys.platform == "darwin" and not prev_kc_env:
+            kc_path = create_isolated_macos_keychain(tmp_root)
+            os.environ["UNLEASH_MACOS_KEYCHAIN_PATH"] = str(kc_path)
         dist_dir = resolve_safe_dist_dir(tmp_root, args.dist_dir)
 
-        checks = [
-            ("1 Local none", lambda: check_c1_local_none(args.bins_dir, dist_dir, tmp_root)),
-            ("2 Local password", lambda: check_c2_password(args.bins_dir, dist_dir, tmp_root)),
-            ("3 Local OTP", lambda: check_c3_otp(args.bins_dir, dist_dir, tmp_root)),
-            ("4 Local OIDC", lambda: check_c4_oidc(args.bins_dir, dist_dir, tmp_root)),
-            ("5 Compose local", check_c5_docker_compose),
-            ("6 SQLite", lambda: check_c6_sqlite(args.bins_dir, dist_dir, tmp_root)),
-            ("7 MySQL ADR-21", check_c7_mysql),
-            ("8 NATS ADR-26", lambda: check_c8_nats(args.bins_dir, dist_dir, tmp_root)),
-            ("9 K8s DEV/QA", lambda: check_c9_k8s(args.expected_digest)),
-            ("10 Integrations", lambda: check_c10_integrations(args.bins_dir, dist_dir, tmp_root)),
-        ]
-        for label, fn in checks:
-            idx = int(label.split()[0])
-            if only_set is not None and idx not in only_set:
-                continue
-            print(f"[MATRIX] Running {label}...", flush=True)
-            try:
-                res = fn()
-            except Exception as exc:
-                res = ConditionResult(idx, label, "error", "error", label, False, f"EXCEPTION: {type(exc).__name__}: {exc}", [str(exc)])
-            results.append(res)
-            print(f"[MATRIX] {label} -> {'PASS' if res.passed else 'FAIL'}: {res.summary}", flush=True)
+        try:
+            checks = [
+                ("1 Local none", lambda: check_c1_local_none(args.bins_dir, dist_dir, tmp_root)),
+                ("2 Local password", lambda: check_c2_password(args.bins_dir, dist_dir, tmp_root)),
+                ("3 Local OTP", lambda: check_c3_otp(args.bins_dir, dist_dir, tmp_root)),
+                ("4 Local OIDC", lambda: check_c4_oidc(args.bins_dir, dist_dir, tmp_root)),
+                ("5 Compose local", check_c5_docker_compose),
+                ("6 SQLite", lambda: check_c6_sqlite(args.bins_dir, dist_dir, tmp_root)),
+                ("7 MySQL ADR-21", check_c7_mysql),
+                ("8 NATS ADR-26", lambda: check_c8_nats(args.bins_dir, dist_dir, tmp_root)),
+                ("9 K8s DEV/QA", lambda: check_c9_k8s(args.expected_digest)),
+                ("10 Integrations", lambda: check_c10_integrations(args.bins_dir, dist_dir, tmp_root)),
+            ]
+            for label, fn in checks:
+                idx = int(label.split()[0])
+                if only_set is not None and idx not in only_set:
+                    continue
+                print(f"[MATRIX] Running {label}...", flush=True)
+                try:
+                    res = fn()
+                except Exception as exc:
+                    res = ConditionResult(idx, label, "error", "error", label, False, f"EXCEPTION: {type(exc).__name__}: {exc}", [str(exc)])
+                results.append(res)
+                print(f"[MATRIX] {label} -> {'PASS' if res.passed else 'FAIL'}: {res.summary}", flush=True)
+        finally:
+            if prev_kc_env is None:
+                os.environ.pop("UNLEASH_MACOS_KEYCHAIN_PATH", None)
+            else:
+                os.environ["UNLEASH_MACOS_KEYCHAIN_PATH"] = prev_kc_env
 
     if not results:
         print("[MATRIX] ERREUR : aucune condition exécutée.", file=sys.stderr)
