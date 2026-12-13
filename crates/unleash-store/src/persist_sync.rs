@@ -228,7 +228,7 @@ pub fn sync_live_snapshot(
         let src_artifacts = local_data_root.join("artifacts");
         if src_artifacts.is_dir() {
             let dst_artifacts = generation_dir.join("artifacts");
-            copy_dir_durable(&src_artifacts, &dst_artifacts)?;
+            copy_dir_durable(&src_artifacts, &dst_artifacts, copy_file_durable)?;
         }
 
         let mut rejections = Vec::new();
@@ -654,24 +654,27 @@ fn restore_dir_into_local(
     local_data_root: &Path,
     copy_wal_sidecars: bool,
 ) -> Result<(), StoreError> {
-    // Nettoie tout reliquat SQLite WAL/SHM avant restauration propre.
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let p = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
-        if p.exists() {
-            fs::remove_file(&p)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => return Err(StoreError::RestoreIncomplete("ledger local actif".into())),
         }
     }
 
     let src_db = src_dir.join(AUTHORITY_DB_FILENAME);
     let dst_db = local_data_root.join(AUTHORITY_DB_FILENAME);
-    copy_file_durable(&src_db, &dst_db, 0o600)?;
+    let config = crate::StoreConfig::new(local_data_root);
+    let install = |src: &Path, dst: &Path| crate::backup::hydrate_snapshot_file(&config, src, dst);
+    install(&src_db, &dst_db)?;
 
     if copy_wal_sidecars {
         for suffix in ["-wal", "-shm"] {
             let sidecar_src = src_dir.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
             if sidecar_src.is_file() {
                 let sidecar_dst = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
-                copy_file_durable(&sidecar_src, &sidecar_dst, 0o600)?;
+                install(&sidecar_src, &sidecar_dst)?;
             }
         }
     }
@@ -679,10 +682,7 @@ fn restore_dir_into_local(
     let src_artifacts = src_dir.join("artifacts");
     let dst_artifacts = local_data_root.join("artifacts");
     if src_artifacts.is_dir() {
-        if dst_artifacts.exists() {
-            fs::remove_dir_all(&dst_artifacts)?;
-        }
-        copy_dir_durable(&src_artifacts, &dst_artifacts)?;
+        copy_dir_durable(&src_artifacts, &dst_artifacts, install)?;
     } else {
         fs::create_dir_all(&dst_artifacts)?;
     }
@@ -798,8 +798,17 @@ fn prune_old_generations(
     Ok(pruned)
 }
 
-fn copy_dir_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
+fn copy_dir_durable(
+    src: &Path,
+    dst: &Path,
+    install: impl Fn(&Path, &Path) -> Result<(), StoreError> + Copy,
+) -> Result<(), StoreError> {
     fs::create_dir_all(dst)?;
+    if !fs::symlink_metadata(dst)?.is_dir() {
+        return Err(StoreError::RestoreIncomplete(
+            "répertoire local divergent".into(),
+        ));
+    }
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
         let file_type = entry.file_type()?;
@@ -809,18 +818,18 @@ fn copy_dir_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
             continue;
         }
         if file_type.is_dir() {
-            copy_dir_durable(&src_child, &dst_child)?;
+            copy_dir_durable(&src_child, &dst_child, install)?;
         } else if file_type.is_file() {
-            copy_file_durable(&src_child, &dst_child, 0o600)?;
+            install(&src_child, &dst_child)?;
         }
     }
     sync_dir(dst)?;
     Ok(())
 }
 
-fn copy_file_durable(src: &Path, dst: &Path, mode: u32) -> Result<(), StoreError> {
+fn copy_file_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
     fs::copy(src, dst)?;
-    set_path_permissions(dst, mode)?;
+    set_path_permissions(dst, 0o600)?;
     let file = File::open(dst)?;
     file.sync_all()?;
     Ok(())
@@ -943,6 +952,49 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
         sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
         verify_generation_dir(&dest.path().join(current())).unwrap();
     }
+}
+
+// T-F002-010 / T-F018-007 : l’init peut être relancé sur un disque déjà utilisé.
+#[test]
+fn t_f002_m37_hydration_preserves_local_progress_and_sidecars() {
+    let source = tempfile::tempdir().unwrap();
+    fs::create_dir(source.path().join("artifacts")).unwrap();
+    fs::write(source.path().join("artifacts/shared"), b"published").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    Connection::open(source.path().join(AUTHORITY_DB_FILENAME))
+        .unwrap()
+        .execute_batch("CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);")
+        .unwrap();
+    sync_live_snapshot(source.path(), dest.path(), 3).unwrap();
+    let hydrate = || hydrate_from_persist_root(dest.path(), local.path());
+    hydrate().unwrap();
+    let extra = local.path().join("artifacts/unique");
+    fs::write(&extra, b"local").unwrap();
+    hydrate().unwrap();
+    assert_eq!(fs::read(extra).unwrap(), b"local");
+    let shared = local.path().join("artifacts/shared");
+    fs::write(&shared, b"changed").unwrap();
+    assert!(hydrate().is_err());
+    assert_eq!(fs::read(&shared).unwrap(), b"changed");
+    fs::write(shared, b"published").unwrap();
+    let db = local.path().join(AUTHORITY_DB_FILENAME);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = local
+            .path()
+            .join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
+        fs::write(&sidecar, b"in-flight").unwrap();
+        assert!(hydrate().is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"in-flight");
+        fs::remove_file(sidecar).unwrap();
+    }
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("INSERT INTO events VALUES(21)")
+        .unwrap();
+    let before = hash_file(&db).unwrap();
+    assert!(hydrate().is_err());
+    assert_eq!(hash_file(&db).unwrap(), before);
 }
 
 #[test]

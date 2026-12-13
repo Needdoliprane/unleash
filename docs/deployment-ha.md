@@ -36,6 +36,8 @@ Défini dans [`deploy/k8s/base/deployment.yaml`](../deploy/k8s/base/deployment.y
 
 Après un redémarrage, comparez séparément l’époque et la séquence dans le même flux. Par exemple, la publication de (4, 19) après (3, 20) doit échouer avec `StaleFence` et laisser `current` intact.
 
+Lancez `--hydrate-only` avant tout démarrage du daemon sur un disque local réservé à cette instance. Une seconde passe reprend les fichiers identiques et complète les absents. Si une base ou un objet diffère, ou si un fichier SQLite annexe subsiste, conservez le disque et rapprochez-le du dernier état publié avant de reprendre. L’installation atomique de chaque fichier nécessite les liens physiques sur le disque local.
+
 ```sh
 source ~/homelab-k8s/env.sh
 # 1. Audit déclaratif & live (0 GAP attendu sur unleash, PRB=Y, DRN=Y, EXEMPT HA-Warm-Recovery)

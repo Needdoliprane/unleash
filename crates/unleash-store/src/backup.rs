@@ -1310,6 +1310,29 @@ pub(crate) fn validate_backup_dir(
     })
 }
 
+pub(crate) fn hydrate_snapshot_file(
+    local: &StoreConfig,
+    src: &Path,
+    dst: &Path,
+) -> Result<(), StoreError> {
+    if dst.try_exists()? {
+        if !fs::symlink_metadata(dst)?.is_file() || file_digest(dst)? != file_digest(src)? {
+            return Err(StoreError::RestoreIncomplete(
+                "fichier local divergent".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let dir = dst
+        .parent()
+        .ok_or_else(|| StoreError::RestoreIncomplete("destination invalide".into()))?;
+    let stage = StagingFileGuard::snapshot(local, dir)?;
+    stage.copy_from(src)?;
+    // Publier sans écraser un fichier apparu pendant la copie.
+    fs::hard_link(&stage.path, dst)?;
+    Ok(())
+}
+
 struct StagingFileGuard {
     path: PathBuf,
     active: bool,
