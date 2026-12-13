@@ -1335,3 +1335,9 @@ Contrôles du lot SSE, Vitest 557/557 (69 fichiers) et reprise ciblée des 20 te
 Fetch avant lot, nouvelle base d313fffe (mandat 41). Rebase sans conflit de d00cc47e vers e8c9944e, 19 messages identiques, diff agrégé identique hors HANDOFF et suffixe du journal strictement identique. Les références antérieures du mandat 37 restent historiques. Inventaire statique de 18 scénarios de démonstration présents pour 18 référencés. Aucun E2E lancé.
 
 C12 v2_ops.rs:414–416,517–521 émet 429 BUDGET_EXHAUSTED (plafond C11 locataire ou run). RED `cargo test --locked --offline -p unleash-model-router --lib m37_c12_statuses` 0/1 puis GREEN. Le routeur distingue cet épuisement d’un 429 de débit. Neuf réponses C12, dont 503 local sans repli et 502, identifiants synthétiques. Rust modèles 39/39, logs 5/5, CDR 4+3, Vitest 557/557, Python 56/56, dossier 0/0, Rustfmt et Clippy strict OK. Cinq voisins vérifiés, AIFM 18209f76. Aucun crédit ni appel réel.
+
+### 2026-12-13T17:12Z · Refus du démarrage actif sans coordination
+
+Mandat 37, parent 596a39fa sur d313fffe. Le profil prod-ha demande explicitement `UNLEASH_HA_MODE=active_lease`. La configuration était ignorée. La branche de démarrage la refuse avant l’ouverture de l’autorité, hors commandes ponctuelles d’hydratation et de restauration. Le guide présente les objectifs de bascule et les limites du modèle. La coordination distribuée et le lien IPC entre Pods restent ouverts.
+
+RED sur `cargo test --locked --offline -p unleash-daemon --test t_ha_leader_election m37` 0/1 après extraction du comportement initial. GREEN 2/2 dont simulation, arrêt 2/2, persistance 4+5, vecteurs 2/2, proxy 3/3, Vitest 557/557, Python 56 + 3 contrôles de texte des manifests, dossier 0/0, Rustfmt et Clippy strict OK. Cinq voisins inchangés. Aucun daemon ni infrastructure lancé.

@@ -1,9 +1,11 @@
 # Haute Disponibilité (HA) Kubernetes — OVPT Unleash
 
-Ce guide décrit de manière explicite et vérifiable les **deux topologies Kubernetes** d'OVPT Unleash conformément au contrat plateforme `ovtp-ops/docs/ha-contract.md` :
+**Production HA non qualifiée.** DEV et QA utilisent une seule autorité
+SQLite et des sauvegardes. Le profil `prod-ha` décrit une cible. Dans cette
+version, `unleashd` refuse `UNLEASH_HA_MODE=active_lease` avant tout démarrage
+d’autorité, car les Pods ne partagent ni bail effectif ni registre d’exécution.
+Conserver ce refus jusqu’à qualification de l’ensemble du chemin.
 
-1. **`HA-Warm-Recovery` (SQLite WAL + synchronisation atomique NFS — profil homelab DEV & QA par défaut)** ;
-2. **`HA-Active` (façade `unleash-web` actif-actif `replicas: 2` + `unleash-daemon` actif-passif sur `Lease` K8s, backend MySQL ADR-21 + NATS ADR-26 — profil prêt pour la production HA)**.
 
 ---
 
@@ -12,12 +14,12 @@ Ce guide décrit de manière explicite et vérifiable les **deux topologies Kube
 | Critère | `HA-Warm-Recovery` (`overlays/dev`, `overlays/qa`) | `HA-Active` (`overlays/prod-ha`) |
 | :--- | :--- | :--- |
 | **Niveau HA OVPT** | Niveau 4 — Exemption explicite mono-écrivain (`EXEMPT` dans `verify-k8s-ha.py`) | Niveau 1 (`unleash-web`: `HA-Stateless`) + Niveau 2 (`unleash-daemon`: `HA-Coordinator`) |
-| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | `Deployment/unleash-web` (`replicas: 2`, `RollingUpdate maxUnavailable: 0`) + `Deployment/unleash-daemon` (`replicas: 2`, `Lease` K8s) |
+| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | `Deployment/unleash-web` (`replicas: 2`, `RollingUpdate maxUnavailable: 0`) + `Deployment/unleash-daemon` (`replicas: 2`, bail demandé) |
 | **Sessions Web OIDC** | Magasin opaque serveur en RAM (`SessionStore`, cookie `__Host-unleash_session`) | Cookies signés **HMAC-SHA256** (`session_signing_key_file`, `0400`, `>= 32` octets) partagés entre les réplicas `unleash-web` |
-| **Anti-double exécution** | Verrou OS exclusif `AuthorityLock` + `strategy: Recreate` (`INV-032`) | Élection de leader `coordination.k8s.io/v1` `Lease` (`15s/10s/2s`) + clôture monotone `fence` (`crates/unleash-daemon/src/ha_leader.rs`) |
-| **Stockage** | SQLite WAL sur `emptyDir` local + instantanés atomiques monotones NFS (`--persist-sync-interval-secs 3`) | Backend relationnel HA MySQL 8.4 TLS (`ADR-21`) + bus événementiel NATS JetStream HA (`ADR-26`) |
-| **RPO mesuré** | **`0 s`** sur arrêt gracieux (`SIGTERM` + flush final) · **`<= 3 s`** sur `SIGKILL` / perte de nœud | **`0 s`** (transactions engagées en datastore HA) |
-| **RTO mesuré** | **`< 30 s`** (observé `~8–15 s` avec sondes `startupProbe 1s` + `init-unleashd-dirs --hydrate-only`) | **`0 s`** HTTP/UI (`0` erreur 5xx sur perte d'1 Pod `unleash-web`) · **`< 15 s`** bascule scheduler/daemon |
+| **Anti-double exécution** | Verrou OS exclusif `AuthorityLock` + `strategy: Recreate` (`INV-032`) | Modèle de bail en mémoire seulement. Aucune exclusion inter-Pods établie. |
+| **Stockage** | SQLite WAL sur `emptyDir` local + instantanés atomiques monotones NFS (`--persist-sync-interval-secs 3`) | Répertoires locaux distincts. Backend partagé indisponible sur le chemin de démarrage. |
+| **RPO cible** | 0 s sur arrêt gracieux, 3 s sur perte du Pod. À mesurer avec la charge et le stockage réels. | Aucune garantie tant que la persistance partagée manque. |
+| **RTO cible** | Moins de 30 s, à mesurer après restauration. | Zéro erreur HTTP et bascule en moins de 15 s, à démontrer. |
 | **Sécurité** | `PodSecurity restricted`, UID 1000, `readOnlyRootFilesystem: true`, 0 TCP sur `unleashd` (`INV-032`), 0 secret exposé (`INV-052`) | Idem + `Role` minimal scopé sur le seul `Lease` nommé `unleash-scheduler-leader` |
 
 ---
@@ -57,17 +59,20 @@ python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev
 
 ## 3. Profil `HA-Active` (Production HA — `deploy/k8s/overlays/prod-ha/`)
 
-L'overlay [`deploy/k8s/overlays/prod-ha/`](../deploy/k8s/overlays/prod-ha/kustomization.yaml) sépare la façade HTTP/UI et le plan de contrôle pour éliminer le SPOF sur perte d'un Pod ou d'un worker :
+L’[overlay](../deploy/k8s/overlays/prod-ha/kustomization.yaml) sépare les
+déploiements Web et daemon. Le socket Unix de chaque daemon est placé sur
+un volume local au Pod. Aucune liaison de la façade à une autorité unique
+n’est fournie entre ces Pods. Ne pas exposer le daemon sur TCP.
 
-1. **Façade `Deployment/unleash-web` (`HA-Stateless`, actif-actif)** :
-   - `replicas: 2`, `strategy: RollingUpdate (maxUnavailable: 0, maxSurge: 1)`, `topologySpreadConstraints` (`kubernetes.io/hostname`, `maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `lifecycle.preStop` (`sleep 5`), `terminationGracePeriodSeconds: 30`.
+1. **Façade Web**
+   - Le manifeste demande deux réplicas et `minAvailable: 1`. Le contrat Ops de production exige au moins trois réplicas sur trois nœuds et `minAvailable: 2` ou `maxUnavailable: 1`. La dispersion et le drainage doivent être mesurés sous trafic.
    - **Sessions OIDC entre réplicas**. Activer `session_signing_key_file` dans `[web]` (clé hexadécimale d’au moins 32 octets montée en `0400` dans un `emptyDir` RAM depuis un Secret K8s partagé). La signature HMAC-SHA256 permet la vérification du cookie sur un autre réplica. Celui-ci conserve les droits et la durée restante, dans la limite de sa propre politique. La dernière activité et les révocations restent en mémoire locale bornée. Le redémarrage ou le changement de réplica peut donc perdre leur trace.
    - La cible `cargo test --locked -p unleash-web --test ha_multi_pod` exerce des serveurs de test. Qualifier séparément la bascule sur de vrais Pods, la révocation globale après logout et l’expiration après inactivité.
 
-2. **Plan de contrôle `Deployment/unleash-daemon` (`HA-Coordinator`, actif-passif)** :
-   - `replicas: 2`, `topologySpreadConstraints` (`maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `terminationGracePeriodSeconds: 60`, adossé à MySQL 8.4 TLS (`ADR-21`) et NATS JetStream (`ADR-26`).
-   - **Élection de leader `coordination.k8s.io/v1` `Lease`** (`15s` / `10s` / `2s`, `Role` RBAC minimal scopé sur `resourceNames: ["unleash-scheduler-leader"]`) : au plus 1 leader actif à tout instant, clôture monotone `fence = lease_transitions` refusant fail-closed (`LeaseError::StaleFence`) tout ancien leader ralenti, bascule `< 15 s` sur crash et bascule immédiate sur libération volontaire `SIGTERM`.
-   - Preuve automatisée : `cargo test --locked -p unleash-daemon --test t_ha_leader_election` (**0 double exécution** sur 20 ticks, bascule `< 15 s`, rejet `StaleFence`, libération volontaire `SIGTERM`).
+2. **Coordination**
+   - Les variables du déploiement, le RBAC et les durées 15/10/2 s décrivent une élection souhaitée. Le test `t_ha_leader_election` utilise une horloge et un magasin en mémoire. Il reste à lier l’acquisition, le renouvellement, le contrôle du jeton avant chaque effet et la libération au véritable bail partagé.
+   - Le démarrage ordinaire accepte uniquement SQLite. Les modules MySQL expérimentaux ne fournissent aucune continuité sur ce chemin. Le bus NATS JetStream de l’ADR-26 appartient à AIFM C12. Il ne remplace ni le ledger ni l’IPC du daemon.
+   - Avant promotion, établir une autorité durable commune, tester une partition, un ancien leader retardé et une extinction sous charge. Exiger zéro double effet et mesurer les délais réels.
 
 ### Contrôle de rendu Kustomize (`prod-ha`)
 
