@@ -991,17 +991,20 @@ export function App({
   const projectsError = connectedProjectsDir.projectsRead.state === "error";
 
   const openProviderWizard = useCallback(() => {
+    if (webAuthStatusRef.current?.read_only === true) return;
     setSettingsSubView("profiles");
     selectSpace("settings");
     setProviderWizardRequest((n) => n + 1);
   }, [selectSpace]);
 
   const openWorkflowWizard = useCallback(() => {
+    if (webAuthStatusRef.current?.read_only === true) return;
     selectSpace("workflows");
     setWorkflowWizardRequest((n) => n + 1);
   }, [selectSpace]);
 
   const openQuickModelSwitch = useCallback(() => {
+    if (webAuthStatusRef.current?.read_only === true) return;
     selectSpace("chat");
     setChatModelSwitchRequest((n) => n + 1);
   }, [selectSpace]);
@@ -1094,11 +1097,18 @@ export function App({
     );
   }
 
+  const isReadOnlySession = webAuthStatus?.read_only === true;
+
   return (
     <RuntimeContext.Provider value={runtimeContextValue}>
       <ProjectContext.Provider value={globalContext}>
         <NavigationTargetContext.Provider value={navigationTarget}>
-          <div className="app-shell" data-theme={theme} data-compact-nav={isNarrowNav}>
+          <div
+            className="app-shell"
+            data-theme={theme}
+            data-compact-nav={isNarrowNav}
+            data-readonly-session={isReadOnlySession ? "true" : undefined}
+          >
             <TopBar
               projects={connectedProjectsDir.projects}
               workspaces={workspaceChoices}
@@ -1197,17 +1207,29 @@ export function App({
               </div>
             )}
 
+            {isReadOnlySession && (
+              <div className="demo-mode-banner" role="status" data-testid="remote-readonly-banner">
+                Session en lecture seule (viewer) — les actions de modification sont désactivées.
+              </div>
+            )}
+
             {paletteOpen && (
               <CommandPalette
                 theme={theme}
+                readOnly={isReadOnlySession}
                 selectSpace={selectSpace}
                 closePalette={closePalette}
                 onCreate={() => {
+                  if (isReadOnlySession) return;
                   setOverviewFocusReq({ target: "create_project", nonce: Date.now() });
                 }}
-                onSwitchModel={openQuickModelSwitch}
-                onAddProvider={openProviderWizard}
-                onCreateWorkflow={openWorkflowWizard}
+                {...(isReadOnlySession
+                  ? {}
+                  : {
+                      onSwitchModel: openQuickModelSwitch,
+                      onAddProvider: openProviderWizard,
+                      onCreateWorkflow: openWorkflowWizard,
+                    })}
                 onOpenSecurityGuard={openSecurityGuard}
                 onOpenDiffTerminal={openDiffWorkspace}
               />

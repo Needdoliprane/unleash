@@ -14,8 +14,8 @@ Conserver ce refus jusqu’à qualification de l’ensemble du chemin.
 | Critère | `HA-Warm-Recovery` (`overlays/dev`, `overlays/qa`) | `HA-Active` (`overlays/prod-ha`) |
 | :--- | :--- | :--- |
 | **Niveau HA OVPT** | Niveau 4 — Exemption explicite mono-écrivain (`EXEMPT` dans `verify-k8s-ha.py`) | Niveau 1 (`unleash-web`: `HA-Stateless`) + Niveau 2 (`unleash-daemon`: `HA-Coordinator`) |
-| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | `Deployment/unleash-web` (`replicas: 2`, `RollingUpdate maxUnavailable: 0`) + `Deployment/unleash-daemon` (`replicas: 2`, bail demandé) |
-| **Sessions Web OIDC** | Magasin opaque serveur en RAM (`SessionStore`, cookie `__Host-unleash_session`) | Cookies signés **HMAC-SHA256** (`session_signing_key_file`, `0400`, `>= 32` octets) partagés entre les réplicas `unleash-web` |
+| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | `Deployment/unleash-web` (`replicas: 3`, `PDB minAvailable: 2`, `RollingUpdate maxUnavailable: 0`) + `Deployment/unleash-daemon` (`replicas: 2`, bail demandé) |
+| **Sessions Web OIDC** | Magasin opaque serveur en RAM (`SessionStore`, cookie `__Host-unleash_session`) | Cookies signés **HMAC-SHA256** (`session_signing_key_file`, `0400`, `>= 32` octets) + registre partagé de révocations (`session_revocation_file`, atomique `0600`) |
 | **Anti-double exécution** | Verrou OS exclusif `AuthorityLock` + `strategy: Recreate` (`INV-032`) | Modèle de bail en mémoire seulement. Aucune exclusion inter-Pods établie. |
 | **Stockage** | SQLite WAL sur `emptyDir` local + instantanés atomiques monotones NFS (`--persist-sync-interval-secs 3`) | Répertoires locaux distincts. Backend partagé indisponible sur le chemin de démarrage. |
 | **RPO cible** | 0 s sur arrêt gracieux, 3 s sur perte du Pod. À mesurer avec la charge et le stockage réels. | Aucune garantie tant que la persistance partagée manque. |
@@ -65,9 +65,9 @@ un volume local au Pod. Aucune liaison de la façade à une autorité unique
 n’est fournie entre ces Pods. Ne pas exposer le daemon sur TCP.
 
 1. **Façade Web**
-   - Le manifeste demande deux réplicas et `minAvailable: 1`. Le contrat Ops de production exige au moins trois réplicas sur trois nœuds et `minAvailable: 2` ou `maxUnavailable: 1`. La dispersion et le drainage doivent être mesurés sous trafic.
-   - **Sessions OIDC entre réplicas**. Activer `session_signing_key_file` dans `[web]` (clé hexadécimale d’au moins 32 octets montée en `0400` dans un `emptyDir` RAM depuis un Secret K8s partagé). La signature HMAC-SHA256 permet la vérification du cookie sur un autre réplica. Celui-ci conserve les droits et la durée restante, dans la limite de sa propre politique. La dernière activité et les révocations restent en mémoire locale bornée. Le redémarrage ou le changement de réplica peut donc perdre leur trace.
-   - La cible `cargo test --locked -p unleash-web --test ha_multi_pod` exerce des serveurs de test. Qualifier séparément la bascule sur de vrais Pods, la révocation globale après logout et l’expiration après inactivité.
+   - Le manifeste demande **trois réplicas** (`replicas: 3`) répartis sur des nœuds distincts (`topologySpreadConstraints`, `DoNotSchedule`) et un `PodDisruptionBudget` à **`minAvailable: 2`** (`maxUnavailable: 1`), conforme au standard Production de `ovtp-ops/docs/ha-contract.md`. La dispersion et le drainage doivent être mesurés sous trafic.
+   - **Sessions OIDC & révocation partagée entre réplicas**. Activer `session_signing_key_file` (clé hexadécimale `>= 32` octets montée en `0400` RAM) et `session_revocation_file` (registre atomique `0600` partagé entre réplicas contenant uniquement les `session_id` non secrets et leur date d'expiration) dans `[web]`. Une déconnexion sur le Pod A révoque immédiatement le cookie signé — y compris s'il était déjà en cache local sur le Pod B — et survit au redémarrage.
+   - La cible `cargo test --locked -p unleash-web --test ha_multi_pod` vérifie deux réplicas réels (bascule `0x 5xx`, rejet clé/altération `401`, et révocation croisée Pod A → Pod B `401`). Qualifier séparément la bascule sur un cluster 3 nœuds sous trafic réel.
 
 2. **Coordination**
    - Les variables du déploiement, le RBAC et les durées 15/10/2 s décrivent une élection souhaitée. Le test `t_ha_leader_election` utilise une horloge et un magasin en mémoire. Il reste à lier l’acquisition, le renouvellement, le contrôle du jeton avant chaque effet et la libération au véritable bail partagé.

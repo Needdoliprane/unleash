@@ -93,6 +93,10 @@ Conservez le point de contrôle privé du shard sur un stockage durable accessib
 
 Si C12 a reçu l’événement final mais que sa confirmation locale échoue, la reprise sur le même journal réémet cet événement avec le même identifiant. Une fois la confirmation enregistrée, une nouvelle ouverture ne publie rien.
 
-Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Un autre Pod sans ce fichier ne peut pas retrouver les compteurs à partir du seul curseur.
+Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Lorsque C12 fournit le champ optionnel `circuit_breaker_state` (`last_committed_index`, `executed_samples`, `hard_failures`, `tripped`) dans `shard-context`, un Pod de remplacement sans fichier local peut reprendre en toute sécurité dès que cet état est cohérent avec `resume_after_index` (et non contradictoire avec un fichier local résiduel).
+
+Pour les callbacks CLI `unleash worker run` (`--llm-relay-prompt`, `--artifact-file`, `--step-action-file`), les compteurs `steps_completed` / `steps_total` publiés sur `RUN_COMPLETED` reflètent exactement les actions/étapes DAG observées via `GetRun`, tandis que `callback_operations_completed` comptabilise séparément l’opération callback worker.
+
+Lors d’une révocation `GuardPort v1` (`POST /v1/revocations` ou `GET /v1/revocations/{revocation_id}`), Unleash accepte le champ optionnel signé `"audit": "unavailable"` (en excluant strictement `null`, toute autre valeur et tout champ inconnu), vérifie la signature HMAC-SHA256 sur cette projection et signale l’audit différé via `audit_deferred` / incident `guard_revocation_audit_deferred`.
 
 Pour reprendre une simulation de shard avec ses compteurs, passez l’état conservé à `execute_batch_shard_with_state`. La variante `execute_batch_shard` repart avec des compteurs nuls. Le test `adr26_m16_reopened_breaker_matches_uninterrupted_shard` compare le suffixe et l’état final après dix points de reprise locale.

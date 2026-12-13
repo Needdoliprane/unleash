@@ -516,8 +516,9 @@ async fn run_v2_with_llm_relay_prompt_file(
                 }],
                 llm_calls: 1,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: step_ctx.dag_actions_completed,
+                steps_total: step_ctx.dag_actions_total,
+                callback_operations_completed: 1,
             }))
         },
         current_unix_secs,
@@ -579,8 +580,9 @@ async fn run_v2_with_artifact_file(
                 }],
                 llm_calls: 0,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: step_ctx.dag_actions_completed,
+                steps_total: step_ctx.dag_actions_total,
+                callback_operations_completed: 1,
             }))
         },
         current_unix_secs,
@@ -638,8 +640,9 @@ async fn run_v2_with_step_action_file(
                 artifacts,
                 llm_calls: 0,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: 0,
+                steps_total: 0,
+                callback_operations_completed: 1,
             })
         }
         CliStepActionDescriptor::RequireApproval(req) => {
@@ -669,8 +672,12 @@ async fn run_v2_with_step_action_file(
         cfg,
         v2_opts,
         |step_ctx| async move {
-            if matches!(decision, WorkerStepDecision::Complete(_)) {
+            let mut decision = decision;
+            if let WorkerStepDecision::Complete(ref mut output) = decision {
                 validate_worker_step_completion_state(&step_ctx.local_run_state)?;
+                output.steps_completed = step_ctx.dag_actions_completed;
+                output.steps_total = step_ctx.dag_actions_total;
+                output.callback_operations_completed = 1;
             }
             Ok(decision)
         },

@@ -2055,6 +2055,7 @@ async fn t_v2_all_five_mission_kinds_and_v1_backward_compat_succeed() {
                     tool_calls: 1,
                     steps_completed: 2,
                     steps_total: 2,
+                    callback_operations_completed: 1,
                 }))
             },
             now_unix_secs,
@@ -2292,6 +2293,7 @@ async fn t_v2_artifacts_exceed_32kib_and_recover_idempotently_on_dropped_respons
                 tool_calls: 1,
                 steps_completed: 1,
                 steps_total: 1,
+                callback_operations_completed: 1,
             }))
         },
         now_unix_secs,
@@ -3882,6 +3884,7 @@ async fn t_v2_failed_local_run_never_reports_completed() {
                     tool_calls: 0,
                     steps_completed: 1,
                     steps_total: 1,
+                    callback_operations_completed: 1,
                 }))
             },
             now_unix_secs,

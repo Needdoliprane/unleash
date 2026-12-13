@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -236,6 +237,7 @@ pub struct SessionStore {
     idle_timeout: Duration,
     max_sessions: usize,
     signing_key: Option<Zeroizing<Vec<u8>>>,
+    revocation_file: Option<PathBuf>,
     sessions: Mutex<HashMap<[u8; 32], SessionEntry>>,
     revoked: Mutex<HashMap<String, i64>>,
 }
@@ -249,9 +251,10 @@ impl fmt::Debug for SessionStore {
             .field("idle_timeout", &self.idle_timeout)
             .field("max_sessions", &self.max_sessions)
             .field("multi_pod_signed", &self.signing_key.is_some())
+            .field("shared_revocation_file", &self.revocation_file.is_some())
             .field("active_count", &count)
             .field("revoked_count", &revoked_count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -277,11 +280,30 @@ impl SessionStore {
         max_sessions: usize,
         signing_key: Option<Zeroizing<Vec<u8>>>,
     ) -> Self {
+        Self::with_capacity_signing_and_revocation(
+            ttl,
+            idle_timeout,
+            max_sessions,
+            signing_key,
+            None,
+        )
+    }
+
+    /// Crée un magasin de sessions multi-Pod avec registre partagé de révocations (`HYP-UNL-037`).
+    #[must_use]
+    pub fn with_capacity_signing_and_revocation(
+        ttl: Duration,
+        idle_timeout: Duration,
+        max_sessions: usize,
+        signing_key: Option<Zeroizing<Vec<u8>>>,
+        revocation_file: Option<PathBuf>,
+    ) -> Self {
         Self {
             ttl,
             idle_timeout,
             max_sessions: max_sessions.max(1),
             signing_key,
+            revocation_file,
             sessions: Mutex::new(HashMap::new()),
             revoked: Mutex::new(HashMap::new()),
         }
@@ -470,7 +492,9 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&key) {
-            if self.expire_locally(entry, now) {
+            if self.expire_locally(entry, now)
+                || self.is_revoked_id(&entry.session_id, Utc::now().timestamp())
+            {
                 guard.remove(&key);
                 return None;
             }
@@ -579,6 +603,7 @@ impl SessionStore {
             .revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.merge_shared_revocations_locked(&mut revoked, now_unix);
         revoked.retain(|_, exp| *exp > now_unix);
         if revoked.len() >= self.max_sessions
             && let Some(oldest_sid) = revoked
@@ -589,6 +614,7 @@ impl SessionStore {
             revoked.remove(&oldest_sid);
         }
         revoked.insert(session_id.to_owned(), expires_at_unix);
+        self.persist_shared_revocations_locked(&revoked);
     }
 
     fn is_revoked_id(&self, session_id: &str, now_unix: i64) -> bool {
@@ -596,8 +622,74 @@ impl SessionStore {
             .revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.merge_shared_revocations_locked(&mut revoked, now_unix);
         revoked.retain(|_, exp| *exp > now_unix);
         revoked.contains_key(session_id)
+    }
+
+    fn merge_shared_revocations_locked(&self, revoked: &mut HashMap<String, i64>, now_unix: i64) {
+        let Some(ref path) = self.revocation_file else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(disk_map) = serde_json::from_str::<HashMap<String, i64>>(&raw) else {
+            return;
+        };
+        for (sid, exp) in disk_map {
+            if exp > now_unix {
+                revoked
+                    .entry(sid)
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+            }
+        }
+    }
+
+    fn persist_shared_revocations_locked(&self, revoked: &HashMap<String, i64>) {
+        let Some(ref path) = self.revocation_file else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(revoked) else {
+            return;
+        };
+        let mut nonce = [0u8; 8];
+        if getrandom::fill(&mut nonce).is_err() {
+            return;
+        }
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("revocations"),
+            hex::encode(nonce)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let Ok(mut f) = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            else {
+                return;
+            };
+            if f.write_all(&payload).is_err() || f.sync_all().is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        if std::fs::write(&tmp_path, &payload).is_err() {
+            return;
+        }
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 
     /// Indique si `session_id` correspond encore à une session active et non expirée.

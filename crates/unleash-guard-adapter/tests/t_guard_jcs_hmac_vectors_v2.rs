@@ -8,7 +8,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::too_many_lines
 )]
 
 use serde::Deserialize;
@@ -17,7 +18,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use unleash_guard_adapter::{
-    GuardAdapterConfig, GuardAdapterError, GuardHealthResponse, HttpGuardAdapter, WireHealthStatus,
+    GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN, GuardAdapterConfig, GuardAdapterError,
+    GuardHealthResponse, HttpGuardAdapter, WireHealthStatus, WireRevocationResponse,
     hmac_sha256_hex_with_domain, verify_hmac_sha256_hex_with_domain,
 };
 
@@ -228,4 +230,146 @@ async fn t_pnc_g11_hmac_kid_multi_key_rotation_and_fail_closed_rejections() {
         .build()
         .expect_err("non-loopback without HMAC must fail closed");
     assert!(matches!(err, GuardAdapterError::InvalidConfig { .. }));
+}
+
+#[tokio::test]
+async fn t_hyp_sys_022_073_085_revocation_optional_audit_unavailable_signed_and_strict() {
+    let hmac_key = b"test-revocation-hmac-key-0123456789abcdef";
+    let base_nominal = serde_json::json!({
+        "schema_version": "unleash.guard.v1",
+        "request_id": "0193a8c0-1000-7000-8000-000000000101",
+        "revocation_id": "0193a8c0-1000-7000-8000-000000000102",
+        "remote_ref": "aig-rev-0193a8c0-1000-7000-8000-000000000102",
+        "status": "revoked",
+        "subject_kind": "agent",
+        "subject_key": "agent:0193a8c0-0004-7000-8000-000000000004",
+        "scope": "global",
+        "project_id": null,
+        "reason": "Revocation under audit outage verification",
+        "revision": 42,
+        "revoked_at_ms": 1_764_860_415_000_i64,
+        "audit_ref": "audit:tenant-a:seq:108"
+    });
+
+    // 1. Nominal (sans `audit`) : signature directe JCS/HMAC identique à ai-guard.
+    let nominal_jcs = serde_jcs::to_string(&base_nominal).expect("nominal jcs");
+    let nominal_sig = hmac_sha256_hex_with_domain(
+        hmac_key,
+        GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN,
+        nominal_jcs.as_bytes(),
+    )
+    .expect("nominal sig");
+    let mut nominal_signed = base_nominal.clone();
+    nominal_signed["signature_sha256"] = serde_json::json!(nominal_sig);
+    let parsed_nominal =
+        WireRevocationResponse::parse_strict(&nominal_signed.to_string()).expect("parse nominal");
+    parsed_nominal
+        .verify_hmac(hmac_key)
+        .expect("verify nominal hmac");
+
+    // 2. Variante `audit: "unavailable"` : acceptée, incluse dans la projection signée, HMAC distinct.
+    let mut unavailable = base_nominal.clone();
+    unavailable["audit"] = serde_json::json!("unavailable");
+    let unavailable_jcs = serde_jcs::to_string(&unavailable).expect("unavailable jcs");
+    let unavailable_sig = hmac_sha256_hex_with_domain(
+        hmac_key,
+        GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN,
+        unavailable_jcs.as_bytes(),
+    )
+    .expect("unavailable sig");
+    assert_ne!(
+        unavailable_sig, nominal_sig,
+        "HMAC must cover optional audit=unavailable"
+    );
+    let mut unavailable_signed = unavailable.clone();
+    unavailable_signed["signature_sha256"] = serde_json::json!(unavailable_sig);
+    let parsed_unavail = WireRevocationResponse::parse_strict(&unavailable_signed.to_string())
+        .expect("parse audit=unavailable");
+    parsed_unavail
+        .verify_hmac(hmac_key)
+        .expect("verify audit=unavailable hmac");
+
+    // 3. Rejet d'une signature nominale réutilisée sur `audit: "unavailable"` (tampering).
+    let mut forged = unavailable.clone();
+    forged["signature_sha256"] = serde_json::json!(nominal_sig);
+    let parsed_forged =
+        WireRevocationResponse::parse_strict(&forged.to_string()).expect("parse forged");
+    assert!(matches!(
+        parsed_forged.verify_hmac(hmac_key),
+        Err(GuardAdapterError::Unauthorized { .. })
+    ));
+
+    // 4. Rejets stricts : `audit: null`, valeur inconnue, champ supplémentaire.
+    for invalid_mut in [
+        |v: &mut Value| {
+            v["audit"] = Value::Null;
+        },
+        |v: &mut Value| {
+            v["audit"] = serde_json::json!("degraded");
+        },
+        |v: &mut Value| {
+            v["audit"] = serde_json::json!("");
+        },
+        |v: &mut Value| {
+            v["extra_field"] = serde_json::json!("forbidden");
+        },
+    ] {
+        let mut candidate = base_nominal.clone();
+        invalid_mut(&mut candidate);
+        assert!(
+            WireRevocationResponse::parse_strict(&candidate.to_string()).is_err(),
+            "must reject invalid revocation payload: {candidate}"
+        );
+    }
+
+    // 5. Aller-retour HTTP réel `read_revocation` : distingue l'audit différé + rejette HMAC falsifié.
+    let addr = spawn_one_shot_health_server(unavailable_signed.to_string(), None).await;
+    let cfg = GuardAdapterConfig::builder(format!("http://{addr}"))
+        .allow_loopback_http(true)
+        .hmac_key_with_id("kid-rev", hmac_key.to_vec())
+        .build()
+        .expect("config");
+    let adapter = HttpGuardAdapter::new(cfg).expect("adapter");
+    let receipt = adapter
+        .read_revocation("0193a8c0-1000-7000-8000-000000000102")
+        .await
+        .expect("read_revocation with signed audit=unavailable");
+    assert_eq!(
+        receipt.remote_ref,
+        "aig-rev-0193a8c0-1000-7000-8000-000000000102"
+    );
+    assert!(
+        receipt.audit_deferred,
+        "receipt must distinguish deferred audit when ai-guard returns audit=unavailable"
+    );
+
+    let addr_nominal = spawn_one_shot_health_server(nominal_signed.to_string(), None).await;
+    let cfg_nom = GuardAdapterConfig::builder(format!("http://{addr_nominal}"))
+        .allow_loopback_http(true)
+        .hmac_key_with_id("kid-rev", hmac_key.to_vec())
+        .build()
+        .expect("config");
+    let adapter_nom = HttpGuardAdapter::new(cfg_nom).expect("adapter");
+    let nom_receipt = adapter_nom
+        .read_revocation("0193a8c0-1000-7000-8000-000000000102")
+        .await
+        .expect("read_revocation nominal");
+    assert!(
+        !nom_receipt.audit_deferred,
+        "nominal revocation must have audit_deferred=false"
+    );
+
+    let addr_forged = spawn_one_shot_health_server(forged.to_string(), None).await;
+    let cfg_forged = GuardAdapterConfig::builder(format!("http://{addr_forged}"))
+        .allow_loopback_http(true)
+        .hmac_key_with_id("kid-rev", hmac_key.to_vec())
+        .build()
+        .expect("config");
+    let adapter_forged = HttpGuardAdapter::new(cfg_forged).expect("adapter");
+    assert!(matches!(
+        adapter_forged
+            .read_revocation("0193a8c0-1000-7000-8000-000000000102")
+            .await,
+        Err(GuardAdapterError::Unauthorized { .. })
+    ));
 }

@@ -175,6 +175,10 @@ pub struct WebConfig {
     /// Lorsque omis (`None`), les sessions restent purement opaques en mémoire locale.
     #[serde(default)]
     pub session_signing_key_file: Option<PathBuf>,
+    /// Chemin optionnel d'un registre partagé (`0600`, atomique) des identifiants `session_id`
+    /// révoqués entre réplicas `unleash-web` (`HYP-UNL-037`). Exige `session_signing_key_file`.
+    #[serde(default)]
+    pub session_revocation_file: Option<PathBuf>,
     /// Plafond de flux SSE simultanés par session (`1..=64`, défaut `8`).
     #[serde(default = "default_max_concurrent_sse_per_session")]
     pub max_concurrent_sse_per_session: usize,
@@ -204,6 +208,7 @@ impl Default for WebConfig {
             session_ttl_secs: default_session_ttl_secs(),
             session_idle_timeout_secs: default_session_idle_timeout_secs(),
             session_signing_key_file: None,
+            session_revocation_file: None,
             max_concurrent_sse_per_session: default_max_concurrent_sse_per_session(),
             max_concurrent_sse_global: default_max_concurrent_sse_global(),
             tls: None,
@@ -737,6 +742,11 @@ impl WebConfig {
         } else {
             None
         };
+        if self.session_revocation_file.is_some() && session_signing_key.is_none() {
+            return Err(WebError::Config(String::from(
+                "web.session_revocation_file exige web.session_signing_key_file",
+            )));
+        }
 
         // 7. Résolution de `dist_dir` (défaut `./apps/gui-renderer/dist` si présent).
         let dist_dir = if let Some(path) = &self.dist_dir {
@@ -767,6 +777,9 @@ impl WebConfig {
             assert_not_under_claude(p)?;
         }
         if let Some(ref p) = self.session_signing_key_file {
+            assert_not_under_claude(p)?;
+        }
+        if let Some(ref p) = self.session_revocation_file {
             assert_not_under_claude(p)?;
         }
         if let Some(ref tls) = self.tls {

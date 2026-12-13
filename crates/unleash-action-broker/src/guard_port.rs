@@ -665,6 +665,9 @@ pub struct GuardRevocationReceipt {
     pub remote_ref: String,
     /// Horodatage UTC de prise d'effet distante.
     pub revoked_at_ms: TimestampMs,
+    /// Indique que la révocation a été appliquée avec audit durable différé (`audit: "unavailable"`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_deferred: bool,
 }
 
 /// Reçu distant de suspension ou reprise d'un sujet.

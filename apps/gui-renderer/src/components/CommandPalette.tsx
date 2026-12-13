@@ -18,6 +18,7 @@ import type { ThemeMode } from "../ipc/types";
 
 export function CommandPalette({
   theme,
+  readOnly = false,
   selectSpace,
   closePalette,
   onCreate,
@@ -28,6 +29,7 @@ export function CommandPalette({
   onOpenDiffTerminal,
 }: {
   theme: ThemeMode;
+  readOnly?: boolean;
   selectSpace: (id: Destination) => void;
   closePalette: () => void;
   onCreate: () => void;
@@ -153,22 +155,24 @@ export function CommandPalette({
               <div className="palette-section">
                 <h3 className="ui-palette-section-title">Actions rapides</h3>
                 <div className="space-shortcuts">
-                  <Button
-                    className="control-button ui-palette-dest"
-                    data-testid="command-palette-model-switch"
-                    onPress={() => {
-                      if (onSwitchModel) {
-                        onSwitchModel();
-                      } else {
-                        selectSpace("chat");
-                      }
-                      closePalette();
-                    }}
-                  >
-                    <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
-                    <span>Changer de modèle…</span>
-                  </Button>
-                  {onAddProvider ? (
+                  {!readOnly ? (
+                    <Button
+                      className="control-button ui-palette-dest"
+                      data-testid="command-palette-model-switch"
+                      onPress={() => {
+                        if (onSwitchModel) {
+                          onSwitchModel();
+                        } else {
+                          selectSpace("chat");
+                        }
+                        closePalette();
+                      }}
+                    >
+                      <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
+                      <span>Changer de modèle…</span>
+                    </Button>
+                  ) : null}
+                  {!readOnly && onAddProvider ? (
                     <Button
                       className="control-button ui-palette-dest"
                       onPress={() => {
@@ -180,7 +184,7 @@ export function CommandPalette({
                       <span>Ajouter un fournisseur IA</span>
                     </Button>
                   ) : null}
-                  {onCreateWorkflow ? (
+                  {!readOnly && onCreateWorkflow ? (
                     <Button
                       className="control-button ui-palette-dest"
                       onPress={() => {
@@ -273,7 +277,7 @@ export function CommandPalette({
                           className="control-button"
                           onPress={() => {
                             selectSpace(group.spaceId);
-                            if (group.id === "PAR-OVERVIEW-01") {
+                            if (!readOnly && group.id === "PAR-OVERVIEW-01") {
                               onCreate();
                             }
                             closePalette();

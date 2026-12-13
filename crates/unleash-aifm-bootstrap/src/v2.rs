@@ -482,6 +482,20 @@ impl WorkerShardContextRequest {
     }
 }
 
+/// État durable du coupe-circuit ADR-26 retourné par C12 pour relève inter-Pods (`HYP-UNL-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardCircuitBreakerResumeState {
+    /// Dernier `item_index` inclus dans cet état (aligné sur `resume_after_index`).
+    pub last_committed_index: u32,
+    /// Nombre d'items réellement exécutés (hors `SkippedCircuitOpen`).
+    pub executed_samples: u32,
+    /// Nombre d'échecs durs comptabilisés dans la fenêtre du coupe-circuit.
+    pub hard_failures: u32,
+    /// Indique si le coupe-circuit était déjà ouvert avant la perte du Pod.
+    pub tripped: bool,
+}
+
 /// Réponse fermée retournée par `POST /internal/v1/worker-missions/shard-context` (`ADR 0012`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -496,6 +510,9 @@ pub struct WorkerShardContextResponse {
     /// Dernier `item_index` déjà commité avant reprise (`None` si aucun).
     #[serde(deserialize_with = "Option::deserialize")]
     pub resume_after_index: Option<u32>,
+    /// État durable optionnel du coupe-circuit ADR-26 fourni par C12 pour relève sans fichier local (`HYP-UNL-014`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_state: Option<ShardCircuitBreakerResumeState>,
 }
 
 /// Requête fermée pour `POST /internal/v1/worker-missions/item-commit` (`ADR 0012` / `AIFM-033`).

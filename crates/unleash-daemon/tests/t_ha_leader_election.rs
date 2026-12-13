@@ -24,8 +24,15 @@ fn m37_active_lease_cannot_silently_start_as_a_local_writer() {
     use unleash_daemon::ha_leader::validate_daemon_ha_mode;
 
     assert!(validate_daemon_ha_mode(None).is_ok());
+    assert!(validate_daemon_ha_mode(Some(OsStr::new(""))).is_ok());
+    assert!(validate_daemon_ha_mode(Some(OsStr::new("warm_recovery"))).is_ok());
+    assert!(validate_daemon_ha_mode(Some(OsStr::new("single_authority"))).is_ok());
     assert!(matches!(
         validate_daemon_ha_mode(Some(OsStr::new("active_lease"))),
+        Err(unleash_daemon::DaemonError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validate_daemon_ha_mode(Some(OsStr::new("active_active_unknown"))),
         Err(unleash_daemon::DaemonError::InvalidConfiguration(_))
     ));
 }

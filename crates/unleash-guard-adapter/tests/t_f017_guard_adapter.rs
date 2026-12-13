@@ -2261,6 +2261,7 @@ async fn t_lot2_revoke_subject_and_read_revocation_all_seven_kinds_and_errors() 
             revision: u64::try_from(idx + 1).unwrap(),
             revoked_at_ms: 1_767_225_601_000,
             audit_ref: format!("audit:default:seq:{}", idx + 1),
+            audit: None,
             signature_sha256: None,
         };
         signed_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
@@ -2303,6 +2304,7 @@ async fn t_lot2_revoke_subject_and_read_revocation_all_seven_kinds_and_errors() 
         revision: 1,
         revoked_at_ms: 1_767_225_601_000,
         audit_ref: String::from("audit:default:seq:1"),
+        audit: None,
         signature_sha256: None,
     };
     read_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
@@ -2713,6 +2715,7 @@ async fn t_lot4_x_unleash_timeout_ms_header_emitted_in_bounds_and_omitted_below_
         revision: 1,
         revoked_at_ms: 1_767_225_601_000,
         audit_ref: String::from("audit:default:seq:10"),
+        audit: None,
         signature_sha256: None,
     };
     rev_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;

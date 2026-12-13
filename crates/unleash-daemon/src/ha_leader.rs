@@ -16,14 +16,17 @@ use thiserror::Error;
 /// Vérifie le mode demandé avant toute ouverture d’autorité locale.
 ///
 /// # Errors
-/// Refuse un mode qui nécessiterait un coordinateur distribué.
+/// Refuse `active_lease` (sans coordinateur distribué) et tout mode non reconnu.
 pub fn validate_daemon_ha_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), crate::DaemonError> {
-    if mode == Some(std::ffi::OsStr::new("active_lease")) {
-        return Err(crate::DaemonError::InvalidConfiguration(
+    match mode.and_then(std::ffi::OsStr::to_str).map(str::trim) {
+        None | Some("" | "warm_recovery" | "single_authority") => Ok(()),
+        Some("active_lease") => Err(crate::DaemonError::InvalidConfiguration(
             "Le mode active_lease nécessite un coordinateur partagé indisponible".to_owned(),
-        ));
+        )),
+        Some(other) => Err(crate::DaemonError::InvalidConfiguration(format!(
+            "Mode UNLEASH_HA_MODE non reconnu '{other}' (attendu absent, 'warm_recovery' ou 'single_authority')"
+        ))),
     }
-    Ok(())
 }
 
 /// Durée maximale normative d'un bail HA (`ovtp-ops/docs/ha-contract.md` §2.2).

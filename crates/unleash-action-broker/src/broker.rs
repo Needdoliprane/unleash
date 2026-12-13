@@ -425,6 +425,9 @@ pub struct SubjectRevocationReceipt {
     pub remote_propagation: RemotePropagationStatus,
     /// Référence d'audit distante si retournée par `GuardPort`.
     pub remote_ref: Option<String>,
+    /// Indique que l'audit durable distant de la révocation est différé (`audit: "unavailable"`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_audit_deferred: bool,
 }
 
 /// Décision d'autorisation délivrée par `ActionBroker`.
@@ -2052,6 +2055,7 @@ impl ActionBroker {
         };
 
         let mut remote_ref = None;
+        let mut remote_audit_deferred = false;
         let remote_propagation = match guard_opt {
             None => RemotePropagationStatus::NoGuardConfigured,
             Some(port) => {
@@ -2066,6 +2070,16 @@ impl ActionBroker {
                 match self.call_guard(port.revoke_subject(&req)).await {
                     Ok(receipt) => {
                         remote_ref = Some(receipt.remote_ref);
+                        remote_audit_deferred = receipt.audit_deferred;
+                        if receipt.audit_deferred {
+                            let mut st = self.lock_state();
+                            st.events.push(BrokerAuditEvent::IncidentOpened {
+                                category: String::from("guard_revocation_audit_deferred"),
+                                detail: self.sanitize(&format!(
+                                    "Révocation appliquée côté AI-Guard pour '{key}' avec audit durable différé (audit=unavailable)"
+                                )),
+                            });
+                        }
                         RemotePropagationStatus::Propagated
                     }
                     Err(e) => {
@@ -2089,6 +2103,7 @@ impl ActionBroker {
             revision: next_rev,
             remote_propagation,
             remote_ref,
+            remote_audit_deferred,
         })
     }
 

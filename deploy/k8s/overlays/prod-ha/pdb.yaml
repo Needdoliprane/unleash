@@ -5,7 +5,7 @@ metadata:
   name: unleash-web
   namespace: unleash
 spec:
-  minAvailable: 1
+  minAvailable: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: unleash-web

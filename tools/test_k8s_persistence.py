@@ -80,17 +80,19 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         rbac_yaml = (prod_dir / "rbac-lease.yaml").read_text(encoding="utf-8")
         web_toml = (prod_dir / "unleash-web.toml").read_text(encoding="utf-8")
 
-        self.assertIn("replicas: 2", web_yaml)
+        self.assertIn("replicas: 3", web_yaml)
         self.assertIn("maxUnavailable: 0", web_yaml)
         self.assertIn("topologySpreadConstraints:", web_yaml)
         self.assertIn("preStop:", web_yaml)
         self.assertIn("session_signing_key_file", web_toml)
+        self.assertIn("session_revocation_file", web_toml)
 
         self.assertIn("replicas: 2", daemon_yaml)
         self.assertIn("topologySpreadConstraints:", daemon_yaml)
         self.assertIn("UNLEASH_HA_LEASE_NAME", daemon_yaml)
         self.assertIn("unleash-scheduler-leader", rbac_yaml)
         self.assertIn("coordination.k8s.io", rbac_yaml)
+        self.assertIn("minAvailable: 2", pdb_yaml)
         self.assertIn("minAvailable: 1", pdb_yaml)
 
     def test_verify_k8s_unleash_checks_nfs_and_hard_kill_persistence(self) -> None:
