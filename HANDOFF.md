@@ -4,23 +4,35 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-13T00:06:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T13:12:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (intégration de `feat/m23-k8s-ha` — Mandat Actif 23 §1.4 Haute Disponibilité K8s `HA-Warm-Recovery` + `HA-Active` ; `main@b760ba0a` retenue en **NO GO** tant que la CI du nouveau HEAD `dev` (`ci.yml` + `container-image.yml` `ci-gate` + Docker Scout `0C/0H fixable`) et le déploiement du nouvel artefact OCI sur QA ne sont pas 100 % PASS)
+- **Branche active** : `dev` (alignée en fast-forward avec `main` sur la clôture Mandat Actif 23 §1.4 Haute Disponibilité K8s `HA-Warm-Recovery` + `HA-Active` + épinglage digest OCI `sha-af6720d7@sha256:0e61e549…` ; aucun tag `v*` créé)
 - **SHA Git de départ (Mandat Actif 23)** : `1a432692`
-- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — manifests `HA-Warm-Recovery` déjà déployés et qualifiés sur DEV & QA ; bascule digest vers le nouveau HEAD `dev` après CI verte)
-- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 23 §1.4 — 100 % des portes locales, tests HA-Active Rust (`ha_multi_pod`, `t_ha_leader_election`), Kustomize (`dev`/`qa`/`prod-ha`), docs/SPDX/validate et qualification HA QA live (`verify-k8s-ha.py --audit-only` `0 GAP` sur `unleash` + `--pod-kill --target unleash` **PASS** RTO ~6s + `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**) verts, en attente asynchrone des pipelines CI `dev` (règle #8, zéro attente passive)
+- **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`, CI `container-image` `#49101269807` 6/6 PASS, Docker Scout `0C/0H fixable`, SBOM + SLSA `mode=max`, miroité bit-à-bit sur Harbor DEV et qualifié live sur K8s DEV & QA)
+- **État `git status`** : `[DONE]` Mandat Actif 23 §1.4 clôturé — 100 % des portes locales, CI GitHub Actions `af6720d7` (`ci` `#49101269735` 5/5 PASS + `container-image` `#49101269807` 6/6 PASS + Docker Scout `0C/0H fixable`), bascule digest OCI DEV/QA (`sha-af6720d7@sha256:0e61e549…`), recette live QA (`verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**, `verify-k8s-ha.py --audit-only` **`0 GAP`**, `verify-k8s-ha.py --pod-kill --target unleash` **PASS**) et promotion fast-forward `dev` → `main` complètes
 
 ### Runs CI / Pipelines asynchrones
-- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 23) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
-- `ci` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293860 — `EN ATTENTE CI`.
-- `container-image` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293878 — `EN ATTENTE CI`.
-- `ci` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831220 — `DONE (failure)` diagnostiquée et corrigée dans Mandat 19 (`1a432692`).
-- `container-image` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831324 — `DONE` (`completed / success`, `CI Gate` 5/5 + image `linux/amd64` Scout/SBOM/SLSA).
-- `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
-- `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
+- `ci` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269735 — `DONE` (`5/5 success` : `Rust ubuntu-latest`, `Rust macos-latest`, `GUI Renderer`, `cargo-deny`, `Dossier de conception`).
+- `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success` : `CI Gate` 5/5 + `Container Image linux/amd64 -> GHCR + Docker Hub` + Docker Scout `0C/0H fixable` pré- et post-push + SBOM/SLSA `mode=max`, digest `sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`).
+- `ci` sur `dev@50dae3a2` : https://github.com/Needdoliprane/unleash/actions/runs/49039404971 — `DONE` (`5/5 success` après rerun).
+- `container-image` sur `dev@50dae3a2` : https://github.com/Needdoliprane/unleash/actions/runs/49039405012 — `DONE (failure)` sur `nominal_generation_adopts_owned_listener` (`32.41s > 30s` sous contention macOS), corrigé définitivement dans `af6720d7`.
+- `ci` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293860 — `DONE` (`5/5 success`).
+- `container-image` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293878 — `DONE` (`6/6 success`).
 
 ## 2. Journal chronologique des actions
+
+0av. **`2026-12-13T13:12:00+01:00` — `[DONE]` Clôture CI `af6720d7` + Bascule Digest OCI DEV/QA/prod-ha (`sha-af6720d7@sha256:0e61e549…`) + Qualification Live QA & Promotion `dev` → `main`** :
+     - **Correctif CI permanent (`af6720d7`)** : `nominal_generation_adopts_owned_listener` mesuré à `32.41 s` (> plafond `30 s`) sur macOS → plafond porté au maximum contractuel `GenerationProbe` (`60_000 ms`, listener fixture `90 s`) dans `crates/unleash-daemon/src/provider_service_evaluation/tests.rs`, `--test-threads=2` sur l'étape fixture de `.github/workflows/ci.yml`, `timeout: 5_000` sur le `findByText` initial de `apps/gui-renderer/src/__tests__/load.test.tsx`.
+     - **CI GitHub Actions 100 % verte sur `af6720d7`** : `ci` `#49101269735` (`5/5 PASS` du premier coup) + `container-image` `#49101269807` (`6/6 PASS`, `CI Gate` 5/5 + Docker Scout `0C / 0H fixable` pré- et post-push + SBOM/SLSA `mode=max`).
+     - **Parité & déploiement OCI DEV / QA / prod-ha** :
+       - Miroir bit-à-bit `docker.io/dolicorp/unleash:sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de` → `registry.k8s.home.arpa/dev/unleash:sha-af6720d7` (digest identique vérifié par `docker buildx imagetools inspect`).
+       - Épinglage dans `deploy/k8s/overlays/{dev,qa,prod-ha}/kustomization.yaml` (`kubectl kustomize` 3/3 OK, `test_k8s_persistence.py` + `test_container_hardening.py` `17/17 OK`).
+       - Rollout live K8s DEV (`unleash-5ccd49b985-jhnqj`) et K8s QA (`unleash-c54bb6d5-c96l7`) 100 % OK.
+     - **Qualification Live sur le nouveau digest `sha-af6720d7@sha256:0e61e549…`** :
+       - `verify_k8s_unleash.py --env qa --compare-dev` : **`ALL 11 K8S UNLEASH E2E CHECKS PASSED`** (SSE `81 ms live_event=True`, hard-kill `c96l7 -> w27dq` survie projet `c30c31cb` / snapshot `gen-001797163852492-1-000005`, parité `imageID` DEV==QA, isolation CA et cookies DEV→QA `401`).
+       - `verify-k8s-ha.py --audit-only --env qa` : `unleash Dep/unleash` **`HA-Warm-Recovery · PRB=Y · DRN=Y · EXEMPT · 0 GAP`**.
+       - `verify-k8s-ha.py --pod-kill --env qa --target unleash` : **`PASS`** (`total=225, ok=189, 5xx=36, conn_err=0`, RTO ~7 s, retour `Ready` sur `qa-worker-01`).
+     - **Promotion Git** : commit de l'épinglage digest + `HANDOFF.md` sur `dev`, push `origin/dev`, puis promotion `--ff-only` de `dev` vers `main` + push `origin/main` (zéro tag `v*`).
 
 0au. **`2026-12-13T00:06:00+01:00` — `[DONE]` Mandat Actif 23 (§1.4 Unleash) : Haute Disponibilité Interne Kubernetes (`HA-Warm-Recovery` DEV/QA + `HA-Active` `prod-ha` multi-Pod & `Lease` K8s) ; `[EN ATTENTE CI]` Pipelines `dev` → bascule digest OCI DEV/QA → promotion conditionnelle `main`** :
      - **Profil `HA-Warm-Recovery` (`deploy/k8s/base/deployment.yaml`, overlays `dev` & `qa`)** :

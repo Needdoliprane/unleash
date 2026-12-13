@@ -26,9 +26,9 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Exact immutable linux/amd64 OCI index digest qualified on K8s DEV (Debian 13 Trixie, no git, SBOM + SLSA mode=max, 0C/0H fixable, CI run 48993810914 gated by ci-gate, Mandat 58 g0038).
+    # Exact immutable linux/amd64 OCI index digest qualified on K8s DEV (Debian 13 Trixie, no git, SBOM + SLSA mode=max, 0C/0H fixable, CI run 49101269807 gated by ci-gate, Mandat 23 HA).
     # Public Docker Hub repo `docker.io/dolicorp/unleash` (zero imagePullSecret required).
     # Satisfies ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.
     newName: docker.io/dolicorp/unleash
-    newTag: sha-db2cdc22
-    digest: sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec
+    newTag: sha-af6720d7
+    digest: sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de
