@@ -56,7 +56,7 @@ help: ## Affiche l'aide groupée (1 écran)
 	@echo "  make demo           Parcours guidé projet -> mission -> workflow (+ LLM si clé env)"
 	@echo "  make demo-workflow  Exécute un workflow LEVEL=simple|intermediate|complete|complex"
 	@echo "  make test-quick     Smoke test < 30s (santé, projet, workflow dry-run, backup)"
-	@echo "  make test-extensions  Exécute les 11 suites de tests par extensions + rapport consolidé"
+	@echo "  make test-extensions  Exécute les 14 suites de tests par extensions + rapport consolidé"
 	@echo "  make examples-check Valide la syntaxe et les pré-contrôles des 8 exemples"
 	@echo "  make examples-all   Exécute réellement les 8 exemples (make example-<nom> unitaire)"
 	@echo ""
