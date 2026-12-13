@@ -17,7 +17,7 @@ class TestExtensionsRunner(unittest.TestCase):
     def test_catalog_has_unique_slugs_and_locked_cargo_args(self) -> None:
         slugs = [s.slug for s in runner.EXTENSION_SUITES]
         self.assertEqual(len(slugs), len(set(slugs)))
-        self.assertGreaterEqual(len(slugs), 10)
+        self.assertGreaterEqual(len(slugs), 14)
         for suite in runner.EXTENSION_SUITES:
             self.assertEqual(suite.cargo_args[0], "test")
             self.assertIn("--locked", suite.cargo_args)

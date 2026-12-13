@@ -76,7 +76,18 @@ from setup_quick_test_pack import (  # noqa: E402
     make_strict_ssl_context,
     oidc_login,
 )
-from verify_k8s_unleash import req_raw, run_keycloak_oidc_login  # noqa: E402
+from verify_k8s_unleash import (  # noqa: E402
+    DEFAULT_HOMELAB_DIR,
+    DEFAULT_OVTP_OPS_DIR,
+    ENV_DEFAULTS as K8S_ENV_DEFAULTS,
+    get_pod_container_digests,
+    load_handoff_in_memory as load_k8s_handoff_in_memory,
+    make_opener as make_k8s_opener,
+    make_strict_ssl_context as make_k8s_ssl_context,
+    req_raw,
+    run_keycloak_oidc_login,
+    verify_operator_oidc_login,
+)
 
 AI_GUARD_ENV = Path("/Volumes/personal_folder/ai-guard/.env")
 DEMO_OUTPUT_ROOT = Path("/Volumes/Home/MacStudioData/demo/unleash")
@@ -118,6 +129,9 @@ CATALOGUE_DEMOS = [
     ("15-ha-multi-pod-sessions-et-modes-auth", "15 — HA Multi-Pod `unleash-web` (`replicas: 2`) & Modes Auth (Argon2id + OTP)", "15-ha-multi-pod-sessions-et-modes-auth.spec.ts", "2 réplicas `unleash-web` partageant `session_signing_key_file` (cookies signés `u1.*`), arrêt brutal Pod A → bascule transparente Pod B (`0x 5xx`, `0x 401`, `F5`), logout révoqué & flux `one_time_code` single-use (`401` au rejeu)"),
     ("16-extensions-adr28-providers-connecteurs-et-studio", "16 — Extensions ADR-28 (Gemini / Self-Hosted), Coffre Secrets & Budgets `5/50`", "16-extensions-adr28-providers-connecteurs-et-studio.spec.ts", "Preset natif Google Gemini + blocage fail-closed en-tête secret `x-goog-api-key`, auto-hébergé vLLM (CA PEM / mTLS), coffre Zero-Secret Web, mise à jour capacité globale `5 → 8 → F5 → 5` & guide d'appairage distant"),
     ("17-sauvegardes-maintenance-missions-et-accessibilite", "17 — Sauvegardes Durables, Maintenance, Accessibilité & Missions", "17-sauvegardes-maintenance-missions-et-accessibilite.spec.ts", "Création + validation intégrité sauvegarde (`RequestBackup` / `ValidateBackup` SHA-256), `RebuildIndex` + garde-fous purge/arrêt, accessibilité zoom `125 %` + thème sombre `0 px` overflow & persistance `F5` Missions"),
+    ("18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live", "18 — Magie IA Bout-en-Bout : Multi-LLM Réel → Workflow Live → PTY → Git Diff → Rapport", "18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live.spec.ts", "Parcours continu réel sans triche : OpenAI `gpt-4o-mini` → bascule Anthropic `claude-haiku-4-5-20251001` → palette `⌘K` → run workflow SSE + graphe SVG → commande live dans PTY `unleash-process-host` → Git Diff → instantané rapport & deltas SQLite"),
+    ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "19 — HA 3 Pods (`session_revocation_file`) & UI Lecture Seule OIDC `viewer` (`HYP-UNL-043`)", "19-ha-3-pods-revocation-globale-et-viewer-readonly-ui.spec.ts", "3 réplicas `unleash-web` (`Pod A/B/C`) : trafic sur 3 Pods, arrêt brutal Pod A (`0x 5xx/401`), logout Pod B → révocation globale immédiate Pod C (`401`) + vraie session OIDC PKCE/JWKS `unleash-viewer` (`remote-readonly-banner`, actions désactivées & `403` sur mutation brute)"),
+    ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", "20 — Kubernetes QA Live (`unleash.qa.k8s.home.arpa`), SSO Keycloak 26.8.2 & Isolation QA↔DEV", "20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts", "Vrai cluster Talos Kubernetes QA en live : SSO Keycloak 26.8.2 PKCE S256 TLS strict, SSE synchronisé, création projet persisté sur TrueNAS NFS (`F5`), digest immuable `@sha256:...` & rejet `401` du cookie QA rejoué contre DEV"),
 ]
 
 
@@ -715,12 +729,14 @@ class DemoControlServer:
         spawn_terminal_fn: Any,
         prepare_viewer_fn: Any = None,
         probe_store_fn: Any = None,
+        k8s_isolation_fn: Any = None,
     ):
         self.port = free_port()
         self.guard = guard
         self.spawn_terminal_fn = spawn_terminal_fn
         self.prepare_viewer_fn = prepare_viewer_fn
         self.probe_store_fn = probe_store_fn
+        self.k8s_isolation_fn = k8s_isolation_fn
 
         srv = self
 
@@ -756,6 +772,15 @@ class DemoControlServer:
                         return
                     try:
                         self._send(200, srv.probe_store_fn())
+                    except Exception as exc:
+                        self._send(500, {"error": str(exc)})
+                    return
+                if self.path == "/k8s/check-cross-env-isolation":
+                    if not srv.k8s_isolation_fn:
+                        self._send(404, {"error": "k8s_qa_not_configured"})
+                        return
+                    try:
+                        self._send(200, srv.k8s_isolation_fn())
                     except Exception as exc:
                         self._send(500, {"error": str(exc)})
                     return
@@ -1709,6 +1734,143 @@ def export_oidc_storage_state(tmp_root: Path) -> tuple[Path | None, Path | None,
     st_v.write_text(json.dumps({"cookies": fresh_v["cookies"], "origins": []}), encoding="utf-8")
     os.chmod(st_v, 0o600)
     return st_a, st_b, st_v, str(fresh_v["viewerDeniedUrl"]), prepare_viewer_fresh
+
+
+def export_k8s_qa_oidc_storage_state(
+    tmp_root: Path,
+) -> tuple[Path | None, dict[str, Any], Any, list[str]]:
+    """Pré-authentifie en TLS strict (Keycloak 26.8.2 PKCE S256) contre le cluster K8s QA live.
+
+    Conserve le mot de passe et le jeton de session strictement en RAM (jamais journalisés ni
+    écrits dans `demo/`) et fournit une sonde d'isolation QA -> DEV réelle (`401` sur DEV).
+    """
+    qa_cfg = K8S_ENV_DEFAULTS["qa"]
+    dev_cfg = K8S_ENV_DEFAULTS["dev"]
+    qa_ca = DEFAULT_HOMELAB_DIR / qa_cfg["ca_rel"]
+    dev_ca = DEFAULT_HOMELAB_DIR / dev_cfg["ca_rel"]
+    qa_handoff = DEFAULT_OVTP_OPS_DIR / ".state" / "k8s-qa" / "clients" / "unleash" / "handoff.json"
+    if not qa_ca.is_file() or not qa_handoff.is_file():
+        return None, {}, None, []
+
+    try:
+        qa_users, _ = load_k8s_handoff_in_memory(DEFAULT_OVTP_OPS_DIR, "qa")
+        qa_password = qa_users["unleash-operator"]
+        qa_web_host = qa_cfg["web_host"]
+        qa_sso_host = qa_cfg["sso_host"]
+        qa_ip = qa_cfg["default_ip"]
+        qa_web_base = f"https://{qa_web_host}"
+        qa_sso_issuer = f"https://{qa_sso_host}/realms/unleash"
+        qa_ssl_ctx = make_k8s_ssl_context(qa_ca)
+        qa_host_map = {qa_web_host: qa_ip, qa_sso_host: qa_ip}
+        qa_opener, qa_jar = make_k8s_opener(qa_ssl_ctx, qa_host_map)
+        qa_session_token, _qa_csrf, _qa_oauth_code = verify_operator_oidc_login(
+            qa_opener,
+            qa_jar,
+            qa_web_base,
+            qa_web_host,
+            qa_sso_issuer,
+            qa_password,
+        )
+    except Exception as exc:
+        print(f"[WARN] Pré-authentification K8s QA ignorée (cluster ou Keycloak QA indisponible) : {exc}")
+        return None, {}, None, []
+
+    cookies = []
+    for c in qa_jar:
+        if c.domain.lstrip(".") != qa_web_host:
+            continue
+        cookies.append(
+            {
+                "name": c.name,
+                "value": c.value,
+                "domain": qa_web_host,
+                "path": c.path or "/",
+                "expires": float(c.expires) if c.expires else -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Strict",
+            }
+        )
+    st_k8s_qa = tmp_root / "storage-k8s-qa.json"
+    st_k8s_qa.write_text(
+        json.dumps(
+            {
+                "cookies": cookies,
+                "origins": [
+                    {
+                        "origin": qa_web_base,
+                        "localStorage": [
+                            {"name": "unleash.theme", "value": "light"},
+                            {"name": "unleash.locale", "value": "fr"},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(st_k8s_qa, 0o600)
+
+    pod_name = ""
+    image_digest = ""
+    try:
+        pod_name, digests = get_pod_container_digests(DEFAULT_HOMELAB_DIR, "qa")
+        image_digest = digests.get("unleash-web") or digests.get("unleashd") or ""
+    except Exception:
+        pass
+
+    dev_web_host = dev_cfg["web_host"]
+    dev_sso_host = dev_cfg["sso_host"]
+    dev_ip = dev_cfg["default_ip"]
+    dev_web_base = f"https://{dev_web_host}"
+
+    def _check_cross_env_isolation() -> dict[str, Any]:
+        if not dev_ca.is_file():
+            return {
+                "qa_host": qa_web_host,
+                "dev_host": dev_web_host,
+                "isolated": False,
+                "error": "missing_dev_ca",
+            }
+        dev_ssl_ctx = make_k8s_ssl_context(dev_ca)
+        dev_opener, _ = make_k8s_opener(dev_ssl_ctx, {dev_web_host: dev_ip, dev_sso_host: dev_ip})
+        cookie_hdr = f"__Host-unleash_session={qa_session_token}"
+        st_status, _, body_status = req_raw(
+            dev_opener,
+            "GET",
+            f"{dev_web_base}/api/v1/auth/status",
+            headers={"Cookie": cookie_hdr},
+        )
+        status_json = json.loads(body_status.decode("utf-8", errors="replace")) if st_status == 200 else {}
+        dev_authenticated = bool(status_json.get("authenticated"))
+        st_query, _, _ = req_raw(
+            dev_opener,
+            "POST",
+            f"{dev_web_base}/api/v1/query/ListProjects",
+            headers={
+                "Cookie": cookie_hdr,
+                "Origin": dev_web_base,
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json",
+            },
+            body=b'{"project_id":null,"payload":{}}',
+        )
+        return {
+            "qa_host": qa_web_host,
+            "dev_host": dev_web_host,
+            "dev_auth_status_http": int(st_status),
+            "dev_authenticated": dev_authenticated,
+            "dev_query_http": int(st_query),
+            "isolated": (st_status == 200 and not dev_authenticated and st_query == 401),
+        }
+
+    meta = {
+        "k8sQaUrl": qa_web_base,
+        "k8sDevUrl": dev_web_base,
+        "k8sQaPodName": pod_name,
+        "k8sQaImageDigest": image_digest,
+    }
+    return st_k8s_qa, meta, _check_cross_env_isolation, [qa_password, qa_session_token]
 
 
 def scan_zero_leak(secrets_to_check: list[str]) -> None:
@@ -2877,8 +3039,15 @@ def main() -> int:
         os.chmod(st_main, 0o600)
 
         st_a, st_b, st_v, viewer_url, prepare_viewer_fn = export_oidc_storage_state(tmp_root)
+        st_k8s_qa, k8s_qa_meta, k8s_isolation_fn, k8s_secret_canaries = export_k8s_qa_oidc_storage_state(tmp_root)
         store_probe_fn = build_store_probe_fn(data_dir, daemon, web, guard)
-        ctrl = DemoControlServer(guard, spawn_live_pty, prepare_viewer_fn, probe_store_fn=store_probe_fn)
+        ctrl = DemoControlServer(
+            guard,
+            spawn_live_pty,
+            prepare_viewer_fn,
+            probe_store_fn=store_probe_fn,
+            k8s_isolation_fn=k8s_isolation_fn,
+        )
 
         manifest = {
             "baseUrl": base_url,
@@ -2920,6 +3089,9 @@ def main() -> int:
         if st_v and viewer_url:
             manifest["viewerStorageState"] = str(st_v)
             manifest["viewerDeniedUrl"] = viewer_url
+        if st_k8s_qa and k8s_qa_meta:
+            manifest["k8sQaStorageState"] = str(st_k8s_qa)
+            manifest.update(k8s_qa_meta)
 
         manifest_path = tmp_root / "demo-manifest.json"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2961,7 +3133,15 @@ def main() -> int:
         run_checked(pw_cmd, cwd=CACHE_GUI_ROOT, env=pw_env, timeout=1800)
 
         generate_index_md()
-        scan_zero_leak([llm_keys["OPENAI_API_KEY"], llm_keys["ANTHROPIC_API_KEY"], bearer_tok, hmac_tok])
+        scan_zero_leak(
+            [
+                llm_keys["OPENAI_API_KEY"],
+                llm_keys["ANTHROPIC_API_KEY"],
+                bearer_tok,
+                hmac_tok,
+                *k8s_secret_canaries,
+            ]
+        )
         print(f"[PASS] Suite démos Playwright terminée -> {DEMO_OUTPUT_ROOT / 'INDEX.md'}")
         return 0
     finally:

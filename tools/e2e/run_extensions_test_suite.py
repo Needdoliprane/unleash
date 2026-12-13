@@ -153,6 +153,35 @@ EXTENSION_SUITES: tuple[ExtensionSuite, ...] = (
             "t_aud_unl_018_browser_wiring",
         ),
     ),
+    ExtensionSuite(
+        slug="ext-harness-workflows-f019",
+        title="unleash-harness — Compilateur Workflow DSL v1.2, Streaming CSV Mono-Passe & Replay F019",
+        category="Moteur Workflows & Automatisations (F005 / F006 / F019)",
+        scope="crates/unleash-harness",
+        cargo_args=("test", "--locked", "-p", "unleash-harness", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-gui-core-protocol",
+        title="unleash-gui-core & unleash-protocol — 200 Ops PAR-*, RFC 8785 JCS, Bindings TS & Markdown AST",
+        category="Contrats Wire & Présentation (ADR-03 / ADR-15)",
+        scope="crates/unleash-gui-core, crates/unleash-protocol",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-gui-core",
+            "-p",
+            "unleash-protocol",
+            "--all-features",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-cli-surfaces",
+        title="unleash-cli — Parité 58 Groupes, Web Serve CLI, Worker v2, Persistent UI & NDJSON",
+        category="Surfaces CLI & Ops (F015 / ADR-25 / ADR-27)",
+        scope="crates/unleash-cli",
+        cargo_args=("test", "--locked", "-p", "unleash-cli", "--all-features"),
+    ),
 )
 
 

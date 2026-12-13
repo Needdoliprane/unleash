@@ -57,6 +57,11 @@ export type DemoManifest = {
   readonly distDir?: string;
   readonly scribePublicUrl?: string;
   readonly aifmDocId?: string;
+  readonly k8sQaUrl?: string;
+  readonly k8sDevUrl?: string;
+  readonly k8sQaStorageState?: string;
+  readonly k8sQaPodName?: string;
+  readonly k8sQaImageDigest?: string;
 };
 
 export type CapturedStep = {
@@ -176,6 +181,13 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.distDir === "string" ? { distDir: rec.distDir } : {}),
     ...(typeof rec.scribePublicUrl === "string" ? { scribePublicUrl: rec.scribePublicUrl } : {}),
     ...(typeof rec.aifmDocId === "string" ? { aifmDocId: rec.aifmDocId } : {}),
+    ...(typeof rec.k8sQaUrl === "string" ? { k8sQaUrl: rec.k8sQaUrl } : {}),
+    ...(typeof rec.k8sDevUrl === "string" ? { k8sDevUrl: rec.k8sDevUrl } : {}),
+    ...(typeof rec.k8sQaStorageState === "string"
+      ? { k8sQaStorageState: rec.k8sQaStorageState }
+      : {}),
+    ...(typeof rec.k8sQaPodName === "string" ? { k8sQaPodName: rec.k8sQaPodName } : {}),
+    ...(typeof rec.k8sQaImageDigest === "string" ? { k8sQaImageDigest: rec.k8sQaImageDigest } : {}),
   };
 }
 
@@ -384,10 +396,12 @@ export class DemoSession {
     },
   ): Promise<StoreProbePayload | null> {
     const manifest = readDemoManifest();
-    const base = (opts?.controlUrl ?? manifest.demoControlUrl ?? manifest.guardControlUrl ?? "").replace(
-      /\/+$/,
-      "",
-    );
+    const base = (
+      opts?.controlUrl ??
+      manifest.demoControlUrl ??
+      manifest.guardControlUrl ??
+      ""
+    ).replace(/\/+$/, "");
     if (!base) {
       return null;
     }
@@ -488,9 +502,8 @@ export class DemoSession {
         node = walker.nextNode();
       }
       const uuidMatches =
-        visibleText.match(
-          /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
-        ) ?? [];
+        visibleText.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi) ??
+        [];
       const rawJsonMatches = visibleText.match(/\{"[a-z0-9_]+":/gi) ?? [];
       return {
         theme,
@@ -557,7 +570,8 @@ export class DemoSession {
 
     // Sonde Oracle 2 finale automatique si le contrôleur démo est actif (garantit backend-probes.json sur 100 % des démos)
     await this.probeBackend("final-post-demo", {
-      notes: "Sonde finale automatique SQLite + GuardPort v1.1 + partenaires + logs NDJSON Zero-Leak",
+      notes:
+        "Sonde finale automatique SQLite + GuardPort v1.1 + partenaires + logs NDJSON Zero-Leak",
     }).catch(() => null);
 
     const videoHandle = this.page.video();
