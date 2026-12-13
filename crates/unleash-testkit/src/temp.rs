@@ -21,6 +21,7 @@ pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = MACOS_SUN_LEN - 1;
 pub const MAX_TEMP_DIR_PATH_BYTES: usize = 64;
 
 const MAX_PREFIX_BYTES: usize = 16;
+const RANDOM_BYTES: usize = 6;
 
 /// Erreur survenue lors de la création ou de la validation d'un chemin temporaire local.
 #[derive(Debug, Error)]
@@ -75,11 +76,13 @@ pub fn local_test_dir(prefix: &str) -> Result<TempDir, TempDirError> {
         .into());
     }
     validate_no_claude_component(&base)?;
-    validate_no_claude_component(&std::fs::canonicalize(&base)?)?;
-    let sanitized = sanitize_prefix(prefix);
+    let resolved = std::fs::canonicalize(&base)?;
+    validate_no_claude_component(&resolved)?;
+    let base_len = base.as_os_str().len().max(resolved.as_os_str().len());
+    let sanitized = sanitize_prefix(prefix, base_len);
     let dir = Builder::new()
         .prefix(&sanitized)
-        .rand_bytes(6)
+        .rand_bytes(RANDOM_BYTES)
         .tempdir_in(&base)?;
 
     validate_no_claude_component(dir.path())?;
@@ -154,7 +157,7 @@ fn local_tmp_base() -> PathBuf {
     }
 }
 
-fn sanitize_prefix(prefix: &str) -> String {
+fn sanitize_prefix(prefix: &str, base_len: usize) -> String {
     let mut out = String::with_capacity(MAX_PREFIX_BYTES + 1);
     for ch in prefix.chars() {
         if out.len() >= MAX_PREFIX_BYTES {
@@ -170,6 +173,8 @@ fn sanitize_prefix(prefix: &str) -> String {
     if !out.ends_with('-') && !out.ends_with('_') {
         out.push('-');
     }
+    // Garder le séparateur et l’intégralité de la partie aléatoire du nom.
+    out.truncate(MAX_TEMP_DIR_PATH_BYTES.saturating_sub(base_len + 1 + RANDOM_BYTES));
     out
 }
 
@@ -188,6 +193,13 @@ fn check_dir_len(path: &Path, max: usize) -> Result<(), TempDirError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_prefix_fits_a_long_private_base_without_reducing_randomness() {
+        assert_eq!(sanitize_prefix("m16-batch-parity", 46), "m16-batch-p");
+        assert_eq!(sanitize_prefix("m16-loop", 46), "m16-loop-");
+        assert_eq!(sanitize_prefix("m16-loop", 57), "");
+    }
 
     #[test]
     fn test_local_test_dir_creates_short_path_under_tmp() {
