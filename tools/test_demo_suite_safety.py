@@ -178,6 +178,37 @@ class TestDemoSuiteSafety(unittest.TestCase):
             live.touch()
             self.assertEqual(run_demo_suite.find_writable_sqlite_db(root), live)
 
+    def test_m37_store_probe_distinguishes_empty_from_unreadable(self) -> None:
+        import sqlite3
+        import tempfile
+        from contextlib import closing, nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        guard = SimpleNamespace(
+            lock=nullcontext(), current_mode="test", offline=True,
+            phase2_force_deny=False, eval_counter=0, phase2_eval_count=0,
+        )
+        schema = (ROOT / "crates/unleash-store/src/schema.sql").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="sonde #") as td, patch.object(
+            run_demo_suite, "_probe_partner_http_status", return_value=None
+        ):
+            probe = run_demo_suite.build_store_probe_fn(Path(td), None, None, guard)
+            self.assertFalse(probe()["sqlite_found"])
+            with closing(sqlite3.connect(Path(td) / "unleash-authority.db")) as db:
+                db.executescript(schema)
+                counts = probe()["sqlite_tables"]
+                self.assertEqual(counts["replay_workers_active"], 0)
+                self.assertEqual(counts["capacity_reservations_held_non_terminal"], 0)
+                for table in ("capacity_reservations", "replay_workers", "events", "for_each_cursors"):
+                    with self.subTest(table=table):
+                        db.execute(f"ALTER TABLE {table} RENAME TO unavailable")
+                        try:
+                            with self.assertRaises(sqlite3.OperationalError):
+                                probe()
+                        finally:
+                            db.execute(f"ALTER TABLE unavailable RENAME TO {table}")
+
     def test_select_live_sqlite_db_prefers_authority_over_backups_and_index(self) -> None:
         import tempfile
 

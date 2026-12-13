@@ -57,6 +57,10 @@ Les démonstrations lisent et initialisent uniquement la base locale
 vérifiez la racine des données avant de reprendre. Les instantanés et les index
 restent exclus de cette sélection.
 
+La sonde lit les compteurs dans une même transaction SQLite. Un zéro exige
+une lecture réussie. Si une table est inaccessible, la sonde échoue et le
+scénario ne peut pas conclure à la libération des workers.
+
 ```sh
 make demo-workflow LEVEL=simple         # Exemple linéaire 3 étapes
 make demo-workflow LEVEL=intermediate   # Branchement choice

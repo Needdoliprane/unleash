@@ -579,18 +579,11 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
         return select_live_sqlite_db(data_dir)
 
     def _query_counts_by_col(conn: sqlite3.Connection, table: str, col: str) -> dict[str, int]:
-        try:
-            cur = conn.execute(f'SELECT "{col}", COUNT(*) FROM "{table}" GROUP BY "{col}"')
-            return {str(k): int(v) for k, v in cur.fetchall()}
-        except sqlite3.Error:
-            return {}
+        cur = conn.execute(f'SELECT [{col}], COUNT(*) FROM "{table}" GROUP BY [{col}]')
+        return {str(k): int(v) for k, v in cur.fetchall()}
 
-    def _query_scalar(conn: sqlite3.Connection, sql: str, default: int = 0) -> int:
-        try:
-            row = conn.execute(sql).fetchone()
-            return int(row[0]) if row and row[0] is not None else default
-        except sqlite3.Error:
-            return default
+    def _query_scalar(conn: sqlite3.Connection, sql: str) -> int:
+        return int(conn.execute(sql).fetchone()[0])
 
     def _probe() -> dict[str, Any]:
         db_path = _find_sqlite_db()
@@ -598,6 +591,8 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
         if db_path is not None:
             conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=3.0)
             try:
+                # Même instant de lecture pour les workers, réservations et événements.
+                conn.execute("BEGIN")
                 runs_by_state = _query_counts_by_col(conn, "workflow_runs", "state")
                 rw_by_state = _query_counts_by_col(conn, "replay_workers", "state")
                 active_rw = sum(
@@ -605,13 +600,10 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
                     if k not in ("ended", "failed", "fenced")
                 )
                 cap_held_by_owner: dict[str, int] = {}
-                try:
-                    for owner_type, cnt in conn.execute(
-                        "SELECT owner_type, COUNT(*) FROM capacity_reservations WHERE state IN ('held', 'reconciling') GROUP BY owner_type"
-                    ).fetchall():
-                        cap_held_by_owner[str(owner_type)] = int(cnt)
-                except sqlite3.Error:
-                    pass
+                for owner_type, cnt in conn.execute(
+                    "SELECT owner_type, COUNT(*) FROM capacity_reservations WHERE state IN ('held', 'reconciling') GROUP BY owner_type"
+                ).fetchall():
+                    cap_held_by_owner[str(owner_type)] = int(cnt)
                 # Les baux terminal/process longue durée peuvent être ouverts en cours de démo 07 ;
                 # toute réservation workflow/agent/replay/probe doit retomber à 0 une fois terminée.
                 non_terminal_held = sum(
@@ -620,22 +612,19 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
                 )
                 budget_by_state = _query_counts_by_col(conn, "budget_reservations", "state")
                 cursors: list[dict[str, Any]] = []
-                try:
-                    for step_id, run_id, item_count, next_index, batch_start, phase in conn.execute(
-                        "SELECT step_id, run_id, item_count, next_index, batch_start, phase FROM for_each_cursors ORDER BY run_id, step_id LIMIT 50"
-                    ).fetchall():
-                        cursors.append(
-                            {
-                                "step_id": str(step_id),
-                                "run_id": str(run_id),
-                                "item_count": int(item_count),
-                                "next_index": int(next_index),
-                                "batch_start": int(batch_start),
-                                "phase": str(phase),
-                            }
-                        )
-                except sqlite3.Error:
-                    pass
+                for step_id, run_id, item_count, next_index, batch_start, phase in conn.execute(
+                    "SELECT step_id, run_id, item_count, next_index, batch_start, phase FROM for_each_cursors ORDER BY run_id, step_id LIMIT 50"
+                ).fetchall():
+                    cursors.append(
+                        {
+                            "step_id": str(step_id),
+                            "run_id": str(run_id),
+                            "item_count": int(item_count),
+                            "next_index": int(next_index),
+                            "batch_start": int(batch_start),
+                            "phase": str(phase),
+                        }
+                    )
                 sqlite_tables = {
                     "projects": _query_scalar(conn, "SELECT COUNT(*) FROM projects"),
                     "workflow_drafts": _query_scalar(conn, "SELECT COUNT(*) FROM workflow_drafts"),
