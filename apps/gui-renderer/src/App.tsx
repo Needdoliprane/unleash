@@ -1020,6 +1020,7 @@ export function App({
   }, [selectSpace]);
 
   const persistentWorkspace = webAuthStatus?.persistent_workspace ?? null;
+  const scribePublicUrl = webAuthStatus?.scribe_public_url ?? null;
   const allowLocalApiKeys = persistentWorkspace ? persistentWorkspace.allow_local_api_keys : true;
 
   const runtimeContextValue = useMemo<RuntimeContextValue>(
@@ -1027,6 +1028,7 @@ export function App({
       runtimeMode: effectiveDemoMode ? "demo" : isAutoWebMode ? "web" : "tauri",
       remoteSession: webAuthStatus,
       persistentWorkspace,
+      scribePublicUrl,
       allowLocalApiKeys,
       hasNativeSecretChannel: Boolean(transport.completeNativeSecretImport),
       hasAifmConfigured: Boolean(persistentWorkspace?.c14_relay_configured),
@@ -1051,6 +1053,7 @@ export function App({
       openTerminalActivity,
       openWorkflowWizard,
       persistentWorkspace,
+      scribePublicUrl,
       transport.completeNativeSecretImport,
       transportDisconnectDetected,
       webAuthStatus,

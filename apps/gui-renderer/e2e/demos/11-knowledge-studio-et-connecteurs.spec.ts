@@ -46,11 +46,19 @@ test.describe("Demo 11 — Knowledge, Studio Skills/Contrats, Connecteurs & Pale
       const connectedDocs = page.locator("summary", { hasText: "Documents connectés" });
       await expect(connectedDocs).toBeVisible({ timeout: 10_000 });
       await connectedDocs.click();
+      if (manifest.scribePublicUrl && manifest.aifmDocId) {
+        const scribeLink = page.getByTestId("knowledge-scribe-link").first();
+        await expect(scribeLink).toBeVisible({ timeout: 15_000 });
+        await expect(scribeLink).toHaveAttribute(
+          "href",
+          `${manifest.scribePublicUrl.replace(/\/+$/, "")}#doc/${encodeURIComponent(manifest.aifmDocId)}`,
+        );
+      }
       await humanPause(page, 1300);
       await demo.captureStep(
         1,
         "knowledge-provenance-index",
-        "KnowledgeSpace — recherche de connaissances et provenance",
+        "KnowledgeSpace — recherche de connaissances, provenance & raccourci Scribe #doc/<doc_id>",
       );
 
       // 2. ConnectorsSpace : Comptes connectés (MCP) + autorisation d'un dossier local (`allowedDocsDir`)

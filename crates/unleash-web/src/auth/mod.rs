@@ -94,6 +94,42 @@ pub struct WebAuthStatus {
     /// Métadonnées du workspace persistant confiné lorsqu'`auth_mode == persistent_confined_ui`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_workspace: Option<PersistentWorkspaceStatus>,
+    /// URL publique optionnelle d'OVPT Scribe (`OVPT_SCRIBE_PUBLIC_URL`, HTTPS ou loopback)
+    /// pour ouvrir les documents AIFM référencés dans Knowledge Studio (`#doc/<doc_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scribe_public_url: Option<String>,
+}
+
+/// Valide et normalise une URL publique optionnelle OVPT Scribe (`OVPT_SCRIBE_PUBLIC_URL`).
+///
+/// Politique fail-closed : accepte uniquement `https://` ou `http://` sur loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`), sans identifiants intégrés, caractères de contrôle,
+/// requête ni fragment, et supprime les `/` finaux.
+#[must_use]
+pub fn sanitize_scribe_public_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let allowed = match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]"),
+        _ => false,
+    };
+    if !allowed {
+        return None;
+    }
+    Some(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Réponse JSON canonique de `POST /api/v1/auth/logout`.
@@ -289,5 +325,33 @@ impl AuthRuntime {
                 unauthenticated_remote: true
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod scribe_url_tests {
+    use super::sanitize_scribe_public_url;
+
+    #[test]
+    fn accepts_https_and_loopback_http_and_rejects_unsafe_urls() {
+        assert_eq!(
+            sanitize_scribe_public_url("https://scribe.ovpt.test/"),
+            Some(String::from("https://scribe.ovpt.test"))
+        );
+        assert_eq!(
+            sanitize_scribe_public_url("http://127.0.0.1:18448/app/"),
+            Some(String::from("http://127.0.0.1:18448/app"))
+        );
+        assert_eq!(sanitize_scribe_public_url("http://scribe.ovpt.test"), None);
+        assert_eq!(sanitize_scribe_public_url("javascript:alert(1)"), None);
+        assert_eq!(
+            sanitize_scribe_public_url("https://user:pass@scribe.ovpt.test"),
+            None
+        );
+        assert_eq!(
+            sanitize_scribe_public_url("https://scribe.ovpt.test/#frag"),
+            None
+        );
+        assert_eq!(sanitize_scribe_public_url("   "), None);
     }
 }

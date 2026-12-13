@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
+import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
 
 test.describe("Demo 01 — Chat Workspace & Vrais LLMs (OpenAI + Anthropic)", () => {
   test("dialogue streaming SSE OpenAI gpt-4o-mini, persistance F5, switch Anthropic claude-haiku-4-5 et vue budget", async ({
     browser,
   }) => {
     const manifest = readDemoManifest();
+    const marker = liveMarker("CHAT");
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
       recordVideo: {
@@ -52,7 +53,7 @@ test.describe("Demo 01 — Chat Workspace & Vrais LLMs (OpenAI + Anthropic)", ()
       await expect(composer).toBeVisible({ timeout: 10_000 });
       await composer.click();
       await composer.fill(
-        "Présente en 3 points concis comment maîtriser le coût et la souveraineté d'un workflow IA multi-fournisseurs.",
+        `[${marker}] Présente en 3 points concis comment maîtriser le coût et la souveraineté d'un workflow IA multi-fournisseurs.`,
       );
       await humanPause(page, 1200);
       await demo.captureStep(3, "prompt-openai-ready", "Question FinOps saisie avant envoi");
@@ -162,6 +163,8 @@ test.describe("Demo 01 — Chat Workspace & Vrais LLMs (OpenAI + Anthropic)", ()
         authProfile: "Pré-authentifié dès l'image 1 (coffre secret natif côté daemon)",
         modelsUsed: [manifest.openaiModel, manifest.anthropicModel],
         specFile: "01-chat-workspace-real-llm.spec.ts",
+        liveRunMarker: marker,
+        antiMockProof: `Appels API réels OpenAI (${manifest.openaiModel}) et Anthropic (${manifest.anthropicModel}) via unleashd + rechargement complet F5 confirmant la lecture SQLite (${marker}).`,
       });
     } finally {
       await context.close();

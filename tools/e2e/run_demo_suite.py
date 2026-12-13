@@ -61,6 +61,7 @@ from run_deployments_matrix import (  # noqa: E402
     DaemonInstance,
     WebClient,
     WebServerInstance,
+    create_isolated_macos_keychain,
     free_port,
     generate_ca_and_leaf_cert,
     guard_hmac_hex,
@@ -110,7 +111,9 @@ CATALOGUE_DEMOS = [
     ("08-guardport-securite-et-approbation", "08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", "08-guardport-securite-et-approbation.spec.ts", "Politiques `allow`, `deny` fail-closed, `require_approval` (Phase 1 -> approbation humaine -> Phase 2 unique) et kill-switch `offline`"),
     ("09-browser-automation-et-egress", "09 — Navigation Contrôlée & Egress Fail-Closed", "09-browser-automation-et-egress.spec.ts", "Automatisation navigateur F019 & garde-fous d'egress (domaine local autorisé vs SSRF/externe bloqué fail-closed)"),
     ("10-ledger-audit-et-isolation-web", "10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403", "10-ledger-audit-et-isolation-web.spec.ts", "Rapports & comparaison ledger, isolation réelle `:17434` Entreprise A ↔ `:17435` Entreprise B et refus `403` `unleash-viewer`"),
-    ("11-knowledge-studio-et-connecteurs", "11 — Knowledge, Studio Skills/Contrats, Connecteurs & Palette ⌘K", "11-knowledge-studio-et-connecteurs.spec.ts", "Indexation & découverte Knowledge, Connecteurs anti-SSRF, éditeur `SkillDraftEditor`, palette `⌘K` et thème Clair/Sombre"),
+    ("11-knowledge-studio-et-connecteurs", "11 — Knowledge, Studio Skills/Contrats, Connecteurs & Palette ⌘K", "11-knowledge-studio-et-connecteurs.spec.ts", "Indexation & découverte Knowledge, raccourci OVPT Scribe `#doc/<doc_id>`, Connecteurs anti-SSRF, éditeur `SkillDraftEditor`, palette `⌘K` et thème Clair/Sombre"),
+    ("12-worker-persistant-ui-confine-proxy-aiguard", "12 — Worker Persistant Confiné derrière Proxy AI-Guard (`/ui-proxy/workspaces/<id>`)", "12-worker-persistant-ui-confine-proxy-aiguard.spec.ts", "Accès confiné `UNLEASH_WEB_BASE_PATH`, signature HMAC `x-aiguard-*` + UTF-8 accentué, tâche réelle, pause `SIGTERM`/reprise SQLite intacte et coupure `403` immédiate sur révocation"),
+    ("13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee", "13 — Catalogue 7 Workflows AIFM CDR & Connaissance Partagée", "13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee.spec.ts", "Suivi et exécution du catalogue de 7 workflows métiers AIFM (RH SIRH CDR PNG, Review PR Forgejo, Audit 14-26 étapes, Rapprochement CSV) + document AIFM/Scribe `#doc/<doc_id>` exploité par question IA réelle dans Unleash"),
 ]
 
 
@@ -275,9 +278,11 @@ class DemoGuardV11Server:
         self.bearer_token = bearer_token
         self.hmac_key = hmac_key.encode("utf-8")
         self.current_mode = "allow"
+        self.phase2_force_deny = False
         self.offline = False
         self.lock = threading.Lock()
         self.eval_counter = 0
+        self.phase2_eval_count = 0
 
         ctrl = self
 
@@ -323,7 +328,12 @@ class DemoGuardV11Server:
                         "supports_policy_summary": True,
                         "supports_audit_reference": True,
                         "supported_obligations": [],
-                        "supported_effect_classes": ["local_write", "process_exec", "network_egress"],
+                        "supported_effect_classes": [
+                            "local_write",
+                            "process_exec",
+                            "network_egress",
+                            "model_dispatch",
+                        ],
                         "max_timeout_ms": 60000,
                         "recommended_timeout_ms": 5000,
                         "checked_at_ms": now_ms,
@@ -348,6 +358,7 @@ class DemoGuardV11Server:
                 with ctrl.lock:
                     offline = ctrl.offline
                     mode = ctrl.current_mode
+                    phase2_force_deny = ctrl.phase2_force_deny
                 if offline:
                     self._send_json(503, {"error": "guard_offline_kill_switch"})
                     return
@@ -361,16 +372,37 @@ class DemoGuardV11Server:
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
                 now_ms = int(time.time() * 1000)
                 schema_ver = req.get("schema_version", "unleash.guard.v1")
+                approval_res = req.get("approval_resolution")
+                attrs = req.get("attributes") if isinstance(req.get("attributes"), dict) else {}
+                has_phase2 = isinstance(approval_res, dict) or bool(attrs.get("approval_decision"))
                 with ctrl.lock:
                     ctrl.eval_counter += 1
                     ev_num = ctrl.eval_counter
+                    if has_phase2:
+                        ctrl.phase2_eval_count += 1
 
                 eval_id = f"guard-eval-demo-{ev_num}"
                 req_hash = "sha256:" + hashlib.sha256(jcs_bytes(req)).hexdigest()
                 audit_ref = f"guard-audit-demo-{ev_num}"
                 constraints: list[dict[str, Any]] = []
                 expires_at_ms: int | None = now_ms + 300_000
-                if mode == "allow":
+                effective_decision = mode
+                if has_phase2:
+                    raw_dec = (
+                        str(approval_res.get("decision", "")).lower()
+                        if isinstance(approval_res, dict)
+                        else str(attrs.get("approval_decision", "")).lower()
+                    )
+                    if phase2_force_deny or raw_dec != "approved":
+                        effective_decision = "deny"
+                        reason_code = "POLICY_PHASE2_DENY"
+                        reason_msg = "Refus définitif AI-Guard Phase 2 (zéro effet exécuté)"
+                        expires_at_ms = None
+                    else:
+                        effective_decision = "allow"
+                        reason_code = "POLICY_PHASE2_ALLOW"
+                        reason_msg = "Décision humaine validée en Phase 2 GuardPort v1.1 (1 seul effet autorisé)"
+                elif mode == "allow":
                     reason_code, reason_msg = "POLICY_ALLOW", "Action autorisée par la politique GuardPort v1.1"
                 elif mode == "deny":
                     reason_code, reason_msg = "POLICY_DENY", "Action refusée fail-closed par la politique GuardPort v1.1"
@@ -406,7 +438,7 @@ class DemoGuardV11Server:
                         "schema_version": "unleash.guard.v1.1",
                         "request_id": req["request_id"],
                         "authorization_evaluation_id": req["authorization_evaluation_id"],
-                        "decision": mode,
+                        "decision": effective_decision,
                         "evaluation_id": eval_id,
                         "policy_version": "guard-v1.1-demo",
                         "policy_revision": 1,
@@ -425,7 +457,7 @@ class DemoGuardV11Server:
                     body = {
                         "schema_version": "unleash.guard.v1",
                         "request_id": req["request_id"],
-                        "decision": mode,
+                        "decision": effective_decision,
                         "evaluation_id": eval_id,
                         "policy_version": "guard-v1-demo",
                         "reason_code": reason_code,
@@ -453,12 +485,24 @@ class DemoGuardV11Server:
             elif mode == "online":
                 self.offline = False
                 self.current_mode = "allow"
+                self.phase2_force_deny = False
+            elif mode == "require_approval_phase2_deny":
+                self.offline = False
+                self.current_mode = "require_approval"
+                self.phase2_force_deny = True
             elif mode in ("allow", "deny", "require_approval"):
                 self.offline = False
                 self.current_mode = mode
+                self.phase2_force_deny = False
             else:
                 raise ValueError(f"Mode Guard invalide: {mode}")
-            return {"mode": self.current_mode, "offline": self.offline}
+            return {
+                "mode": self.current_mode,
+                "offline": self.offline,
+                "phase2_force_deny": self.phase2_force_deny,
+                "eval_counter": self.eval_counter,
+                "phase2_eval_count": self.phase2_eval_count,
+            }
 
     def stop(self) -> None:
         self.httpd.shutdown()
@@ -528,9 +572,18 @@ class DemoControlServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                if self.path == "/mode":
+                if self.path in ("/mode", "/guard/stats"):
                     with srv.guard.lock:
-                        self._send(200, {"mode": srv.guard.current_mode, "offline": srv.guard.offline})
+                        self._send(
+                            200,
+                            {
+                                "mode": srv.guard.current_mode,
+                                "offline": srv.guard.offline,
+                                "phase2_force_deny": srv.guard.phase2_force_deny,
+                                "eval_counter": srv.guard.eval_counter,
+                                "phase2_eval_count": srv.guard.phase2_eval_count,
+                            },
+                        )
                     return
                 self._send(404, {"error": "not_found"})
 
@@ -640,7 +693,7 @@ def query_post(client: WebClient, csrf: str, op: str, *, project_id: str | None 
         f"/api/v1/query/{op}",
         {"project_id": project_id, "payload": payload or {}},
         csrf=csrf,
-        timeout=20,
+        timeout=45,
     )
     if st != 200:
         raise RuntimeError(f"Requête {op} échouée (HTTP {st}): {resp}")
@@ -1183,6 +1236,14 @@ def seed_demo_sqlite_projections(
             "VALUES(?1, ?2, 'git_snapshot', 'refs/heads/feat/budget-guardrails', ?3, 1, 'git_tree_coherent', NULL, 1, 1, ?4, 'live')",
             (snap_id, project_id, snap_digest, now_ms),
         )
+        # Snapshot documentaire AIFM CDR référençant un `aifm_doc_id` pour le raccourci Scribe (`#doc/<doc_id>`)
+        aifm_snap_id = str(uuid.uuid4())
+        aifm_digest = canonical_sha256({"aifm_doc_id": "doc-finops-cdr-2026", "pages_cdr": 2, "mime": "image/png"})
+        con.execute(
+            "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state) "
+            "VALUES(?1, ?2, 'resource_snapshot', 'aifm_doc:doc-finops-cdr-2026', ?3, 1, 'immutable_version_coherent', NULL, 1, 1, ?4, 'live')",
+            (aifm_snap_id, project_id, aifm_digest, now_ms),
+        )
         con.execute(
             "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms) "
             "VALUES(?1, ?2, 'git_worktree', ?3, ?4, ?5, 'active', 1, ?6, ?6)",
@@ -1535,7 +1596,8 @@ def generate_index_md() -> None:
         "",
         f"- **Date de génération** : `{now_iso}`",
         "- **Format vidéo** : `1440×900`, rythme humain `slowMo=550ms`, halo curseur visuel, zéro écran de login sur les parcours nominaux, zéro secret (`INV-052`).",
-        "- **Matrice complète des 10 conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
+        "- **Matrice complète des conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
+        "- **Couverture exhaustive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
         "- **Rejeu complet en 1 commande (Reset → Seed → Auth → Record → Export → Zero-Leak)** : `./tools/e2e/run-demo-suite.sh`",
         "",
         "## 1. Parcours Progressif de Prise en Main en 4 Paliers (`L01` → `L04` « Config de l'Enfer » 26 étapes)",
@@ -1544,7 +1606,7 @@ def generate_index_md() -> None:
         "| :---: | :--- | :--- | :--- | :---: |",
         *level_rows,
         "",
-        "## 2. Catalogue Complet des 11 Promesses Clientes (`01` → `11`)",
+        "## 2. Catalogue Complet des 13 Promesses Clientes V1 (`01` → `13`)",
         "",
         "| # | Démonstration & Dossier | Promesse cliente couverte | Médias & Taille | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
@@ -1575,6 +1637,7 @@ def main() -> int:
         if not (args.bins_dir / bin_name).is_file():
             raise FileNotFoundError(f"Binaire requis manquant : {args.bins_dir / bin_name}")
 
+    os.environ.setdefault("OVPT_SCRIBE_PUBLIC_URL", "https://scribe.ovpt.test")
     DEMO_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     cleaned_roots = cleanup_stale_demo_roots()
     if cleaned_roots:
@@ -1586,6 +1649,11 @@ def main() -> int:
     dist_dir = sync_and_build_frontend(rebuild=not args.skip_build)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="unleash-demos-", dir="/tmp"))
+    demo_kc_path: Path | None = None
+    prev_kc_env = os.environ.get("UNLEASH_MACOS_KEYCHAIN_PATH")
+    if sys.platform == "darwin":
+        demo_kc_path = create_isolated_macos_keychain(tmp_root)
+        os.environ["UNLEASH_MACOS_KEYCHAIN_PATH"] = str(demo_kc_path)
     data_dir = tmp_root / "data"
     if data_dir.exists():
         shutil.rmtree(data_dir)
@@ -1833,11 +1901,22 @@ def main() -> int:
                 }
             },
         )
+        # Attendre que la sonde santé GuardPort v1.1 soit healthy avant RequestBackup
+        guard_ready = False
+        for _ in range(40):
+            gh = query_post(client, csrf, "ReadGuardHealth", payload={})
+            if isinstance(gh, dict) and gh.get("health_status") == "healthy":
+                guard_ready = True
+                break
+            time.sleep(0.25)
+        if not guard_ready:
+            raise RuntimeError("GuardPort v1.1 n'est pas passé healthy après ConfigureGuard")
+
         # Sauvegarde initiale sous mode allow pour peupler BackupsPanel
         b0 = str(uuid.uuid4())
         cmd_post(client, csrf, "RequestBackup", project_id=None, aggregate_id=b0, expected_revision=0, payload={})
         b0_state = None
-        for _ in range(40):
+        for _ in range(60):
             bm = query_post(client, csrf, "GetBackupManifest", payload={"backup_id": b0})
             if isinstance(bm, dict):
                 b0_state = bm.get("state")
@@ -1845,7 +1924,7 @@ def main() -> int:
                     break
             time.sleep(0.25)
         if b0_state not in ("completed", "validated"):
-            raise RuntimeError(f"La sauvegarde initiale b0 ne s'est pas terminée proprement: state={b0_state}")
+            raise RuntimeError(f"La sauvegarde initiale b0 ne s'est pas terminée proprement: state={b0_state}, bm={bm}, evals={guard.eval_counter}")
 
         # 4. Profils Fournisseurs ADR-28 (OpenAI + Anthropic réels + Ollama local live + LM Studio)
         openai_pid = str(uuid.uuid4())
@@ -1952,12 +2031,24 @@ def main() -> int:
         )
         print(f"[PASS] Anthropic ({ANTHROPIC_MODEL}) OK.")
 
-        # 6. Workflows (5 définitions sur 4 paliers : Simple 3 étapes, Intermédiaire, Complet, Enfer 22 & Config de l'Enfer 26 étapes) + Runs initiaux multi-jalons
+        # 6. Workflows (7 définitions du catalogue métiers : Simple 3 étapes, Intermédiaire, Complet, RH SIRH CDR PNG, Review PR Forgejo, Enfer 22 & Config de l'Enfer 26 étapes)
+        rh_sirh_doc = build_intermediate_workflow_doc()
+        rh_sirh_doc["workflow_id"] = "aifm_rh_sirh_cdr_png"
+        rh_sirh_doc["name"] = "RH SIRH — Extraction Pages PNG Assainies CDR"
+        rh_sirh_doc["description"] = "Workflow métier AIFM consommant des pages PNG assainies CDR sous politique Zero-Secret."
+
+        forgejo_pr_doc = build_complete_workflow_doc()
+        forgejo_pr_doc["workflow_id"] = "aifm_review_pr_forgejo"
+        forgejo_pr_doc["name"] = "Review PR Forgejo — Audit Sécurité & Qualité"
+        forgejo_pr_doc["description"] = "Workflow métier AIFM d'analyse de Pull Request Forgejo avec branches parallèles."
+
         published_digests: dict[str, str] = {}
         for wf_doc, wf_id in (
             (build_simple_workflow_doc(), "audit_quotidien_budgets"),
             (build_intermediate_workflow_doc(), "workflow_intermediaire_factures"),
             (build_complete_workflow_doc(), "workflow_complet_branches"),
+            (rh_sirh_doc, "aifm_rh_sirh_cdr_png"),
+            (forgejo_pr_doc, "aifm_review_pr_forgejo"),
             (build_hell_22_step_workflow_doc(), "pipeline_conformite_enfer_22"),
             (build_hell_26_step_workflow_doc(), "pipeline_conformite_enfer_26"),
         ):
@@ -2587,6 +2678,10 @@ def main() -> int:
             "reconcileAutoEntry": "auto.reconcile.finops",
             "authMode": "none",
             "mainStorageState": str(st_main),
+            "binsDir": str(args.bins_dir.resolve()),
+            "distDir": str(dist_dir.resolve()),
+            "scribePublicUrl": os.environ.get("OVPT_SCRIBE_PUBLIC_URL", "https://scribe.ovpt.test"),
+            "aifmDocId": "doc-finops-cdr-2026",
         }
         if st_a:
             manifest["secondaryStorageA"] = str(st_a)
@@ -2645,6 +2740,12 @@ def main() -> int:
             egress.stop()
         for acc in keyring_accounts:
             security_delete(acc)
+        if demo_kc_path is not None and demo_kc_path.exists():
+            subprocess.run(["/usr/bin/security", "delete-keychain", str(demo_kc_path)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if prev_kc_env is None:
+            os.environ.pop("UNLEASH_MACOS_KEYCHAIN_PATH", None)
+        else:
+            os.environ["UNLEASH_MACOS_KEYCHAIN_PATH"] = prev_kc_env
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 

@@ -12,6 +12,7 @@ import type {
   MarkdownDocumentAst,
   TransportAdapter,
 } from "../ipc/types";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { KnowledgeDiscovery } from "./KnowledgeDiscovery";
 import { KnowledgeIndexAction } from "./KnowledgeIndexAction";
@@ -61,23 +62,48 @@ function knowledgeDisplayTitle(title: string, sourceKind: string | null): string
   return trimmed || "Entrée sans titre";
 }
 
+const SAFE_AIFM_DOC_ID_RE = /^[A-Za-z0-9._-]{2,128}$/;
+const SOURCE_REF_AIFM_DOC_RE = /^(?:aifm_doc:|aifm:\/\/docs?\/)([A-Za-z0-9._-]{2,128})$/;
+
+function extractAifmDocId(
+  record: Record<string, unknown>,
+  provenance: Record<string, unknown> | null,
+  sourceRef: string | null,
+): string | null {
+  const direct =
+    readOptionalString(record, "aifm_doc_id") ??
+    (provenance ? readOptionalString(provenance, "aifm_doc_id") : null);
+  if (direct && SAFE_AIFM_DOC_ID_RE.test(direct.trim())) {
+    return direct.trim();
+  }
+  if (sourceRef) {
+    const match = SOURCE_REF_AIFM_DOC_RE.exec(sourceRef.trim());
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
 function decodeKnowledge(value: unknown) {
   const page = asOptionalRecord(value);
   return {
     entries: decodeRecordList(value, ["entries", "items", "results"]).map((record, index) => {
       const provenance = asOptionalRecord(record.provenance);
+      const source = provenance
+        ? readOptionalString(provenance, "source_ref")
+        : readOptionalString(record, "provenance_ref");
       return {
         id: readString(record, "entry_id", readString(record, "id", String(index))),
         title: readString(record, "title", "Entrée sans titre"),
         freshness: readString(record, "freshness", "unknown"),
         kind: readString(record, "kind", "document"),
         confidence: readOptionalString(record, "confidence"),
-        source: provenance
-          ? readOptionalString(provenance, "source_ref")
-          : readOptionalString(record, "provenance_ref"),
+        source,
         sourceKind: provenance ? readOptionalString(provenance, "source_kind") : null,
         digest: provenance ? readOptionalString(provenance, "digest") : null,
         observedAt: provenance ? readOptionalNumber(provenance, "observed_at_ms") : null,
+        aifmDocId: extractAifmDocId(record, provenance, source),
       };
     }),
     freshness: page ? readOptionalString(page, "freshness_status") : null,
@@ -131,6 +157,7 @@ export function KnowledgeSpace({
   daemonReady?: boolean;
 }) {
   const headingId = useId();
+  const { scribePublicUrl } = useRuntimeContext();
   const [attempt, setAttempt] = useState(0);
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [search, setSearch] = useState({ query: "", kind: "all", cursor: null as string | null });
@@ -308,6 +335,19 @@ export function KnowledgeSpace({
                               }
                             />
                           </div>
+                          {scribePublicUrl && entry.aifmDocId ? (
+                            <div className="space-actions">
+                              <a
+                                className="control-button"
+                                data-testid="knowledge-scribe-link"
+                                href={`${scribePublicUrl}#doc/${encodeURIComponent(entry.aifmDocId)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                Ouvrir dans Scribe
+                              </a>
+                            </div>
+                          ) : null}
                           <CatalogDetails title="Provenance">
                             <CatalogMeta
                               rows={[

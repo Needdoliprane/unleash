@@ -5,7 +5,8 @@ import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
 
 async function setGuardMode(
   controlUrl: string,
-  mode: "allow" | "deny" | "require_approval" | "offline" | "online",
+  mode:
+    "allow" | "deny" | "require_approval" | "require_approval_phase2_deny" | "offline" | "online",
 ) {
   const resp = await fetch(`${controlUrl}/guard/mode`, {
     method: "POST",
@@ -15,6 +16,21 @@ async function setGuardMode(
   if (!resp.ok) {
     throw new Error(`Échec bascule GuardPort mode=${mode} (HTTP ${String(resp.status)})`);
   }
+}
+
+async function getGuardStats(
+  controlUrl: string,
+): Promise<{ eval_counter: number; phase2_eval_count: number; mode: string; offline: boolean }> {
+  const resp = await fetch(`${controlUrl}/guard/stats`);
+  if (!resp.ok) {
+    throw new Error(`Échec lecture /guard/stats (HTTP ${String(resp.status)})`);
+  }
+  return (await resp.json()) as {
+    eval_counter: number;
+    phase2_eval_count: number;
+    mode: string;
+    offline: boolean;
+  };
 }
 
 test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", () => {
@@ -144,11 +160,39 @@ test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", (
       await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
       await expect(backupSummary).toContainText(/Validée|Complétée|Terminée/i, { timeout: 30_000 });
       await expect(backupSummary).not.toContainText("Approbation requise");
+      const statsAfterPhase2Allow = await getGuardStats(guardControlUrl);
+      expect(statsAfterPhase2Allow.phase2_eval_count).toBeGreaterThanOrEqual(1);
       await humanPause(page, 1400);
       await demo.captureStep(
         6,
         "guardport-approved-phase2-done",
-        "Phase 2 exécutée après approbation — sauvegarde Validée",
+        "Phase 2 exécutée après approbation (approval_v1) — 1 seul effet, sauvegarde Validée",
+      );
+
+      // 6b. Refus Phase 2 AI-Guard (require_approval_phase2_deny) -> 0 effet exécuté
+      await setGuardMode(guardControlUrl, "require_approval_phase2_deny");
+      const phase2BeforeDeny = (await getGuardStats(guardControlUrl)).phase2_eval_count;
+      await backupSection.getByRole("button", { name: "Créer une sauvegarde" }).click();
+      await expect(backupSummary).toContainText("Approbation requise", { timeout: 25_000 });
+      await page.getByRole("tab", { name: "Sécurité & Garde" }).click();
+      const reviewBtn2 = approvalRegion.getByRole("button", { name: /Examiner/i }).first();
+      await expect(reviewBtn2).toBeVisible({ timeout: 20_000 });
+      await reviewBtn2.click();
+      const reasonInput2 = approvalRegion.getByLabel(/Motif décision approbation/i);
+      await expect(reasonInput2).toBeVisible({ timeout: 10_000 });
+      await reasonInput2.fill("Vérification refus définitif AI-Guard Phase 2 (0 effet)");
+      await approvalRegion.getByRole("button", { name: /^Approuver$/i }).click();
+      await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
+      await expect(backupSummary).not.toContainText(/Validée|Complétée|Terminée/i, {
+        timeout: 20_000,
+      });
+      const phase2AfterDeny = (await getGuardStats(guardControlUrl)).phase2_eval_count;
+      expect(phase2AfterDeny).toBeGreaterThan(phase2BeforeDeny);
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        7,
+        "guardport-phase2-deny-zero-effect",
+        "Refus Phase 2 AI-Guard : zéro effet exécuté (fail-closed)",
       );
 
       // 7. Kill-switch `offline` : santé dégradée ET tentative d'effet bloquée fail-closed
@@ -170,7 +214,7 @@ test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", (
       ).toBeVisible({ timeout: 20_000 });
       await humanPause(page, 1400);
       await demo.captureStep(
-        7,
+        8,
         "guardport-kill-switch-fail-closed",
         "Kill-switch offline : santé dégradée et action bloquée fail-closed",
       );

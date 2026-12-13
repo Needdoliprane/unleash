@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
+import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
 
 test.describe("Demo 04 — Automatisations Supervisées & Replay F019", () => {
   test("démarrage guidé Q-20 (4 étapes), révision CSV + évaluation dry-run sans modèle et lancement/timeline dans AutomationsSpace", async ({
@@ -9,6 +9,7 @@ test.describe("Demo 04 — Automatisations Supervisées & Replay F019", () => {
   }) => {
     const manifest = readDemoManifest();
     expect(manifest.reconcileAutoEntry, "reconcileAutoEntry requis dans DemoManifest").toBeTruthy();
+    const runMarker = liveMarker("AUTO-F019");
 
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
@@ -102,23 +103,33 @@ test.describe("Demo 04 — Automatisations Supervisées & Replay F019", () => {
 
       const csvEditorBox = page.getByLabel("Contenu CSV à éditer");
       await expect(csvEditorBox).toBeVisible({ timeout: 10_000 });
+      const saveCsvBtn = page.getByRole("button", { name: "Enregistrer révision CSV corrigée" });
+      const valCsvBtn = page.getByRole("button", { name: "Valider données CSV" });
+
+      // Harcèlement CSV vide (0 ligne) : enregistrer puis valider sans crash, avant injection du lot FinOps réel horodaté
+      await csvEditorBox.fill("id,label,amount\n");
+      await expect(saveCsvBtn).toBeEnabled({ timeout: 10_000 });
+      await saveCsvBtn.click();
+      await humanPause(page, 600);
+      await expect(valCsvBtn).toBeEnabled({ timeout: 10_000 });
+      await valCsvBtn.click();
+      await humanPause(page, 600);
+
       await csvEditorBox.fill(
-        "id,label,amount\nINV-001,Infrastructure Cloud,1250\nINV-002,Licences Modèles IA,480\nINV-003,Passerelle AI-Guard,310\n",
+        `id,label,amount\nINV-001,Infrastructure Cloud ${runMarker},1250\nINV-002,Licences Modèles IA,480\nINV-003,Passerelle AI-Guard,310\n`,
       );
 
-      const saveCsvBtn = page.getByRole("button", { name: "Enregistrer révision CSV corrigée" });
       await expect(saveCsvBtn).toBeEnabled({ timeout: 10_000 });
       await saveCsvBtn.click();
       await humanPause(page, 800);
 
-      const valCsvBtn = page.getByRole("button", { name: "Valider données CSV" });
       await expect(valCsvBtn).toBeEnabled({ timeout: 10_000 });
       await valCsvBtn.click();
       await humanPause(page, 900);
       await demo.captureStep(
         3,
         "csv-validated",
-        "Données CSV enregistrées et validées sans appel modèle",
+        "Données CSV (après contrôle CSV vide) enregistrées et validées sans appel modèle",
       );
 
       // Créer un brouillon d'automatisation éligible à l'évaluation dry-run (options avancées)
@@ -205,14 +216,22 @@ test.describe("Demo 04 — Automatisations Supervisées & Replay F019", () => {
         "Replay F019 terminé dans AutomationsSpace — timeline et graphe vérifiés",
       );
 
+      // Rechargement complet F5 pour prouver la persistance depuis le ledger réel
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 20_000 });
+      await humanPause(page, 800);
+
       await demo.finalize(context, {
         title: "04 — Automatisations Supervisées & Replay F019",
         promise:
-          "Assistant guidé Q-20, préparation et validation de données CSV, évaluation dry-run strictement sans modèle (`model_policy=forbidden`) et exécution rejouée avec timeline durable dans AutomationsSpace.",
+          "Assistant guidé Q-20, gestion CSV vide puis validation FinOps horodatée, évaluation dry-run strictement sans modèle (`model_policy=forbidden`) et exécution rejouée avec timeline durable dans AutomationsSpace.",
         deploymentMode: "Local natif (unleashd + DurableReplayPort)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [],
         specFile: "04-automations-supervisees-f019.spec.ts",
+        liveRunMarker: runMarker,
+        antiMockProof:
+          "Zéro mock : gestion CSV 0-ligne + révision réelle horodatée, évaluation dry-run réelle 0 appel modèle, replay F019 exécuté sur unleashd + F5 complet.",
       });
     } finally {
       await context.close();

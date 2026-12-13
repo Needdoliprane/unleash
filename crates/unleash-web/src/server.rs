@@ -1044,6 +1044,14 @@ fn build_auth_status_with_access(
         }
         _ => None,
     };
+    let scribe_public_url = if authenticated {
+        std::env::var("OVPT_SCRIBE_PUBLIC_URL")
+            .ok()
+            .as_deref()
+            .and_then(crate::auth::sanitize_scribe_public_url)
+    } else {
+        None
+    };
     WebAuthStatus {
         auth_mode: state.auth.mode(),
         authenticated,
@@ -1059,6 +1067,7 @@ fn build_auth_status_with_access(
             remote_oauth: false,
         },
         persistent_workspace,
+        scribe_public_url,
     }
 }
 

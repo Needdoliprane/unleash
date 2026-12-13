@@ -482,7 +482,7 @@ pub struct OsNativeKeyring {
     runner: Arc<dyn KeyringCommandRunner>,
     #[cfg(target_os = "macos")]
     use_native_security_framework: bool,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     macos_keychain_path: Option<std::path::PathBuf>,
 }
 
@@ -558,14 +558,16 @@ impl OsNativeKeyring {
     /// Construit l'adaptateur macOS système (`/usr/bin/security -i`).
     #[must_use]
     pub fn macos_default() -> Self {
+        #[cfg(target_os = "macos")]
+        let isolated_kc = resolve_isolated_macos_keychain_from_env();
         Self {
             driver: OsKeyringDriver::MacosSecurity,
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner: Arc::new(SystemKeyringCommandRunner),
             #[cfg(target_os = "macos")]
-            use_native_security_framework: true,
-            #[cfg(all(test, target_os = "macos"))]
-            macos_keychain_path: None,
+            use_native_security_framework: isolated_kc.is_none(),
+            #[cfg(target_os = "macos")]
+            macos_keychain_path: isolated_kc,
         }
     }
 
@@ -578,7 +580,7 @@ impl OsNativeKeyring {
             runner,
             #[cfg(target_os = "macos")]
             use_native_security_framework: false,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             macos_keychain_path: None,
         }
     }
@@ -606,7 +608,7 @@ impl OsNativeKeyring {
             runner,
             #[cfg(target_os = "macos")]
             use_native_security_framework: false,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             macos_keychain_path: None,
         }
     }
@@ -667,13 +669,13 @@ impl OsNativeKeyring {
             b64_secret.as_str()
         ));
         let hex_secret = hex_encode_lower(wrapped.as_bytes());
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         let kc_suffix = self
             .macos_keychain_path
             .as_ref()
             .map(|p| format!(" \"{}\"", p.display()))
             .unwrap_or_default();
-        #[cfg(not(all(test, target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         let kc_suffix = String::new();
 
         // Si une entrée existe déjà (ACL verrouillée sans `/usr/bin/security`),
@@ -1027,33 +1029,45 @@ pub fn macos_trusted_application_acl_args() -> Result<String, KeyringError> {
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_isolated_macos_keychain_from_env() -> Option<std::path::PathBuf> {
+    let raw = std::env::var("UNLEASH_MACOS_KEYCHAIN_PATH").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+        || trimmed.contains("/.claude/")
+        || !(trimmed.ends_with(".keychain-db") || trimmed.ends_with(".keychain"))
+    {
+        return None;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "macos")]
 fn load_macos_security_framework(
     service: &str,
     account: &str,
-    #[cfg(test)] test_keychain: Option<&std::path::Path>,
+    test_keychain: Option<&std::path::Path>,
 ) -> Result<SecretString, KeyringError> {
     use security_framework::os::macos::keychain::SecKeychain;
     use security_framework::os::macos::passwords::find_generic_password;
 
-    let search_keychains = {
-        #[cfg(test)]
-        {
-            test_keychain
-                .map(SecKeychain::open)
-                .transpose()
-                .map_err(|err| KeyringError::Unavailable {
-                    reason: format!(
-                        "trousseau test macOS indisponible (OSStatus {})",
-                        err.code()
-                    ),
-                })?
-                .map(|kc| vec![kc])
-        }
-        #[cfg(not(test))]
-        {
-            Option::<Vec<SecKeychain>>::None
-        }
-    };
+    let search_keychains = test_keychain
+        .map(SecKeychain::open)
+        .transpose()
+        .map_err(|err| KeyringError::Unavailable {
+            reason: format!(
+                "trousseau test macOS indisponible (OSStatus {})",
+                err.code()
+            ),
+        })?
+        .map(|kc| vec![kc]);
 
     match find_generic_password(search_keychains.as_deref(), service, account) {
         Ok((password_bytes, _item)) => {
@@ -1161,12 +1175,19 @@ impl KeyringPort for OsNativeKeyring {
                     return load_macos_security_framework(
                         &self.service,
                         account,
-                        #[cfg(test)]
                         self.macos_keychain_path.as_deref(),
                     );
                 }
+                #[cfg(target_os = "macos")]
+                let kc_suffix = self
+                    .macos_keychain_path
+                    .as_ref()
+                    .map(|p| format!(" \"{}\"", p.display()))
+                    .unwrap_or_default();
+                #[cfg(not(target_os = "macos"))]
+                let kc_suffix = "";
                 let script = Zeroizing::new(format!(
-                    "find-generic-password -a {account} -s {} -w\n",
+                    "find-generic-password -a {account} -s {} -w{kc_suffix}\n",
                     self.service,
                 ));
                 let mut out = self
@@ -1229,13 +1250,13 @@ impl KeyringPort for OsNativeKeyring {
         let account = Self::validate_account(reference)?;
         match &self.driver {
             OsKeyringDriver::MacosSecurity => {
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 let kc_suffix = self
                     .macos_keychain_path
                     .as_ref()
                     .map(|p| format!(" \"{}\"", p.display()))
                     .unwrap_or_default();
-                #[cfg(not(all(test, target_os = "macos")))]
+                #[cfg(not(target_os = "macos"))]
                 let kc_suffix = "";
                 let script = Zeroizing::new(format!(
                     "delete-generic-password -a {account} -s {}{kc_suffix}\n",
@@ -1286,13 +1307,13 @@ impl KeyringPort for OsNativeKeyring {
         let account = Self::validate_account(reference)?;
         match &self.driver {
             OsKeyringDriver::MacosSecurity => {
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 let kc_suffix = self
                     .macos_keychain_path
                     .as_ref()
                     .map(|p| format!(" \"{}\"", p.display()))
                     .unwrap_or_default();
-                #[cfg(not(all(test, target_os = "macos")))]
+                #[cfg(not(target_os = "macos"))]
                 let kc_suffix = "";
                 // Intentionnellement SANS `-w` ni `-g` : vérifie la présence sans lire le secret.
                 let script = Zeroizing::new(format!(
