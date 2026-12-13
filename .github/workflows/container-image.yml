@@ -48,7 +48,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
@@ -61,6 +61,8 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
+        with:
+          driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
 
       - name: Check optional Docker Hub publishing configuration
         id: dockerhub
@@ -223,7 +225,7 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: unleash-ci-scan:local
+          tags: unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}
           build-args: |
             VCS_REF=${{ github.sha }}
             IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
@@ -236,8 +238,8 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
             org.opencontainers.image.licenses=Apache-2.0
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
           # Local `load: true` single-image tarballs cannot carry OCI attestation manifests;
           # the pushed OCI index step below generates full SLSA mode=max + SPDX SBOM attestations.
           provenance: false
@@ -274,13 +276,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker scout quickview local://unleash-ci-scan:local || true
+          docker scout quickview "local://unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}" || true
           docker scout cves \
             --platform linux/amd64 \
             --only-severity critical,high \
             --only-fixed \
             --exit-code \
-            local://unleash-ci-scan:local
+            "local://unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}"
 
       - name: Notice unauthenticated CVE gate fallback (Docker Hub secrets absent)
         if: steps.dockerhub.outputs.enabled != 'true'
@@ -292,7 +294,7 @@ jobs:
         if: steps.dockerhub.outputs.enabled != 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: unleash-ci-scan:local
+          image-ref: unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
@@ -326,7 +328,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
             org.opencontainers.image.licenses=Apache-2.0
-          cache-from: type=gha
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
           provenance: mode=max
           sbom: true
 
@@ -442,3 +444,8 @@ jobs:
               echo "| \`DOCKERHUB_REF\` | _ignoré (\`DOCKERHUB_USERNAME\` / \`DOCKERHUB_TOKEN\` non configurés)_ |"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Remove local scan image
+        if: always()
+        shell: bash
+        run: docker image rm -f "unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}" || true
