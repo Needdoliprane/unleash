@@ -27,9 +27,10 @@ Ce guide décrit de manière explicite et vérifiable les **deux topologies Kube
 Défini dans [`deploy/k8s/base/deployment.yaml`](../deploy/k8s/base/deployment.yaml) et les overlays [`deploy/k8s/overlays/dev/`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa/`](../deploy/k8s/overlays/qa/kustomization.yaml) :
 
 - **Exemption explicite et traçable** : le `Deployment/unleash` porte les annotations normatives `ovpt.io/ha-tier: "HA-Warm-Recovery"`, `ovpt.io/ha-exemption-reason`, `ovpt.io/ha-rpo-graceful: "0s"`, `ovpt.io/ha-rpo-sigkill: "3s"` et `ovpt.io/ha-rto-target: "30s"`, ainsi que le label `app: unleash` attendu par `verify-k8s-ha.py --pod-kill --env qa --target unleash`.
-- **Drain gracieux & zéro perte sur redémarrage propre** :
+- **Arrêt et publication finale**
   - `unleash-web` exécute `lifecycle.preStop` (`sleep 5`) pour laisser Traefik vider les requêtes HTTP en cours avant `SIGTERM` (`DRN=Y` dans l'audit HA).
-  - `unleashd` intercepte `SIGTERM` dans `terminationGracePeriodSeconds: 60`, effectue un checkpoint WAL complet et publie un ultime instantané atomique monotone sur `/var/lib/unleash-persist` (`PRAGMA integrity_check`, vérification par flux 8 Kio, renommage atomique `current -> gen-*`, rejet `StaleFence` de toute régression `(daemon_epoch, last_event_sequence)`).
+  - Après `SIGTERM`, `unleashd` demande le drainage et tente la dernière synchronisation de SQLite vers `/var/lib/unleash-persist`. Un rapport absent, partiel ou inconnu, une interruption de la tâche périodique ou un échec de copie finale donnent une sortie en erreur. Une copie réussie conserve une erreur antérieure.
+  - Avant de réutiliser le volume après un échec, vérifier `current`, le marqueur `COMPLETE.json` et la position du dernier événement engagé. La fenêtre de 60 secondes dépend du temps de drainage et des E/S. Mesurer la perte éventuelle sur le volume réel.
 - **Reprise rapide (`RTO < 30 s`)** : `startupProbe` cadencée à `1 s` (`failureThreshold: 30`), `readinessProbe` à `5 s` et `livenessProbe` à `15 s` sur les deux conteneurs (`unleash status` IPC borné côté `unleashd` et `/api/v1/healthz` côté `unleash-web`).
 
 ### Qualification QA (`HA-Warm-Recovery`)

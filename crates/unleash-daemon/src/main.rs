@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod shutdown_status;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -215,9 +217,12 @@ async fn main() -> ExitCode {
             );
 
             let _ = args.foreground;
-            let exit_code = wait_and_snapshot(&handle, args.snapshot_dir).await;
+            let mut exit_code = wait_and_snapshot(&handle, args.snapshot_dir).await;
             if let Some(guard) = persist_sync_guard {
-                guard.stop_and_final_sync().await;
+                exit_code = guard.stop_and_final_sync(exit_code).await;
+            }
+            if exit_code != ExitCode::SUCCESS {
+                return exit_code;
             }
             tracing::info!(
                 authority_generation = %handle.authority_generation(),
@@ -287,20 +292,21 @@ async fn wait_for_diagnostic_stop_or_signal(handle: &unleash_daemon::diagnostic:
     }
 }
 
-async fn wait_for_stop_or_signal(handle: &unleash_daemon::DaemonHandle) {
+async fn wait_for_stop_or_signal(handle: &unleash_daemon::DaemonHandle) -> ExitCode {
     let mut sigterm = signal(SignalKind::terminate()).ok();
 
-    tokio::select! {
-        _ = handle.wait_stopped() => {}
+    let report = tokio::select! {
+        report = handle.wait_stopped() => report,
         _ = tokio::signal::ctrl_c() => {
             tracing::info!(signal = "SIGINT", "Arrêt gracieux du daemon OVPT Unleash demandé");
-            let _ = handle.shutdown_graceful("SIGINT").await;
+            handle.shutdown_graceful("SIGINT").await.ok()
         }
         () = wait_sigterm(&mut sigterm) => {
             tracing::info!(signal = "SIGTERM", "Arrêt gracieux du daemon OVPT Unleash demandé");
-            let _ = handle.shutdown_graceful("SIGTERM").await;
+            handle.shutdown_graceful("SIGTERM").await.ok()
         }
-    }
+    };
+    shutdown_status::drain_exit(report.map(|r| r.outcome))
 }
 
 async fn wait_sigterm(sig: &mut Option<tokio::signal::unix::Signal>) {
@@ -381,31 +387,13 @@ struct PersistSyncGuard {
 }
 
 impl PersistSyncGuard {
-    async fn stop_and_final_sync(self) {
+    async fn stop_and_final_sync(self, mut status: ExitCode) -> ExitCode {
         let _ = self.stop_tx.send(true);
-        let _ = self.task.await;
-        let data_root = self.data_root;
-        let persist_dir = self.persist_dir;
-        match tokio::task::spawn_blocking(move || {
-            sync_live_snapshot(&data_root, &persist_dir, DEFAULT_RETAINED_GENERATIONS)
-        })
-        .await
-        {
-            Ok(Ok(outcome)) => tracing::info!(
-                generation = %outcome.generation_name,
-                db_bytes = outcome.db_bytes,
-                db_sha256 = %outcome.db_sha256,
-                "Instantané SQLite final synchronisé atomiquement avant arrêt"
-            ),
-            Ok(Err(err)) => tracing::error!(
-                %err,
-                "Échec de synchronisation SQLite finale vers le volume persistant"
-            ),
-            Err(err) => tracing::error!(
-                %err,
-                "Tâche de synchronisation SQLite finale interrompue"
-            ),
+        if let Err(err) = self.task.await {
+            tracing::error!(%err, "Synchronisation périodique interrompue");
+            status = ExitCode::FAILURE;
         }
+        shutdown_status::final_sync(self.data_root, self.persist_dir, status).await
     }
 }
 
@@ -490,8 +478,7 @@ async fn wait_and_snapshot(
 ) -> ExitCode {
     let stop = wait_for_stop_or_signal(handle);
     let Some(volume) = snapshot_dir else {
-        stop.await;
-        return ExitCode::SUCCESS;
+        return stop.await;
     };
     tokio::pin!(stop);
     let mut timer = tokio::time::interval(Duration::from_secs(30));
@@ -499,8 +486,8 @@ async fn wait_and_snapshot(
     let mut last_fp: Option<LocalDataFingerprint> = None;
     loop {
         let shutdown = tokio::select! {
-            () = &mut stop => true,
-            _ = timer.tick() => false,
+            status = &mut stop => Some(status),
+            _ = timer.tick() => None,
         };
         let root = handle.data_root().to_owned();
         let dest = volume.clone();
@@ -517,7 +504,7 @@ async fn wait_and_snapshot(
                 Err(err) => Err(err),
             }
         });
-        let result = if shutdown {
+        let result = if shutdown.is_some() {
             tokio::time::timeout(Duration::from_secs(20), publish_fut)
                 .await
                 .map_err(|_| "délai de publication finale d'instantané dépassé (20 s)")
@@ -528,14 +515,13 @@ async fn wait_and_snapshot(
             Ok(Ok(Ok(fp))) => last_fp = fp,
             other => {
                 tracing::error!(?other, "Publication de l'instantané en échec");
-                if shutdown {
+                if shutdown.is_some() {
                     return ExitCode::FAILURE;
                 }
             }
         }
-        if shutdown {
-            break;
+        if let Some(status) = shutdown {
+            return status;
         }
     }
-    ExitCode::SUCCESS
 }
