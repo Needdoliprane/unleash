@@ -3663,6 +3663,87 @@ fn adr26_m37_resume_never_skips_an_uncommitted_item() {
     assert_eq!(shard_resume_cursor(None, None).unwrap(), None);
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShardCheckpoint {
+    last_committed_index: u32,
+    breaker: crate::v2::BatchCircuitBreakerState,
+}
+
+fn load_shard_breaker(
+    path: &Path,
+    cursor: Option<u32>,
+) -> Result<crate::v2::BatchCircuitBreakerState, BootstrapError> {
+    let checkpoint = crate::journal::read_verified_private_state_file(path)?
+        .map(|raw| serde_json::from_str::<ShardCheckpoint>(&raw))
+        .transpose()
+        .map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("état coupe-circuit shard corrompu : {err}"),
+        })?;
+    match (cursor, checkpoint) {
+        (None, None) => Ok(crate::v2::BatchCircuitBreakerState::default()),
+        (Some(index), Some(saved)) if saved.last_committed_index == index => {
+            let state = saved.breaker;
+            let committed = index.saturating_add(1);
+            if state.hard_failures <= state.executed_samples
+                && (state.executed_samples == committed
+                    || (state.tripped && (1..committed).contains(&state.executed_samples)))
+            {
+                return Ok(state);
+            }
+            Err(BootstrapError::IntegrityViolation {
+                reason: String::from("compteurs du coupe-circuit incohérents"),
+            })
+        }
+        _ => Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "coupe-circuit absent ou désaligné avec C12, réconciliation requise",
+            ),
+        }),
+    }
+}
+
+// T-F018-001, T-F018-010 / ADR-26 : perte du disque local ou reçu plus récent.
+#[test]
+fn adr26_m37_resume_requires_breaker_for_the_committed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cb.json");
+    let fresh = load_shard_breaker(&path, None).unwrap();
+    assert_eq!(fresh.executed_samples, 0);
+    assert!(load_shard_breaker(&path, Some(0)).is_err());
+    let state = crate::v2::BatchCircuitBreakerState {
+        executed_samples: 1,
+        hard_failures: 1,
+        tripped: true,
+    };
+    let receipt = WorkerItemCommitReceipt {
+        schema_version: crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2.into(),
+        correlation_id: Uuid::new_v4().to_string(),
+        shard_id: Uuid::new_v4().to_string(),
+        item_index: 0,
+        last_committed_index: 0,
+    };
+    checkpoint_shard_commit(&receipt, &path, &state).unwrap();
+    assert_eq!(load_shard_breaker(&path, Some(0)).unwrap(), state);
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+    assert!(load_shard_breaker(&path, None).is_err());
+    let skipped = WorkerItemCommitReceipt {
+        item_index: 1,
+        last_committed_index: 1,
+        ..receipt
+    };
+    checkpoint_shard_commit(&skipped, &path, &state).unwrap();
+    assert_eq!(load_shard_breaker(&path, Some(1)).unwrap(), state);
+    let inconsistent = crate::v2::BatchCircuitBreakerState {
+        tripped: false,
+        ..state
+    };
+    checkpoint_shard_commit(&skipped, &path, &inconsistent).unwrap();
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+    std::fs::write(&path, b"{").unwrap();
+    assert!(load_shard_breaker(&path, Some(1)).is_err());
+}
+
 fn checkpoint_shard_commit(
     receipt: &WorkerItemCommitReceipt,
     path: &Path,
@@ -3676,13 +3757,17 @@ fn checkpoint_shard_commit(
             ),
         });
     }
-    crate::journal::save_private_json_state(path, cb_state, "coupe-circuit du shard")?;
+    let checkpoint = ShardCheckpoint {
+        last_committed_index: receipt.last_committed_index,
+        breaker: *cb_state,
+    };
+    crate::journal::save_private_json_state(path, &checkpoint, "coupe-circuit du shard")?;
     Ok(receipt.last_committed_index)
 }
 
 #[test]
 fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
-    let dir = unleash_testkit::local_test_dir("cb-order").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let state = crate::v2::BatchCircuitBreakerState::default();
     for last in [1, 3, 999] {
         let path = dir.path().join(format!("{last}.json"));
@@ -3705,7 +3790,7 @@ fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
 
 #[test]
 fn adr26_m16_checkpoint_requires_durable_breaker_state() {
-    let dir = unleash_testkit::local_test_dir("cb-fault").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cb.json");
     let receipt = crate::v2::decode_item_commit_receipt_strict(
         &serde_json::to_vec(&json!({
@@ -3726,10 +3811,7 @@ fn adr26_m16_checkpoint_requires_durable_breaker_state() {
     assert!(checkpoint_shard_commit(&receipt, &path, &state).is_err());
     std::fs::remove_dir(&path).unwrap();
     assert_eq!(checkpoint_shard_commit(&receipt, &path, &state).unwrap(), 9);
-    let raw = crate::journal::read_verified_private_state_file(&path)
-        .unwrap()
-        .unwrap();
-    let restored: crate::v2::BatchCircuitBreakerState = serde_json::from_str(&raw).unwrap();
+    let restored = load_shard_breaker(&path, Some(9)).unwrap();
     assert_eq!(restored, state);
 }
 
@@ -3809,17 +3891,7 @@ where
             validated.mission.mission_id.hyphenated(),
             options.shard_id.hyphenated()
         ));
-    let mut cb_state = if effective_resume.is_some()
-        && let Some(raw) = crate::journal::read_verified_private_state_file(&cb_state_path)?
-    {
-        serde_json::from_str::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
-            BootstrapError::IntegrityViolation {
-                reason: format!("état coupe-circuit shard corrompu : {err}"),
-            }
-        })?
-    } else {
-        crate::v2::BatchCircuitBreakerState::default()
-    };
+    let mut cb_state = load_shard_breaker(&cb_state_path, effective_resume)?;
     if cb_state.is_open_for(spec) {
         cb_state.tripped = true;
     }

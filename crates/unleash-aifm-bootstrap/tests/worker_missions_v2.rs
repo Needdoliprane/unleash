@@ -4379,6 +4379,26 @@ async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin
         serde_json::to_value(&shard_spec).unwrap(),
     );
 
+    // La reprise suppose un reçu C12 et le point de contrôle correspondant à l’item 0.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .committed_items
+        .insert(shard_id.to_string(), 0);
+    let checkpoint = state_dir
+        .path()
+        .join(format!("shard-cb-{mission_id}-{shard_id}.json"));
+    std::fs::write(
+        &checkpoint,
+        serde_json::to_vec(&json!({
+            "last_committed_index": 0,
+            "breaker": {"executed_samples": 1, "hard_failures": 0, "tripped": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checkpoint, PermissionsExt::from_mode(0o600)).unwrap();
     let batch_out = run_worker_batch_shard(
         &cfg_ext,
         WorkerBatchOptions {

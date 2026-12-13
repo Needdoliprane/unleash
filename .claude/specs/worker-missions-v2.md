@@ -55,6 +55,7 @@ En complément des routes historiques Tranches 1 & 2 (`/fetch`, `/acknowledge`, 
 - **Isolation par item, DLQ, `INV-035` et circuit-breaker** :
   - Un item corrompu passe en `failed_dlq` sans bloquer les autres items du shard.
   - Un effet externe d’issue incertaine passe cet item en `outcome_unknown` (`INV-035`, jamais réessayé aveuglément).
+  - Chaque reçu séquentiel lie le curseur aux compteurs du coupe-circuit dans le même point de contrôle. Seul un premier départ sans curseur ni état antérieur commence à zéro. En reprise, un état absent, illisible ou désaligné impose une réconciliation avant tout effet. Le contexte C12 actuel ne transporte pas les compteurs nécessaires à une relève autonome sans ce point de contrôle.
   - Si `(failed_dlq + outcome_unknown)` atteint le ratio de circuit-breaker configuré (défaut `20 %` après échantillon minimal), le worker cesse immédiatement d’exécuter les items restants (`skipped_circuit_open`) et remonte `circuit_breaker_tripped = true` à `C12`, qui met la file `(tenant_id, workflow)` en pause.
   - La version du workflow est résolue **au dispatch** : un hotfix `v2` publié pendant la pause s’applique aux événements encore en file, tandis que les runs/shards déjà engagés restent immuables (`INV-018`).
   - La supervision UI expose des **compteurs agrégés** par file/déclencheur (`queued`, `running`, `succeeded`, `failed_dlq`, `outcome_unknown`, état circuit-breaker & budget `C11`) avec drill-down paginé sur les anomalies.

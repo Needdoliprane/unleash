@@ -85,6 +85,8 @@ La réponse `shard-context` doit contenir `resume_after_index`. C12 indique expl
 
 Si C12 acquitte un élément mais signale un curseur plus avancé, le worker séquentiel arrête la passe avant l’élément suivant et le rapport final. Réconciliez l’élément déjà invoqué et le curseur côté C12 avant toute reprise.
 
+Conservez le point de contrôle privé du shard sur un stockage durable accessible au worker de remplacement. Le curseur doit correspondre au dernier reçu C12 et les compteurs doivent couvrir les éléments exécutés. En cas de perte du fichier, de désaccord ou de panne après acquittement, la reprise reste suspendue jusqu’à réconciliation. Le curseur seul ne permet pas de reconstituer les échecs.
+
 Si C12 a reçu l’événement final mais que sa confirmation locale échoue, la reprise sur le même journal réémet cet événement avec le même identifiant. Une fois la confirmation enregistrée, une nouvelle ouverture ne publie rien.
 
 Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Un autre Pod sans ce fichier ne peut pas retrouver les compteurs à partir du seul curseur.
