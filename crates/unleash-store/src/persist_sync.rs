@@ -917,6 +917,11 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
     db.execute_batch("UPDATE events SET sequence=19").unwrap();
     assert!(publish().is_err());
     assert_eq!(current(), first);
+    // T-F002-010 : un redémarrage ne justifie pas la perte d’un événement publié.
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=4")
+        .unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
+    assert_eq!(current(), first);
     db.execute_batch("UPDATE daemon_state SET daemon_epoch=2;UPDATE events SET sequence=21")
         .unwrap();
     assert!(publish().is_err());

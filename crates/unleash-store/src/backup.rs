@@ -439,17 +439,13 @@ pub(crate) fn ensure_monotonic_snapshot(
             ),
         });
     }
-    let cand_pos = (candidate.daemon_epoch, candidate.last_event_sequence);
-    let prev_pos = (existing.daemon_epoch, existing.last_event_sequence);
-    let stale = if allow_equal {
-        cand_pos < prev_pos
-    } else {
-        cand_pos <= prev_pos
-    };
-    if stale {
+    if candidate.daemon_epoch < existing.daemon_epoch
+        || candidate.last_event_sequence < existing.last_event_sequence
+        || (!allow_equal && candidate == existing)
+    {
         return Err(StoreError::StaleFence {
             message: format!(
-                "instantané non monotone refusé : candidat (epoch={}, seq={}) <= publié (epoch={}, seq={})",
+                "instantané non monotone refusé : candidat (epoch={}, seq={}), publié (epoch={}, seq={})",
                 candidate.daemon_epoch,
                 candidate.last_event_sequence,
                 existing.daemon_epoch,

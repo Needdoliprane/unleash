@@ -34,6 +34,8 @@ Défini dans [`deploy/k8s/base/deployment.yaml`](../deploy/k8s/base/deployment.y
 
 ### Qualification QA (`HA-Warm-Recovery`)
 
+Après un redémarrage, comparez séparément l’époque et la séquence dans le même flux. Par exemple, la publication de (4, 19) après (3, 20) doit échouer avec `StaleFence` et laisser `current` intact.
+
 ```sh
 source ~/homelab-k8s/env.sh
 # 1. Audit déclaratif & live (0 GAP attendu sur unleash, PRB=Y, DRN=Y, EXEMPT HA-Warm-Recovery)
