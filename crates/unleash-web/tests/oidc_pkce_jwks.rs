@@ -2177,3 +2177,231 @@ async fn t_cdx_unl_008_and_031_oidc_viewer_readonly_and_secret_import_owner_bind
 
     server.shutdown().await;
 }
+
+/// M47 Extension Test (`unleash-web` HA + OIDC RBAC exhaustif) :
+/// Authentifie un utilisateur OIDC `unleash-viewer` (`read_only = true`) sur le Pod A avec
+/// `session_signing_key_file` partagé (`u1.*`), arrête le Pod A, bascule sur le Pod B, puis
+/// parcourt les 200 opérations `exposed_gui_operations()` :
+/// - 100 % des `Query` retournent `200 OK` sur le Pod B ;
+/// - 100 % des `Command` retournent `403 Forbidden` sur le Pod B (`0` commande transmise au daemon) ;
+/// - `POST /api/v1/markdown` retourne `200 OK` et `POST /api/v1/secrets/import-write-only` retourne `403` ;
+/// - aucune élévation de privilèges lors du failover Pod A -> Pod B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_m47_ext_oidc_viewer_all_200_ops_ha_failover_zero_privilege_escalation() {
+    use unleash_gui_core::exposed_gui_operations;
+    use unleash_protocol::OperationKind;
+
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-ha-viewer-200";
+    let client_secret = "oidc-ha-viewer-secret-0123456789abcdef";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x0047_0200));
+
+    let secret_dir = local_test_dir("oidc-ha-viewer-200").expect("secret dir");
+    let secret_path = secret_dir.path().join("oidc_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let signing_key_path = secret_dir.path().join("ha_session.key");
+    std::fs::write(
+        &signing_key_path,
+        "4747474747474747474747474747474747474747474747474747474747474747",
+    )
+    .expect("write signing key");
+    std::fs::set_permissions(&signing_key_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod signing key");
+
+    let make_cfg = || WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        allow_web_secret_write_only: true,
+        session_signing_key_file: Some(signing_key_path.clone()),
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path.clone()),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![
+                    String::from("unleash-operator"),
+                    String::from("unleash-viewer"),
+                ],
+                read_only_roles: vec![String::from("audit-reader")],
+                allowed_subjects: Vec::new(),
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let pod_a = RunningWebServer::start(
+        make_cfg(),
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let pod_b = RunningWebServer::start(
+        make_cfg(),
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let base_a = format!("https://{}", pod_a.addr);
+    let base_b = format!("https://{}", pod_b.addr);
+    let client = pki.https_client();
+
+    idp.set_behavior(TokenBehavior {
+        alg: SigningAlg::EdDsa,
+        sub: String::from("viewer-ha-200"),
+        preferred_username: Some(String::from("auditeur-ha")),
+        access_realm_roles: vec![String::from("unleash-viewer")],
+        ..TokenBehavior::default()
+    });
+    let (cb_viewer, _, _, _) = run_oidc_login_and_callback(&client, &base_a, &idp).await;
+    assert_eq!(cb_viewer.status(), 302);
+    let (viewer_tok, _) = extract_set_cookie_pair(&cb_viewer, SECURE_SESSION_COOKIE_NAME)
+        .expect("signed viewer cookie");
+    assert!(
+        viewer_tok.starts_with("u1."),
+        "le cookie HA OIDC doit être signé en v1 (`u1.*`)"
+    );
+    let viewer_cookie = format!("{SECURE_SESSION_COOKIE_NAME}={viewer_tok}");
+
+    // Arrêt du Pod A émetteur -> bascule complète vers Pod B.
+    pod_a.shutdown().await;
+
+    let status_b_resp = client
+        .get(format!("{base_b}/api/v1/auth/status"))
+        .header("cookie", &viewer_cookie)
+        .send()
+        .await
+        .expect("viewer status on pod B");
+    assert_eq!(status_b_resp.status(), 200);
+    let status_b: WebAuthStatus = recv_json(status_b_resp).await;
+    assert!(status_b.authenticated);
+    assert!(
+        status_b.read_only,
+        "read_only=true doit être strictement préservé après failover Pod A -> Pod B"
+    );
+    assert!(!status_b.capabilities.secret_write_only);
+    let csrf_b = status_b.csrf_token.expect("csrf pod B");
+
+    let ops = exposed_gui_operations();
+    assert_eq!(ops.len(), 200);
+    let mut query_ok = 0usize;
+    let mut command_denied = 0usize;
+    let mut stream_count = 0usize;
+
+    for (idx, op) in ops.iter().enumerate() {
+        match op.kind() {
+            OperationKind::Query => {
+                let resp = with_json(
+                    client
+                        .post(format!("{base_b}/api/v1/query/{}", op.as_str()))
+                        .header("cookie", &viewer_cookie)
+                        .header("origin", &base_b)
+                        .header("sec-fetch-site", "same-origin")
+                        .header("x-unleash-csrf", &csrf_b),
+                    &json!({ "project_id": null, "payload": {} }),
+                )
+                .send()
+                .await
+                .expect("viewer query on pod B");
+                assert_eq!(
+                    resp.status(),
+                    200,
+                    "Query {} doit rester accessible (200) au viewer après failover HA",
+                    op.as_str()
+                );
+                query_ok += 1;
+            }
+            OperationKind::Command => {
+                let resp = with_json(
+                    client
+                        .post(format!("{base_b}/api/v1/command/{}", op.as_str()))
+                        .header("cookie", &viewer_cookie)
+                        .header("origin", &base_b)
+                        .header("sec-fetch-site", "same-origin")
+                        .header("x-unleash-csrf", &csrf_b),
+                    &json!({
+                        "project_id": null,
+                        "aggregate_id": uuid::Uuid::from_u128(0x4700_0000 + idx as u128),
+                        "expected_revision": 0,
+                        "command_id": uuid::Uuid::from_u128(0x4800_0000 + idx as u128),
+                        "payload": {}
+                    }),
+                )
+                .send()
+                .await
+                .expect("viewer command on pod B");
+                assert_eq!(
+                    resp.status(),
+                    403,
+                    "Command {} doit être strictement refusée (403) au viewer après failover HA",
+                    op.as_str()
+                );
+                command_denied += 1;
+            }
+            OperationKind::Stream => {
+                stream_count += 1;
+            }
+            other => panic!("OperationKind inattendu : {other:?}"),
+        }
+    }
+    assert_eq!(query_ok + command_denied + stream_count, 200);
+    assert!(query_ok >= 60 && command_denied >= 100 && stream_count == 1);
+
+    let md_resp = with_json(
+        client
+            .post(format!("{base_b}/api/v1/markdown"))
+            .header("cookie", &viewer_cookie)
+            .header("origin", &base_b)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", &csrf_b),
+        &json!({ "markdown": "# Rapport lecture seule\n\n- Conforme" }),
+    )
+    .send()
+    .await
+    .expect("viewer markdown on pod B");
+    assert_eq!(md_resp.status(), 200);
+
+    let secret_resp = with_json(
+        client
+            .post(format!("{base_b}/api/v1/secrets/import-write-only"))
+            .header("cookie", &viewer_cookie)
+            .header("origin", &base_b)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", &csrf_b),
+        &json!({
+            "import_session_id": "00000000-0000-0000-0000-000000000047",
+            "secret_ref_id": "provider-gemini",
+            "purpose": "api_key",
+            "secret_value": "viewer-ha-must-fail"
+        }),
+    )
+    .send()
+    .await
+    .expect("viewer secret import on pod B");
+    assert_eq!(secret_resp.status(), 403);
+
+    assert!(
+        daemon
+            .state
+            .lock()
+            .expect("lock")
+            .received_commands
+            .is_empty(),
+        "0 commande ne doit atteindre le daemon depuis un viewer après failover HA"
+    );
+
+    pod_b.shutdown().await;
+}

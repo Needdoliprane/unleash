@@ -150,7 +150,11 @@ export function SettingsSpace({
           ) : null}
           {system === "accessibility" ? <DisplaySettings /> : null}
           {system === "maintenance" ? (
-            <MaintenanceSettings transport={transport} onMutation={onMutation} />
+            <MaintenanceSettings
+              transport={transport}
+              projectId={activeProject}
+              onMutation={onMutation}
+            />
           ) : null}
         </TabPanel>
       </Tabs>

@@ -23,4 +23,6 @@ Bienvenue dans la documentation opérationnelle d'OVPT Unleash. Tous les guides 
 ### 5. Déployer en équipe / Kubernetes & Dépanner
 - [**Guide Web & SSO OIDC**](web-and-oidc.md) — `unleash web serve` (`ADR-27`), 5 modes d'auth, reverse proxy Nginx/HAProxy/AI-Guard et Keycloak `ovtp-ops`.
 - [**Guide Déploiement & Exploitation**](deployment.md) — Natif, Docker Compose, frontière SQLite/MySQL (`ADR-21`), SSE & contrat NATS (`ADR-26`) et K8s DEV/QA.
+- [**Guide Haute Disponibilité (HA)**](deployment-ha.md) — Profils `HA-Warm-Recovery` et `HA-Active` (`replicas: 2`, cookies signés `u1.*`, `Lease` K8s).
 - [**Guide Dépannage (FAQ)**](troubleshooting.md) — Solutions aux erreurs courantes (ports, `/run/user/<uid>`, trousseau, Docker, `make reset CONFIRM=1`).
+- **Tests par extensions** — `make test-extensions` exécute les 11 suites réelles par sous-système (`unleash-web`, `unleash-model-router`, `unleash-guard-adapter`, `unleash-aifm-bootstrap`, `unleash-connectors`, `unleash-browser`, `unleash-process-host`, `unleash-tui`, `unleash-update`, `unleash-store` & `unleash-daemon` HA/K8s).

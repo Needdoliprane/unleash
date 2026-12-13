@@ -115,6 +115,9 @@ CATALOGUE_DEMOS = [
     ("12-worker-persistant-ui-confine-proxy-aiguard", "12 — Worker Persistant Confiné derrière Proxy AI-Guard (`/ui-proxy/workspaces/<id>`)", "12-worker-persistant-ui-confine-proxy-aiguard.spec.ts", "Accès confiné `UNLEASH_WEB_BASE_PATH`, signature HMAC `x-aiguard-*` + UTF-8 accentué, tâche réelle, pause `SIGTERM`/reprise SQLite intacte et coupure `403` immédiate sur révocation"),
     ("13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee", "13 — Catalogue 7 Workflows AIFM CDR & Connaissance Partagée", "13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee.spec.ts", "Suivi et exécution du catalogue de 7 workflows métiers AIFM (RH SIRH CDR PNG, Review PR Forgejo, Audit 14-26 étapes, Rapprochement CSV) + document AIFM/Scribe `#doc/<doc_id>` exploité par question IA réelle dans Unleash"),
     ("14-resilience-moteur-concurrence-stale-et-f5", "14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 & Libération Workers", "14-resilience-moteur-concurrence-stale-et-f5.spec.ts", "Double-clics Démarrer/Annuler (1 seul effet SQLite), `STALE_EVIDENCE` réel serveur + rafraîchissement, bascule SSE & `F5` en plein run, CSV mal formé/Unicode, `390px`/`768px`/`1440px` + `0` worker/réservation bloqué"),
+    ("15-ha-multi-pod-sessions-et-modes-auth", "15 — HA Multi-Pod `unleash-web` (`replicas: 2`) & Modes Auth (Argon2id + OTP)", "15-ha-multi-pod-sessions-et-modes-auth.spec.ts", "2 réplicas `unleash-web` partageant `session_signing_key_file` (cookies signés `u1.*`), arrêt brutal Pod A → bascule transparente Pod B (`0x 5xx`, `0x 401`, `F5`), logout révoqué & flux `one_time_code` single-use (`401` au rejeu)"),
+    ("16-extensions-adr28-providers-connecteurs-et-studio", "16 — Extensions ADR-28 (Gemini / Self-Hosted), Coffre Secrets & Budgets `5/50`", "16-extensions-adr28-providers-connecteurs-et-studio.spec.ts", "Preset natif Google Gemini + blocage fail-closed en-tête secret `x-goog-api-key`, auto-hébergé vLLM (CA PEM / mTLS), coffre Zero-Secret Web, mise à jour capacité globale `5 → 8 → F5 → 5` & guide d'appairage distant"),
+    ("17-sauvegardes-maintenance-missions-et-accessibilite", "17 — Sauvegardes Durables, Maintenance, Accessibilité & Missions", "17-sauvegardes-maintenance-missions-et-accessibilite.spec.ts", "Création + validation intégrité sauvegarde (`RequestBackup` / `ValidateBackup` SHA-256), `RebuildIndex` + garde-fous purge/arrêt, accessibilité zoom `125 %` + thème sombre `0 px` overflow & persistance `F5` Missions"),
 ]
 
 
@@ -1806,6 +1809,7 @@ def generate_index_md() -> None:
         "- **Couverture exhaustive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
         "- **Audit photo visuel & UX 2026** : [visual-ux-audit.md](./visual-ux-audit.md)",
         "- **Rapport résilience & concurrence** : [resilience-report.md](./resilience-report.md)",
+        "- **Rapport des tests par extensions (`make test-extensions`)** : [extensions-tests-report.md](./extensions-tests-report.md)",
         "- **Rejeu complet en 1 commande (Reset → Seed → Auth → Record → Export → Zero-Leak)** : `./tools/e2e/run-demo-suite.sh`",
         "",
         "## 1. Parcours Progressif de Prise en Main en 4 Paliers (`L01` → `L04` « Config de l'Enfer » 26 étapes)",
@@ -1814,7 +1818,7 @@ def generate_index_md() -> None:
         "| :---: | :--- | :--- | :--- | :---: |",
         *level_rows,
         "",
-        "## 2. Catalogue Complet des 14 Promesses Clientes & Résilience V1 (`01` → `14`)",
+        f"## 2. Catalogue Complet des {len(CATALOGUE_DEMOS)} Promesses Clientes, Extensions & Résilience V1 (`01` → `{len(CATALOGUE_DEMOS):02d}`)",
         "",
         "| # | Démonstration & Dossier | Promesse cliente couverte | Médias & Sondes | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
@@ -2977,6 +2981,13 @@ def main() -> int:
         pw_env["UNLEASH_DEMO_OUTPUT_DIR"] = str(DEMO_OUTPUT_ROOT)
         pw_env["UNLEASH_DEMO_TMP_DIR"] = str(tmp_root / "pw-results")
         pw_env["UNLEASH_DEMO_SLOW_MO"] = "550"
+
+        # S'assure que toutes les specs de démo du dépôt courant sont bien présentes juste avant Playwright.
+        src_demos_dir = REPO_ROOT / "apps" / "gui-renderer" / "e2e" / "demos"
+        dst_demos_dir = CACHE_GUI_ROOT / "e2e" / "demos"
+        dst_demos_dir.mkdir(parents=True, exist_ok=True)
+        for spec_file in src_demos_dir.glob("*.ts"):
+            shutil.copy2(spec_file, dst_demos_dir / spec_file.name)
 
         pw_cmd = ["pnpm", "exec", "playwright", "test", "-c", "playwright.demos.config.ts"]
         if args.only:

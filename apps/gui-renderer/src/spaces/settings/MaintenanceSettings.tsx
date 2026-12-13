@@ -18,9 +18,11 @@ const STATUS_REQUEST = { project_id: null, payload: {} };
 
 export function MaintenanceSettings({
   transport,
+  projectId = null,
   onMutation,
 }: {
   transport: TransportAdapter;
+  projectId?: string | null | undefined;
   onMutation?: (() => void) | undefined;
 }) {
   const [attempt, setAttempt] = useState(0);
@@ -73,18 +75,30 @@ export function MaintenanceSettings({
       <div className="space-actions">
         <Button
           className="control-button"
+          isDisabled={!projectId || !isValidUuid(projectId)}
           onPress={() => {
+            if (!projectId || !isValidUuid(projectId)) {
+              return;
+            }
             void cmd.submit("RebuildIndex", {
-              projectId: null,
+              projectId,
               aggregateId: newUuid(),
               expectedRevision: 0,
-              payload: { scope: "all" },
+              payload: {
+                scope: "project",
+                reason: "Reconstruction demandée depuis Maintenance",
+              },
             });
           }}
         >
           Reconstruire l’index
         </Button>
       </div>
+      {!projectId ? (
+        <p className="space-muted">
+          Sélectionnez un projet actif dans la barre supérieure pour reconstruire son index.
+        </p>
+      ) : null}
 
       <details className="local-disclosure">
         <summary>Entretien avancé</summary>
