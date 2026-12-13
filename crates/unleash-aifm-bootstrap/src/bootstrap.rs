@@ -206,6 +206,33 @@ pub struct MaterializedWorkflowBundleV1 {
     pub workspace_dir: PathBuf,
 }
 
+impl MaterializedWorkflowBundleV1 {
+    /// Construit les entrées de `CreateRun` pour la publication admise.
+    ///
+    /// # Errors
+    /// Refuse un bundle divergent ou des entrées non structurées.
+    pub fn pinned_run_inputs(
+        bundle: Option<&Self>,
+        raw_digest: Sha256Digest,
+    ) -> Result<Option<serde_json::Map<String, Value>>, BootstrapError> {
+        let Some(bundle) = bundle else {
+            return Ok(None);
+        };
+        if bundle.workflow_sha256 != raw_digest.as_prefixed_str() {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: "Le bundle matérialisé diverge de la publication acquittée".into(),
+            });
+        }
+        match &bundle.inputs {
+            Value::Null => Ok(None),
+            Value::Object(inputs) => Ok(Some(inputs.clone())),
+            _ => Err(BootstrapError::IntegrityViolation {
+                reason: "Le champ inputs du bundle doit être un objet JSON".into(),
+            }),
+        }
+    }
+}
+
 /// Matérialise dans `target_root` les seules pièces jointes assainies d'un bundle
 /// `aifm.workflow-execution.v1` en téléchargeant chaque page PNG depuis AIFM C12 via
 /// [`AifmHttpClient::fetch_webhook_attachment_page`] et en vérifiant son empreinte SHA-256

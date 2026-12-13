@@ -454,10 +454,11 @@ fn t_f005_m16_deadline_beats_driver_failure() {
 }
 
 #[test]
-fn t_f006_008_m37_complex_guards_match_sqlite_at_three_lengths() {
+fn t_f006_008_m37_complex_guards_match_sqlite_on_first_admission() {
     use super::super::workflows::{m16_batch_body, m16_simulated_actions};
+    use unleash_aifm_bootstrap::MaterializedWorkflowBundleV1 as Bundle;
 
-    for length in [15_usize, 25, 30] {
+    for length in (3_usize..=25).chain([30]) {
         let unknown = json!({"op":"eq","path":"/input/missing","value":true});
         let present = json!({"op":"exists","path":"/input/rows"});
         let yes = json!({"op":"any","terms":[unknown,present]});
@@ -466,7 +467,8 @@ fn t_f006_008_m37_complex_guards_match_sqlite_at_three_lengths() {
         *def.pointer_mut("/budget/max_step_activations").unwrap() = json!(100);
         *def.pointer_mut("/budget/max_duration_seconds").unwrap() = json!(600);
         let mut steps = Vec::new();
-        for i in 0..length - 5 {
+        let batch_actions = if length < 5 { 3 } else { 5 };
+        for i in 0..length - batch_actions {
             let mut action = def.get("body").unwrap().clone();
             *action.get_mut("id").unwrap() = json!(format!("observe_{i}"));
             steps.push(action);
@@ -476,12 +478,25 @@ fn t_f006_008_m37_complex_guards_match_sqlite_at_three_lengths() {
             {"when":yes,"then":m16_batch_body()}
         ],"otherwise":{"id":"miss","kind":"fail","code":"MISS","message":"wrong fallback"}}));
         *def.get_mut("body").unwrap() = json!({"id":"root","kind":"sequence","steps":steps});
-        let inputs = serde_json::Map::from_iter([("rows".to_owned(), json!([1, 2, 3]))]);
+        let rows = if length < 5 { json!([1, 2]) } else { json!([1, 2, 3]) };
+        let inputs = serde_json::Map::from_iter([("rows".to_owned(), rows)]);
+        let digest = Sha256Digest::from_bytes(&serde_json::to_vec(&def).unwrap());
+        let mut bundle = Bundle {
+            event_uid: uuid::Uuid::new_v4().to_string(),
+            trigger_id: uuid::Uuid::new_v4().to_string(),
+            trust_mode: "untrusted".into(),
+            workflow_sha256: digest.as_prefixed_str(),
+            inputs: json!(inputs),
+            attachments: vec![],
+            workspace_dir: "unused".into(),
+        };
+        let admitted = Bundle::pinned_run_inputs(Some(&bundle), digest).unwrap();
+        assert_eq!(Bundle::pinned_run_inputs(None, digest).unwrap(), None);
         let dir = local_test_dir("m37-guard").unwrap();
         let cfg = StoreConfig::new(dir.path());
         let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(def.clone()));
         let run = RunId::from_u128(0xD006_0837);
-        bench.create_and_start_run_with_inputs(run, Some(inputs.clone()));
+        bench.create_and_start_run_with_inputs(run, admitted);
         let _ = bench.admit_worker(run);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -504,6 +519,11 @@ fn t_f006_008_m37_complex_guards_match_sqlite_at_three_lengths() {
             .collect();
         assert_eq!(ids.len(), length);
         assert_eq!(ids, m16_simulated_actions(&def, &inputs));
+        assert!(Bundle::pinned_run_inputs(Some(&bundle), Sha256Digest::from_bytes(b"other")).is_err());
+        bundle.inputs = json!([1, 2]);
+        assert!(Bundle::pinned_run_inputs(Some(&bundle), digest).is_err());
+        bundle.inputs = Value::Null;
+        assert_eq!(Bundle::pinned_run_inputs(Some(&bundle), digest).unwrap(), None);
     }
 }
 

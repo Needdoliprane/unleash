@@ -6,6 +6,14 @@ Statut : gouvernance et contrat cible pré-V1 arrêtés le 6 décembre 2026 ; au
 
 ## 1. Garantie d’autonomie et confinement opt-in
 
+Pour un webhook `aifm.workflow-execution.v1`, C12 transmet les variables mappées
+dans `inputs`. Avant `claim-start`, le worker compare `workflow_sha256` au digest
+brut de la publication relue et acquittée. Il copie uniquement l’objet `inputs`
+dans `CreateRun.inputs`, y compris depuis l’état matérialisé après interruption.
+Un champ absent ou nul laisse les entrées absentes. Une autre forme JSON ou un
+digest divergent interrompt le départ. Les pièces CDR restent dans leur espace
+confiné. Le moteur épingle ces entrées pour les chemins `/input/…` du run.
+
 - `unleashd`, `unleash-client`, `unleash-tui` et `unleash-gui` demeurent 100 % autonomes open source (Apache-2.0) sans dépendance d’exécution vers `unleash-aifm-bootstrap`, AIFM, Hector ou `AI-Guard` (`F001`, `F005`, `F015`, [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md)).
 - Toutes les capacités décrites dans cette spécification sont strictement **opt-in** et activées uniquement via :
   - `unleash worker {bootstrap,claim-start,run,resume}` avec `--aifm-config <chemin>` (mode worker confiné AIFM/Hector) ;

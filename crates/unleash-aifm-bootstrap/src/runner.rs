@@ -386,6 +386,10 @@ async fn run_worker_claim_start_internal(
         &report,
     )
     .await?;
+    let inputs = MaterializedWorkflowBundleV1::pinned_run_inputs(
+        state.materialized_bundle.as_deref(),
+        pinned_workflow.raw_digest,
+    )?;
 
     if clock_now_secs() >= report.expires_at {
         return Err(BootstrapError::AifmRejected {
@@ -457,6 +461,7 @@ async fn run_worker_claim_start_internal(
         claim_id,
         report.revision,
         observe_timeout,
+        inputs,
     )
     .await?;
 
@@ -1021,6 +1026,7 @@ async fn execute_single_pinned_run(
     claim_id: Uuid,
     aifm_revision: i64,
     observe_timeout: Duration,
+    inputs: Option<Map<String, Value>>,
 ) -> Result<(String, Sha256Digest), BootstrapError> {
     let scope_ref =
         assign_local_mission_scope(ipc, validated, pinned_workflow, admission_uuid, claim_id)
@@ -1034,6 +1040,7 @@ async fn execute_single_pinned_run(
         claim_id,
         aifm_revision,
         scope_ref,
+        inputs,
     )
     .await?;
     observe_and_verify_pinned_run(
@@ -1135,6 +1142,7 @@ async fn create_and_start_pinned_run(
     claim_id: Uuid,
     aifm_revision: i64,
     scope_ref: Sha256Digest,
+    inputs: Option<Map<String, Value>>,
 ) -> Result<(), BootstrapError> {
     let auth_gen = ipc.hello().authority_generation;
     let project_id = pinned_workflow.project_id;
@@ -1153,7 +1161,7 @@ async fn create_and_start_pinned_run(
             pinned_workflow.workflow_id, aifm_revision, pinned_workflow.local_version
         ),
         scope_ref,
-        inputs: None,
+        inputs,
     };
     let create_payload_val =
         serde_json::to_value(create_payload).map_err(|err| BootstrapError::IntegrityViolation {
