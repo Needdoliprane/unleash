@@ -4406,8 +4406,10 @@ async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin
             pod_uid: Some(String::from("pod-batch-0001")),
             resume_after_index: Some(0),
         },
-        |item| ItemDisposition::Succeeded {
-            result_sha256: item.payload_sha256.clone(),
+        |item| {
+            Ok(ItemDisposition::Succeeded {
+                result_sha256: item.payload_sha256.clone(),
+            })
         },
         now_unix_secs,
     )

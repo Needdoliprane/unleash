@@ -3821,6 +3821,9 @@ fn adr26_m16_checkpoint_requires_durable_breaker_state() {
 ///    interdiction de réessayer `OutcomeUnknown`) + `POST /internal/v1/worker-missions/item-commit` ;
 /// 3. `POST /internal/v1/worker-missions/batch-report` avec vérification `X-AIFM-Receipt-SHA256`.
 ///
+/// Une erreur de l’exécuteur interrompt le lot avant le commit de l’item concerné.
+/// Les issues métier, y compris les effets incertains, sont des dispositions explicites.
+///
 /// # Errors
 /// Retourne [`BootstrapError`] si la configuration, le shard, un commit d'item ou le rapport final
 /// échoue ou viole un invariant contractuel.
@@ -3835,7 +3838,7 @@ pub async fn run_worker_batch_shard<F, C>(
     clock_unix_secs: C,
 ) -> Result<WorkerBatchOutcome, BootstrapError>
 where
-    F: FnMut(&BatchShardItem) -> ItemDisposition,
+    F: FnMut(&BatchShardItem) -> Result<ItemDisposition, BootstrapError>,
     C: Fn() -> i64,
 {
     let (validated, material) = cfg.validate_and_load()?;
@@ -3916,7 +3919,7 @@ where
             skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
             ItemDisposition::SkippedCircuitOpen
         } else {
-            let disp = item_executor(item);
+            let disp = item_executor(item)?;
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);

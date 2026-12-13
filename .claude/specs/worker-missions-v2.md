@@ -53,6 +53,7 @@ En complément des routes historiques Tranches 1 & 2 (`/fetch`, `/acknowledge`, 
   - `execution_profile = "per_event"` : exactement `1` item par shard/Pod (`workflow_run`, `code_diagnostic_j05`, `web_research`, `commit_review`, workflows agentiques ou à approbation humaine).
   - `execution_profile = "micro_batch"` : `1..=1000` items homogènes (recommandé `50..=500`) de la même entreprise pour `automation_replay`, exécutés séquentiellement dans le Pod avec curseur par item et reprise après `last_committed_index` en cas de crash Pod.
 - **Isolation par item, DLQ, `INV-035` et circuit-breaker** :
+  - Pour `worker batch` et `worker run --shard-id`, chaque item à exécuter exige une disposition explicite dans `--item-outcomes-file`. Une disposition absente arrête le traitement avant son acquittement et le rapport final. Les reçus précédents restent acquis. L’empreinte d’entrée ne vaut jamais preuve de sortie.
   - Un item corrompu passe en `failed_dlq` sans bloquer les autres items du shard.
   - Un effet externe d’issue incertaine passe cet item en `outcome_unknown` (`INV-035`, jamais réessayé aveuglément).
   - Chaque reçu séquentiel lie le curseur aux compteurs du coupe-circuit dans le même point de contrôle. Seul un premier départ sans curseur ni état antérieur commence à zéro. En reprise, un état absent, illisible ou désaligné impose une réconciliation avant tout effet. Le contexte C12 actuel ne transporte pas les compteurs nécessaires à une relève autonome sans ce point de contrôle.
