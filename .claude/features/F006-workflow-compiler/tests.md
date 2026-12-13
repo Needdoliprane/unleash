@@ -17,6 +17,8 @@ Les tests de fuzzing doivent cibler le parseur borné, les références et les c
 
 Pour T-F006-008, confronter les traces simulées à la projection de rejeu SQLite sur 15, 25 et 30 actions. Inclure un choix devant deux branches d’échec, une boucle par lots, une garde finale et les deux ordres des termes de `all` et `any` avec une valeur inconnue. Vérifier les identifiants dans l’ordre, la fin du worker et l’absence de toute action dans les branches écartées.
 
+Tester aussi une boucle `repeat` dont la condition reste fausse jusqu’à la dernière itération autorisée. La simulation indique `LOOP_EXHAUSTED` uniquement après exploration complète. Une garde inconnue, un corps partiel ou une limite d’exploration atteinte plus tôt laissent la simulation partielle.
+
 Pour T-F006-003, lire `ListWorkflows` avec `visibility: "draft"` sur un magasin
 sans brouillon. Vérifier la présence de coordonnées d'action exactes depuis le
 catalogue Rust, indépendamment de `items` et de la pagination. Distinguer une

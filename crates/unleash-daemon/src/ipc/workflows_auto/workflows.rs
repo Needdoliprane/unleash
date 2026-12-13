@@ -1446,8 +1446,9 @@ impl SimExplorer {
                 self.unexplored_branches.push(node_id.to_owned());
                 return;
             }
+            let before = self.unexplored_branches.len();
             self.visit(rep.body(), depth + 1);
-            if self.failed {
+            if self.failed || self.unexplored_branches.len() != before {
                 return;
             }
             match evaluate_guard_with_fixtures(rep.until(), &self.fixtures) {
@@ -1463,6 +1464,9 @@ impl SimExplorer {
         if max_iters > sim_cap {
             self.unexplored_branches
                 .push(format!("{node_id}:repeat_cap"));
+        } else {
+            self.failed = true;
+            self.failure_code = Some("LOOP_EXHAUSTED".into());
         }
     }
 
@@ -2199,6 +2203,51 @@ pub(super) fn m16_definition(body: &Value, guard: &Value) -> unleash_harness::as
         "budget":{"max_duration_seconds":60,"max_step_activations":20,"max_llm_calls":0,"max_output_tokens":0,"max_cost_microusd":0,"max_agent_executions":0,"max_concurrent_action_executions":1},
         "body":body,"completion":{"success_when":guard}
     })).unwrap()).unwrap()
+}
+
+#[test]
+fn t_f006_008_m37_exhausted_repeat_fails_unless_simulation_was_cut_short() {
+    let action = m16_batch_body().get("body").unwrap().clone();
+    let simulate = |max, cap, until: Value| {
+        let body = json!({"id":"again","kind":"repeat","max_iterations":max,
+            "body":action,"until":until});
+        let def = m16_definition(&body, &json!({"op":"exists","path":"/input/ok"}));
+        simulate_ast_paths(
+            &def,
+            &Map::from_iter([("input".into(), json!({"ok":true}))]),
+            0,
+            cap,
+        )
+    };
+    let never = json!({"op":"eq","path":"/input/ok","value":false});
+    let incomplete = m16_definition(
+        &json!({"id":"again","kind":"repeat","max_iterations":1,
+            "body":m16_batch_body(),"until":never}),
+        &json!({"op":"exists","path":"/input/ok"}),
+    );
+    let inputs = Map::from_iter([("input".into(), json!({"rows":[1,2],"ok":true}))]);
+    assert_eq!(
+        simulate_ast_paths(&incomplete, &inputs, 0, 1).status,
+        StoreSimStatus::BoundedPartial
+    );
+    for n in [1, 2, 4] {
+        let out = simulate(n, n, never.clone());
+        assert_eq!(out.status, StoreSimStatus::Failed);
+        assert_eq!(out.trace.get("failure_code").unwrap(), "LOOP_EXHAUSTED");
+        assert_eq!(out.trace.get("completion_satisfied").unwrap(), false);
+    }
+    for partial in [
+        simulate(5, 8, never.clone()),
+        simulate(3, 2, never),
+        simulate(2, 8, json!({"op":"eq","path":"/input/absent","value":true})),
+    ] {
+        assert_eq!(partial.status, StoreSimStatus::BoundedPartial);
+        assert!(partial.trace.get("failure_code").is_none());
+    }
+    assert_eq!(
+        simulate(1, 1, json!({"op":"exists","path":"/input/ok"})).status,
+        StoreSimStatus::Completed
+    );
 }
 
 #[test]
