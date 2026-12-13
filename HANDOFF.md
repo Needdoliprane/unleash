@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-13T17:58:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T18:48:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (intégration `--no-ff` de `feat/m41-triple-oracle-e2e` — **Mandat Actif 41** : Couverture E2E Web « Triple-Oracle » `18/18` vidéos H.264 `01..14` + `level-1..4`, sondes `unleash-authority.db` `backend-probes.json`, `visual-ux-audit.md`, `resilience-report.md`, `buttons-coverage.md`, `deployments-matrix.md`)
+- **Branche active** : `dev` (Mandat Actif 41 Triple-Oracle + correctif course horloge d'observation `start_assignment_attestation_tests` sur `Rust (macos-latest)`)
 - **SHA Git de départ (Mandat Actif 41)** : `49787cdb2cc4ea529771bf9bf01c29e207b60eee` (promu sur `main` après `ci` `#49130470584` + `container-image` `#49130470644` 100 % `success` et Docker Scout `0C/0H fixable`, zéro tag `v*`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`)
-- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 41 intégré sur `dev` et poussé sur `origin/dev` : Triple-Oracle **`18/18 PASS`** (`unleash-authority.db`, `0` worker bloqué, `0` réservation bloquée, `0` fuite `INV-052`), `buttons-coverage.md` (`98/98`), `visual-ux-audit.md`, `resilience-report.md`, `deployments-matrix.md` (`10/10`), Frontend/SPDX/SBOM/Python `100 % PASS` ; `main` sur `49787cdb` en attente CI verte sur le nouveau HEAD de `dev` (zéro tag `v*`).
+- **État `git status`** : `[EN ATTENTE CI]` Correctif `start_assignment_attestation_tests` poussé sur `origin/dev` (3/3 PASS local + `clippy -D warnings` + `rustfmt`), réveil automatique programmé pour finaliser la promotion `--ff-only` `dev -> main` dès que `ci` + `container-image` (Scout `0C/0H fixable`) passent au vert (zéro tag `v*`).
 
 ### Runs CI / Pipelines asynchrones
 - `ci` (`dev`) sur `49787cdb` : https://github.com/Needdoliprane/unleash/actions/runs/49130470584 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
@@ -29,7 +29,8 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
        - **Campagne Triple-Oracle (`run_demo_suite.py`)** : **`18/18 PASS`** (`01..14` + `level-1..4`), `18/18` vidéos H.264 `demo.mp4`, `18/18` fichiers `backend-probes.json` sur `unleash-authority.db` (`events_total: 204 → 8 515`, `model_calls_total: 6 → 13`, `replay_workers_active = 0`, `capacity_reservations_held_non_terminal = 0`, `aifm_health_http = 200`, `ai_guard_health_http = 200`, `secret_leaks_detected = 0`), **`58/58` liens `INDEX.md` valides (`0` mort)**, Zero-Leak `INV-052` (`39` fichiers audités, `0` fuite).
        - **Livrables consolidés (`/Volumes/Home/MacStudioData/demo/unleash/`)** : `INDEX.md`, `buttons-coverage.md` (**`98/98`** contrôles Web), `visual-ux-audit.md` (photos `steps/*.png` ouvertes et relues via `read_file`, Clair/Sombre + `390px`/`768px`/`1440px`, alignement 1:1 UI ↔ `unleash-authority.db`), `resilience-report.md`, `deployments-matrix.md` (**`10/10 PASS`**).
        - **Portes dépôt** : Prettier + ESLint (`--max-warnings 0`) + `tsc --noEmit` **PASS**, `generate_sbom.py --root . --check-spdx --check` **PASS (`0` manquant)**, `unittest` (`test_demo_suite_safety`, `test_deployments_matrix`, `test_docs_and_examples`) **`21/21 OK`**.
-       - **Promotion `main@49787cdb`** : `ci` `#49130470584` (`5/5 success`) + `container-image` `#49130470644` (`ci-gate` + Docker Scout `0C/0H fixable`) 100 % verts → `main` avancée `--ff-only` à `49787cdb` (zéro tag `v*`). `feat/m41-triple-oracle-e2e` mergée `--no-ff` sur `dev` + poussée `origin/dev` (en attente CI avant promotion finale `dev -> main`).
+       - **Promotion `main@49787cdb`** : `ci` `#49130470584` (`5/5 success`) + `container-image` `#49130470644` (`ci-gate` + Docker Scout `0C/0H fixable`) 100 % verts → `main` avancée `--ff-only` à `49787cdb` (zéro tag `v*`). `feat/m41-triple-oracle-e2e` mergée `--no-ff` sur `dev` (`d313fffe`).
+     - **Correctif CI `Rust (macos-latest)` sur `#49137623227` (`start_assignment_attestation_tests.rs:1239`)** : course transitoire `StaleFence` entre l'observateur d'arrière-plan du daemon redémarré et `schedule(observed.token)` corrigée par réessai borné exclusivement sur `StoreError::StaleFence` (`rustfmt --check`, `clippy -p unleash-daemon --lib --all-features -D warnings` et `3/3 PASS` en `2.10s`/`1.84s`/`1.95s`). Poussé sur `origin/dev` pour validation CI complète avant promotion `--ff-only` sur `main`.
 
 0aw. **`2026-12-13T16:52:00+01:00` — `[EN ATTENTE CI]` Mandat Actif 30 (Unleash) : Campagne E2E Playwright Web Exhaustive (100 % Boutons, Zéro Mock, Workflows 15–26 Étapes) & 17 Vidéos Démo Stylées 2026 (`01..13`, `level-1..4`, `buttons-coverage.md`, `INDEX.md`, `deployments-matrix.md`)** :
      - **Correctifs RED → GREEN & évolutions livrés** :

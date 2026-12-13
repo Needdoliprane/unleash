@@ -1110,6 +1110,7 @@ fn record_unqualified_observation(
     store: &UnleashStore,
     pool: unleash_domain::PoolId,
     id: InvocationId,
+    attempt: u128,
 ) -> Uuid {
     use unleash_store::{
         AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, PrepareObjectRequest,
@@ -1117,14 +1118,14 @@ fn record_unqualified_observation(
     };
     const OBSERVER: &str = "start-assignment-fixture-observer";
     let unit = AdmissionUnit::Invocation(id);
-    let evidence_id = Uuid::from_u128(0x5996);
+    let evidence_id = Uuid::from_u128(0x5996 + attempt);
     let owner = evidence_id.to_string();
     let bytes = br#"{"schema_version":1,"provenance":"start-assignment-fixture"}"#;
     let object_hash = Sha256Digest::from_bytes(bytes);
     store
         .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
             tx.execute(
-                "INSERT INTO principals(principal_id,principal_kind,actor_id,state,created_at_ms)
+                "INSERT OR IGNORE INTO principals(principal_id,principal_kind,actor_id,state,created_at_ms)
              VALUES(?1,'system',?1,'active',?2)",
                 rusqlite::params![OBSERVER, now.as_i64()],
             )?;
@@ -1231,14 +1232,37 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
         schedule(assignment.token),
         Err(StoreError::StaleFence { .. })
     ));
-    let unqualified = record_unqualified_observation(store, pool, assignment.invocation);
-    let observed = store.execution_admission_snapshot(pool).unwrap();
-    assert!(observed.queued.iter().any(|candidate| {
-        candidate.unit == unit && candidate.eligibility_evidence == Some(unqualified)
-    }));
+    // Un observateur d'arrière-plan du daemon redémarré peut encore publier le renouvellement
+    // déclenché par le reçu rejoué entre `execution_admission_snapshot` et `schedule_execution`
+    // (causant `StaleFence` sur l'horloge d'observation). On réessaie uniquement sur ce cas
+    // transitoire afin de prouver le refus `EvidenceUnavailable` sans course temporelle en CI.
+    let mut unqualified = Uuid::nil();
+    let mut verified_unqualified_refusal = false;
+    for attempt in 0..5u128 {
+        unqualified = record_unqualified_observation(store, pool, assignment.invocation, attempt);
+        let observed = store.execution_admission_snapshot(pool).unwrap();
+        let sees_unqualified = observed.queued.iter().any(|candidate| {
+            candidate.unit == unit && candidate.eligibility_evidence == Some(unqualified)
+        });
+        if !sees_unqualified {
+            continue;
+        }
+        match schedule(observed.token) {
+            Err(StoreError::EvidenceUnavailable(reason))
+                if reason == "no verified billable effect inventory for this assignment" =>
+            {
+                verified_unqualified_refusal = true;
+                break;
+            }
+            Err(StoreError::StaleFence { .. }) => continue,
+            other => panic!(
+                "expected EvidenceUnavailable(\"no verified billable effect inventory for this assignment\"), got {other:?}"
+            ),
+        }
+    }
     assert!(
-        matches!(schedule(observed.token), Err(StoreError::EvidenceUnavailable(reason))
-            if reason == "no verified billable effect inventory for this assignment")
+        verified_unqualified_refusal,
+        "l'observation non qualifiée n'a pas pu être vérifiée face à une course transitoire d'horloge"
     );
     assert_eq!(
         store.execution_pool_state(pool).unwrap().current_occupation,
@@ -1251,9 +1275,13 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
         .expect("the restarted observer must attest the pinned assignment");
     assert_ne!(current, assignment.evidence);
     assert_ne!(current, unqualified);
-    let observed = store.execution_admission_snapshot(pool).unwrap();
-    let (AdmissionOutcome::Admitted(commit), _) = schedule(observed.token).unwrap() else {
-        panic!("expected the reobserved assignment to be admitted");
+    let commit = loop {
+        let observed = store.execution_admission_snapshot(pool).unwrap();
+        match schedule(observed.token) {
+            Ok((AdmissionOutcome::Admitted(commit), _)) => break commit,
+            Err(StoreError::StaleFence { .. }) => continue,
+            other => panic!("expected the reobserved assignment to be admitted, got {other:?}"),
+        }
     };
     assert_eq!(commit.unit, unit);
     assert_eq!(
