@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Exécuteur unifié des tests par extensions OVPT Unleash (`make test-extensions`).
+
+Exécute de vraies suites Cargo (`--locked`, zéro mock complaisant, zéro skip silencieux)
+regroupées par extension/sous-système opt-in d'Unleash, analyse les compteurs réels
+`passed / failed / ignored`, et génère un rapport consolidé Markdown + JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_REPORT_DIR = Path("/Volumes/Home/MacStudioData/demo/unleash")
+TEST_RESULT_RE = re.compile(
+    r"test result:\s+(?P<status>ok|FAILED)\.\s+"
+    r"(?P<passed>\d+)\s+passed;\s+"
+    r"(?P<failed>\d+)\s+failed;\s+"
+    r"(?P<ignored>\d+)\s+ignored;\s+"
+    r"(?P<measured>\d+)\s+measured;\s+"
+    r"(?P<filtered>\d+)\s+filtered out"
+)
+
+
+@dataclass(frozen=True)
+class ExtensionSuite:
+    """Définition d'un domaine de tests par extension."""
+
+    slug: str
+    title: str
+    category: str
+    scope: str
+    cargo_args: tuple[str, ...]
+
+
+EXTENSION_SUITES: tuple[ExtensionSuite, ...] = (
+    ExtensionSuite(
+        slug="ext-web-remote",
+        title="unleash-web — Interface Web distante, OIDC, HA multi-Pod & RBAC 200 ops",
+        category="Web & Auth (ADR-27)",
+        scope="crates/unleash-web",
+        cargo_args=("test", "--locked", "-p", "unleash-web", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-model-router-adr28",
+        title="unleash-model-router — Providers ADR-28 (Google Gemini, Vertex, Locaux, Self-Hosted, C14)",
+        category="Providers & Souveraineté (ADR-11/17/28)",
+        scope="crates/unleash-model-router",
+        cargo_args=("test", "--locked", "-p", "unleash-model-router", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-guardport-v11",
+        title="unleash-guard-adapter & unleash-action-broker — GuardPort v1.1 Phase 2 & Vecteurs JCS/HMAC v2",
+        category="Gouvernance AI-Guard (F017 / ADR-25)",
+        scope="crates/unleash-guard-adapter, crates/unleash-action-broker",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-guard-adapter",
+            "-p",
+            "unleash-action-broker",
+            "--all-features",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-aifm-worker-v2",
+        title="unleash-aifm-bootstrap — Worker-Missions v2, Shards ADR-26, Local Pro & Anti-SSRF",
+        category="Intégration AIFM / Hector (ADR-25/26)",
+        scope="crates/unleash-aifm-bootstrap",
+        cargo_args=("test", "--locked", "-p", "unleash-aifm-bootstrap", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-connectors-f013",
+        title="unleash-connectors — Connecteurs F013 (Drive/Notion/OneDrive), OAuth PKCE & Anti-SSRF",
+        category="Connecteurs Documentaires (F013)",
+        scope="crates/unleash-connectors",
+        cargo_args=("test", "--locked", "-p", "unleash-connectors", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-browser-f019",
+        title="unleash-browser — WebDriver W3C, EgressProxy Fail-Closed & model_policy=forbidden",
+        category="Automatisation Navigateur (F019)",
+        scope="crates/unleash-browser",
+        cargo_args=("test", "--locked", "-p", "unleash-browser", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-process-host-pty",
+        title="unleash-process-host — Isolation PTY, TMPDIR/Secrets & Redteam Injection",
+        category="Terminaux & Confinement (F011)",
+        scope="crates/unleash-process-host",
+        cargo_args=("test", "--locked", "-p", "unleash-process-host", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-tui-parity",
+        title="unleash-tui — Parité Ratatui 10 espaces, Palette Knowledge & Ergonomie",
+        category="Interface TUI (ADR-15)",
+        scope="crates/unleash-tui",
+        cargo_args=("test", "--locked", "-p", "unleash-tui", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-update-ed25519",
+        title="unleash-update — Manifestes Ed25519 RFC 8785, Rotation Clés & Rollback Atomique",
+        category="Mises à jour Signées (ADR-14)",
+        scope="crates/unleash-update",
+        cargo_args=("test", "--locked", "-p", "unleash-update", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-storage-backups",
+        title="unleash-store — Backups Monotones, Restauration Atomique, Baux & Barrière MySQL ADR-21",
+        category="Persistance & Sauvegardes (F002 / ADR-21)",
+        scope="crates/unleash-store",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-store",
+            "--all-features",
+            "--test",
+            "t_f002_010_backup_restore",
+            "--test",
+            "t_f002_009_leases_fences",
+            "--test",
+            "t_aud_unl_003_persist_sync",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-daemon-ha-k8s",
+        title="unleash-daemon — Élection Leader Lease K8s, Snapshot K8s & Câblage Navigateur F019",
+        category="Haute Disponibilité K8s & Intégrations (M23 / F019)",
+        scope="crates/unleash-daemon",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-daemon",
+            "--all-features",
+            "--test",
+            "t_ha_leader_election",
+            "--test",
+            "t_k8s_snapshot",
+            "--test",
+            "t_aud_unl_018_browser_wiring",
+        ),
+    ),
+)
+
+
+@dataclass
+class SuiteRunResult:
+    """Résultat d'exécution réel d'une extension."""
+
+    slug: str
+    title: str
+    category: str
+    scope: str
+    command: str
+    status: str
+    exit_code: int
+    passed: int
+    failed: int
+    ignored: int
+    duration_s: float
+
+
+def parse_cargo_test_totals(output: str) -> tuple[int, int, int]:
+    """Additionne les compteurs `passed`, `failed`, `ignored` de toutes les binaires Cargo."""
+    passed = 0
+    failed = 0
+    ignored = 0
+    for match in TEST_RESULT_RE.finditer(output):
+        passed += int(match.group("passed"))
+        failed += int(match.group("failed"))
+        ignored += int(match.group("ignored"))
+    return passed, failed, ignored
+
+
+def select_suites(only: str | None) -> list[ExtensionSuite]:
+    """Filtre les suites par sous-chaîne/CSV (ou retourne l'intégralité si `only` est vide)."""
+    if not only or not only.strip():
+        return list(EXTENSION_SUITES)
+    tokens = [tok.strip().lower() for tok in only.split(",") if tok.strip()]
+    selected = [
+        suite
+        for suite in EXTENSION_SUITES
+        if any(tok in suite.slug.lower() or tok in suite.title.lower() for tok in tokens)
+    ]
+    if not selected:
+        available = ", ".join(s.slug for s in EXTENSION_SUITES)
+        raise ValueError(f"Aucune extension ne correspond à `{only}`. Disponibles : {available}")
+    return selected
+
+
+def build_cargo_env(repo_root: Path) -> dict[str, str]:
+    """Charge l'environnement de build partagé (`CARGO_TARGET_DIR`, `UNLEASH_LIVE_TESTS=0`)."""
+    env = os.environ.copy()
+    # Force un profil terminal UTF-8/256 couleurs pour les tests Ratatui (`unleash-tui`) hors TTY.
+    env["TERM"] = "xterm-256color"
+    env.pop("NO_COLOR", None)
+    env.setdefault("UNLEASH_LIVE_TESTS", "0")
+    env.setdefault("CARGO_INCREMENTAL", "0")
+    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
+    shared_target = Path("/Volumes/Home/MacStudioData/Caches/unleash-cargo-target")
+    if "CARGO_TARGET_DIR" not in env and shared_target.parent.is_dir():
+        env["CARGO_TARGET_DIR"] = str(shared_target)
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir():
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+    _ = repo_root
+    return env
+
+
+def run_extension_suite(
+    suite: ExtensionSuite,
+    *,
+    repo_root: Path,
+    env: dict[str, str],
+    test_threads: int,
+    dry_run: bool = False,
+) -> SuiteRunResult:
+    """Exécute réellement une suite d'extension via Cargo."""
+    cmd = ["cargo", *suite.cargo_args, "--", f"--test-threads={test_threads}"]
+    cmd_str = " ".join(cmd)
+    if dry_run:
+        return SuiteRunResult(
+            slug=suite.slug,
+            title=suite.title,
+            category=suite.category,
+            scope=suite.scope,
+            command=cmd_str,
+            status="DRY_RUN",
+            exit_code=0,
+            passed=0,
+            failed=0,
+            ignored=0,
+            duration_s=0.0,
+        )
+
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = round(time.monotonic() - t0, 2)
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    passed, failed, ignored = parse_cargo_test_totals(combined)
+    ok = proc.returncode == 0 and failed == 0 and passed > 0
+    if not ok:
+        tail = "\n".join(combined.splitlines()[-40:])
+        print(f"[FAIL] {suite.slug} (rc={proc.returncode}, passed={passed}, failed={failed}):\n{tail}", file=sys.stderr)
+    return SuiteRunResult(
+        slug=suite.slug,
+        title=suite.title,
+        category=suite.category,
+        scope=suite.scope,
+        command=cmd_str,
+        status="PASS" if ok else "FAIL",
+        exit_code=proc.returncode,
+        passed=passed,
+        failed=failed,
+        ignored=ignored,
+        duration_s=elapsed,
+    )
+
+
+def render_markdown_report(results: list[SuiteRunResult], *, git_sha: str, generated_at: str) -> str:
+    """Génère le rapport Markdown consolidé des tests par extensions."""
+    total_passed = sum(r.passed for r in results)
+    total_failed = sum(r.failed for r in results)
+    total_ignored = sum(r.ignored for r in results)
+    total_duration = round(sum(r.duration_s for r in results), 2)
+    pass_suites = sum(1 for r in results if r.status == "PASS")
+    overall = "PASS" if results and all(r.status == "PASS" for r in results) else "FAIL"
+
+    lines = [
+        "# OVPT Unleash — Rapport des Tests par Extensions",
+        "",
+        f"- **Date de génération** : `{generated_at}`",
+        f"- **Commit Git** : `{git_sha}`",
+        f"- **Verdict global** : **`{overall}`** (`{pass_suites}/{len(results)}` extensions vertes)",
+        f"- **Totaux réels exécutés** : **`{total_passed}` PASS** · `{total_failed}` FAIL · `{total_ignored}` ignorés (`#[ignore]` live payants) · `{total_duration:.2f} s`",
+        "- **Rejeu en 1 commande** : `make test-extensions` (ou `python3 -B tools/e2e/run_extensions_test_suite.py`)",
+        "",
+        "| # | Extension | Catégorie | Tests PASS | Échecs | Ignorés | Durée | Statut |",
+        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for idx, res in enumerate(results, start=1):
+        lines.append(
+            f"| `{idx:02d}` | **{res.slug}** — {res.title} | {res.category} | "
+            f"`{res.passed}` | `{res.failed}` | `{res.ignored}` | `{res.duration_s:.2f}s` | **{res.status}** |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Commandes exactes par extension",
+            "",
+        ]
+    )
+    for res in results:
+        lines.append(f"- **`{res.slug}`** (`{res.scope}`) : `{res.command}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def current_git_sha(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Exécute la campagne complète de tests par extensions OVPT Unleash."
+    )
+    parser.add_argument(
+        "--only",
+        help="Filtre une ou plusieurs extensions séparées par des virgules (ex: ext-web-remote,ext-connectors-f013)",
+    )
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=DEFAULT_REPORT_DIR,
+        help="Dossier de sortie pour extensions-tests-report.{md,json}",
+    )
+    parser.add_argument(
+        "--test-threads",
+        type=int,
+        default=4,
+        help="Nombre de threads Cargo par suite (défaut : 4)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Affiche le plan d'exécution sans lancer Cargo",
+    )
+    args = parser.parse_args(argv)
+
+    suites = select_suites(args.only)
+    # Tauri (`unleash-gui`, dev-dep de `unleash-daemon`) exige que `apps/gui-renderer/dist` existe.
+    (REPO_ROOT / "apps" / "gui-renderer" / "dist").mkdir(parents=True, exist_ok=True)
+    env = build_cargo_env(REPO_ROOT)
+    results: list[SuiteRunResult] = []
+    for idx, suite in enumerate(suites, start=1):
+        print(f"[{idx:02d}/{len(suites):02d}] {suite.slug} — {suite.title}", flush=True)
+        res = run_extension_suite(
+            suite,
+            repo_root=REPO_ROOT,
+            env=env,
+            test_threads=args.test_threads,
+            dry_run=args.dry_run,
+        )
+        print(
+            f"        -> {res.status} ({res.passed} passed, {res.failed} failed, {res.ignored} ignored, {res.duration_s:.2f}s)",
+            flush=True,
+        )
+        results.append(res)
+
+    if args.dry_run:
+        return 0
+
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    sha = current_git_sha(REPO_ROOT)
+    args.report_dir.mkdir(parents=True, exist_ok=True)
+    md_path = args.report_dir / "extensions-tests-report.md"
+    json_path = args.report_dir / "extensions-tests-report.json"
+    md_path.write_text(
+        render_markdown_report(results, git_sha=sha, generated_at=now_iso),
+        encoding="utf-8",
+    )
+    json_path.write_text(
+        json.dumps(
+            {
+                "generated_at": now_iso,
+                "git_sha": sha,
+                "overall": "PASS" if all(r.status == "PASS" for r in results) else "FAIL",
+                "total_passed": sum(r.passed for r in results),
+                "total_failed": sum(r.failed for r in results),
+                "total_ignored": sum(r.ignored for r in results),
+                "suites": [asdict(r) for r in results],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"[REPORT] {md_path} & {json_path}", flush=True)
+    return 0 if all(r.status == "PASS" for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,7 +25,7 @@ MAKE_ENV = DATA_ROOT="$(DATA_ROOT)" WEB_PORT="$(WEB_PORT)" DOCKER_WEB_PORT="$(DO
 
 .PHONY: help doctor build seed quickstart \
         up up-tui up-web-docker up-oidc up-mysql up-nats up-guard up-k8s-dev k8s-dry-run \
-        demo demo-workflow test-quick \
+        demo demo-workflow test-quick test-extensions \
         example-01-first-project example-02-workflow-simple example-03-workflow-intermediate \
         example-04-workflow-complete example-05-automation example-06-providers \
         example-07-web-oidc example-08-ai-guard examples-check examples-all \
@@ -56,6 +56,7 @@ help: ## Affiche l'aide groupée (1 écran)
 	@echo "  make demo           Parcours guidé projet -> mission -> workflow (+ LLM si clé env)"
 	@echo "  make demo-workflow  Exécute un workflow LEVEL=simple|intermediate|complete|complex"
 	@echo "  make test-quick     Smoke test < 30s (santé, projet, workflow dry-run, backup)"
+	@echo "  make test-extensions  Exécute les 11 suites de tests par extensions + rapport consolidé"
 	@echo "  make examples-check Valide la syntaxe et les pré-contrôles des 8 exemples"
 	@echo "  make examples-all   Exécute réellement les 8 exemples (make example-<nom> unitaire)"
 	@echo ""
@@ -114,6 +115,9 @@ demo-workflow:
 
 test-quick:
 	@$(MAKE_ENV) python3 -B "$(CURDIR)/tools/make/test_quick.py"
+
+test-extensions:
+	@$(MAKE_ENV) python3 -B "$(CURDIR)/tools/e2e/run_extensions_test_suite.py" $(if $(ONLY),--only "$(ONLY)",)
 
 example-01-first-project:
 	@$(MAKE_ENV) sh "$(CURDIR)/examples/01-first-project-and-mission/run.sh"

@@ -4,20 +4,38 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-13T18:48:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T22:03:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (Mandat Actif 41 Triple-Oracle + correctif course horloge d'observation `start_assignment_attestation_tests` sur `Rust (macos-latest)`)
-- **SHA Git de départ (Mandat Actif 41)** : `49787cdb2cc4ea529771bf9bf01c29e207b60eee` (promu sur `main` après `ci` `#49130470584` + `container-image` `#49130470644` 100 % `success` et Docker Scout `0C/0H fixable`, zéro tag `v*`)
+- **Branche active** : `dev` (Mandat M47 — Tests par Extensions `11/11` + 3 nouvelles démos vidéo Triple-Oracle `15..17` → `21/21` + correctif produit `MaintenanceSettings` `RebuildIndex`)
+- **SHA Git de départ** : `a8d14d91f06f8ac7177d657fa594734ad93584a7` (`dev` = `main` = `origin/dev` = `origin/main`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`)
-- **État `git status`** : `[EN ATTENTE CI]` Correctif `start_assignment_attestation_tests` poussé sur `origin/dev` (3/3 PASS local + `clippy -D warnings` + `rustfmt`), réveil automatique programmé pour finaliser la promotion `--ff-only` `dev -> main` dès que `ci` + `container-image` (Scout `0C/0H fixable`) passent au vert (zéro tag `v*`).
+- **État `git status`** : `[EN ATTENTE CI]` Intégré sur `dev` et poussé sur `origin/dev` (worktree isolé `.claude/worktrees/g0047-extensions-demos` pour zéro collision avec `feat/m46-codex-v3-closure`) ; promotion `main` conditionnée à CI `dev` verte (zéro tag `v*`).
 
 ### Runs CI / Pipelines asynchrones
+- `ci` (`dev`) sur `a8d14d91` : https://github.com/Needdoliprane/unleash/actions/runs/49145718059 — `DONE` (`5/5 success`).
+- `container-image` (`dev`) sur `a8d14d91` : https://github.com/Needdoliprane/unleash/actions/runs/49145718067 — `DONE` (`6/6 success`, `ci-gate` + Docker Scout `0C/0H fixable` + SBOM/SLSA).
 - `ci` (`dev`) sur `49787cdb` : https://github.com/Needdoliprane/unleash/actions/runs/49130470584 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
 - `container-image` (`dev`) sur `49787cdb` : https://github.com/Needdoliprane/unleash/actions/runs/49130470644 — `DONE` (`success`, `ci-gate` + Docker Scout `0C/0H fixable` + SBOM/SLSA).
 - `ci` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269735 — `DONE` (`5/5 success`).
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0ay. **`2026-12-13T22:03:00+01:00` — `[EN ATTENTE CI]` Extension Campagne Tests par Extensions (`11/11`, `815` tests PASS), 3 Nouvelles Démos Vidéo Triple-Oracle (`15..17` → `21/21 PASS`) & Correctif Produit `MaintenanceSettings` `RebuildIndex`** :
+     - **Lot 1 — Tests par Extensions (`make test-extensions`)** :
+       1. `crates/unleash-web/tests/oidc_pkce_jwks.rs` (`t_m47_ext_oidc_viewer_all_200_ops_ha_failover_zero_privilege_escalation`) : authentifie un `unleash-viewer` (`read_only=true`) sur Pod A (cookie signé HA `u1.*`), arrête Pod A, bascule sur Pod B et vérifie les **200 opérations `exposed_gui_operations()`** (100 % `Query` → `200`, 100 % `Command` → `403`, `/api/v1/secrets/import-write-only` → `403`, `/api/v1/markdown` → `200`, `0` commande au daemon, zéro élévation de privilèges au failover).
+       2. `crates/unleash-web/tests/extensions_ha_otp_scribe.rs` : profil `one_time_code` en HA multi-Pod (`single_use=true` → rejeu `401`, failover Pod A → Pod B `200`, logout révoqué `401`) + matrice fail-closed `sanitize_scribe_public_url` (`OVPT_SCRIBE_PUBLIC_URL`).
+       3. `crates/unleash-connectors/tests/t_m47_ext_connectors_ssrf_and_scopes.rs` : matrice anti-SSRF complète (`StrictHttps` / `LoopbackHttpForTest`, IPv4/IPv6/CGNAT/NAT64/6to4/authority smuggling), traversal `validate_remote_id`, rédaction `redact_url` (`INV-052`), garde loopback RFC 8252 et refus fail-closed `ConnectorGrant` / `evaluate_external_tool_claim` (passthrough OAuth, annotation menteuse `claimed_read_only`).
+       4. `tools/e2e/run_extensions_test_suite.py` + `Makefile` (`make test-extensions`) + `tools/test_extensions_runner.py` (`4/4 OK`) + `docs/README.md` : exécution réelle des **11 suites d'extensions** (**`11/11 PASS` · `815` PASS · `0` FAIL · `9` `#[ignore]` live payants · `197.47 s`**) générant `/Volumes/Home/MacStudioData/demo/unleash/extensions-tests-report.{md,json}`.
+     - **Lot 2 — 3 Nouvelles Démos Vidéo Triple-Oracle (`15`, `16`, `17` → `21/21 PASS`) & Correctif Produit `RED → GREEN`** :
+       1. `apps/gui-renderer/e2e/demos/15-ha-multi-pod-sessions-et-modes-auth.spec.ts` : cluster HA réel (1 `unleashd` + 2 `unleash-web` partageant `session_signing_key_file` + proxy failover) — login `password` Argon2id, cookie signé `u1.*`, création projet sur Pod A, arrêt `SIGTERM` Pod A (`exit 0`), bascule transparente Pod B (`pod_a_requests=29`, `pod_b_requests=67`, `after_failover_requests=39`, **`0` 5xx, `0` 401**), persistance `F5`, `logout` révoqué, et `one_time_code` (`401` au rejeu).
+       2. `apps/gui-renderer/e2e/demos/16-extensions-adr28-providers-connecteurs-et-studio.spec.ts` : ADR-28 Google Gemini natif (`gemini-neon`) + blocage fail-closed en-tête secret `x-goog-api-key`, auto-hébergé privé `vLLM` (CA PEM / mTLS), coffre Zero-Secret Web, mise à jour capacité globale `5 → 8 → F5 → 5` (sonde SQLite `events_total`), guide d'appairage `RemoteAccessWizard`.
+       3. `apps/gui-renderer/e2e/demos/17-sauvegardes-maintenance-missions-et-accessibilite.spec.ts` + **correctif produit `RED → GREEN`** : la démo a détecté que `MaintenanceSettings.tsx` envoyait `RebuildIndex` avec `projectId: null` (`scope: "all"`), systématiquement rejeté `HTTP 400` par le daemon (`integration_publish.rs:354`). Corrigé dans `SettingsSpace.tsx` + `MaintenanceSettings.tsx` (`projectId={activeProject}`, `scope: "project"`, bouton désactivé sans projet actif) + test Vitest `maintenanceRebuildIndex.test.tsx` (`2/2 PASS`). Cycle complet `RequestBackup` (`backup_requests.completed: 1 → 2`) + `ValidateBackup` SHA-256 + `RebuildIndex` (`200`) + garde-fous purge/arrêt + accessibilité Zoom `125 %` / Thème Sombre (`0 px` overflow) + persistance `F5` + `0` worker bloqué.
+       4. `tools/e2e/run_demo_suite.py` : enregistrement `15..17` dans `CATALOGUE_DEMOS`, lien `extensions-tests-report.md` dans `INDEX.md` (`68/68` liens valides, `0` mort), Zero-Leak `INV-052` (`49` fichiers, `0` fuite), inspection photo `read_file` effectuée et consignée dans `visual-ux-audit.md` + `buttons-coverage.md` (`108` contrôles).
+     - **Portes Complètes Réellement Exécutées (`100 % PASS`)** :
+       - Rust : `cargo fmt --all -- --check` **OK**, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` **0 warning**, `cargo deny --all-features check` **`advisories ok, bans ok, licenses ok, sources ok`**, `make test-extensions` **`11/11 PASS` (`815` PASS, `0` FAIL)**.
+       - Frontend : `format:check` **OK**, `eslint --max-warnings 0 .` **0 warning**, `tsc --noEmit` **OK**, Vitest **`70/70` fichiers (`555/555` tests PASS)**, `vite build` **OK (`5.21s`)**.
+       - Python / Supply Chain / Dossier : `unittest discover -s tools` **`82/82 OK` (`skipped=1`)**, `generate_sbom.py --check-spdx --check` **OK (`1284/1284`, `missing: 0`)**, `validate.py .` **`0 errors, 0 warnings`**, `make examples-check` **`8/8 OK`**.
 
 0ax. **`2026-12-13T17:58:00+01:00` — `[EN ATTENTE CI]` Mandat Actif 41 (Unleash) : Couverture E2E Web « Triple-Oracle » (`18/18` vidéos H.264 `01..14` + `level-1..4`, sondes `unleash-authority.db` `backend-probes.json`, `visual-ux-audit.md`, `resilience-report.md`, `buttons-coverage.md`, `deployments-matrix.md`)** :
      - **Moteur Triple-Oracle & Correctifs `RED → GREEN`** :
