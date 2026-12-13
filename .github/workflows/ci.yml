@@ -114,7 +114,7 @@ jobs:
           set -o pipefail
           unset UNLEASH_LIVE_TESTS
           cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker
-          cargo test --workspace --all-features --locked --no-fail-fast -- --ignored \
+          cargo test --workspace --all-features --locked --no-fail-fast -- --ignored --test-threads=2 \
             --skip live_ --skip local_ollama_e2e_ \
             --skip t_f002_mysql_ --skip t_lot5_aiguard_bin_ --skip t_aiguard_live_cross_ \
             --skip ::nominal_generation_listener_fixture \

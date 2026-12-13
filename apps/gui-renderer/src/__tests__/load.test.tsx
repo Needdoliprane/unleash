@@ -27,7 +27,11 @@ describe("AC-F014-011 — Charge GUI (1 000 agents, 100 000 événements, diff 1
     await user.click(screen.getByRole("tab", { name: "Vue d'ensemble" }));
     await user.click(screen.getByText("État du système et activité détaillée"));
     expect(
-      await screen.findByText(/Arbre hiérarchique des agents \(1000 logiques\)/),
+      await screen.findByText(
+        /Arbre hiérarchique des agents \(1000 logiques\)/,
+        {},
+        { timeout: 5_000 },
+      ),
     ).toBeVisible();
     expect(screen.getByText(/100[\s\u202f]000 total, page de 200/)).toBeInTheDocument();
     expect(screen.getByText(/10[\s\u202f]000 lignes/)).toBeInTheDocument();

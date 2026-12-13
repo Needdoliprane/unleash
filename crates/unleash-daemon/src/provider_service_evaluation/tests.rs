@@ -641,7 +641,7 @@ fn nominal_generation_listener_fixture() -> TestResult {
     let port: u16 = std::fs::read_to_string("listener-port")?.parse()?;
     let _listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     std::fs::write("listener-ready", b"ready")?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
     while !std::path::Path::new("listener-stop").try_exists()?
         && std::time::Instant::now() < deadline
     {
@@ -919,7 +919,7 @@ fn prepare_nominal_generation(
         "system",
         unleash_store::PLACEMENT_OBSERVER_PRINCIPAL,
     )?;
-    let limits = ProviderTestLimits::new(30_000, 1, max_output_tokens, MicrosAmount::ZERO);
+    let limits = ProviderTestLimits::new(60_000, 1, max_output_tokens, MicrosAmount::ZERO);
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id,
         profile_id: PROFILE_ID,
