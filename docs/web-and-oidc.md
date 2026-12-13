@@ -26,7 +26,9 @@ Avec `persistent_confined_ui`, le proxy AI-Guard transmet le nom affiché signé
 
 Dans [`examples/07-web-ui-and-oidc/unleash-web-oidc.toml`](../examples/07-web-ui-and-oidc/unleash-web-oidc.toml) et [`deploy/web/unleash-web.example.toml`](../deploy/web/unleash-web.example.toml) :
 - **`unleash-operator`** (`allowed_roles`) : lecture complète + exécution des commandes autorisées (identité OIDC propagée jusqu'au ledger d'`unleashd`).
-- **`unleash-viewer`** (rôle lecture seule, explicité via `read_only_roles` ou reconnu sans rôle opérateur) : lecture seule (`GET /api/v1/operations`, `POST /api/v1/query/*`, `GET /api/v1/events`) ; toute commande `POST /api/v1/command/*` et tout import de secret `POST /api/v1/secrets/import-write-only` renvoient `403 Forbidden` sans toucher `unleashd`. Par défaut, si `unleash-viewer` n'est pas listé dans `allowed_roles` ni `read_only_roles`, la connexion OIDC est refusée fail-closed (`403`).
+- **`unleash-viewer`** autorise la liste des opérations, les requêtes et le flux d’événements. Les commandes et l’import de secret activé sous HTTPS renvoient `403 Forbidden` avant tout appel à `unleashd`.
+
+En OIDC, ajoutez le rôle lecteur à `allowed_roles` pour ouvrir l’accès lorsque cette liste est configurée. `read_only_roles` sert uniquement à préciser les droits après admission. Les rôles génériques du realm et les groupes de connexion ne rendent pas un lecteur opérateur. En cas de cumul, seuls `unleash-operator` et `unleash-admin` admis et non classés en lecture seule autorisent les mutations. Vérifiez les deux listes avant le déploiement, puis reconnectez les sessions existantes pour réévaluer les rôles.
 
 ## 4. Démarrer en mode OIDC derrière reverse proxy (`ovtp-ops`)
 
