@@ -60,8 +60,8 @@ L'overlay [`deploy/k8s/overlays/prod-ha/`](../deploy/k8s/overlays/prod-ha/kustom
 
 1. **Façade `Deployment/unleash-web` (`HA-Stateless`, actif-actif)** :
    - `replicas: 2`, `strategy: RollingUpdate (maxUnavailable: 0, maxSurge: 1)`, `topologySpreadConstraints` (`kubernetes.io/hostname`, `maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `lifecycle.preStop` (`sleep 5`), `terminationGracePeriodSeconds: 30`.
-   - **Sessions OIDC compatibles multi-Pod** : activer `session_signing_key_file` dans `[web]` (clé hexadécimale `>= 32` octets montée en `0400` dans un `emptyDir` RAM depuis un Secret K8s partagé). Chaque cookie `__Host-unleash_session` est signé en HMAC-SHA256 (`u1.<payload>.<sig>`, zéro jeton OIDC conservé, `INV-052`) : tout réplica valide la session issue d'un autre Pod sans coupure.
-   - Preuve automatisée : `cargo test --locked -p unleash-web --test ha_multi_pod` (2 réplicas live, arrêt du Pod A en pleine rafale → **0 erreur 5xx**, **0 erreur 401**, rejet `401` de tout cookie altéré ou mal signé, révocation logout).
+   - **Sessions OIDC entre réplicas**. Activer `session_signing_key_file` dans `[web]` (clé hexadécimale d’au moins 32 octets montée en `0400` dans un `emptyDir` RAM depuis un Secret K8s partagé). La signature HMAC-SHA256 permet la vérification du cookie sur un autre réplica. Celui-ci conserve les droits et la durée restante, dans la limite de sa propre politique. La dernière activité et les révocations restent en mémoire locale bornée. Le redémarrage ou le changement de réplica peut donc perdre leur trace.
+   - La cible `cargo test --locked -p unleash-web --test ha_multi_pod` exerce des serveurs de test. Qualifier séparément la bascule sur de vrais Pods, la révocation globale après logout et l’expiration après inactivité.
 
 2. **Plan de contrôle `Deployment/unleash-daemon` (`HA-Coordinator`, actif-passif)** :
    - `replicas: 2`, `topologySpreadConstraints` (`maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `terminationGracePeriodSeconds: 60`, adossé à MySQL 8.4 TLS (`ADR-21`) et NATS JetStream (`ADR-26`).

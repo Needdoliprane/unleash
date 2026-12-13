@@ -80,7 +80,8 @@ required_group = "unleash-operator"
 5. **`oidc` (Keycloak)** : flux **Authorization Code + PKCE S256** complet porté par `unleash-web` (BFF) :
    - `GET /api/v1/auth/oidc/login` : génère `state`, `nonce`, `code_verifier` (stockés dans cookie chiffré/signé court ou état serveur borné) et redirige vers l’endpoint d’autorisation découvert via `.well-known/openid-configuration` (HTTPS vérifié `rustls`, CA custom supportée pour PKI interne).
    - `GET /api/v1/auth/oidc/callback` : échange le `code`, vérifie la signature JWT contre JWKS, `iss`, `aud`, `exp`, `nbf`, `nonce`, ainsi que `allowed_roles` / `allowed_subjects` (fail-closed si vide ou manquant quand configuré).
-   - Les jetons `access_token` / `id_token` / `refresh_token` ne quittent jamais le serveur `unleash-web` ; le navigateur reçoit uniquement un cookie de session opaque `HttpOnly; Secure; SameSite=Strict`.
+   - Les jetons `access_token`, `id_token` et `refresh_token` restent sur le serveur `unleash-web`. Le navigateur reçoit un cookie de session `HttpOnly; Secure; SameSite=Strict`, opaque par défaut ou signé pour le partage entre réplicas.
+   - Le réplica qui importe une session signée respecte l’échéance d’origine et son propre plafond depuis l’émission. Un accès ne renouvelle que le délai d’inactivité. L’expiration locale entraîne un refus de réimportation dans la limite du cache de révocations. Le partage de la clé ne distribue ni les révocations ni les dates de dernière activité.
    - `POST /api/v1/auth/logout` : détruit la session côté serveur et propose/exécute la fin de session OIDC (`end_session_endpoint`) si disponible.
 
 ## 3. Contrat HTTP / SSE et pont `webBridge.ts`

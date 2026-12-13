@@ -145,6 +145,8 @@ struct SessionEntry {
     read_only: bool,
     csrf_token: Zeroizing<String>,
     created_at: Instant,
+    lifetime: Duration,
+    signed_expiry: Option<i64>,
     last_seen: Instant,
     oidc_end_session_endpoint: Option<String>,
 }
@@ -427,6 +429,11 @@ impl SessionStore {
                 read_only,
                 csrf_token,
                 created_at: now,
+                lifetime: self.ttl,
+                signed_expiry: self
+                    .signing_key
+                    .as_ref()
+                    .map(|_| now_unix.saturating_add(ttl_secs)),
                 last_seen: now,
                 oidc_end_session_endpoint,
             },
@@ -463,7 +470,7 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&key) {
-            if self.is_expired(entry, now) {
+            if self.expire_locally(entry, now) {
                 guard.remove(&key);
                 return None;
             }
@@ -483,6 +490,14 @@ impl SessionStore {
         let signing_key = self.signing_key.as_ref()?;
         let now_unix = Utc::now().timestamp();
         let payload = verify_signed_session_payload(signing_key, raw_token, now_unix)?;
+        let remaining =
+            Duration::from_secs(u64::try_from(payload.exp.checked_sub(now_unix)?).ok()?);
+        let age =
+            Duration::from_secs(u64::try_from(now_unix.saturating_sub(payload.iat).max(0)).ok()?);
+        let lifetime = remaining.min(self.ttl.checked_sub(age)?);
+        if lifetime.is_zero() {
+            return None;
+        }
         if self.is_revoked_id(&payload.sid, now_unix) {
             return None;
         }
@@ -512,6 +527,8 @@ impl SessionStore {
                 read_only: payload.ro,
                 csrf_token,
                 created_at: now,
+                lifetime,
+                signed_expiry: Some(payload.exp),
                 last_seen: now,
                 oidc_end_session_endpoint: payload.end,
             },
@@ -600,18 +617,97 @@ impl SessionStore {
     }
 
     fn is_expired(&self, entry: &SessionEntry, now: Instant) -> bool {
-        now.saturating_duration_since(entry.created_at) >= self.ttl
+        now.saturating_duration_since(entry.created_at) >= entry.lifetime
+            || entry
+                .signed_expiry
+                .is_some_and(|exp| exp <= Utc::now().timestamp())
             || now.saturating_duration_since(entry.last_seen) >= self.idle_timeout
     }
 
+    fn expire_locally(&self, entry: &SessionEntry, now: Instant) -> bool {
+        if !self.is_expired(entry, now) {
+            return false;
+        }
+        // Une session inactive ne doit pas revenir par le chemin d’import signé.
+        if let Some(exp) = entry.signed_expiry
+            && exp > Utc::now().timestamp()
+        {
+            self.record_revoked_id(&entry.session_id, exp);
+        }
+        true
+    }
+
     fn purge_expired_locked(&self, map: &mut HashMap<[u8; 32], SessionEntry>, now: Instant) {
-        map.retain(|_, entry| !self.is_expired(entry, now));
+        map.retain(|_, entry| !self.expire_locally(entry, now));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m37_signed_replica_keeps_original_expiry_and_read_only_access() {
+        let key = Zeroizing::new(generate_random_token_256().unwrap().as_bytes().to_vec());
+        let replica = SessionStore::with_capacity_and_signing_key(
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            8,
+            Some(key.clone()),
+        );
+        let now_unix = Utc::now().timestamp();
+        let token = sign_session_payload(
+            &key,
+            &SignedSessionPayload {
+                v: 1,
+                sid: generate_session_id().unwrap(),
+                act: "oidc:reader".into(),
+                dn: None,
+                ro: true,
+                csrf: generate_random_token_256().unwrap().to_string(),
+                iat: now_unix - 540,
+                exp: now_unix + 60,
+                end: None,
+            },
+        )
+        .unwrap();
+        let now = Instant::now();
+        assert!(replica.get_and_touch_at(&token, now).unwrap().read_only);
+        assert!(
+            replica
+                .get_and_touch_at(&token, now + Duration::from_secs(30))
+                .is_some()
+        );
+        assert!(
+            replica
+                .get_and_touch_at(&token, now + Duration::from_secs(60))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn m37_signed_idle_expiry_survives_direct_lookup_and_purge() {
+        for purge in [false, true] {
+            let key = Zeroizing::new(generate_random_token_256().unwrap().as_bytes().to_vec());
+            let store = SessionStore::with_capacity_and_signing_key(
+                Duration::from_secs(600),
+                Duration::from_secs(3),
+                8,
+                Some(key),
+            );
+            let session = store
+                .create_or_rotate(None, "oidc:reader".into(), None)
+                .unwrap()
+                .created;
+            let now = Instant::now() + Duration::from_secs(4);
+            if purge {
+                store.purge_expired_locked(&mut store.sessions.lock().unwrap(), now);
+            } else {
+                assert!(store.get_and_touch_at(&session.cookie_token, now).is_none());
+            }
+            assert!(store.get_and_touch_at(&session.cookie_token, now).is_none());
+        }
+    }
 
     #[test]
     fn session_store_hashes_tokens_rotates_and_enforces_ttl_and_idle() {

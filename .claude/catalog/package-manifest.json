@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "6ccb00a29af05bbcf1f426fe68af8a49e8c544e554f04d1d6049908ba557d2b1",
+  "source_tree_digest": "6a662b71575eea3e5a58692195cb6c3cdac12d1d6798e1bac0150add812d78ad",
   "files": [
     {
       "path": "INDEX.md",
@@ -2862,8 +2862,8 @@
     },
     {
       "path": "specs/remote-web-ui.md",
-      "sha256": "baea1b994146f60c1ef593e65afb0c13773f682bd80a877937bc39d13320bc9d",
-      "bytes": 12728,
+      "sha256": "710ca9076e303d7876e9317a8aa5d12ce339a169311a9814cef84cdfd9916610",
+      "bytes": 13140,
       "media_type": "text/markdown"
     },
     {
