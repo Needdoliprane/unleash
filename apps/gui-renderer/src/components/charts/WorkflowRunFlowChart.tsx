@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { useEffect, useRef } from "react";
 import { Bar, BarChart, Tooltip, XAxis, YAxis } from "recharts";
-import { CheckCircle2, Circle, Clock, PauseCircle, XCircle } from "lucide-react";
+import { CheckCircle2, Circle, Clock, PauseCircle, ShieldAlert, XCircle } from "lucide-react";
 import { ChartFrame } from "./ChartFrame";
 import {
   CHART_TOOLTIP_ITEM_STYLE,
@@ -9,6 +10,24 @@ import {
   CHART_TOOLTIP_STYLE,
   prefersReducedMotion,
 } from "./chartHelpers";
+
+export type LiveWorkflowStepState =
+  "pending" | "running" | "awaiting_approval" | "succeeded" | "failed";
+
+export type LiveWorkflowStepProgress = {
+  readonly id: string;
+  readonly label: string;
+  readonly state: LiveWorkflowStepState;
+  readonly detail?: string;
+};
+
+const LIVE_STEP_STATE_LABELS: Readonly<Record<LiveWorkflowStepState, string>> = {
+  pending: "En attente",
+  running: "En cours",
+  awaiting_approval: "Approbation requise",
+  succeeded: "Terminé",
+  failed: "Échec",
+};
 
 const STAGE_ORDER = [
   { key: "prepared", label: "Préparation" },
@@ -49,14 +68,17 @@ export function WorkflowRunFlowChart({
   batchCompleted,
   batchFailed,
   batchTotal,
+  liveSteps = [],
 }: {
   readonly state: string;
   readonly stepCount?: number;
   readonly batchCompleted?: number;
   readonly batchFailed?: number;
   readonly batchTotal?: number;
+  readonly liveSteps?: readonly LiveWorkflowStepProgress[];
 }) {
   const animate = !prefersReducedMotion();
+  const activePillRef = useRef<HTMLLIElement>(null);
   const normalized = state.toLowerCase();
   const currentIdx = resolveStageIndex(normalized);
   const isTerminalFailure =
@@ -79,6 +101,37 @@ export function WorkflowRunFlowChart({
   const failed = batchFailed ?? 0;
   const remaining = hasBatch ? Math.max(0, batchTotal - completed - failed) : 0;
 
+  const hasLiveSteps = liveSteps.length > 0;
+  const totalLiveSteps = Math.max(liveSteps.length, typeof stepCount === "number" ? stepCount : 0);
+  const completedLiveSteps = liveSteps.filter((step) => step.state === "succeeded").length;
+  const activeLiveStep =
+    liveSteps.find((step) => step.state === "running" || step.state === "awaiting_approval") ??
+    liveSteps.find((step) => step.state === "failed") ??
+    null;
+  const progressPercent = hasLiveSteps
+    ? Math.round((completedLiveSteps / Math.max(1, totalLiveSteps)) * 100)
+    : hasBatch
+      ? Math.round((completed / Math.max(1, batchTotal)) * 100)
+      : normalized === "completed" ||
+          normalized === "succeeded" ||
+          normalized === "réussi" ||
+          normalized === "terminé"
+        ? 100
+        : currentIdx === 1
+          ? 50
+          : 0;
+
+  useEffect(() => {
+    const el = activePillRef.current;
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({
+        behavior: animate ? "smooth" : "auto",
+        block: "nearest",
+        inline: "center",
+      });
+    }
+  }, [activeLiveStep?.id, animate]);
+
   const batchData = hasBatch
     ? [
         { label: "Réussis", count: completed, fill: "var(--color-success)" },
@@ -96,13 +149,59 @@ export function WorkflowRunFlowChart({
       <div className="ui-chart-header">
         <div>
           <span className="ui-chart-kicker">Chronologie d’exécution</span>
-          {typeof stepCount === "number" && stepCount > 0 ? (
+          {totalLiveSteps > 0 ? (
             <span className="ui-chart-metric-unit">
-              {stepCount} étape{stepCount > 1 ? "s" : ""} dans le flux
+              {hasLiveSteps
+                ? `${String(completedLiveSteps)} / ${String(totalLiveSteps)} étape${totalLiveSteps > 1 ? "s" : ""} terminée${completedLiveSteps > 1 ? "s" : ""}`
+                : `${String(totalLiveSteps)} étape${totalLiveSteps > 1 ? "s" : ""} dans le flux`}
             </span>
           ) : null}
         </div>
+        <span className="ui-flow-progress-pct" aria-hidden="true">
+          {String(progressPercent)} %
+        </span>
       </div>
+
+      <div
+        className="ui-flow-progress-track"
+        role="progressbar"
+        data-testid="workflow-run-progress-bar"
+        aria-label="Avancement global du workflow"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={progressPercent}
+      >
+        <div
+          className="ui-flow-progress-fill"
+          data-status={
+            isTerminalFailure
+              ? "failed"
+              : isPaused
+                ? "paused"
+                : progressPercent >= 100
+                  ? "done"
+                  : "active"
+          }
+          style={{ width: `${String(progressPercent)}%` }}
+        />
+      </div>
+
+      {activeLiveStep ? (
+        <div
+          className="ui-flow-active-callout"
+          data-testid="workflow-active-step-callout"
+          data-step-state={activeLiveStep.state}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="ui-flow-active-dot" aria-hidden="true" />
+          <strong>{activeLiveStep.label}</strong>
+          <span className="ui-flow-active-state-label">
+            {LIVE_STEP_STATE_LABELS[activeLiveStep.state]}
+            {activeLiveStep.detail ? ` · ${activeLiveStep.detail}` : ""}
+          </span>
+        </div>
+      ) : null}
 
       <ol className="ui-flow-steps">
         {STAGE_ORDER.map((stage, index) => {
@@ -143,6 +242,44 @@ export function WorkflowRunFlowChart({
           );
         })}
       </ol>
+
+      {hasLiveSteps ? (
+        <ol
+          className="ui-flow-live-strip"
+          data-testid="workflow-live-steps-strip"
+          aria-label="Étapes détaillées en cours d’exécution"
+        >
+          {liveSteps.map((step, idx) => {
+            const isActiveTarget = activeLiveStep?.id === step.id;
+            return (
+              <li
+                key={step.id}
+                ref={isActiveTarget ? activePillRef : undefined}
+                className="ui-flow-live-pill"
+                data-step-id={step.id}
+                data-step-state={step.state}
+                aria-current={step.state === "running" ? "step" : undefined}
+              >
+                <span className="ui-flow-live-pill-icon" aria-hidden="true">
+                  {step.state === "succeeded" ? (
+                    <CheckCircle2 size={14} strokeWidth={2} />
+                  ) : step.state === "failed" ? (
+                    <XCircle size={14} strokeWidth={2} />
+                  ) : step.state === "awaiting_approval" ? (
+                    <ShieldAlert size={14} strokeWidth={2} />
+                  ) : step.state === "running" ? (
+                    <Clock size={14} strokeWidth={2} />
+                  ) : (
+                    <Circle size={14} strokeWidth={1.75} />
+                  )}
+                </span>
+                <span className="ui-flow-live-pill-index">{String(idx + 1)}</span>
+                <span className="ui-flow-live-pill-label">{step.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
 
       {hasBatch ? (
         <ChartFrame height={110} defaultWidth={320}>

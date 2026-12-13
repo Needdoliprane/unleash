@@ -757,6 +757,178 @@
   font-size: 0.8125rem;
   font-weight: 600;
   color: var(--color-text-secondary);
+  transition:
+    background-color 220ms ease,
+    border-color 220ms ease,
+    color 220ms ease;
+}
+
+.ui-flow-progress-pct {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+}
+
+.ui-flow-progress-track {
+  position: relative;
+  width: 100%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border);
+  overflow: hidden;
+}
+
+.ui-flow-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-border);
+  transition:
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease;
+}
+
+.ui-flow-progress-fill[data-status="done"] {
+  background: var(--color-success);
+}
+
+.ui-flow-progress-fill[data-status="paused"] {
+  background: var(--color-attention);
+}
+
+.ui-flow-progress-fill[data-status="failed"] {
+  background: var(--color-danger);
+}
+
+.ui-flow-active-callout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-accent-border);
+  background: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface));
+  font-size: 0.8125rem;
+  color: var(--color-text-primary);
+}
+
+.ui-flow-active-callout[data-step-state="awaiting_approval"] {
+  border-color: color-mix(in srgb, var(--color-attention) 50%, var(--color-border));
+  background: color-mix(in srgb, var(--color-attention) 12%, var(--color-surface));
+}
+
+.ui-flow-active-callout[data-step-state="failed"] {
+  border-color: color-mix(in srgb, var(--color-danger) 50%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+}
+
+.ui-flow-active-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-success);
+  flex: none;
+}
+
+.ui-flow-active-callout[data-step-state="awaiting_approval"] .ui-flow-active-dot {
+  background: var(--color-attention);
+}
+
+.ui-flow-active-callout[data-step-state="failed"] .ui-flow-active-dot {
+  background: var(--color-danger);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-flow-active-callout[data-step-state="running"] .ui-flow-active-dot {
+    animation: ui-flow-dot-pulse 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes ui-flow-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.25);
+  }
+}
+
+.ui-flow-active-state-label {
+  margin-left: auto;
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.ui-flow-live-strip {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0 4px;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.ui-flow-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 240px;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition:
+    background-color 220ms ease,
+    border-color 220ms ease,
+    color 220ms ease,
+    transform 200ms ease;
+}
+
+.ui-flow-live-pill[data-step-state="succeeded"] {
+  border-color: color-mix(in srgb, var(--color-success) 42%, var(--color-border));
+  background: color-mix(in srgb, var(--color-success) 10%, var(--color-surface));
+  color: var(--color-success);
+}
+
+.ui-flow-live-pill[data-step-state="running"] {
+  border-color: var(--color-accent-border);
+  background: color-mix(in srgb, var(--color-accent) 18%, var(--color-surface));
+  color: var(--color-text-primary);
+}
+
+.ui-flow-live-pill[data-step-state="awaiting_approval"] {
+  border-color: color-mix(in srgb, var(--color-attention) 52%, var(--color-border));
+  background: color-mix(in srgb, var(--color-attention) 12%, var(--color-surface));
+  color: var(--color-attention);
+}
+
+.ui-flow-live-pill[data-step-state="failed"] {
+  border-color: color-mix(in srgb, var(--color-danger) 50%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+  color: var(--color-danger);
+}
+
+.ui-flow-live-pill-index {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.ui-flow-live-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ui-flow-step[data-status="done"] {

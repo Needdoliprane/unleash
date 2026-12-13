@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  WorkflowRunFlowChart,
+  type LiveWorkflowStepProgress,
+} from "../components/charts/WorkflowRunFlowChart";
+import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import type { WorkflowGraphData } from "../components/workflows/workflowGraphModel";
+import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
+import type { TransportAdapter } from "../ipc/types";
+
+type EventSubscriber = Parameters<TransportAdapter["subscribeEvents"]>[1];
+type EventNotif = Parameters<EventSubscriber>[0];
+
+afterEach(cleanup);
+
+function makeLinearGraph(
+  states: readonly [string | undefined, string | undefined, string | undefined],
+): WorkflowGraphData {
+  return {
+    fromDefinition: true,
+    nodes: [
+      { id: "in", label: "Entrée", kind: "input", column: 0, row: 0, state: "running" },
+      {
+        id: "step-1",
+        label: "Collecter pièces",
+        kind: "action",
+        column: 1,
+        row: 0,
+        ...(states[0] ? { state: states[0] } : {}),
+      },
+      {
+        id: "step-2",
+        label: "Valider conformité",
+        kind: "action",
+        column: 2,
+        row: 0,
+        ...(states[1] ? { state: states[1] } : {}),
+      },
+      {
+        id: "step-3",
+        label: "Publier synthèse",
+        kind: "action",
+        column: 3,
+        row: 0,
+        ...(states[2] ? { state: states[2] } : {}),
+      },
+    ],
+    edges: [
+      { from: "in", to: "step-1", label: "Départ" },
+      { from: "step-1", to: "step-2", label: "Puis" },
+      { from: "step-2", to: "step-3", label: "Puis" },
+    ],
+  };
+}
+
+describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)", () => {
+  it("affiche chaque transition d’étape PENDING -> RUNNING -> AWAITING_APPROVAL -> SUCCEEDED sans téléportation dans WorkflowRunFlowChart", () => {
+    const initialSteps: LiveWorkflowStepProgress[] = [
+      { id: "step-1", label: "Collecter pièces", state: "running" },
+      { id: "step-2", label: "Valider conformité", state: "pending" },
+      { id: "step-3", label: "Publier synthèse", state: "pending" },
+    ];
+
+    const { rerender } = render(
+      <WorkflowRunFlowChart state="running" stepCount={3} liveSteps={initialSteps} />,
+    );
+
+    const bar = screen.getByTestId("workflow-run-progress-bar");
+    expect(bar.getAttribute("aria-valuenow")).toBe("0");
+    expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
+      /Collecter pièces/i,
+    );
+    const strip = screen.getByTestId("workflow-live-steps-strip");
+    expect(
+      Array.from(strip.querySelectorAll("[data-step-state]")).map((el) =>
+        el.getAttribute("data-step-state"),
+      ),
+    ).toEqual(["running", "pending", "pending"]);
+
+    rerender(
+      <WorkflowRunFlowChart
+        state="paused"
+        stepCount={3}
+        liveSteps={[
+          { id: "step-1", label: "Collecter pièces", state: "succeeded" },
+          { id: "step-2", label: "Valider conformité", state: "awaiting_approval" },
+          { id: "step-3", label: "Publier synthèse", state: "pending" },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-run-progress-bar").getAttribute("aria-valuenow")).toBe(
+      "33",
+    );
+    expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
+      /Valider conformité/i,
+    );
+    expect(
+      Array.from(
+        screen.getByTestId("workflow-live-steps-strip").querySelectorAll("[data-step-state]"),
+      ).map((el) => el.getAttribute("data-step-state")),
+    ).toEqual(["succeeded", "awaiting_approval", "pending"]);
+
+    rerender(
+      <WorkflowRunFlowChart
+        state="succeeded"
+        stepCount={3}
+        liveSteps={[
+          { id: "step-1", label: "Collecter pièces", state: "succeeded" },
+          { id: "step-2", label: "Valider conformité", state: "succeeded" },
+          { id: "step-3", label: "Publier synthèse", state: "succeeded" },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-run-progress-bar").getAttribute("aria-valuenow")).toBe(
+      "100",
+    );
+    expect(
+      Array.from(
+        screen.getByTestId("workflow-live-steps-strip").querySelectorAll("[data-step-state]"),
+      ).map((el) => el.getAttribute("data-step-state")),
+    ).toEqual(["succeeded", "succeeded", "succeeded"]);
+  });
+
+  it("allume nœuds actifs + arêtes en flux + suivi doux débrayable (WCAG 2.2.2) dans WorkflowGraph", () => {
+    const scrollToSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: scrollToSpy,
+    });
+
+    const { rerender, container } = render(
+      <WorkflowGraph
+        title="Graphe live"
+        graph={makeLinearGraph(["running", undefined, undefined])}
+      />,
+    );
+
+    const node1 = container.querySelector('[data-workflow-node="step-1"]');
+    expect(node1?.getAttribute("data-active")).toBe("true");
+    const edges1 = Array.from(container.querySelectorAll(".workflow-graph-link")).map((el) =>
+      el.getAttribute("data-edge-state"),
+    );
+    expect(edges1).toEqual(["active", "idle", "idle"]);
+
+    const followToggle = screen.getByTestId("workflow-graph-follow-toggle");
+    expect(followToggle).toHaveTextContent(/Figer la vue/i);
+
+    scrollToSpy.mockClear();
+    rerender(
+      <WorkflowGraph
+        title="Graphe live"
+        graph={makeLinearGraph(["succeeded", "running", undefined])}
+      />,
+    );
+
+    const edges2 = Array.from(container.querySelectorAll(".workflow-graph-link")).map((el) =>
+      el.getAttribute("data-edge-state"),
+    );
+    expect(edges2).toEqual(["done", "active", "idle"]);
+    expect(scrollToSpy).toHaveBeenCalled();
+
+    // Arrêt du suivi automatique (WCAG 2.2.2 Pause, Stop, Hide)
+    fireEvent.click(followToggle);
+    expect(followToggle).toHaveTextContent(/Suivre l’étape active/i);
+    scrollToSpy.mockClear();
+    rerender(
+      <WorkflowGraph
+        title="Graphe live"
+        graph={makeLinearGraph(["succeeded", "succeeded", "running"])}
+      />,
+    );
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it("ouvre l’abonnement SSE dès l’état prepared pour ne manquer aucune transition d’étape au démarrage", async () => {
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const runId = "22222222-2222-4222-8222-222222222222";
+    const versionId = "33333333-3333-4333-8333-333333333333";
+    let subscriber: EventSubscriber | null = null;
+    let runState = "prepared";
+
+    const subscribeEventsSpy = vi.fn((_req: unknown, cb: EventSubscriber) => {
+      subscriber = cb;
+      return Promise.resolve({ close: vi.fn() });
+    });
+    const transport: TransportAdapter = {
+      isConnected: () => true,
+      executeQuery: vi.fn((op) => {
+        if (op === "ListProjects") {
+          return Promise.resolve({
+            result: {
+              items: [{ project_id: projectId, name: "Astérive Systèmes", root_path: "/tmp" }],
+              coverage: { status: "complete" },
+              next_cursor: null,
+            },
+          });
+        }
+        if (op === "ListRuns") {
+          return Promise.resolve({
+            result: {
+              project_id: projectId,
+              items: [
+                {
+                  run_id: runId,
+                  workflow_version_id: versionId,
+                  state: runState,
+                  revision: runState === "prepared" ? 1 : 2,
+                },
+              ],
+              coverage: { status: "complete" },
+              next_cursor: null,
+            },
+          });
+        }
+        if (op === "ListWorkflows") {
+          return Promise.resolve({ result: { items: [] } });
+        }
+        if (op === "GetRun") {
+          return Promise.resolve({
+            result: {
+              project_id: projectId,
+              run_id: runId,
+              state: runState,
+              purpose: "operational",
+              revision: runState === "prepared" ? 1 : 2,
+              mission_id: "44444444-4444-4444-8444-444444444444",
+              workflow_version_id: versionId,
+              definition_hash: "sha256:abc",
+              effective_bundle_hash: "sha256:def",
+              steps:
+                runState === "running"
+                  ? [{ step_id: "s1", definition_node_id: "collecte_factures", state: "running" }]
+                  : [],
+              replay_actions: [],
+              replay_workers: [],
+              for_each_cursors: [],
+            },
+          });
+        }
+        return Promise.resolve({ result: {} });
+      }),
+      submitCommand: vi.fn(),
+      subscribeEvents: subscribeEventsSpy,
+      close: vi.fn(),
+    } as unknown as TransportAdapter;
+
+    render(<WorkflowRunPanel transport={transport} daemonReady />);
+    const openBtn = await screen.findByRole("button", { name: new RegExp(runId) });
+    fireEvent.click(openBtn);
+
+    await waitFor(() => {
+      expect(subscribeEventsSpy).toHaveBeenCalled();
+    });
+
+    runState = "running";
+    const fireSubscriber = subscriber as EventSubscriber | null;
+    fireSubscriber?.({
+      kind: "events",
+      events: [
+        {
+          event_id: "ev-1",
+          seq: 1,
+          aggregate_id: runId,
+          event_type: "StepStarted",
+          payload: { run_id: runId },
+        },
+      ],
+    } as unknown as EventNotif);
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
+          /Collecte factures/i,
+        );
+      },
+      { timeout: 1000 },
+    );
+  });
+});

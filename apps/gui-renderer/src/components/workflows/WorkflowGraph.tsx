@@ -361,6 +361,41 @@ function GraphLinkLabel({
 
 type Selection = { kind: "node"; id: string } | { kind: "edge"; edge: WorkflowGraphEdge };
 
+const ACTIVE_NODE_STATES = new Set([
+  "running",
+  "dispatching",
+  "dispatched",
+  "in_flight",
+  "queued",
+  "ready",
+  "waiting_evidence",
+  "awaiting_observation",
+  "approval_required",
+  "awaiting_approval",
+  "approval_pending",
+  "awaiting_decision",
+]);
+
+const DONE_NODE_STATES = new Set(["succeeded", "completed", "observed_success"]);
+const FAILED_NODE_STATES = new Set(["failed", "observed_failure", "outcome_unknown", "revoked"]);
+
+function resolveEdgeRuntimeState(
+  from: WorkflowGraphNode,
+  to: WorkflowGraphNode,
+): "active" | "done" | "failed" | "idle" {
+  const toState = to.state ?? "";
+  const fromState = from.state ?? "";
+  if (FAILED_NODE_STATES.has(toState)) return "failed";
+  if (ACTIVE_NODE_STATES.has(toState)) return "active";
+  if (
+    DONE_NODE_STATES.has(toState) &&
+    (from.kind === "input" || from.kind === "run" || DONE_NODE_STATES.has(fromState))
+  ) {
+    return "done";
+  }
+  return "idle";
+}
+
 export function WorkflowGraph({
   graph,
   title,
@@ -395,8 +430,20 @@ export function WorkflowGraph({
   const labelsReadable = renderedLabelSize >= 10.8 - 0.0001;
   const [fitLimit, setFitLimit] = useState<string | null>(null);
   const [fitAnchor, setFitAnchor] = useState<{ left: number; top: number } | null>(null);
+  const [followActive, setFollowActive] = useState(true);
+  const lastFollowedNodeId = useRef<string | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const liveActiveNode = graph.nodes.find(
+    (node) =>
+      node.kind !== "input" &&
+      node.kind !== "output" &&
+      (ACTIVE_NODE_STATES.has(node.state ?? "") ||
+        nodeActivity(node).attempts.some((attempt) => attempt.state === "running")),
+  );
+  const hasRuntimeStates = graph.nodes.some(
+    (node) => node.kind !== "input" && node.kind !== "output" && Boolean(node.state),
+  );
   const selectedId =
     selectedNodeId !== undefined
       ? selectedNodeId
@@ -435,6 +482,36 @@ export function WorkflowGraph({
     surface.scrollLeft = fitAnchor.left;
     surface.scrollTop = fitAnchor.top;
   }, [fitAnchor]);
+
+  useEffect(() => {
+    const surface = scroller.current;
+    if (!surface || !followActive || !liveActiveNode || drag.current) return;
+    if (lastFollowedNodeId.current === liveActiveNode.id) return;
+    lastFollowedNodeId.current = liveActiveNode.id;
+    const pt = position(liveActiveNode, textScale);
+    const targetLeft = Math.max(
+      0,
+      pt.x * zoom - Math.max(0, (surface.clientWidth - NODE_WIDTH * textScale * zoom) / 2),
+    );
+    const targetTop = Math.max(
+      0,
+      pt.y * zoom - Math.max(0, (surface.clientHeight - NODE_HEIGHT * textScale * zoom) / 2),
+    );
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof surface.scrollTo === "function") {
+      surface.scrollTo({
+        left: targetLeft,
+        top: targetTop,
+        behavior: reduced ? "auto" : "smooth",
+      });
+    } else {
+      surface.scrollLeft = targetLeft;
+      surface.scrollTop = targetTop;
+    }
+  }, [followActive, liveActiveNode, textScale, zoom]);
 
   useEffect(() => {
     const graphRegion = section.current;
@@ -647,12 +724,14 @@ export function WorkflowGraph({
                       if (!from || !to) return null;
                       const { d, labelX, labelY } = edgePlacement(from, to, edge);
                       const open = selectedEdge === edge;
+                      const edgeState = resolveEdgeRuntimeState(from, to);
                       return (
                         <g
                           key={`${edge.from}>${edge.to}:${edge.label}`}
                           className="workflow-graph-link"
                           role="button"
                           data-edge-kind={edge.bindings ? "data" : "control"}
+                          data-edge-state={edgeState}
                           tabIndex={0}
                           aria-label={`${from.label} → ${to.label} · ${edge.label}`}
                           aria-pressed={open}
@@ -704,7 +783,11 @@ export function WorkflowGraph({
                     activity.attempts.some((attempt) => attempt.approval_required === true) ||
                     activity.actions.some((action) => action.state === "approval_required");
                   const showApproval = approvalRequired && node.state !== "approval_required";
-                  const isActive = activity.attempts.some((attempt) => attempt.state === "running");
+                  const isActive =
+                    node.kind !== "input" &&
+                    node.kind !== "output" &&
+                    (ACTIVE_NODE_STATES.has(node.state ?? "") ||
+                      activity.attempts.some((attempt) => attempt.state === "running"));
                   const summary = showApproval
                     ? workflowStateLabel("approval_required")
                     : activitySummary(activity);
@@ -858,6 +941,17 @@ export function WorkflowGraph({
             >
               Ajuster à la vue
             </Button>
+            {hasRuntimeStates ? (
+              <Button
+                className="control-button"
+                data-testid="workflow-graph-follow-toggle"
+                onPress={() => {
+                  setFollowActive((prev) => !prev);
+                }}
+              >
+                {followActive ? "Figer la vue" : "Suivre l’étape active"}
+              </Button>
+            ) : null}
           </div>
         </div>
         {inspectorOpen ? (

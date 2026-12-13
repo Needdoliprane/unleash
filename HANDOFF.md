@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-14T00:34:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-14T00:52:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (M48 — Extension Tests par Extensions `14/14` = `1 166` PASS + 3 Démos Vidéo Flagship Triple-Oracle zéro triche `18..20` → `24/24 PASS`, sur socle Mandat Actif 46 `e93aba9f` / OCI `sha-51bdffb7`)
-- **SHA Git de départ (M48)** : `e93aba9f` (`origin/dev`, socle M46 + M47, OCI qualifié `sha-51bdffb7@sha256:50b06264544a44389c67657309de14e852dc06e60a4c9c1c45a02e4ac508ea55`)
+- **Branche active** : `feat/m51-youtube-1080p-matrix` (Mandat Actif 51 — Couverture E2E Féroce « Matrice 100 % Cas/Boutons/Branches », Configuration Honnête Sans Triche, Fluidité Visuelle d'Avancement Workflow & Vidéos Full HD 1080p YouTube)
+- **SHA Git de départ (Mandat Actif 51)** : `2952b6eb176e4cbb1814dcdc40cee49cb59cc04c` (`dev == main == origin/dev == origin/main`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `51bdffb7ee96c39a4848571a0cdc9cfd4e2d6a9d` (`sha-51bdffb7@sha256:50b06264544a44389c67657309de14e852dc06e60a4c9c1c45a02e4ac508ea55` — CI `#49168379053` `5/5` + `container-image` `#49168379058` `6/6` Scout `0C/0H fixable`, miroité bit-à-bit sur Harbor DEV, qualifié DEV `10/10` + QA `11/11` + HA `0 GAP` + pod-kill `PASS`)
-- **État `git status`** : `[DONE]` (intégré sur `dev` et poussé sur `origin/dev` ; `main` promue `--ff-only` sur le dernier SHA `dev` certifié CI+Scout+QA ; worktree temporaire `.claude/worktrees/g0048-magic-demos-extensions` et branche `feat/m48-magic-demos-extensions` supprimés ; zéro tag `v*`).
+- **État `git status`** : `[EN COURS]` Lot 1 `[DONE]` (fluidité visuelle workflow `72/72` Vitest `564/564` PASS, `format:check`, `tsc`, `eslint --max-warnings 0`, `vite build` `4.09s`) → Lot 2 `[EN COURS]` (YouTube 1080p Full HD `1920×1080` + `ffprobe` + kit `thumbnail.png`/`chapters.txt`/`youtube-description.md` + réécriture zéro-triche workflows `02`/`03`/`level-4`).
 
 ### Runs CI / Pipelines asynchrones
 - `ci` (`dev`) sur `51bdffb7` : https://github.com/Needdoliprane/unleash/actions/runs/49168379053 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
@@ -22,6 +22,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0bb. **`2026-12-14T00:44:00+01:00` — `[EN COURS]` Mandat Actif 51 (`Unleash`, branche `feat/m51-youtube-1080p-matrix`) : Fluidité Visuelle d'Avancement Workflow, Configuration Honnête Sans Triche, Matrice 100 % (`B1..B5`) & Vidéos Full HD 1080p YouTube** :
+     - **Lot 1 (`[DONE]`)** : élimination du saut visuel d'avancement des étapes de workflow (`WorkflowRunPanel.tsx` abonnement SSE dès `prepared` + throttle `40 ms` + polling `400 ms` + extraction étapes live ; `WorkflowRunFlowChart.tsx` barre de progression fluide + ruban d'étapes temps réel ; `WorkflowGraph.tsx` & `workflowGraph.css` surbrillance active, flux arêtes animé `prefers-reduced-motion: no-preference`, auto-suivi doux de l'étape active avec contrôle Pause/Suivre WCAG 2.2.2) + test `RED → GREEN` `workflowFluidProgress.test.tsx`. Preuve : `format:check` OK, `tsc --noEmit` OK, `eslint --max-warnings 0` OK, Vitest **`72/72` fichiers (`564/564` tests PASS)**, `vite build` **`4.09 s`**.
+     - **Lot 2 (`[EN COURS]`)** : mise à niveau YouTube Full HD `1920×1080` (`ffmpeg` H.264 High CRF 18 30 fps `yuv420p` `+faststart`, vérification `ffprobe`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`) + réécriture zéro-triche des parcours workflow (`02`, `03`, `level-4`) en construction manuelle + assistant IA live.
+     - **Lot 3 (`[À FAIRE]`)** : matrice exhaustive 100 % cas/boutons/branches `B1..B5` (`functional-matrix.md` + `functional-matrix.json` + `buttons-coverage.md` + `visual-ux-audit.md` + `resilience-report.md` + `INDEX.md`, `0` `test.skip`, Quadruple-Oracle sur vraie stack).
+     - **Lot 4 (`[À FAIRE]`)** : portes complètes, CI + Docker Scout `0C/0H fixable`, bascule OCI DEV/QA/`prod-ha` + qualification live DEV/QA, promotion `--ff-only` `dev → main` (zéro tag `v*`).
 
 0ba. **`2026-12-14T00:34:00+01:00` — `[DONE]` M48 (« Magie pure, zéro triche ») : Extension `make test-extensions` (`14/14 PASS`, `1 166` tests) & 3 Nouvelles Démos Flagship Triple-Oracle (`18..20` → `24/24 PASS`, dont Kubernetes QA Live + HA 3 Pods + OIDC `viewer`)** :
      - **Lot 1 — Tests par Extensions (`11 → 14` suites, `1 166` tests PASS, `0` FAIL)** :
