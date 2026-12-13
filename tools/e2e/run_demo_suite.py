@@ -114,6 +114,7 @@ CATALOGUE_DEMOS = [
     ("11-knowledge-studio-et-connecteurs", "11 — Knowledge, Studio Skills/Contrats, Connecteurs & Palette ⌘K", "11-knowledge-studio-et-connecteurs.spec.ts", "Indexation & découverte Knowledge, raccourci OVPT Scribe `#doc/<doc_id>`, Connecteurs anti-SSRF, éditeur `SkillDraftEditor`, palette `⌘K` et thème Clair/Sombre"),
     ("12-worker-persistant-ui-confine-proxy-aiguard", "12 — Worker Persistant Confiné derrière Proxy AI-Guard (`/ui-proxy/workspaces/<id>`)", "12-worker-persistant-ui-confine-proxy-aiguard.spec.ts", "Accès confiné `UNLEASH_WEB_BASE_PATH`, signature HMAC `x-aiguard-*` + UTF-8 accentué, tâche réelle, pause `SIGTERM`/reprise SQLite intacte et coupure `403` immédiate sur révocation"),
     ("13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee", "13 — Catalogue 7 Workflows AIFM CDR & Connaissance Partagée", "13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee.spec.ts", "Suivi et exécution du catalogue de 7 workflows métiers AIFM (RH SIRH CDR PNG, Review PR Forgejo, Audit 14-26 étapes, Rapprochement CSV) + document AIFM/Scribe `#doc/<doc_id>` exploité par question IA réelle dans Unleash"),
+    ("14-resilience-moteur-concurrence-stale-et-f5", "14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 & Libération Workers", "14-resilience-moteur-concurrence-stale-et-f5.spec.ts", "Double-clics Démarrer/Annuler (1 seul effet SQLite), `STALE_EVIDENCE` réel serveur + rafraîchissement, bascule SSE & `F5` en plein run, CSV mal formé/Unicode, `390px`/`768px`/`1440px` + `0` worker/réservation bloqué"),
 ]
 
 
@@ -548,14 +549,200 @@ class LocalEgressServer:
         self.httpd.server_close()
 
 
-class DemoControlServer:
-    """API HTTP locale de contrôle des démos (GuardPort mode, PTY spawn, OIDC viewer frais)."""
+def _probe_partner_http_status(url: str, timeout_s: float = 2.0) -> int | None:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        ctx = ssl._create_unverified_context() if url.startswith("https://") else None
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout_s) as resp:
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        return None
 
-    def __init__(self, guard: DemoGuardV11Server, spawn_terminal_fn: Any, prepare_viewer_fn: Any = None):
+
+def select_live_sqlite_db(data_dir: Path) -> Path | None:
+    """Sélectionne la base SQLite d'autorité active du daemon (unleash-authority.db), jamais un snapshot backup ou index."""
+    for canonical in ("unleash-authority.db", "unleash.sqlite3"):
+        cand = data_dir / canonical
+        if cand.is_file():
+            return cand
+    excluded_dirs = {"backups", "backup", "restore", "restores", "knowledge", "tmp"}
+    candidates: list[Path] = []
+    for pat in ("*.db", "*.sqlite3", "*.sqlite"):
+        for p in data_dir.rglob(pat):
+            if not p.is_file() or p.name.endswith(("-wal", "-shm")):
+                continue
+            rel_parts = set(p.relative_to(data_dir).parts[:-1])
+            if rel_parts & excluded_dirs:
+                continue
+            candidates.append(p)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (len(p.relative_to(data_dir).parts), p.name))
+    return candidates[0]
+
+
+def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuardV11Server):
+    """Construit la sonde Oracle 2 lecture seule sur SQLite + GuardPort v1.1 + partenaires + logs NDJSON."""
+    secret_re = re.compile(
+        r"(\bsk-[0-9A-Za-z_-]{18,}\b|\bsk-ant-[0-9A-Za-z_-]{16,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\b)"
+    )
+
+    def _find_sqlite_db() -> Path | None:
+        return select_live_sqlite_db(data_dir)
+
+    def _query_counts_by_col(conn: sqlite3.Connection, table: str, col: str) -> dict[str, int]:
+        try:
+            cur = conn.execute(f'SELECT "{col}", COUNT(*) FROM "{table}" GROUP BY "{col}"')
+            return {str(k): int(v) for k, v in cur.fetchall()}
+        except sqlite3.Error:
+            return {}
+
+    def _query_scalar(conn: sqlite3.Connection, sql: str, default: int = 0) -> int:
+        try:
+            row = conn.execute(sql).fetchone()
+            return int(row[0]) if row and row[0] is not None else default
+        except sqlite3.Error:
+            return default
+
+    def _probe() -> dict[str, Any]:
+        db_path = _find_sqlite_db()
+        sqlite_tables: dict[str, Any] = {}
+        if db_path is not None:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            try:
+                runs_by_state = _query_counts_by_col(conn, "workflow_runs", "state")
+                rw_by_state = _query_counts_by_col(conn, "replay_workers", "state")
+                active_rw = sum(
+                    v for k, v in rw_by_state.items()
+                    if k not in ("ended", "failed", "fenced")
+                )
+                cap_held_by_owner: dict[str, int] = {}
+                try:
+                    for owner_type, cnt in conn.execute(
+                        "SELECT owner_type, COUNT(*) FROM capacity_reservations WHERE state IN ('held', 'reconciling') GROUP BY owner_type"
+                    ).fetchall():
+                        cap_held_by_owner[str(owner_type)] = int(cnt)
+                except sqlite3.Error:
+                    pass
+                # Les baux terminal/process longue durée peuvent être ouverts en cours de démo 07 ;
+                # toute réservation workflow/agent/replay/probe doit retomber à 0 une fois terminée.
+                non_terminal_held = sum(
+                    v for k, v in cap_held_by_owner.items()
+                    if k not in ("terminal", "process")
+                )
+                budget_by_state = _query_counts_by_col(conn, "budget_reservations", "state")
+                cursors: list[dict[str, Any]] = []
+                try:
+                    for step_id, run_id, item_count, next_index, batch_start, phase in conn.execute(
+                        "SELECT step_id, run_id, item_count, next_index, batch_start, phase FROM for_each_cursors ORDER BY run_id, step_id LIMIT 50"
+                    ).fetchall():
+                        cursors.append(
+                            {
+                                "step_id": str(step_id),
+                                "run_id": str(run_id),
+                                "item_count": int(item_count),
+                                "next_index": int(next_index),
+                                "batch_start": int(batch_start),
+                                "phase": str(phase),
+                            }
+                        )
+                except sqlite3.Error:
+                    pass
+                sqlite_tables = {
+                    "projects": _query_scalar(conn, "SELECT COUNT(*) FROM projects"),
+                    "workflow_drafts": _query_scalar(conn, "SELECT COUNT(*) FROM workflow_drafts"),
+                    "workflow_versions": _query_scalar(conn, "SELECT COUNT(*) FROM workflow_versions"),
+                    "workflow_runs_total": sum(runs_by_state.values()),
+                    "workflow_runs_by_state": runs_by_state,
+                    "replay_workers_total": sum(rw_by_state.values()),
+                    "replay_workers_by_state": rw_by_state,
+                    "replay_workers_active": active_rw,
+                    "capacity_reservations_held_total": sum(cap_held_by_owner.values()),
+                    "capacity_reservations_held_by_owner": cap_held_by_owner,
+                    "capacity_reservations_held_non_terminal": non_terminal_held,
+                    "budget_reservations_by_state": budget_by_state,
+                    "budget_reservations_held": int(budget_by_state.get("held", 0)),
+                    "budget_settled_micros_total": _query_scalar(
+                        conn, "SELECT COALESCE(SUM(settled_micros), 0) FROM budget_reservations WHERE settled_micros IS NOT NULL"
+                    ),
+                    "for_each_cursors": cursors,
+                    "backup_requests_by_state": _query_counts_by_col(conn, "backup_requests", "state"),
+                    "backup_max_daemon_epoch": _query_scalar(
+                        conn, "SELECT COALESCE(MAX(daemon_epoch), 0) FROM backup_requests"
+                    ),
+                    "actions_by_state": _query_counts_by_col(conn, "actions", "state"),
+                    "approval_resolutions_total": _query_scalar(conn, "SELECT COUNT(*) FROM approval_resolutions"),
+                    "model_calls_total": _query_scalar(conn, "SELECT COUNT(*) FROM model_calls"),
+                    "conversations_total": _query_scalar(conn, "SELECT COUNT(*) FROM conversations"),
+                    "conversation_messages_total": _query_scalar(conn, "SELECT COUNT(*) FROM conversation_messages"),
+                    "events_total": _query_scalar(conn, "SELECT COUNT(*) FROM events"),
+                    "events_max_sequence": _query_scalar(conn, "SELECT COALESCE(MAX(sequence), 0) FROM events"),
+                }
+            finally:
+                conn.close()
+
+        with guard.lock:
+            guard_stats = {
+                "mode": guard.current_mode,
+                "offline": guard.offline,
+                "phase2_force_deny": guard.phase2_force_deny,
+                "eval_counter": guard.eval_counter,
+                "phase2_eval_count": guard.phase2_eval_count,
+            }
+
+        daemon_lines = list(getattr(daemon, "_stderr_lines", [])) + list(getattr(daemon, "_stdout_lines", []))
+        web_lines = list(getattr(web, "_stderr_lines", [])) + list(getattr(web, "_stdout_lines", []))
+        all_lines = [ln.strip() for ln in (daemon_lines + web_lines) if ln and ln.strip()]
+        json_lines = 0
+        secret_leaks = 0
+        for ln in all_lines:
+            if secret_re.search(ln):
+                secret_leaks += 1
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    json.loads(ln)
+                    json_lines += 1
+                except Exception:
+                    pass
+
+        return {
+            "captured_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            "sqlite_found": db_path is not None,
+            "sqlite_db_name": db_path.name if db_path is not None else None,
+            "sqlite_tables": sqlite_tables,
+            "guard_v11": guard_stats,
+            "partners": {
+                "aifm_health_http": _probe_partner_http_status("https://127.0.0.1:8443/healthz"),
+                "ai_guard_health_http": _probe_partner_http_status("http://127.0.0.1:18787/healthz"),
+            },
+            "logs_audit": {
+                "daemon_lines": len(daemon_lines),
+                "web_lines": len(web_lines),
+                "json_lines": json_lines,
+                "secret_leaks_detected": secret_leaks,
+            },
+        }
+
+    return _probe
+
+
+class DemoControlServer:
+    """API HTTP locale de contrôle des démos (GuardPort mode, PTY spawn, OIDC viewer frais, sondes Store Oracle 2)."""
+
+    def __init__(
+        self,
+        guard: DemoGuardV11Server,
+        spawn_terminal_fn: Any,
+        prepare_viewer_fn: Any = None,
+        probe_store_fn: Any = None,
+    ):
         self.port = free_port()
         self.guard = guard
         self.spawn_terminal_fn = spawn_terminal_fn
         self.prepare_viewer_fn = prepare_viewer_fn
+        self.probe_store_fn = probe_store_fn
 
         srv = self
 
@@ -584,6 +771,15 @@ class DemoControlServer:
                                 "phase2_eval_count": srv.guard.phase2_eval_count,
                             },
                         )
+                    return
+                if self.path == "/demo/probe-store":
+                    if not srv.probe_store_fn:
+                        self._send(404, {"error": "probe_not_configured"})
+                        return
+                    try:
+                        self._send(200, srv.probe_store_fn())
+                    except Exception as exc:
+                        self._send(500, {"error": str(exc)})
                     return
                 self._send(404, {"error": "not_found"})
 
@@ -1575,13 +1771,22 @@ def _render_demo_rows(entries: list[tuple[str, str, str, str]], *, numbered_pref
         webm = d / "demo.webm"
         mp4 = d / "demo.mp4"
         video = mp4 if mp4.is_file() else webm
+        probes_file = d / "backend-probes.json"
+        probes_ok = False
+        if probes_file.is_file():
+            try:
+                pjson = json.loads(probes_file.read_text(encoding="utf-8"))
+                probes_ok = bool(pjson.get("oracle2_pass"))
+            except Exception:
+                probes_ok = False
         steps = sorted((d / "steps").glob("*.png")) if (d / "steps").is_dir() else []
-        status = "**PASS**" if video.is_file() and video.stat().st_size > 50 * 1024 and len(steps) >= 2 else "**MISSING**"
+        status = "**PASS**" if video.is_file() and video.stat().st_size > 50 * 1024 and len(steps) >= 2 and probes_ok else "**MISSING**"
         size_kib = f"{round(video.stat().st_size / 1024)} KiB" if video.is_file() else "0 KiB"
         vname = video.name if video.is_file() else "demo.webm"
+        probe_link = f" · [Sondes](./{slug}/backend-probes.json)" if probes_file.is_file() else ""
         code = f"{numbered_prefix}{idx:02d}"
         rows.append(
-            f"| `{code}` | [{title}](./{slug}/summary.md) | {promise} | [Vidéo](./{slug}/{vname}) ({size_kib}, {len(steps)} captures) | {status} |"
+            f"| `{code}` | [{title}](./{slug}/summary.md) | {promise} | [Vidéo](./{slug}/{vname}) ({size_kib}, {len(steps)} captures){probe_link} | {status} |"
         )
     return rows
 
@@ -1592,23 +1797,26 @@ def generate_index_md() -> None:
     promise_rows = _render_demo_rows(CATALOGUE_DEMOS, numbered_prefix="")
 
     lines = [
-        "# OVPT Unleash — Parcours Progressif & Catalogue des Démonstrations E2E Playwright",
+        "# OVPT Unleash — Parcours Progressif & Catalogue Triple-Oracle E2E Playwright",
         "",
         f"- **Date de génération** : `{now_iso}`",
         "- **Format vidéo** : `1440×900`, rythme humain `slowMo=550ms`, halo curseur visuel, zéro écran de login sur les parcours nominaux, zéro secret (`INV-052`).",
+        "- **Standard Triple-Oracle** : Oracle 1 (UI Playwright + `F5`) + Oracle 2 (Sondes Store SQLite/GuardPort/Partenaires/NDJSON `backend-probes.json`) + Oracle 3 (Audit Photo Visuel & UX).",
         "- **Matrice complète des conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
         "- **Couverture exhaustive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
+        "- **Audit photo visuel & UX 2026** : [visual-ux-audit.md](./visual-ux-audit.md)",
+        "- **Rapport résilience & concurrence** : [resilience-report.md](./resilience-report.md)",
         "- **Rejeu complet en 1 commande (Reset → Seed → Auth → Record → Export → Zero-Leak)** : `./tools/e2e/run-demo-suite.sh`",
         "",
         "## 1. Parcours Progressif de Prise en Main en 4 Paliers (`L01` → `L04` « Config de l'Enfer » 26 étapes)",
         "",
-        "| Palier | Démonstration & Dossier | Progression fonctionnelle couverte | Médias & Taille | Statut |",
+        "| Palier | Démonstration & Dossier | Progression fonctionnelle couverte | Médias & Sondes | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
         *level_rows,
         "",
-        "## 2. Catalogue Complet des 13 Promesses Clientes V1 (`01` → `13`)",
+        "## 2. Catalogue Complet des 14 Promesses Clientes & Résilience V1 (`01` → `14`)",
         "",
-        "| # | Démonstration & Dossier | Promesse cliente couverte | Médias & Taille | Statut |",
+        "| # | Démonstration & Dossier | Promesse cliente couverte | Médias & Sondes | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
         *promise_rows,
         "",
@@ -2556,6 +2764,54 @@ def main() -> int:
                 "scope_ref": scope_ref,
             },
         )
+        resilience_run_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateRun",
+            project_id=p1,
+            aggregate_id=resilience_run_id,
+            expected_revision=0,
+            payload={
+                "mission_id": m1,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_lots_id,
+                    "version": 1,
+                    "digest": av_lots_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_lots_id,
+                },
+                "purpose": "operational",
+                "predecessor_run_id": None,
+                "selection_reason": "Exécution Résilience M41 — STALE_EVIDENCE, double-clic & F5 en plein run",
+                "scope_ref": scope_ref,
+            },
+        )
+        resilience_cancel_run_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateRun",
+            project_id=p1,
+            aggregate_id=resilience_cancel_run_id,
+            expected_revision=0,
+            payload={
+                "mission_id": m1,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_lots_id,
+                    "version": 1,
+                    "digest": av_lots_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_lots_id,
+                },
+                "purpose": "operational",
+                "predecessor_run_id": None,
+                "selection_reason": "Exécution Résilience M41 — rafale double-clic Annuler & libération worker",
+                "scope_ref": scope_ref,
+            },
+        )
 
         # Deux instantanés de rapport pour permettre CompareReports dans Demo 10
         cmd_post(client, csrf, "CreateReportSnapshot", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"scope": "project"})
@@ -2651,7 +2907,8 @@ def main() -> int:
         os.chmod(st_main, 0o600)
 
         st_a, st_b, st_v, viewer_url, prepare_viewer_fn = export_oidc_storage_state(tmp_root)
-        ctrl = DemoControlServer(guard, spawn_live_pty, prepare_viewer_fn)
+        store_probe_fn = build_store_probe_fn(data_dir, daemon, web, guard)
+        ctrl = DemoControlServer(guard, spawn_live_pty, prepare_viewer_fn, probe_store_fn=store_probe_fn)
 
         manifest = {
             "baseUrl": base_url,
@@ -2674,6 +2931,9 @@ def main() -> int:
             "hell26DraftId": hell_26_draft_id,
             "pauseRunId": pause_run_id,
             "pauseRunIdLevel4": pause_run_id_level4,
+            "resilienceRunId": resilience_run_id,
+            "resilienceCancelRunId": resilience_cancel_run_id,
+            "projectId": p1,
             "allowedDocsDir": str(allowed_docs_dir.resolve()),
             "reconcileAutoEntry": "auto.reconcile.finops",
             "authMode": "none",

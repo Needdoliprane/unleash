@@ -190,6 +190,12 @@ test.describe("Demo 03 — Workflow Complexe 22 Étapes (« Config de l'Enfer »
         "Reprise après pause réussie — 450 lots Terminé et vérifié après F5",
       );
 
+      await demo.probeBackend("post-wf22-450-batch-release", {
+        assertZeroBlockedWorkers: true,
+        notes:
+          "Vérification Oracle 2 : libération complète des replay_workers et capacity_reservations après reprise 450 lots",
+      });
+
       await demo.finalize(context, {
         title: "03 — Workflow Complexe 22 Étapes (« Config de l'Enfer ») & Reprise",
         promise:

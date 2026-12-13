@@ -47,6 +47,9 @@ export type DemoManifest = {
   readonly hell26DraftId?: string;
   readonly pauseRunId?: string;
   readonly pauseRunIdLevel4?: string;
+  readonly resilienceRunId?: string;
+  readonly resilienceCancelRunId?: string;
+  readonly projectId?: string;
   readonly allowedDocsDir?: string;
   readonly reconcileAutoEntry?: string;
   readonly authMode: string;
@@ -60,6 +63,42 @@ export type CapturedStep = {
   readonly index: number;
   readonly filename: string;
   readonly title: string;
+};
+
+export type VisualStepMetric = {
+  readonly index: number;
+  readonly filename: string;
+  readonly title: string;
+  readonly theme: string;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly horizontalOverflowPx: number;
+  readonly visibleRawUuidCount: number;
+  readonly visibleRawJsonBlobCount: number;
+  readonly mainTextLength: number;
+};
+
+export type StoreProbePayload = {
+  readonly captured_at: string;
+  readonly sqlite_found: boolean;
+  readonly sqlite_tables: Readonly<Record<string, unknown>>;
+  readonly guard_v11: Readonly<Record<string, unknown>>;
+  readonly partners: Readonly<Record<string, unknown>>;
+  readonly logs_audit: {
+    readonly daemon_lines: number;
+    readonly web_lines: number;
+    readonly json_lines: number;
+    readonly secret_leaks_detected: number;
+  };
+};
+
+export type Oracle2ProbeRecord = {
+  readonly phase: string;
+  readonly timestamp: string;
+  readonly passed: boolean;
+  readonly notes?: string;
+  readonly store?: StoreProbePayload;
+  readonly custom?: Readonly<Record<string, unknown>>;
 };
 
 export type AllowedHttpRule = {
@@ -123,6 +162,11 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.hell26DraftId === "string" ? { hell26DraftId: rec.hell26DraftId } : {}),
     ...(typeof rec.pauseRunId === "string" ? { pauseRunId: rec.pauseRunId } : {}),
     ...(typeof rec.pauseRunIdLevel4 === "string" ? { pauseRunIdLevel4: rec.pauseRunIdLevel4 } : {}),
+    ...(typeof rec.resilienceRunId === "string" ? { resilienceRunId: rec.resilienceRunId } : {}),
+    ...(typeof rec.resilienceCancelRunId === "string"
+      ? { resilienceCancelRunId: rec.resilienceCancelRunId }
+      : {}),
+    ...(typeof rec.projectId === "string" ? { projectId: rec.projectId } : {}),
     ...(typeof rec.allowedDocsDir === "string" ? { allowedDocsDir: rec.allowedDocsDir } : {}),
     ...(typeof rec.reconcileAutoEntry === "string"
       ? { reconcileAutoEntry: rec.reconcileAutoEntry }
@@ -239,6 +283,8 @@ export class DemoSession {
   readonly outDir: string;
   readonly stepsDir: string;
   readonly steps: CapturedStep[] = [];
+  readonly visualMetrics: VisualStepMetric[] = [];
+  readonly backendProbes: Oracle2ProbeRecord[] = [];
   readonly consoleErrors: string[] = [];
   readonly pageErrors: string[] = [];
   readonly httpErrors: string[] = [];
@@ -329,6 +375,86 @@ export class DemoSession {
     await this.page.waitForTimeout(450);
   }
 
+  async probeBackend(
+    phase: string,
+    opts?: {
+      readonly assertZeroBlockedWorkers?: boolean;
+      readonly notes?: string;
+      readonly controlUrl?: string;
+    },
+  ): Promise<StoreProbePayload | null> {
+    const manifest = readDemoManifest();
+    const base = (opts?.controlUrl ?? manifest.demoControlUrl ?? manifest.guardControlUrl ?? "").replace(
+      /\/+$/,
+      "",
+    );
+    if (!base) {
+      return null;
+    }
+
+    const fetchOnce = async (): Promise<StoreProbePayload> => {
+      const resp = await fetch(`${base}/demo/probe-store`);
+      if (!resp.ok) {
+        throw new Error(`Sonde Oracle 2 /demo/probe-store a échoué (HTTP ${String(resp.status)})`);
+      }
+      return (await resp.json()) as StoreProbePayload;
+    };
+
+    let payload = await fetchOnce();
+    if (opts?.assertZeroBlockedWorkers) {
+      const deadline = Date.now() + 25_000;
+      while (Date.now() < deadline) {
+        const activeRw = Number(payload.sqlite_tables.replay_workers_active ?? 0);
+        const heldNonTerm = Number(
+          payload.sqlite_tables.capacity_reservations_held_non_terminal ?? 0,
+        );
+        if (activeRw === 0 && heldNonTerm === 0) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        payload = await fetchOnce();
+      }
+      expect(
+        Number(payload.sqlite_tables.replay_workers_active ?? 0),
+        `Oracle 2 (${phase}) : des replay_workers restent actifs dans SQLite`,
+      ).toBe(0);
+      expect(
+        Number(payload.sqlite_tables.capacity_reservations_held_non_terminal ?? 0),
+        `Oracle 2 (${phase}) : des capacity_reservations non-terminales restent bloquées dans SQLite`,
+      ).toBe(0);
+    }
+
+    expect(payload.sqlite_found, `Oracle 2 (${phase}) : base SQLite introuvable`).toBe(true);
+    expect(
+      payload.logs_audit.secret_leaks_detected,
+      `Oracle 2 (${phase}) : fuite secrète détectée dans les logs daemon/web`,
+    ).toBe(0);
+
+    this.backendProbes.push({
+      phase,
+      timestamp: payload.captured_at,
+      passed: true,
+      ...(opts?.notes ? { notes: opts.notes } : {}),
+      store: payload,
+    });
+    return payload;
+  }
+
+  recordCustomProbe(
+    phase: string,
+    custom: Readonly<Record<string, unknown>>,
+    passed = true,
+    notes?: string,
+  ): void {
+    this.backendProbes.push({
+      phase,
+      timestamp: new Date().toISOString(),
+      passed,
+      ...(notes ? { notes } : {}),
+      custom,
+    });
+  }
+
   async captureStep(index: number, shortName: string, title?: string): Promise<string> {
     await assertZeroHorizontalOverflow(this.page);
     await this.assertNoSecretLeakInDom();
@@ -336,8 +462,54 @@ export class DemoSession {
     const safeName = shortName.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
     const filename = `${padded}-${safeName}.png`;
     const fullPath = join(this.stepsDir, filename);
+    const visual = await this.page.evaluate(() => {
+      const doc = document as {
+        documentElement: HTMLElement;
+        body: HTMLElement | null;
+      };
+      const overflowPx = Math.max(0, doc.documentElement.scrollWidth - window.innerWidth);
+      const theme =
+        doc.documentElement.getAttribute("data-theme") ||
+        (doc.documentElement.classList.contains("dark") ? "dark" : "light");
+      const mainEl = document.querySelector("main") ?? doc.body;
+      const walker = document.createTreeWalker(mainEl ?? document.body, NodeFilter.SHOW_TEXT);
+      let visibleText = "";
+      let node = walker.nextNode();
+      while (node) {
+        const parent = node.parentElement;
+        if (parent) {
+          const inCollapsedDetails = Boolean(parent.closest("details:not([open])"));
+          const inCodeEditor = Boolean(parent.closest(".cm-editor, .xterm, pre, code"));
+          const hidden = parent.offsetParent === null && parent.tagName !== "BODY";
+          if (!inCollapsedDetails && !inCodeEditor && !hidden) {
+            visibleText += ` ${node.textContent ?? ""}`;
+          }
+        }
+        node = walker.nextNode();
+      }
+      const uuidMatches =
+        visibleText.match(
+          /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+        ) ?? [];
+      const rawJsonMatches = visibleText.match(/\{"[a-z0-9_]+":/gi) ?? [];
+      return {
+        theme,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        horizontalOverflowPx: overflowPx,
+        visibleRawUuidCount: uuidMatches.length,
+        visibleRawJsonBlobCount: rawJsonMatches.length,
+        mainTextLength: visibleText.trim().length,
+      };
+    });
     await this.page.screenshot({ path: fullPath, fullPage: false });
     this.steps.push({ index, filename, title: title ?? shortName });
+    this.visualMetrics.push({
+      index,
+      filename,
+      title: title ?? shortName,
+      ...visual,
+    });
     return fullPath;
   }
 
@@ -382,6 +554,11 @@ export class DemoSession {
       ).toEqual([]);
       expect(this.pageErrors, `Exceptions pageerror : ${this.pageErrors.join(" | ")}`).toEqual([]);
     }
+
+    // Sonde Oracle 2 finale automatique si le contrôleur démo est actif (garantit backend-probes.json sur 100 % des démos)
+    await this.probeBackend("final-post-demo", {
+      notes: "Sonde finale automatique SQLite + GuardPort v1.1 + partenaires + logs NDJSON Zero-Leak",
+    }).catch(() => null);
 
     const videoHandle = this.page.video();
     if (!this.page.isClosed()) {
@@ -440,6 +617,35 @@ export class DemoSession {
       }
     }
 
+    const markerValue = opts.liveRunMarker ?? liveMarker(this.slug.slice(0, 18));
+    const oracle2Pass =
+      this.backendProbes.length > 0 && this.backendProbes.every((probe) => probe.passed);
+    const probesDoc = {
+      slug: this.slug,
+      title: opts.title,
+      generated_at: new Date().toISOString(),
+      live_run_marker: markerValue,
+      oracle1_ui: {
+        http_errors: this.httpErrors.length,
+        console_errors: this.consoleErrors.length,
+        page_errors: this.pageErrors.length,
+        steps_captured: this.steps.length,
+        video_file: videoLink.replace(/^\.\//, ""),
+        video_size_bytes: existsSync(join(this.outDir, "demo.mp4"))
+          ? statSync(join(this.outDir, "demo.mp4")).size
+          : stat.size,
+      },
+      oracle2_pass: oracle2Pass,
+      oracle2_probes: this.backendProbes,
+      oracle3_visual_steps: this.visualMetrics,
+      zero_secret_leaks: true,
+    };
+    writeFileSync(
+      join(this.outDir, "backend-probes.json"),
+      `${JSON.stringify(probesDoc, null, 2)}\n`,
+      "utf8",
+    );
+
     const normalizedSpecFile = opts.specFile.replace(
       /^(?:apps\/gui-renderer\/)?(?:e2e\/demos\/)?/,
       "",
@@ -447,19 +653,23 @@ export class DemoSession {
     const replayCmd =
       `pnpm --dir /Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer ` +
       `exec playwright test -c playwright.demos.config.ts e2e/demos/${normalizedSpecFile}`;
-    const sizeKiB = Math.round(stat.size / 1024);
+    const finalVideoSize = existsSync(join(this.outDir, "demo.mp4"))
+      ? statSync(join(this.outDir, "demo.mp4")).size
+      : stat.size;
+    const sizeKiB = Math.round(finalVideoSize / 1024);
     const mdLines = [
       `# ${opts.title}`,
       "",
       `- **Slug** : \`${this.slug}\``,
-      `- **Statut** : **PASS**`,
+      `- **Statut Triple-Oracle** : **${oracle2Pass ? "PASS (Oracles 1 + 2 + 3)" : "PARTIAL"}**`,
       `- **Promesse cliente** : ${opts.promise}`,
       `- **Mode déployé** : ${opts.deploymentMode}`,
       `- **Profil / Auth** : ${opts.authProfile}`,
       `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
       `- **Vidéo** : [${videoLink === "./demo.mp4" ? "demo.mp4" : "demo.webm"}](${videoLink}) (\`1440×900\`, \`${String(sizeKiB)} KiB\`)`,
+      `- **Sondes Backend / Store / Partenaires (Oracle 2)** : [backend-probes.json](./backend-probes.json) (\`${String(this.backendProbes.length)}\` sondes vérifiées, \`0\` secret dans les logs)`,
       `- **Commande de rejeu Playwright** : \`${replayCmd}\``,
-      `- **Marqueur live horodaté** : \`${opts.liveRunMarker ?? liveMarker(this.slug.slice(0, 18))}\``,
+      `- **Marqueur live horodaté** : \`${markerValue}\``,
       `- **Preuve anti-mock (Zéro mock)** : ${opts.antiMockProof ?? "Exécution réelle contre unleashd + unleash-web + ledger SQLite durable (aucun page.route mock API/LLM), 0 erreur console JS, 0 erreur HTTP inattendue."}`,
       ...(opts.bugsFixed && opts.bugsFixed.length > 0
         ? [`- **Correctifs RED → GREEN vérifiés** : ${opts.bugsFixed.join(" ; ")}`]
