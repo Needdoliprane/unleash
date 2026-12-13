@@ -17,7 +17,6 @@ use unleash_harness::intent_compiler::{
     IntentCompilationRequest, IntentCompilerError, IntentContextRef, IntentModelConstraint,
     IntentProfileLocality, IntentSynthesisPort, StructuredIntentCompiler,
 };
-use unleash_harness::values::Scalar;
 use unleash_protocol::dto::workflows_auto::{
     AcceptStepPayload, CancelRunPayload, DraftWorkflowFromIntentPayload,
     GetWorkflowSimulationQuery, GetWorkflowVersionQuery, ListWorkflowsQuery, ListWorkflowsResponse,
@@ -1610,46 +1609,23 @@ fn resolve_pointer_value<'a>(fixtures: &'a Map<String, Value>, path: &str) -> Op
     Some(current)
 }
 
-fn matches_scalar(val: &Value, scalar: &Scalar) -> bool {
-    match (val, scalar) {
-        (Value::Bool(a), Scalar::Bool(b)) => a == b,
-        (Value::Number(a), Scalar::Integer(b)) => a.as_i64() == Some(b.get()),
-        (Value::String(a), Scalar::Text(b)) => a == b.as_str(),
-        (Value::Null, Scalar::Null) => true,
-        _ => false,
-    }
-}
-
 fn evaluate_guard_with_fixtures(guard: &Guard, fixtures: &Map<String, Value>) -> Option<bool> {
-    match guard {
-        Guard::Exists { path } => Some(resolve_pointer_value(fixtures, path.as_str()).is_some()),
-        Guard::Eq { path, value } => {
-            resolve_pointer_value(fixtures, path.as_str()).map(|v| matches_scalar(v, value))
+    use unleash_harness::engine::guard::{GuardTruth, ProjectionRead, evaluate_guard};
+
+    let truth = evaluate_guard(guard, &|path| {
+        let raw = path.as_str();
+        if let Some(value) = resolve_pointer_value(fixtures, raw) {
+            ProjectionRead::Present(value)
+        } else if raw.starts_with("/facts/") && !fixtures.contains_key("facts") {
+            ProjectionRead::Unknown
+        } else {
+            ProjectionRead::Absent
         }
-        Guard::Ne { path, value } => {
-            resolve_pointer_value(fixtures, path.as_str()).map(|v| !matches_scalar(v, value))
-        }
-        Guard::Lt { path, value } => resolve_pointer_value(fixtures, path.as_str())
-            .and_then(Value::as_i64)
-            .map(|n| n < value.get()),
-        Guard::Lte { path, value } => resolve_pointer_value(fixtures, path.as_str())
-            .and_then(Value::as_i64)
-            .map(|n| n <= value.get()),
-        Guard::Gt { path, value } => resolve_pointer_value(fixtures, path.as_str())
-            .and_then(Value::as_i64)
-            .map(|n| n > value.get()),
-        Guard::Gte { path, value } => resolve_pointer_value(fixtures, path.as_str())
-            .and_then(Value::as_i64)
-            .map(|n| n >= value.get()),
-        Guard::In { path, values } => resolve_pointer_value(fixtures, path.as_str())
-            .map(|v| values.iter().any(|s| matches_scalar(v, s))),
-        Guard::All { terms } => terms.iter().try_fold(true, |acc, g| {
-            evaluate_guard_with_fixtures(g, fixtures).map(|b| acc && b)
-        }),
-        Guard::Any { terms } => terms.iter().try_fold(false, |acc, g| {
-            evaluate_guard_with_fixtures(g, fixtures).map(|b| acc || b)
-        }),
-        Guard::Not { term } => evaluate_guard_with_fixtures(term, fixtures).map(|b| !b),
+    });
+    match truth {
+        Ok(GuardTruth::True) => Some(true),
+        Ok(GuardTruth::False) => Some(false),
+        Ok(GuardTruth::Unknown) | Err(_) => None,
     }
 }
 
@@ -2307,7 +2283,7 @@ pub(super) fn m16_simulated_actions(document: &Value, inputs: &Map<String, Value
         &def,
         &Map::from_iter([("input".into(), json!(inputs))]),
         0,
-        8,
+        64,
     );
     assert_eq!(out.status, StoreSimStatus::Completed);
     assert_eq!(out.trace.get("completion_satisfied").unwrap(), true);
@@ -2319,6 +2295,32 @@ pub(super) fn m16_simulated_actions(document: &Value, inputs: &Map<String, Value
         .iter()
         .map(|s| s.get("node_id").unwrap().as_str().unwrap().to_owned())
         .collect()
+}
+
+#[test]
+fn t_f006_008_m37_decisive_terms_survive_unknown_values_in_both_orders() {
+    let fixtures = Map::from_iter([("input".into(), json!({"yes":true}))]);
+    for guard in [
+        json!({"op":"exists","path":"/facts/unseen"}),
+        json!({"op":"not","term":{"op":"eq","path":"/input/yes","value":42}}),
+    ] {
+        let def = m16_definition(&m16_batch_body(), &guard);
+        assert_eq!(
+            evaluate_guard_with_fixtures(def.success_when(), &fixtures),
+            None
+        );
+    }
+    let unknown = json!({"op":"eq","path":"/input/missing","value":true});
+    for (op, expected) in [("any", true), ("all", false)] {
+        let decisive = json!({"op":"eq","path":"/input/yes","value":expected});
+        for terms in [json!([unknown, decisive]), json!([decisive, unknown])] {
+            let def = m16_definition(&m16_batch_body(), &json!({"op":op,"terms":terms}));
+            assert_eq!(
+                evaluate_guard_with_fixtures(def.success_when(), &fixtures),
+                Some(expected)
+            );
+        }
+    }
 }
 
 #[test]

@@ -454,6 +454,60 @@ fn t_f005_m16_deadline_beats_driver_failure() {
 }
 
 #[test]
+fn t_f006_008_m37_complex_guards_match_sqlite_at_three_lengths() {
+    use super::super::workflows::{m16_batch_body, m16_simulated_actions};
+
+    for length in [15_usize, 25, 30] {
+        let unknown = json!({"op":"eq","path":"/input/missing","value":true});
+        let present = json!({"op":"exists","path":"/input/rows"});
+        let yes = json!({"op":"any","terms":[unknown,present]});
+        let no = json!({"op":"all","terms":[{"op":"not","term":present},unknown]});
+        let mut def = demo_truth_definition("demo.data.observe", &yes);
+        *def.pointer_mut("/budget/max_step_activations").unwrap() = json!(100);
+        *def.pointer_mut("/budget/max_duration_seconds").unwrap() = json!(600);
+        let mut steps = Vec::new();
+        for i in 0..length - 5 {
+            let mut action = def.get("body").unwrap().clone();
+            *action.get_mut("id").unwrap() = json!(format!("observe_{i}"));
+            steps.push(action);
+        }
+        steps.push(json!({"id":"route","kind":"choice","cases":[
+            {"when":no,"then":{"id":"bad","kind":"fail","code":"STOP","message":"wrong branch"}},
+            {"when":yes,"then":m16_batch_body()}
+        ],"otherwise":{"id":"miss","kind":"fail","code":"MISS","message":"wrong fallback"}}));
+        *def.get_mut("body").unwrap() = json!({"id":"root","kind":"sequence","steps":steps});
+        let inputs = serde_json::Map::from_iter([("rows".to_owned(), json!([1, 2, 3]))]);
+        let dir = local_test_dir("m37-guard").unwrap();
+        let cfg = StoreConfig::new(dir.path());
+        let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(def.clone()));
+        let run = RunId::from_u128(0xD006_0837);
+        bench.create_and_start_run_with_inputs(run, Some(inputs.clone()));
+        let _ = bench.admit_worker(run);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(drive_mechanical_run_once(&bench.runtime, run));
+        let store = &bench.runtime.store;
+        let after = store.inspect_mechanical_replay_state(run).unwrap();
+        assert_eq!(after.run_state, "succeeded");
+        assert_eq!(after.worker.state, "ended");
+        let snap = store.get_run_snapshot(run, bench.project, None).unwrap();
+        let ids: Vec<_> = snap
+            .value
+            .replay_actions
+            .iter()
+            .map(|action| {
+                assert_eq!(action.state, "observed_success");
+                action.definition_node_id.as_deref().unwrap()
+            })
+            .collect();
+        assert_eq!(ids.len(), length);
+        assert_eq!(ids, m16_simulated_actions(&def, &inputs));
+    }
+}
+
+#[test]
 fn t_f019_m16_after_batch_matches_sqlite_replay() {
     use super::super::workflows::{m16_batch_body, m16_simulated_actions};
 
