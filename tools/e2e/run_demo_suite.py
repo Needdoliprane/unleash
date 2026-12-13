@@ -563,24 +563,10 @@ def _probe_partner_http_status(url: str, timeout_s: float = 2.0) -> int | None:
 
 def select_live_sqlite_db(data_dir: Path) -> Path | None:
     """Sélectionne la base SQLite d'autorité active du daemon (unleash-authority.db), jamais un snapshot backup ou index."""
-    for canonical in ("unleash-authority.db", "unleash.sqlite3"):
-        cand = data_dir / canonical
-        if cand.is_file():
-            return cand
-    excluded_dirs = {"backups", "backup", "restore", "restores", "knowledge", "tmp"}
-    candidates: list[Path] = []
-    for pat in ("*.db", "*.sqlite3", "*.sqlite"):
-        for p in data_dir.rglob(pat):
-            if not p.is_file() or p.name.endswith(("-wal", "-shm")):
-                continue
-            rel_parts = set(p.relative_to(data_dir).parts[:-1])
-            if rel_parts & excluded_dirs:
-                continue
-            candidates.append(p)
-    if not candidates:
+    candidate = data_dir / "unleash-authority.db"
+    if candidate.is_symlink() or not candidate.is_file():
         return None
-    candidates.sort(key=lambda p: (len(p.relative_to(data_dir).parts), p.name))
-    return candidates[0]
+    return candidate
 
 
 def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuardV11Server):
@@ -610,7 +596,7 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
         db_path = _find_sqlite_db()
         sqlite_tables: dict[str, Any] = {}
         if db_path is not None:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=3.0)
             try:
                 runs_by_state = _query_counts_by_col(conn, "workflow_runs", "state")
                 rw_by_state = _query_counts_by_col(conn, "replay_workers", "state")
@@ -1371,19 +1357,10 @@ def canonical_sha256(obj: Any) -> str:
 
 
 def find_writable_sqlite_db(data_root: Path) -> Path:
-    for candidate in (
-        data_root / "unleash-authority.db",
-        data_root / "unleash.sqlite",
-        data_root / "ledger.sqlite",
-        data_root / "store.sqlite",
-    ):
-        if candidate.is_file():
-            return candidate
-    for pattern in ("*.db", "*.sqlite", "*.sqlite3"):
-        found = sorted(data_root.rglob(pattern))
-        if found:
-            return found[0]
-    raise FileNotFoundError(f"Aucune base SQLite trouvée sous {data_root}")
+    db_path = select_live_sqlite_db(data_root)
+    if db_path is None:
+        raise FileNotFoundError("Base SQLite d’autorité locale absente")
+    return db_path
 
 
 def seed_demo_sqlite_projections(
@@ -1398,7 +1375,7 @@ def seed_demo_sqlite_projections(
     Exécuté uniquement lorsque `unleashd` est proprement arrêté (jamais concurrent au writer).
     """
     db_path = find_writable_sqlite_db(data_root)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=rw", uri=True)
     try:
         con.execute("PRAGMA foreign_keys = ON")
         principal_row = con.execute(
@@ -1482,7 +1459,7 @@ def query_sql_principal(data_root: Path) -> str | None:
         db = find_writable_sqlite_db(data_root)
     except FileNotFoundError:
         return None
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
     try:
         row = con.execute(
             "SELECT principal_id FROM principals WHERE state='active' "

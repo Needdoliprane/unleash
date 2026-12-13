@@ -52,6 +52,11 @@ Tout champ `path` (dans une garde `when`, un `for_each.items.path` ou `ActionInp
 
 ## Tester immédiatement les 4 paliers
 
+Les démonstrations lisent et initialisent uniquement la base locale
+`unleash-authority.db` du daemon. Si elle manque ou désigne un lien symbolique,
+vérifiez la racine des données avant de reprendre. Les instantanés et les index
+restent exclus de cette sélection.
+
 ```sh
 make demo-workflow LEVEL=simple         # Exemple linéaire 3 étapes
 make demo-workflow LEVEL=intermediate   # Branchement choice

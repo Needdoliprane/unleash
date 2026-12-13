@@ -1341,3 +1341,9 @@ C12 v2_ops.rs:414–416,517–521 émet 429 BUDGET_EXHAUSTED (plafond C11 locata
 Mandat 37, parent 596a39fa sur d313fffe. Le profil prod-ha demande explicitement `UNLEASH_HA_MODE=active_lease`. La configuration était ignorée. La branche de démarrage la refuse avant l’ouverture de l’autorité, hors commandes ponctuelles d’hydratation et de restauration. Le guide présente les objectifs de bascule et les limites du modèle. La coordination distribuée et le lien IPC entre Pods restent ouverts.
 
 RED sur `cargo test --locked --offline -p unleash-daemon --test t_ha_leader_election m37` 0/1 après extraction du comportement initial. GREEN 2/2 dont simulation, arrêt 2/2, persistance 4+5, vecteurs 2/2, proxy 3/3, Vitest 557/557, Python 56 + 3 contrôles de texte des manifests, dossier 0/0, Rustfmt et Clippy strict OK. Cinq voisins inchangés. Aucun daemon ni infrastructure lancé.
+
+### 2026-12-13T17:14Z · Sélection de la base des démonstrations
+
+Mandat 37 sur 49cec924, après fetch d313fffe. Les sélecteurs de lecture et préparation de données pouvaient prendre une copie ou un index au lieu du fichier courant. Recherche limitée au nom et chemin du Store, liens symboliques refusés, ouverture SQLite par URI échappée, sans création automatique par la préparation.
+
+RED, quatre échecs sur les sous-cas absence et alias de lecture et d’écriture. GREEN, deux tests unitaires de TestDemoSuiteSafety isolés par AST dans un répertoire temporaire privé, sans importer ni lancer les services. Rust persistance 4+5, Vitest 557, Python dossier 56 et validation 0/0, Rustfmt et Clippy strict OK. Cinq voisins inchangés. Aucun E2E.

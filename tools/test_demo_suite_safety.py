@@ -156,6 +156,28 @@ class TestDemoSuiteSafety(unittest.TestCase):
         self.assertIn("--reset-compose", res.stdout)
         self.assertIn("ovtp_ops_pg_data", res.stdout)
 
+    def test_m37_only_the_local_authority_is_eligible_for_reads_and_seed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            copy = root / "gen-old" / "unleash-authority.db"
+            copy.parent.mkdir()
+            copy.touch()
+            (root / "store.sqlite").touch()
+            live = root / "unleash-authority.db"
+            for alias in (False, True):
+                if alias:
+                    live.symlink_to(copy)
+                with self.subTest(alias=alias, operation="probe"):
+                    self.assertIsNone(run_demo_suite.select_live_sqlite_db(root))
+                with self.subTest(alias=alias, operation="seed"):
+                    with self.assertRaises(FileNotFoundError):
+                        run_demo_suite.find_writable_sqlite_db(root)
+            live.unlink()
+            live.touch()
+            self.assertEqual(run_demo_suite.find_writable_sqlite_db(root), live)
+
     def test_select_live_sqlite_db_prefers_authority_over_backups_and_index(self) -> None:
         import tempfile
 
