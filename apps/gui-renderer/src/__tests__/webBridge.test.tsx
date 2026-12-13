@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, isTransportDisconnectError } from "../App";
 import { RemoteAuthGate } from "../components/RemoteAuthGate";
 import { hasTauriInternals } from "../ipc/tauriBridge";
+import { PARITY_GROUPS } from "../spaces/registry";
 import type { EventCursor, GuiStreamNotification, OperationName } from "../ipc/types";
 import {
   DEFAULT_SSE_RECONNECT_DELAYS_MS,
@@ -99,6 +100,40 @@ afterEach(() => {
 });
 
 describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreurs & SSE)", () => {
+  it("M37 conserve les lectures et écarte les commandes de la session en lecture seule", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(makeAuthStatus({ read_only: true })))
+      .mockResolvedValueOnce(jsonResponse({ result: [] }))
+      .mockResolvedValueOnce(jsonResponse(makeAuthStatus({ read_only: false })))
+      .mockResolvedValueOnce(jsonResponse({ receipt_id: "ok" }));
+    const adapter = createWebTransportAdapter({ fetchImpl: fetchMock });
+    const request = {
+      project_id: PROJECT_ID,
+      aggregate_id: PROJECT_ID,
+      expected_revision: 0,
+      command_id: "command-1",
+      payload: {},
+    };
+    await adapter.fetchAuthStatus();
+    await adapter.executeQuery("GetDaemonStatus", { project_id: null, payload: {} });
+    const commands = new Set(
+      PARITY_GROUPS.flatMap((group) =>
+        group.operations.filter(({ kind }) => kind === "command").map(({ operation }) => operation),
+      ),
+    );
+    expect(commands.size).toBe(108);
+    for (const op of commands) {
+      await expect(adapter.submitCommand(op, request)).rejects.toMatchObject({
+        code: "CapabilityDenied",
+        retry_class: "never",
+      });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await adapter.fetchAuthStatus();
+    expect((await adapter.submitCommand("CreateProject", request)).receipt_id).toBe("ok");
+  });
+
   it("transmet credentials same-origin, X-Unleash-CSRF, exclut les 4 opérations interdites et garde completeNativeSecretImport undefined", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
@@ -866,6 +901,33 @@ describe("Lot 4 — RemoteAuthGate.tsx (modes auth, accessibilité WCAG 2.2 AA, 
 });
 
 describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gate, bandeau none, 401 & logout)", () => {
+  it("M37 signale le mode lecteur et désactive la création dans la barre de navigation", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>((input) =>
+        Promise.resolve(
+          jsonResponse(
+            (typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url
+            ).endsWith("/auth/status")
+              ? makeAuthStatus({ auth_mode: "oidc", read_only: true })
+              : { request_id: "r1", watermark: { stream_id: STREAM_ID, sequence: 1 }, result: [] },
+          ),
+        ),
+      ),
+    );
+    render(<App />);
+    const banner = within(await screen.findByRole("banner"));
+    await waitFor(() => {
+      expect(banner.getByTestId("connection-status-badge")).toHaveTextContent(/lecture seule/i);
+    });
+    expect(banner.getByRole("button", { name: "Nouveau projet" })).toBeDisabled();
+    expect(banner.getByRole("button", { name: "Ajouter un espace de travail" })).toBeDisabled();
+  });
+
   it("sélectionne Tauri quand __TAURI_INTERNALS__ est présent et ne sonde pas /api/v1/auth/status", async () => {
     const invokeMock = vi.fn().mockResolvedValue({
       request_id: "tauri-1",

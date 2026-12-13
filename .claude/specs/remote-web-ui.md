@@ -90,7 +90,8 @@ required_group = "unleash-operator"
 ### Routes HTTP fermées (aucun proxy générique)
 - **Statique** : `GET /` et `GET /assets/*` servent le bundle embarqué ou vérifié `apps/gui-renderer/dist` avec CSP stricte et `X-Content-Type-Options: nosniff`.
 - **Auth & session** :
-  - `GET /api/v1/auth/status` : retourne `{ auth_mode, authenticated, actor_label, csrf_token, unauthenticated_remote_warning, remote_mode, secure_context_required_for_clipboard, capabilities: { secret_write_only, remote_oauth } }` (sans jamais exposer de secret). Endpoint de statut et de sonde sans cookie : répond `200` aux sondes de santé locales munies d’un en-tête `Host` valide sans jamais émettre de cookie de session hors contexte sécurisé (HTTPS ou loopback).
+  - `GET /api/v1/auth/status` retourne notamment `{ auth_mode, authenticated, actor_label, read_only, csrf_token, unauthenticated_remote_warning, remote_mode, secure_context_required_for_clipboard, capabilities: { secret_write_only, remote_oauth } }`. Les sondes de santé locales munies d’un en-tête `Host` valide reçoivent `200`. Le serveur émet un cookie de session uniquement sous HTTPS ou en loopback.
+  - Quand `read_only` est vrai, la barre de navigation indique la lecture seule et désactive la création de projet et d’espace de travail. Le pont Web n’envoie aucune commande et conserve les consultations. Le serveur vérifie les droits à chaque requête.
   - `POST /api/v1/auth/login` (modes `password` / `one_time_code`), `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback`, `POST /api/v1/auth/logout`.
 - **Opérations métier (les 200 opérations `PAR-*` uniquement)** :
   - `POST /api/v1/query/{operation}` : exécute une `OperationKind::Query` de la liste blanche (`GuiQueryInput` → `QueryResponse`).
