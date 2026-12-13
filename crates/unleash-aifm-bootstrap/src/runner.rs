@@ -2694,6 +2694,35 @@ async fn suspend_pod1_with_checkpoint(
     })
 }
 
+fn completion_counts(output: &WorkerStepOutput) -> Result<(u64, u64), BootstrapError> {
+    if output.steps_completed > output.steps_total {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: "steps_completed dépasse steps_total avant clôture du run".into(),
+        });
+    }
+    Ok((output.steps_completed, output.steps_total))
+}
+
+#[test]
+fn t_adr25_m37_completion_counts_are_exact_even_for_empty_work() {
+    for (steps_completed, steps_total) in [(0, 0), (0, 3), (3, 3), (25, 25), (4, 3)] {
+        let output = WorkerStepOutput {
+            steps_completed,
+            steps_total,
+            ..WorkerStepOutput::default()
+        };
+        let counts = completion_counts(&output);
+        if steps_completed > steps_total {
+            assert!(matches!(
+                counts,
+                Err(BootstrapError::IntegrityViolation { .. })
+            ));
+        } else {
+            assert_eq!(counts.unwrap(), (steps_completed, steps_total));
+        }
+    }
+}
+
 async fn complete_v2_step_with_artifacts(
     http_client: &AifmHttpClient,
     mission_kind: MissionKind,
@@ -2701,6 +2730,7 @@ async fn complete_v2_step_with_artifacts(
     output: WorkerStepOutput,
     next_event_seq: &std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<WorkerV2CompletionReport, BootstrapError> {
+    let (steps_completed, steps_total) = completion_counts(&output)?;
     let mut receipts = Vec::with_capacity(output.artifacts.len());
     let mut recovered_artifacts = 0_usize;
 
@@ -2749,8 +2779,8 @@ async fn complete_v2_step_with_artifacts(
         100,
         None,
         Some(counters_map(&[
-            ("steps_completed", output.steps_completed.max(1)),
-            ("steps_total", output.steps_total.max(1)),
+            ("steps_completed", steps_completed),
+            ("steps_total", steps_total),
             ("llm_calls", output.llm_calls),
             ("artifacts_deposited", artifacts_u64),
             ("tool_calls", output.tool_calls),
