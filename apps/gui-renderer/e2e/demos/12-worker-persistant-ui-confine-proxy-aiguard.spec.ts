@@ -404,6 +404,21 @@ test.describe("Demo 12 — Worker Persistant Confiné derrière Proxy AI-Guard",
       demo.allowConsoleError(/status of 403|Failed to load resource/i);
       const revokedNav = await page.goto(proxyBaseUrl, { waitUntil: "domcontentloaded" });
       expect(revokedNav?.status()).toBe(403);
+      demo.recordCustomProbe(
+        "confined-sigterm-and-403-cutoff",
+        {
+          principal_display_name: "Élodie Martin",
+          project_title: projectTitle,
+          workflow_title: workflowTitle,
+          sigterm_exit_code: stopRes.code,
+          sigterm_elapsed_ms: stopRes.elapsedMs,
+          resumed_generation: proxyState.generation,
+          sse_cutoff_http: sseCutoff.status,
+          revoked_nav_http: revokedNav?.status() ?? null,
+        },
+        true,
+        "Persistance SQLite après SIGTERM + F5 et coupure immédiate SSE/HTML 403 sur intrus-ent-b vérifiées des deux côtés",
+      );
       await humanPause(page, 1300);
       await demo.captureStep(
         5,

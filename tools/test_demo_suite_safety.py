@@ -156,6 +156,19 @@ class TestDemoSuiteSafety(unittest.TestCase):
         self.assertIn("--reset-compose", res.stdout)
         self.assertIn("ovtp_ops_pg_data", res.stdout)
 
+    def test_select_live_sqlite_db_prefers_authority_over_backups_and_index(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "backups" / "b1").mkdir(parents=True)
+            (root / "backups" / "b1" / "db.sqlite").write_bytes(b"backup")
+            (root / "knowledge").mkdir(parents=True)
+            (root / "knowledge" / "index.sqlite").write_bytes(b"index")
+            live = root / "unleash-authority.db"
+            live.write_bytes(b"live")
+            self.assertEqual(run_demo_suite.select_live_sqlite_db(root), live)
+
 
 if __name__ == "__main__":
     unittest.main()

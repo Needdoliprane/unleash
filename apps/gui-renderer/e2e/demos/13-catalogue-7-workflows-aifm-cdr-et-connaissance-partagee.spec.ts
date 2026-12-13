@@ -190,6 +190,14 @@ test.describe("Demo 13 — Catalogue 7 Workflows AIFM CDR & Connaissance Partag�
         "ReportsSpace après F5 — rapport vérifié et tracé dans le ledger durable",
       );
 
+      const aifmProbe = await demo.probeBackend("post-aifm-7-workflows-cdr-real-llm", {
+        assertZeroBlockedWorkers: true,
+        notes:
+          "Vérification Oracle 2 : santé partenaires AIFM/AI-Guard, >= 7 versions workflows en SQLite, appel LLM réel consigné, 0 worker bloqué",
+      });
+      expect(Number(aifmProbe?.sqlite_tables.workflow_versions ?? 0)).toBeGreaterThanOrEqual(7);
+      expect(Number(aifmProbe?.sqlite_tables.model_calls_total ?? 0)).toBeGreaterThanOrEqual(1);
+
       await demo.finalize(context, {
         title: "13 — Catalogue 7 Workflows AIFM CDR & Connaissance Partagée",
         promise:

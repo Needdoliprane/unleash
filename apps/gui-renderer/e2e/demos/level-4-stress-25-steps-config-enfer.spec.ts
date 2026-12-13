@@ -180,6 +180,12 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         "Palier 4 — reprise et complétion vérifiée à 100 %",
       );
 
+      await demo.probeBackend("post-tier4-hell26-release", {
+        assertZeroBlockedWorkers: true,
+        notes:
+          "Vérification Oracle 2 Palier 4 : 0 replay_worker actif et 0 réservation non-terminale après Config de l'Enfer 26→27 étapes",
+      });
+
       // Rechargement complet F5 pour vérifier la survie de l'état 100 % complété depuis le ledger SQLite réel
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 20_000 });

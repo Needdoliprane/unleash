@@ -4,21 +4,32 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-13T16:52:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T17:58:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (intégration `--no-ff` de `feat/m30-playwright-e2e-demos` — **Mandat Actif 30** : campagne E2E Playwright Web exhaustive 100 % boutons & interconnexions + 17 vidéos démo H.264 vitesse humaine `01..13` & `level-1..4` sous `/Volumes/Home/MacStudioData/demo/unleash/`)
-- **SHA Git de départ (Mandat Actif 30)** : `fbfbd827e5fc97dc00bb0cd44d23f366544fa987`
+- **Branche active** : `dev` (intégration `--no-ff` de `feat/m41-triple-oracle-e2e` — **Mandat Actif 41** : Couverture E2E Web « Triple-Oracle » `18/18` vidéos H.264 `01..14` + `level-1..4`, sondes `unleash-authority.db` `backend-probes.json`, `visual-ux-audit.md`, `resilience-report.md`, `buttons-coverage.md`, `deployments-matrix.md`)
+- **SHA Git de départ (Mandat Actif 41)** : `49787cdb2cc4ea529771bf9bf01c29e207b60eee` (promu sur `main` après `ci` `#49130470584` + `container-image` `#49130470644` 100 % `success` et Docker Scout `0C/0H fixable`, zéro tag `v*`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `af6720d7c21c89a48b183760e5c540a3ed979edc` (`sha-af6720d7@sha256:0e61e549a2d3d4a0771e31228401d80722950b59827c409635fbac2ddc74e1de`)
-- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 30 intégré sur `dev` et poussé sur `origin/dev` : 100 % portes locales Rust/Frontend/Python/SPDX/SBOM/Dossier + Playwright E2E live `18/18` + `17/17` vidéos H.264 `demo.mp4` + matrice déploiements `10/10` PASS ; promotion `dev -> main` conditionnée à `ci` + `container-image` (`ci-gate` + Docker Scout `0C/0H fixable`) 100 % verts (zéro tag `v*`).
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 41 intégré sur `dev` et poussé sur `origin/dev` : Triple-Oracle **`18/18 PASS`** (`unleash-authority.db`, `0` worker bloqué, `0` réservation bloquée, `0` fuite `INV-052`), `buttons-coverage.md` (`98/98`), `visual-ux-audit.md`, `resilience-report.md`, `deployments-matrix.md` (`10/10`), Frontend/SPDX/SBOM/Python `100 % PASS` ; `main` sur `49787cdb` en attente CI verte sur le nouveau HEAD de `dev` (zéro tag `v*`).
 
 ### Runs CI / Pipelines asynchrones
-- `ci` (`dev`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108370699 — `EN ATTENTE CI`
-- `ci` (`main`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108596077 — `EN ATTENTE CI`
-- `container-image` (`main`) sur `fbfbd827` : https://github.com/Needdoliprane/unleash/actions/runs/49108596188 — `EN ATTENTE CI`
+- `ci` (`dev`) sur `49787cdb` : https://github.com/Needdoliprane/unleash/actions/runs/49130470584 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
+- `container-image` (`dev`) sur `49787cdb` : https://github.com/Needdoliprane/unleash/actions/runs/49130470644 — `DONE` (`success`, `ci-gate` + Docker Scout `0C/0H fixable` + SBOM/SLSA).
 - `ci` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269735 — `DONE` (`5/5 success`).
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0ax. **`2026-12-13T17:58:00+01:00` — `[EN ATTENTE CI]` Mandat Actif 41 (Unleash) : Couverture E2E Web « Triple-Oracle » (`18/18` vidéos H.264 `01..14` + `level-1..4`, sondes `unleash-authority.db` `backend-probes.json`, `visual-ux-audit.md`, `resilience-report.md`, `buttons-coverage.md`, `deployments-matrix.md`)** :
+     - **Moteur Triple-Oracle & Correctifs `RED → GREEN`** :
+       1. `tools/e2e/run_demo_suite.py` : sonde lecture seule `/demo/probe-store` sur `DemoControlServer` interrogeant directement la base active **`unleash-authority.db`** (`select_live_sqlite_db` excluant strictement `backups`/`knowledge`/`restore`, corrigé en `RED → GREEN` après détection lors de la passe 1 + test unitaire `test_select_live_sqlite_db_prefers_authority_over_backups_and_index`), `GuardPort v1.1` (`/guard/stats`), partenaires live (`aifm-v1-local :8443` & `ai-guard-live :18787`) et logs NDJSON Zero-Leak.
+       2. `apps/gui-renderer/e2e/demos/demoHelper.ts` : `DemoSession.probeBackend()` (avec assertions `assertZeroBlockedWorkers` : `replay_workers_active == 0` et `capacity_reservations_held_non_terminal == 0`), `recordCustomProbe()`, télémétrie visuelle Oracle 3 dans `captureStep()` (`horizontalOverflowPx`, `theme`, `viewport`, `visibleRawUuidCount`, `visibleRawJsonBlobCount`), génération automatique de `<slug>/backend-probes.json` et liens dans `summary.md` & `INDEX.md`.
+       3. Nouveau parcours résilience extrême `apps/gui-renderer/e2e/demos/14-resilience-moteur-concurrence-stale-et-f5.spec.ts` : rejet serveur réel `STALE_EVIDENCE` (`StartRun` digest périmé), rafales double-clics `Démarrer` & `Annuler` (`0` run dupliqué), bascule SSE + `F5` en plein run 450 lots, Unicode/emojis lourd (`Élodie 🚀 « DORA » 日本語`) + CSV RFC 4180 mal formé, audit Clair/Sombre + `1440×900` / `768×1024` / `390×844` (`0 px` overflow) + libération 100 % des workers/réservations.
+       4. Sondes explicites Oracle 2 ajoutées sur `03` (`assertZeroBlockedWorkers`), `08` (SQLite `backup_requests_by_state` Allow `+1` / Deny `+0` / offline `+0`), `10` (`viewer 403` = `0` écriture `events_total`), `12` (persistance `SIGTERM` + coupure `403` SSE/HTML), `13` (`aifm=200`, `ai_guard=200`, `workflow_versions>=7`, `model_calls_total>=1`), `level-4` (`assertZeroBlockedWorkers`).
+     - **Preuves Complètes Réellement Exécutées (100 % PASS, zéro mock)** :
+       - **Campagne Triple-Oracle (`run_demo_suite.py`)** : **`18/18 PASS`** (`01..14` + `level-1..4`), `18/18` vidéos H.264 `demo.mp4`, `18/18` fichiers `backend-probes.json` sur `unleash-authority.db` (`events_total: 204 → 8 515`, `model_calls_total: 6 → 13`, `replay_workers_active = 0`, `capacity_reservations_held_non_terminal = 0`, `aifm_health_http = 200`, `ai_guard_health_http = 200`, `secret_leaks_detected = 0`), **`58/58` liens `INDEX.md` valides (`0` mort)**, Zero-Leak `INV-052` (`39` fichiers audités, `0` fuite).
+       - **Livrables consolidés (`/Volumes/Home/MacStudioData/demo/unleash/`)** : `INDEX.md`, `buttons-coverage.md` (**`98/98`** contrôles Web), `visual-ux-audit.md` (photos `steps/*.png` ouvertes et relues via `read_file`, Clair/Sombre + `390px`/`768px`/`1440px`, alignement 1:1 UI ↔ `unleash-authority.db`), `resilience-report.md`, `deployments-matrix.md` (**`10/10 PASS`**).
+       - **Portes dépôt** : Prettier + ESLint (`--max-warnings 0`) + `tsc --noEmit` **PASS**, `generate_sbom.py --root . --check-spdx --check` **PASS (`0` manquant)**, `unittest` (`test_demo_suite_safety`, `test_deployments_matrix`, `test_docs_and_examples`) **`21/21 OK`**.
+       - **Promotion `main@49787cdb`** : `ci` `#49130470584` (`5/5 success`) + `container-image` `#49130470644` (`ci-gate` + Docker Scout `0C/0H fixable`) 100 % verts → `main` avancée `--ff-only` à `49787cdb` (zéro tag `v*`). `feat/m41-triple-oracle-e2e` mergée `--no-ff` sur `dev` + poussée `origin/dev` (en attente CI avant promotion finale `dev -> main`).
 
 0aw. **`2026-12-13T16:52:00+01:00` — `[EN ATTENTE CI]` Mandat Actif 30 (Unleash) : Campagne E2E Playwright Web Exhaustive (100 % Boutons, Zéro Mock, Workflows 15–26 Étapes) & 17 Vidéos Démo Stylées 2026 (`01..13`, `level-1..4`, `buttons-coverage.md`, `INDEX.md`, `deployments-matrix.md`)** :
      - **Correctifs RED → GREEN & évolutions livrés** :

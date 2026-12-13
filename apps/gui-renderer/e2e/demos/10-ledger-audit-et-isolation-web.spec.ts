@@ -121,6 +121,9 @@ test.describe("Demo 10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403", () 
       demo.allowConsoleError(/status of 403|Failed to load resource/i);
       await context.clearCookies();
       await context.addCookies(viewerData.cookies);
+      const probeBeforeViewer = await demo.probeBackend("before-viewer-403", {
+        notes: "Baseline événements SQLite avant tentative OIDC unleash-viewer",
+      });
       const deniedNav = await page.goto(viewerData.viewerDeniedUrl, {
         waitUntil: "domcontentloaded",
       });
@@ -128,6 +131,12 @@ test.describe("Demo 10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403", () 
       await expect(page.locator("body")).toContainText(/403|refus|autorisation/i, {
         timeout: 15_000,
       });
+      const probeAfterViewer = await demo.probeBackend("after-viewer-403-zero-write", {
+        notes: "Sonde SQLite après refus 403 viewer : 0 écriture dans le ledger",
+      });
+      expect(Number(probeAfterViewer?.sqlite_tables.events_total ?? -1)).toBe(
+        Number(probeBeforeViewer?.sqlite_tables.events_total ?? -2),
+      );
       await humanPause(page, 1400);
       await demo.captureStep(
         4,

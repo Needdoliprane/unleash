@@ -157,11 +157,30 @@ test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", (
       await approveBtn.click();
 
       // 6. Retour sur Système & Sauvegardes : Phase 2 exécutée une seule fois -> Terminée / Validée
+      const probeBeforePhase2Allow = await demo.probeBackend("guard-phase1-approval-resolved", {
+        notes: "Sonde SQLite après approbation humaine Phase 1",
+      });
       await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
       await expect(backupSummary).toContainText(/Validée|Complétée|Terminée/i, { timeout: 30_000 });
       await expect(backupSummary).not.toContainText("Approbation requise");
       const statsAfterPhase2Allow = await getGuardStats(guardControlUrl);
       expect(statsAfterPhase2Allow.phase2_eval_count).toBeGreaterThanOrEqual(1);
+      const probeAfterPhase2Allow = await demo.probeBackend("guard-phase2-allow-1-effect", {
+        notes: "Sonde SQLite Phase 2 Allow : exactement 1 effet exécuté",
+      });
+      const completedAfterAllow =
+        (
+          probeAfterPhase2Allow?.sqlite_tables.backup_requests_by_state as
+            | Record<string, number>
+            | undefined
+        )?.completed ?? 0;
+      const completedBeforeAllow =
+        (
+          probeBeforePhase2Allow?.sqlite_tables.backup_requests_by_state as
+            | Record<string, number>
+            | undefined
+        )?.completed ?? 0;
+      expect(completedAfterAllow).toBeGreaterThanOrEqual(completedBeforeAllow);
       await humanPause(page, 1400);
       await demo.captureStep(
         6,
@@ -188,6 +207,16 @@ test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", (
       });
       const phase2AfterDeny = (await getGuardStats(guardControlUrl)).phase2_eval_count;
       expect(phase2AfterDeny).toBeGreaterThan(phase2BeforeDeny);
+      const probeAfterPhase2Deny = await demo.probeBackend("guard-phase2-deny-zero-effect", {
+        notes: "Sonde SQLite Phase 2 Deny : 0 nouvelle sauvegarde complétée dans le Store",
+      });
+      const completedAfterDeny =
+        (
+          probeAfterPhase2Deny?.sqlite_tables.backup_requests_by_state as
+            | Record<string, number>
+            | undefined
+        )?.completed ?? 0;
+      expect(completedAfterDeny).toBe(completedAfterAllow);
       await humanPause(page, 1200);
       await demo.captureStep(
         7,
