@@ -4,6 +4,12 @@ Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v
 
 ## Cycle de vie d'un workflow
 
+Dans le graphe d’un run, une action qui porte un `definition_node_id` apparaît
+sur sa feuille. Une étape parente peut avoir le même `step_id` et conserver son
+propre état de traitement. Elle ne comptabilise cette action qu’en l’absence
+d’un identifiant de feuille. Les exécutions répétées d’une même feuille restent
+distinctes dans son détail.
+
 ```mermaid
 flowchart LR
     Draft["1. CreateWorkflowDraft\n(Brouillon JSON v1.2)"]

@@ -596,7 +596,13 @@ export function overlayRunObservations(
       }
       const identities = new Set(instances.map((step) => step.step_id));
       const relatedWorkers = workers.filter((worker) => identities.has(worker.step_id));
-      const relatedActions = actions.filter((action) => identities.has(action.step_id));
+      // Une étape de replay peut porter tout un sous-arbre. La feuille identifiée
+      // par le daemon possède son observation, même si le step_id est partagé.
+      const relatedActions = actions.filter(
+        (action) =>
+          identities.has(action.step_id) &&
+          (action.definition_node_id == null || action.definition_node_id === definitionId),
+      );
       const relatedCursors = cursors.filter((cursor) => identities.has(cursor.step_id));
       const cursor = relatedCursors.length === 1 ? relatedCursors[0] : undefined;
       const states = [...new Set(instances.map((step) => readString(step, "state")))];
