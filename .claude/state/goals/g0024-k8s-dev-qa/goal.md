@@ -35,4 +35,4 @@ Objectif atteint et vérifié indépendamment (Gate 1 PASS + Gate 2 PASS) :
 - **K8s QA (`kubectl --context qa -n unleash`)** : `https://unleash.qa.k8s.home.arpa` (`192.168.1.230`), promotion du **même digest** (`sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`), `--dry-run=server` validé (`qa-immutable-images` + PSS `restricted`), `deploy/unleash` 2/2 Ready (`pod/unleash-6f5dfcc97c-9w7c9`), `Certificate/unleash-web-tls` Ready (`homelab-ca`), `PVC/unleash-data` Bound (`truenas-nfs-qa`, `Retain`), `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS** (parité `imageID` exacte, isolation CA/TLS/secrets/sessions DEV ≠ QA).
 - **Non-régression `ovtp-ops`** : `verify-k8s-keycloak.py --env dev` & `--env qa --compare-dev` **ALL PASS** ; Docker local `ovtp-ops/scripts/verify.py` **8/8 HTTPS PASS** (2 checks `docker run` CLI bloqués par un hang du socket Docker Desktop de l'hôte, non lié à Unleash) ; zéro écriture dans `/Volumes/personal_folder/ovtp-ops`.
 
-Voir [`HANDOFF.md`](../../../HANDOFF.md) et le [journal](journal.md).
+Voir [`HANDOFF.md`](../../../../HANDOFF.md) et le [journal](journal.md).

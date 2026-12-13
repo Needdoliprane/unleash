@@ -51,7 +51,7 @@ Jalon : Certification V1 globale (post-M7, `ADR-24`..`ADR-28`) — Features : F0
 
 ## Résultat
 
-**`TAMPON V1 : GO`** — Certifié le `2026-12-09T18:18:00+01:00` dans [`.claude/audits/V1_AUDIT_CERTIFICATION.md`](../../audits/V1_AUDIT_CERTIFICATION.md).
+**`TAMPON V1 : GO`** — Certifié le `2026-12-09T18:18:00+01:00` dans [`.claude/audits/V1_AUDIT_CERTIFICATION.md`](../../../audits/V1_AUDIT_CERTIFICATION.md).
 
 - **Tous les P0 (7/7) et P1 (12/12 + 3 retouches visuelles Phase 2) corrigés test-first et contre-audités PASS** :
   - Sécurité & Inter-produits : `F-SEC-01` (`GuardPort v1.1` `approval_v1` + `x-unleash-guard-mapping-profile` + `phase1_approval_digest`), `F-SEC-02..06`, `F-OPS-01`, `P0-UI-01` (`display_name`), `P0-UI-02` (page HTML OVPT `403` stylée).
