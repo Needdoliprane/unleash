@@ -1254,7 +1254,7 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
                 verified_unqualified_refusal = true;
                 break;
             }
-            Err(StoreError::StaleFence { .. }) => continue,
+            Err(StoreError::StaleFence { .. }) => {}
             other => panic!(
                 "expected EvidenceUnavailable(\"no verified billable effect inventory for this assignment\"), got {other:?}"
             ),
@@ -1279,7 +1279,7 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
         let observed = store.execution_admission_snapshot(pool).unwrap();
         match schedule(observed.token) {
             Ok((AdmissionOutcome::Admitted(commit), _)) => break commit,
-            Err(StoreError::StaleFence { .. }) => continue,
+            Err(StoreError::StaleFence { .. }) => {}
             other => panic!("expected the reobserved assignment to be admitted, got {other:?}"),
         }
     };
