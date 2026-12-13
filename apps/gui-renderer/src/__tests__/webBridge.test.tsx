@@ -536,6 +536,61 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
     expect(abortSignals.at(-1)?.aborted).toBe(true);
   });
 
+  it("M37 ignore les lots SSE périmés et isole les changements de run et le rechargement", async () => {
+    const streams = [
+      createControlledSseResponse(),
+      createControlledSseResponse(),
+      createControlledSseResponse(),
+    ] as const;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(streams[0].response)
+      .mockResolvedValueOnce(streams[1].response)
+      .mockResolvedValueOnce(streams[2].response);
+    const make = () => createWebTransportAdapter({ fetchImpl: fetchMock });
+    const bridge = make();
+    const seen: number[] = [];
+    const subscribe = (transport: ReturnType<typeof make>, aggregate_id: string) =>
+      transport.subscribeEvents({ project_id: PROJECT_ID, aggregate_id, batch_limit: 20 }, (n) => {
+        if (n.kind === "events") seen.push(n.cursor.sequence);
+      });
+    const batch = (sequence: number) =>
+      "id: " +
+      STREAM_ID +
+      ":" +
+      String(sequence) +
+      "\ndata: " +
+      JSON.stringify({ kind: "events", events: [], cursor: { stream_id: STREAM_ID, sequence } }) +
+      "\n\n";
+    const first = await subscribe(bridge, "00000000-0000-4000-8000-000000000001");
+    streams[0].push(batch(15) + batch(12));
+    await waitFor(() => {
+      expect(seen).toContain(15);
+    });
+    expect(first.cursor.sequence).toBe(15);
+    first.close();
+    const second = await subscribe(bridge, "00000000-0000-4000-8000-000000000002");
+    streams[0].push(batch(20));
+    streams[1].push(batch(4));
+    await waitFor(() => {
+      expect(seen).toEqual([15, 4]);
+    });
+    second.close();
+    const fresh = await subscribe(make(), "00000000-0000-4000-8000-000000000002");
+    streams[2].push(batch(2));
+    await waitFor(() => {
+      expect(seen).toEqual([15, 4, 2]);
+    });
+    fresh.close();
+    for (const call of fetchMock.mock.calls) {
+      expect(getRequestHeaders(call).get("Last-Event-ID")).toBeNull();
+      expect(call[1]?.signal?.aborted).toBe(true);
+    }
+    // La trame tardive sur le premier flux a déjà entraîné reader.cancel().
+    streams[1].close();
+    streams[2].close();
+  });
+
   it("arrête les reconnexions SSE et déclenche onAuthRequired si la reconnexion reçoit HTTP 401", async () => {
     const scheduled: Array<{ fn: () => void; delayMs: number }> = [];
     const onAuthRequired = vi.fn();

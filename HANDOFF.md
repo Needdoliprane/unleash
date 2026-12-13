@@ -1323,3 +1323,9 @@ Fetch avant lot, base 49787cdb. RED `cargo test --locked --offline -p unleash-ai
 ### 2026-12-13T16:59Z · Rattachement des actions Web depuis 7d55fcaf
 
 Fetch avant lot, base 49787cdb. Diagnostic temporaire reproduit avec le test Rust t_f006_008_m37_complex_guards_match_sqlite_on_first_admission en sérialisant définition, snap.value et identifiants attendus. Passage des 24 sorties par buildRunObservationGraph et overlayRunObservations dans Vitest. RED 0/2 sur les rattachements en double, six au lieu de trois pour le premier run. GREEN 2/2 dont 352 actions et 24 workers, état réussi, aucune observation sur les feuilles ignorées. Régression permanente dans workflowGraph.test.tsx. Les sondes temporaires ont été retirées. Vitest 556/556, TypeScript src 295 fichiers sans diagnostic, Prettier, ESLint, Vite, Python 56/56, dossier 0/0, Rust 2+3+1+15, Rustfmt et Clippy strict OK. Cinq voisins vérifiés, AIFM 18209f76. Aucun navigateur.
+
+### Mandat 37 · Reprise SSE et validations du renderer
+
+2026-12-13T17:01Z depuis a0263a8a, fetch avant lot, base 49787cdb. RED sur le pont, la séquence 12 remplace 15. GREEN en ignorant la trame tardive avant notification, puis abonnements indépendants à 4 et 2, ancienne trame 20 écartée, trois signaux annulés. Le premier essai après correction a refermé dans la fixture un flux déjà annulé. Après correction de cette double fermeture et de trois retours implicites de waitFor, ESLint ciblé sans avertissement puis Vitest webBridge.test.tsx 20/20. Rechargement simulé par un nouveau transport, sans navigateur. RETEX-025.
+
+Contrôles du lot SSE, Vitest 557/557 (69 fichiers) et reprise ciblée des 20 tests après correction des assertions. TypeScript src 295 fichiers sans diagnostic, ESLint, Prettier, Vite, Rust 11+3+3+2, Python 56/56, vue à jour et dossier 0/0 (4 268 liens). Rustfmt et Clippy strict OK. Cinq voisins inchangés.

@@ -104,6 +104,7 @@ required_group = "unleash-operator"
   - Content-Type `text/event-stream; charset=utf-8`, en-têtes `Cache-Control: no-cache, no-transform` et `X-Accel-Buffering: no` (désactivation du buffering Nginx/HAProxy).
   - Émet des événements JSON sérialisés `GuiStreamNotification` (`snapshot_loaded`, `events`, `disconnected`) avec `id: <stream_id>:<sequence>` et heartbeat commentaire (`: keepalive\n\n`) toutes les 15 s pour traverser les proxies sans coupure.
   - Reprise sur reconnexion via `EventCursor` et gestion complète de `ResyncRequired`.
+  - Dans un abonnement, ignorer un lot d’événements dont la séquence est inférieure à la dernière séquence acceptée du même flux. Le curseur JSON accepté détermine aussi `Last-Event-ID`. Un nouvel instantané peut réinitialiser cette position. Un autre abonnement démarre avec son propre curseur.
 - **Import de secret optionnel (désactivé par défaut)** :
   - Si `allow_web_secret_write_only = false` (défaut), l’endpoint n’est pas monté (`404`) et `webBridge.ts` laisse `completeNativeSecretImport = undefined`.
   - Si activé explicitement sous HTTPS + auth forte (`oidc` ou `password`), endpoint `POST /api/v1/secrets/import-write-only` lié à une session `BeginSecretImport` active, stockant directement dans le backend coffre/secrets de la sandbox sans jamais relire ni renvoyer la valeur (`Zeroizing`).
