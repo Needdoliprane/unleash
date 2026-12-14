@@ -27,6 +27,8 @@ import {
   workflowStateLabel,
 } from "../components/workflows/workflowGraphModel";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
+import { useRuntimeContext } from "../ipc/runtimeContext";
+import { formatReadableWorkspaceLabel, formatWorkspaceScopeTooltip } from "../ipc/webBridge";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -797,6 +799,13 @@ export function WorkflowDraftsSection({
   }
 
   const currentModelPolicy = readOptionalString(definition ?? {}, "model_policy") ?? "forbidden";
+  const { dataWorkspaceScope } = useRuntimeContext();
+  const workflowWorkspaceLabel = dataWorkspaceScope
+    ? formatReadableWorkspaceLabel(dataWorkspaceScope.label, dataWorkspaceScope.slug)
+    : null;
+  const workflowWorkspaceTooltip = dataWorkspaceScope
+    ? formatWorkspaceScopeTooltip(dataWorkspaceScope)
+    : null;
   const assistErrorSummary =
     validationReport && validationReport.diagnostics.length > 0
       ? validationReport.diagnostics.map((d) => d.message).join(" · ")
@@ -886,6 +895,16 @@ export function WorkflowDraftsSection({
           </li>
         ))}
       </ol>
+      {workflowWorkspaceLabel && workflowWorkspaceTooltip ? (
+        <div
+          className="space-subtitle"
+          data-testid="workflow-workspace-scope-badge"
+          title={workflowWorkspaceTooltip}
+        >
+          <span className="badge">Workspace : {workflowWorkspaceLabel}</span>{" "}
+          <span>{workflowWorkspaceTooltip}</span>
+        </div>
+      ) : null}
       {!activeProject ? (
         <p className="space-empty-note">
           Choisissez un projet dans la barre du haut pour enregistrer un brouillon.

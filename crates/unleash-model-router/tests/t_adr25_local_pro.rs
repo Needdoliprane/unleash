@@ -315,6 +315,7 @@ async fn t_adr25_lot3_non_loopback_rejected_before_socket_and_cloud_fallback_for
         documents: None,
         max_output_tokens: Some(100),
         provider_id: Some(String::from("gpt-6-luna")),
+        workspace_id: None,
         allow_external: true,
     };
     let err_relay = client.reject_cloud_relay_fallback(&relay_req).unwrap_err();

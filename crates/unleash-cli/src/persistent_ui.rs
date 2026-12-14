@@ -119,6 +119,10 @@ struct PersistentUiRuntimeConfig {
     tenant_id: Uuid,
     owner_principal_id: String,
     workspace_label: Option<String>,
+    data_workspace_id: Option<Uuid>,
+    data_workspace_slug: Option<String>,
+    data_workspace_label: Option<String>,
+    allow_public_workspace_read: bool,
     proxy_auth_key_file: PathBuf,
     mtls_dir: Option<PathBuf>,
 }
@@ -216,6 +220,10 @@ pub async fn run_persistent_ui(
                 c14_relay_configured: true,
                 allow_local_api_keys: false,
                 max_clock_skew_secs: unleash_web::DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS,
+                data_workspace_id: cfg.data_workspace_id,
+                data_workspace_slug: cfg.data_workspace_slug.clone(),
+                data_workspace_label: cfg.data_workspace_label.clone(),
+                allow_public_workspace_read: cfg.allow_public_workspace_read,
             }),
             ..WebAuthConfig::default()
         },
@@ -252,6 +260,9 @@ pub async fn run_persistent_ui(
         listen_addr = %bound_addr,
         base_path = cfg.base_path.as_deref().unwrap_or(""),
         workspace_id = %cfg.workspace_id,
+        data_workspace_id = ?cfg.data_workspace_id,
+        data_workspace_slug = ?cfg.data_workspace_slug,
+        allow_public_workspace_read = cfg.allow_public_workspace_read,
         guard_mode = REQUIRED_GUARD_MODE,
         model_profile = cfg.model_profile_id.as_str(),
         "persistent-ui.ready"
@@ -395,6 +406,26 @@ fn resolve_runtime_config(
     let workspace_label = read_env_trimmed("AIGUARD_WORKSPACE_LABEL")
         .or_else(|| read_env_trimmed("UNLEASH_WORKSPACE_LABEL"));
 
+    // Mandat 55 (ovpt.workspaces.v1) — zéro collision avec AIGUARD_WORKSPACE_ID (Atelier persistant) :
+    // résolution optionnelle mais fail-closed en cas d'incohérence entre AIGUARD_DATA_WORKSPACE_ID et AIFM_DATA_WORKSPACE_ID.
+    let guard_data_ws = parse_optional_non_nil_uuid("AIGUARD_DATA_WORKSPACE_ID")?;
+    let aifm_data_ws = parse_optional_non_nil_uuid("AIFM_DATA_WORKSPACE_ID")?;
+    if let (Some(g), Some(a)) = (guard_data_ws, aifm_data_ws)
+        && g != a
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "incohérence workspace métier : AIGUARD_DATA_WORKSPACE_ID ({g}) != AIFM_DATA_WORKSPACE_ID ({a})"
+        )));
+    }
+    let data_workspace_id = guard_data_ws.or(aifm_data_ws);
+    let data_workspace_slug = read_env_trimmed("AIGUARD_DATA_WORKSPACE_SLUG")
+        .or_else(|| read_env_trimmed("AIFM_DATA_WORKSPACE_SLUG"));
+    let data_workspace_label = read_env_trimmed("AIGUARD_DATA_WORKSPACE_LABEL")
+        .or_else(|| read_env_trimmed("AIFM_DATA_WORKSPACE_LABEL"));
+    let allow_public_workspace_read = read_env_trimmed("AIGUARD_ALLOW_PUBLIC_WORKSPACE_READ")
+        .or_else(|| read_env_trimmed("AIFM_ALLOW_PUBLIC_WORKSPACE_READ"))
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
     let dist_dir = args
         .dist_dir
         .clone()
@@ -444,6 +475,10 @@ fn resolve_runtime_config(
         tenant_id,
         owner_principal_id,
         workspace_label,
+        data_workspace_id,
+        data_workspace_slug,
+        data_workspace_label,
+        allow_public_workspace_read,
         proxy_auth_key_file,
         mtls_dir,
     })
@@ -474,6 +509,20 @@ fn parse_non_nil_uuid(name: &str) -> Result<Uuid, CliError> {
         )));
     }
     Ok(parsed)
+}
+
+fn parse_optional_non_nil_uuid(name: &str) -> Result<Option<Uuid>, CliError> {
+    let Some(raw) = read_env_trimmed(name) else {
+        return Ok(None);
+    };
+    let parsed = Uuid::parse_str(&raw)
+        .map_err(|_| CliError::InvalidArgument(format!("{name} n'est pas un UUID valide")))?;
+    if parsed.is_nil() {
+        return Err(CliError::InvalidArgument(format!(
+            "{name} ne doit pas être un UUID nul"
+        )));
+    }
+    Ok(Some(parsed))
 }
 
 fn validate_endpoint_url(raw: &str, name: &str, allow_loopback_http: bool) -> Result<(), CliError> {
@@ -580,6 +629,15 @@ fn spawn_confined_daemon(
         .kill_on_drop(true);
     if cfg.allow_loopback_http_guard {
         cmd.env("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD", "1");
+    }
+    if let Some(data_ws_id) = cfg.data_workspace_id {
+        cmd.env(
+            "AIGUARD_DATA_WORKSPACE_ID",
+            data_ws_id.hyphenated().to_string(),
+        );
+    }
+    if let Some(ref data_ws_slug) = cfg.data_workspace_slug {
+        cmd.env("AIGUARD_DATA_WORKSPACE_SLUG", data_ws_slug);
     }
     cmd.spawn().map_err(|err| {
         CliError::InvalidArgument(format!(

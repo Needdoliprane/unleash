@@ -1940,6 +1940,10 @@ fn build_v2_config(
         account_ref: None,
         tenant_id: None,
         generation: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
+        allow_public_workspace_read: None,
+        public_workspace_id: None,
     })
 }
 
@@ -2410,6 +2414,10 @@ async fn t_v2_events_reject_invalid_payloads_and_handle_secret_material_forbidde
         account_ref: None,
         tenant_id: None,
         generation: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
+        allow_public_workspace_read: None,
+        public_workspace_id: None,
     };
     let (validated, material) = cfg.validate_and_load().unwrap();
     let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
@@ -4736,4 +4744,211 @@ async fn t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_mis
     .await
     .unwrap_err();
     assert!(matches!(third, BootstrapError::UncertainStartState { .. }));
+}
+
+#[tokio::test]
+async fn t_m55_worker_v2_enforces_workspace_least_privilege_and_blocks_cross_workspace_resume() {
+    let pki = PkiBundle::generate();
+    let server = MockAifmV2Server::start(&pki, true).await;
+    let ipc = MockIpcDaemon::start();
+    let dir = local_test_dir("m55-worker-v2-ws-isolation").unwrap();
+
+    let ws_b = Uuid::from_u128(0xbbbb_bbbb_bbbb_4bbb_8bbb_bbbb_bbbb_bbbb);
+    let ws_c = Uuid::from_u128(0xcccc_cccc_cccc_4ccc_8ccc_cccc_cccc_cccc);
+    let ws_d = Uuid::from_u128(0xdddd_dddd_dddd_4ddd_8ddd_dddd_dddd_dddd);
+
+    let mission_id = next_v4();
+    let pod1_attempt = next_v4();
+    let project_id = next_v4();
+    let action_id = next_v4();
+    let approval_req_id = format!("appr_v1_{}", next_v4().simple());
+    let prev_eval_id = next_v4().hyphenated().to_string();
+    let action_digest =
+        unleash_protocol::canonical_sha256(&json!({ "connector": "erp", "ws": "ws-rh" }))
+            .unwrap()
+            .as_prefixed_str();
+    let guard_digest = unleash_protocol::canonical_sha256(&json!({ "guard": "m55" }))
+        .unwrap()
+        .as_prefixed_str();
+    let receipt_digest = unleash_protocol::canonical_sha256(&json!({ "receipt": "approved-m55" }))
+        .unwrap()
+        .as_prefixed_str();
+
+    // 1. Pod 1 started on workspace B: verifies defense-in-depth rejects D & C locally while allowing B + public read,
+    // then suspends into a checkpoint sealed with data_workspace_id = B.
+    register_mission(
+        &server,
+        mission_id,
+        pod1_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let mut pod1_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod1_attempt,
+        dir.path().join("pod1-b.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    if let WorkerBootstrapConfig::V2(ref mut v2) = pod1_cfg {
+        v2.data_workspace_id = Some(ws_b);
+        v2.data_workspace_slug = Some(String::from("ws-rh"));
+        v2.allow_public_workspace_read = Some(true);
+    }
+
+    let req_id_c = approval_req_id.clone();
+    let prev_eval_c = prev_eval_id.clone();
+    let act_dig_c = action_digest.clone();
+    let guard_dig_c = guard_digest.clone();
+    let suspend_out = run_worker_v2_with_options(
+        &pod1_cfg,
+        WorkerV2RunOptions::default(),
+        move |ctx| async move {
+            // Own workspace B: allowed for read & write
+            ctx.enforce_document_workspace_access(Some(ws_b), Some("ws-rh"), false)?;
+            ctx.enforce_document_workspace_access(Some(ws_b), Some("ws-rh"), true)?;
+            // Public workspace: read-only allowed because allow_public_workspace_read = true, write DENIED
+            ctx.enforce_document_workspace_access(None, Some("public"), false)?;
+            assert!(
+                ctx.enforce_document_workspace_access(None, Some("public"), true)
+                    .is_err(),
+                "write to public workspace MUST be rejected locally"
+            );
+            // Workspaces D and C: strictly DENIED locally before any network I/O (even for same user W)
+            assert!(
+                ctx.enforce_document_workspace_access(Some(ws_d), Some("ws-rd"), false)
+                    .is_err(),
+                "worker on B MUST locally reject access to workspace D"
+            );
+            assert!(
+                ctx.enforce_document_workspace_access(Some(ws_c), Some("ws-compta"), false)
+                    .is_err(),
+                "worker on B MUST locally reject access to workspace C"
+            );
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: req_id_c,
+                    action_id,
+                    previous_evaluation_id: prev_eval_c,
+                    action_canonical_digest: act_dig_c,
+                    guard_approval_digest: Some(guard_dig_c),
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: Some(String::from("erp")),
+                    step_id: String::from("step_erp_write"),
+                    action_verb: String::from("erp.publish"),
+                    target_scope: String::from("erp:ws-rh"),
+                    action_payload: json!({ "workspace_id": ws_b.hyphenated().to_string() }),
+                    local_state_cursor: None,
+                },
+            )))
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap();
+    let WorkerV2Outcome::WaitingHumanApproval(suspend) = suspend_out else {
+        panic!("expected WaitingHumanApproval");
+    };
+    assert_eq!(suspend.data_workspace_id, Some(ws_b));
+
+    let saved_ckpt = server
+        .state
+        .lock()
+        .unwrap()
+        .checkpoints
+        .get(&mission_id.hyphenated().to_string())
+        .unwrap()
+        .clone();
+    let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ckpt_digest = suspend.checkpoint_digest.clone();
+
+    // 2. Pod 2 started on workspace D tries to resume workspace B's checkpoint -> REJECTED FAIL-CLOSED (0 Tool Proxy calls)!
+    let pod2_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        pod2_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!("{}:{}", mission_id.hyphenated(), pod2_attempt.hyphenated()),
+        ResumeMockReply::Ok(json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": pod2_attempt.hyphenated().to_string(),
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": ckpt_b64,
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_digest,
+            "approval_receipt_digest": receipt_digest,
+            "approval_resolution": {
+                "approval_id": next_v4().hyphenated().to_string(),
+                "previous_evaluation_id": prev_eval_id,
+                "decision": "approved",
+                "actor_id": "human:user-w",
+                "decided_at_ms": 1_767_225_600_500_i64,
+                "approval_digest": guard_digest
+            },
+            "tool_proxy_execution_nonce": next_v4().hyphenated().to_string()
+        })),
+    );
+
+    let proxy_calls_before = server.state.lock().unwrap().tool_proxy_calls;
+    let mut pod2_cfg_d = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod2_attempt,
+        dir.path().join("pod2-d.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    if let WorkerBootstrapConfig::V2(ref mut v2) = pod2_cfg_d {
+        v2.data_workspace_id = Some(ws_d);
+        v2.data_workspace_slug = Some(String::from("ws-rd"));
+        v2.allow_public_workspace_read = Some(false);
+    }
+
+    let cross_ws_err = run_worker_resume_with_options(
+        &pod2_cfg_d,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-m55-ws-d")),
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect_err(
+        "checkpoint from workspace B MUST NEVER be resumed by worker started on workspace D",
+    );
+    let err_msg = cross_ws_err.to_string();
+    assert!(
+        err_msg.contains("data_workspace_id") || err_msg.contains("workspace"),
+        "error should explain cross-workspace checkpoint mismatch, got: {err_msg}"
+    );
+    assert_eq!(
+        server.state.lock().unwrap().tool_proxy_calls,
+        proxy_calls_before,
+        "cross-workspace resume refusal MUST happen before any Tool Proxy dispatch (0 calls)"
+    );
 }

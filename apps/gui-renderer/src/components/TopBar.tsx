@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import { LogOut } from "lucide-react";
+import { Lock, LogOut } from "lucide-react";
 import type { ThemeMode } from "../ipc/types";
-import type { WebAuthMode, WebAuthStatus } from "../ipc/webBridge";
+import {
+  formatReadableWorkspaceLabel,
+  formatWorkspaceScopeTooltip,
+  type WebAuthMode,
+  type WebAuthStatus,
+} from "../ipc/webBridge";
 import type { WorkspaceChoice } from "../ipc/projectContext";
 import type { ProjectSummaryItem } from "../spaces/shared";
 import { SmartField } from "./SmartField";
@@ -285,6 +290,20 @@ export function TopBar(props: Props) {
         )}
       </div>
       <div className="shell-tools">
+        {remoteSession?.data_workspace_scope &&
+        remoteSession.auth_mode !== "persistent_confined_ui" ? (
+          <span
+            className="badge"
+            data-testid="data-workspace-scope-badge"
+            title={formatWorkspaceScopeTooltip(remoteSession.data_workspace_scope)}
+          >
+            <Lock size={12} strokeWidth={2} aria-hidden="true" /> Workspace :{" "}
+            {formatReadableWorkspaceLabel(
+              remoteSession.data_workspace_scope.label,
+              remoteSession.data_workspace_scope.slug,
+            )}
+          </span>
+        ) : null}
         {props.healthPill ?? null}
         <button
           type="button"

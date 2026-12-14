@@ -118,6 +118,15 @@ allowed_roles = ["unleash-operator"]
 # Laisser vide pour filtrer uniquement sur `allowed_roles`.
 allowed_subjects = []
 
+# Résolution des workspaces métier (`ovpt.workspaces.v1`, Mandat 55) en mode Web
+# autonome OIDC (Keycloak direct). Par défaut `["groups", "affectation"]` : permet
+# de résoudre les affectations métier même lorsque le claim `groups` est absent.
+# workspace_claim_paths = ["groups", "affectation"]
+# workspace_value_delimiter = ","
+# workspace_prefix_filter = ""
+# workspace_allow_patterns = []
+# workspace_deny_patterns = []
+
 # ---------------------------------------------------------------------------
 # Profil mot de passe local (Argon2id + anti brute-force)
 # ---------------------------------------------------------------------------

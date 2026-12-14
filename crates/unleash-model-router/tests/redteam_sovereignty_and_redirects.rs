@@ -699,6 +699,7 @@ async fn rt_sec_redirect_302_never_followed_across_router_transports() -> TestRe
         documents: None,
         max_output_tokens: Some(16),
         provider_id: None,
+        workspace_id: None,
         allow_external: true,
     };
     let corr_id = uuid::Uuid::parse_str("0193a8c0-0009-7000-8000-000000000001")?;

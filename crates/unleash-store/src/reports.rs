@@ -195,6 +195,9 @@ pub struct ReportSnapshotRecord {
     pub command_receipt_id: ReceiptId,
     /// Horodatage de création (ms UTC).
     pub created_at_ms: TimestampMs,
+    /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
 }
 
 /// Résultat durable de `CreateReportSnapshot`.
@@ -1868,6 +1871,26 @@ fn render_report_payload_bytes(
     }
 }
 
+fn resolve_report_data_workspace_id_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    subject_kind: &str,
+    subject_id: &str,
+) -> Result<Option<String>, StoreError> {
+    if matches!(subject_kind, "run" | "workflow_run") {
+        let from_run: Option<String> = tx
+            .query_row(
+                "SELECT data_workspace_id FROM workflow_runs WHERE run_id = ?1",
+                [subject_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        return Ok(from_run.or_else(|| config.data_workspace_id.clone()));
+    }
+    Ok(config.data_workspace_id.clone())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Insertion atomique de report_snapshots reliant CAS stagé, watermark vérifié et reçu de commande"
@@ -1946,13 +1969,16 @@ fn tx_insert_report_snapshot(
         },
     )?;
 
+    let report_workspace_id =
+        resolve_report_data_workspace_id_tx(tx, config, &req.subject_kind, &req.subject_id)?;
+
     tx.execute(
         "INSERT INTO report_snapshots(
             report_id, project_id, subject_kind, subject_id, schema_version,
             boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
             format, sections_json, missing_sources_json, content_hash,
-            created_by_principal_id, command_receipt_id, created_at_ms
-         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
+         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             report_id.to_string(),
             req.project_id.map(|id| id.to_string()),
@@ -1969,6 +1995,7 @@ fn tx_insert_report_snapshot(
             req.created_by_principal_id,
             committed.receipt.receipt_id.to_string(),
             now_ms.as_i64(),
+            report_workspace_id,
         ],
     )?;
 
@@ -2474,7 +2501,7 @@ fn read_report_record_conn(
             "SELECT report_id, project_id, subject_kind, subject_id, schema_version,
                     boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
                     format, sections_json, missing_sources_json, content_hash,
-                    created_by_principal_id, command_receipt_id, created_at_ms
+                    created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
                FROM report_snapshots
               WHERE report_id = ?1",
             [report_id.to_string()],
@@ -2539,7 +2566,7 @@ fn list_reports_conn(
         "SELECT report_id, project_id, subject_kind, subject_id, schema_version,
                 boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
                 format, sections_json, missing_sources_json, content_hash,
-                created_by_principal_id, command_receipt_id, created_at_ms
+                created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
            FROM report_snapshots
           WHERE (?1 IS NULL OR project_id = ?1)
             AND (?2 IS NULL OR subject_kind = ?2)
@@ -3057,6 +3084,7 @@ fn map_report_row(
     let created_by: String = row.get(13)?;
     let receipt_id: String = row.get(14)?;
     let created_at_ms: i64 = row.get(15)?;
+    let data_workspace_id: Option<String> = row.get(16)?;
 
     Ok((|| -> Result<ReportSnapshotRecord, StoreError> {
         Ok(ReportSnapshotRecord {
@@ -3078,6 +3106,7 @@ fn map_report_row(
             created_by_principal_id: created_by,
             command_receipt_id: receipt_id.parse()?,
             created_at_ms: TimestampMs::new(created_at_ms),
+            data_workspace_id,
         })
     })())
 }

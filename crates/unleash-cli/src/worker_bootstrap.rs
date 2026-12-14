@@ -393,7 +393,14 @@ pub async fn run_pipeline(
     let report_markdown = read_verified_review_report_file(report_path)?;
     let examined_commit = args.examined_commit.clone();
 
-    run_commit_review_pipeline(args, cfg, review_options, examined_commit, report_markdown).await
+    Box::pin(run_commit_review_pipeline(
+        args,
+        cfg,
+        review_options,
+        examined_commit,
+        report_markdown,
+    ))
+    .await
 }
 
 async fn run_commit_review_pipeline(

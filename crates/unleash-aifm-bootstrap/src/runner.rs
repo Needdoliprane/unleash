@@ -22,7 +22,8 @@ use crate::bootstrap::{
     BootstrapOptions, DaemonBootstrapIdentity, MaterializedWorkflowBundleV1, PinnedWorkflowBinding,
     UnavailableStatus, connect_and_preflight_daemon, derive_uuid,
     execute_bootstrap_to_ack_confirmed_with_manifest, extract_daemon_identity, object_from_value,
-    send_checked_command, verify_pinned_workflow_readback_matches_report, wait_before_503_retry,
+    resolve_manifest_workspace_scope, send_checked_command,
+    verify_pinned_workflow_readback_matches_report, wait_before_503_retry,
 };
 use crate::client::{AifmHttpClient, EndpointOutcome};
 use crate::config::{
@@ -63,6 +64,7 @@ use crate::wire_v2::{
     validate_sanitized_action_payload, validate_step_identifier,
     validate_strict_https_endpoint_url,
 };
+use crate::workspace_scope::DataWorkspaceScope;
 
 /// Version de schéma de la sortie structurée `ClaimStartOutcome`.
 pub const SCHEMA_CLAIM_START_OUTCOME_V1: &str = "unleash.aifm-claim-start-outcome.v1";
@@ -251,6 +253,8 @@ struct ClaimStartInternal {
     effective_model_policy: Option<WorkerModelPolicy>,
     effective_egress_profile: Option<String>,
     materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
+    tenant_id: Option<String>,
+    data_workspace_scope: Option<DataWorkspaceScope>,
 }
 
 #[expect(
@@ -348,7 +352,26 @@ async fn run_worker_claim_start_internal(
             effective_model_policy,
             Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
         );
-    http_client = http_client.with_allow_external(effective_allow_external);
+    let effective_data_workspace_scope = if let Some(ref manifest) = fetched_manifest {
+        resolve_manifest_workspace_scope(manifest, &validated)?
+    } else if let Some(ref locked) = validated.trust.data_workspace_scope {
+        if let Some(ref persisted_ws) = state.data_workspace_id
+            && persisted_ws != &locked.workspace_id_str()
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "divergence data_workspace_id entre l'état bootstrap persisté ({persisted_ws}) et le périmètre verrouillé ({})",
+                    locked.data_workspace_id
+                ),
+            });
+        }
+        Some(locked.clone())
+    } else {
+        None
+    };
+    http_client = http_client
+        .with_allow_external(effective_allow_external)
+        .with_data_workspace_scope(effective_data_workspace_scope.clone());
 
     let report = state
         .report
@@ -506,6 +529,8 @@ async fn run_worker_claim_start_internal(
         effective_model_policy,
         effective_egress_profile,
         materialized_bundle: state.materialized_bundle,
+        tenant_id: state.tenant_id,
+        data_workspace_scope: effective_data_workspace_scope,
     })
 }
 
@@ -1877,6 +1902,8 @@ pub struct WorkerV2StepContext {
     pub review_context: Option<WorkerReviewContext>,
     /// Bundle webhook `aifm.workflow-execution.v1` matérialisé (pages PNG assainies + entrées), si présent.
     pub materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
+    /// Périmètre immuable Workspace métier/données verrouillé pour ce worker (`ovpt.workspaces.v1`, Mandat 55).
+    pub data_workspace_scope: Option<DataWorkspaceScope>,
     next_event_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1889,6 +1916,7 @@ impl std::fmt::Debug for WorkerV2StepContext {
             .field("allow_external", &self.allow_external)
             .field("model_policy", &self.model_policy)
             .field("egress_profile", &self.egress_profile)
+            .field("data_workspace_scope", &self.data_workspace_scope)
             .field("has_review_context", &self.review_context.is_some())
             .finish_non_exhaustive()
     }
@@ -1948,6 +1976,41 @@ impl WorkerV2StepContext {
         max_output_tokens: Option<u32>,
         provider_id: Option<String>,
     ) -> Result<WorkerLlmRelayResponse, BootstrapError> {
+        self.relay_llm_for_workspace(
+            step_id,
+            capability,
+            prompt,
+            documents,
+            max_output_tokens,
+            provider_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Relais LLM / RAG Zero-Secret (`C14`) avec contrôle local de défense en profondeur du
+    /// workspace cible **avant tout appel réseau** (`ovpt.workspaces.v1`, Mandat 55).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::ConfigValidation`] si `allow_external=false`, `local_only`/`forbidden`
+    /// ou si le workspace demandé sort du périmètre verrouillé du worker (hors lecture seule `public`
+    /// lorsque `allow_public_workspace_read == true`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Relais LLM C14 scopé par workspace métier (ovpt.workspaces.v1)"
+    )]
+    pub async fn relay_llm_for_workspace(
+        &self,
+        step_id: &str,
+        capability: LlmRelayCapability,
+        prompt: &str,
+        documents: Option<Vec<String>>,
+        max_output_tokens: Option<u32>,
+        provider_id: Option<String>,
+        requested_workspace_id: Option<Uuid>,
+        requested_workspace_slug: Option<&str>,
+    ) -> Result<WorkerLlmRelayResponse, BootstrapError> {
         if !self.allow_external
             || matches!(
                 self.model_policy,
@@ -1960,6 +2023,11 @@ impl WorkerV2StepContext {
                 ),
             });
         }
+        let resolved_ws = self.enforce_document_workspace_access(
+            requested_workspace_id,
+            requested_workspace_slug,
+            false,
+        )?;
         validate_step_identifier(step_id, "step_id")?;
         let idem_key = derive_v2_idempotency_key(
             "llm",
@@ -1967,7 +2035,7 @@ impl WorkerV2StepContext {
             self.claim_start.attempt_id,
             &[self.claim_start.claim_id.as_bytes(), step_id.as_bytes()],
         );
-        let req = WorkerLlmRelayRequest::new(
+        let mut req = WorkerLlmRelayRequest::new(
             self.claim_start.mission_id,
             self.claim_start.attempt_id,
             step_id.to_owned(),
@@ -1981,7 +2049,39 @@ impl WorkerV2StepContext {
         .map_err(|err| BootstrapError::IntegrityViolation {
             reason: err.to_string(),
         })?;
+        if let Some(ws_id) = resolved_ws {
+            req =
+                req.with_workspace_id(ws_id)
+                    .map_err(|err| BootstrapError::IntegrityViolation {
+                        reason: err.to_string(),
+                    })?;
+        }
         self.client.relay_llm(&idem_key, &req).await
+    }
+
+    /// Garde locale pré-réseau pour les outils documentaires / RAG AIFM (`ovpt.workspaces.v1`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::ConfigValidation`] si le workspace demandé est interdit.
+    pub fn enforce_document_workspace_access(
+        &self,
+        requested_workspace_id: Option<Uuid>,
+        requested_workspace_slug: Option<&str>,
+        is_write: bool,
+    ) -> Result<Option<Uuid>, BootstrapError> {
+        if let Some(ref scope) = self.data_workspace_scope {
+            let resolved = scope.enforce_target_workspace(
+                requested_workspace_id,
+                requested_workspace_slug,
+                is_write,
+            )?;
+            return Ok(Some(resolved));
+        }
+        self.client.enforce_scoped_document_access(
+            requested_workspace_id,
+            requested_workspace_slug,
+            is_write,
+        )
     }
 }
 
@@ -2031,6 +2131,9 @@ pub struct CheckpointSuspendReport {
     pub external_effects_executed: u64,
     /// Chemin du journal local `0600` de checkpoint.
     pub checkpoint_journal_path: PathBuf,
+    /// Identifiant UUID optionnel du workspace métier/données scellé au checkpoint (`ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 /// Rapport structuré d'exécution terminée `worker-missions.v2` (`status = "completed"`).
@@ -2055,6 +2158,9 @@ pub struct WorkerV2CompletionReport {
     /// Détail complet `review-report` lorsque `mission_kind == commit_review`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_outcome: Option<WorkerRunOutcome>,
+    /// Identifiant UUID optionnel du workspace métier/données dans lequel le run s'est exécuté.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 /// Résultat unifié retourné par [`run_worker_v2_with_options`].
@@ -2335,6 +2441,7 @@ where
         egress_profile: internal.effective_egress_profile,
         review_context: None,
         materialized_bundle: internal.materialized_bundle,
+        data_workspace_scope: internal.data_workspace_scope.clone(),
         next_event_seq: std::sync::Arc::clone(&next_event_seq),
     };
 
@@ -2363,6 +2470,8 @@ where
                 &checkpoint_journal_path,
                 mission_kind,
                 &claim_start,
+                internal.tenant_id.as_deref(),
+                internal.data_workspace_scope.as_ref(),
                 *pending,
                 &options.review.bootstrap,
                 &next_event_seq,
@@ -2377,6 +2486,10 @@ where
                 &http_client,
                 mission_kind,
                 claim_start,
+                internal
+                    .data_workspace_scope
+                    .as_ref()
+                    .map(|s| s.data_workspace_id),
                 output,
                 &next_event_seq,
             )
@@ -2467,6 +2580,7 @@ where
         egress_profile,
         review_context: Some(context.clone()),
         materialized_bundle: None,
+        data_workspace_scope: http_client.data_workspace_scope().cloned(),
         next_event_seq,
     };
     let decision = step_fn(step_ctx).await?;
@@ -2550,12 +2664,17 @@ async fn finalize_v2_commit_review_submission(
         artifacts: Vec::new(),
         recovered_artifacts: 0,
         review_outcome: Some(review_outcome),
+        data_workspace_id: http_client
+            .data_workspace_scope()
+            .map(|s| s.data_workspace_id),
     })
 }
 
 fn build_checkpoint_request_from_pending(
     mission_kind: MissionKind,
     claim_start: &ClaimStartOutcome,
+    tenant_id: Option<&str>,
+    data_workspace_scope: Option<&DataWorkspaceScope>,
     pending: &PendingApprovalSpec,
     last_event_sequence: Option<u64>,
 ) -> Result<(WorkerCheckpointRequest, String), BootstrapError> {
@@ -2565,6 +2684,7 @@ fn build_checkpoint_request_from_pending(
     }
     validate_sanitized_action_payload(&pending.action_payload)?;
 
+    let data_workspace_id_str = data_workspace_scope.map(DataWorkspaceScope::workspace_id_str);
     let blob = SuspendedCheckpointBlob {
         schema_version: String::from(crate::wire_v2::SCHEMA_CHECKPOINT_BLOB_V2),
         mission_id: claim_start.mission_id.hyphenated().to_string(),
@@ -2584,9 +2704,11 @@ fn build_checkpoint_request_from_pending(
         action_payload: Some(pending.action_payload.clone()),
         local_state_cursor: pending.local_state_cursor.clone(),
         last_event_sequence,
+        tenant_id: tenant_id.map(ToOwned::to_owned),
+        data_workspace_id: data_workspace_id_str,
     };
     let (checkpoint_payload_b64, checkpoint_digest) = blob.to_canonical_b64_with_digest()?;
-    let ckpt_req = WorkerCheckpointRequest::new_waiting_approval(
+    let mut ckpt_req = WorkerCheckpointRequest::new_waiting_approval(
         claim_start.mission_id,
         claim_start.attempt_id,
         pending.step_id.clone(),
@@ -2599,6 +2721,9 @@ fn build_checkpoint_request_from_pending(
         pending.guard_approval_digest.clone(),
         pending.approval_expires_at,
     )?;
+    if let Some(scope) = data_workspace_scope {
+        ckpt_req = ckpt_req.with_data_workspace_id(scope.data_workspace_id)?;
+    }
     Ok((ckpt_req, checkpoint_digest))
 }
 
@@ -2612,6 +2737,8 @@ async fn suspend_pod1_with_checkpoint(
     checkpoint_journal_path: &Path,
     mission_kind: MissionKind,
     claim_start: &ClaimStartOutcome,
+    tenant_id: Option<&str>,
+    data_workspace_scope: Option<&DataWorkspaceScope>,
     pending: PendingApprovalSpec,
     options: &BootstrapOptions,
     next_event_seq: &std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2636,6 +2763,8 @@ async fn suspend_pod1_with_checkpoint(
     let (ckpt_req, checkpoint_digest) = build_checkpoint_request_from_pending(
         mission_kind,
         claim_start,
+        tenant_id,
+        data_workspace_scope,
         &pending,
         Some(approval_seq),
     )?;
@@ -2680,8 +2809,16 @@ async fn suspend_pod1_with_checkpoint(
         checkpoint_digest: checkpoint_digest.clone(),
         pod_release_requested: receipt.pod_release_requested,
         last_event_sequence: Some(approval_seq),
+        tenant_id: tenant_id.map(ToOwned::to_owned),
+        data_workspace_id: data_workspace_scope.map(DataWorkspaceScope::workspace_id_str),
     };
     save_checkpoint_state(checkpoint_journal_path, &persisted)?;
+    tracing::info!(
+        mission_id = %claim_start.mission_id,
+        checkpoint_id = %checkpoint_id,
+        workspace_id = ?persisted.data_workspace_id,
+        "Checkpoint Pod 1 scellé (GuardPort v1.1 WAITING_HUMAN_APPROVAL)"
+    );
 
     let wait_event = WorkerEventRequest::new(
         claim_start.mission_id,
@@ -2731,6 +2868,7 @@ async fn suspend_pod1_with_checkpoint(
         pod_release_requested: receipt.pod_release_requested,
         external_effects_executed: 0,
         checkpoint_journal_path: checkpoint_journal_path.to_path_buf(),
+        data_workspace_id: data_workspace_scope.map(|s| s.data_workspace_id),
     })
 }
 
@@ -2767,6 +2905,7 @@ async fn complete_v2_step_with_artifacts(
     http_client: &AifmHttpClient,
     mission_kind: MissionKind,
     claim_start: ClaimStartOutcome,
+    data_workspace_id: Option<Uuid>,
     output: WorkerStepOutput,
     next_event_seq: &std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<WorkerV2CompletionReport, BootstrapError> {
@@ -2853,7 +2992,41 @@ async fn complete_v2_step_with_artifacts(
         artifacts: receipts,
         recovered_artifacts,
         review_outcome: None,
+        data_workspace_id,
     })
+}
+
+fn verify_checkpoint_workspace_and_tenant(
+    worker_scope: Option<&DataWorkspaceScope>,
+    worker_tenant_id: Option<Uuid>,
+    checkpoint_tenant_id: Option<&str>,
+    checkpoint_workspace_id: Option<&str>,
+    source_label: &str,
+) -> Result<(), BootstrapError> {
+    if let Some(scope) = worker_scope {
+        return scope.verify_checkpoint_identity(
+            worker_tenant_id,
+            checkpoint_tenant_id,
+            checkpoint_workspace_id,
+        );
+    }
+    if let Some(ckpt_ws) = checkpoint_workspace_id {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "reprise checkpoint croisée interdite ({source_label}) : checkpoint confiné au workspace '{ckpt_ws}' mais worker démarré sans data_workspace_id"
+            ),
+        });
+    }
+    if let (Some(expected_tenant), Some(ckpt_tenant)) = (worker_tenant_id, checkpoint_tenant_id)
+        && ckpt_tenant != expected_tenant.hyphenated().to_string()
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "reprise checkpoint croisée interdite ({source_label}) : tenant_id checkpoint ({ckpt_tenant}) != worker ({expected_tenant})"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Exécute la reprise Pod 2 (`unleash worker resume`, `ADR-25` Lot 2) après approbation ou refus
@@ -2951,6 +3124,15 @@ pub async fn run_worker_resume_with_options(
     }
 
     let saved_ckpt = load_checkpoint_state(&checkpoint_journal_path, cfg.mission_id())?;
+    if let Some(ref ckpt) = saved_ckpt {
+        verify_checkpoint_workspace_and_tenant(
+            validated_for_origins.trust.data_workspace_scope.as_ref(),
+            validated_for_origins.trust.tenant_id,
+            ckpt.tenant_id.as_deref(),
+            ckpt.data_workspace_id.as_deref(),
+            "journal checkpoint local",
+        )?;
+    }
     let expected_checkpoint_digest = options
         .checkpoint_digest
         .clone()
@@ -3023,6 +3205,21 @@ pub async fn run_worker_resume_with_options(
                 replayed: None,
                 reconcilable: None,
                 rejection_code: Some(code.clone()),
+                tenant_id: validated_for_origins
+                    .trust
+                    .tenant_id
+                    .map(|id| id.hyphenated().to_string())
+                    .or_else(|| saved_ckpt.as_ref().and_then(|c| c.tenant_id.clone())),
+                data_workspace_id: validated_for_origins
+                    .trust
+                    .data_workspace_scope
+                    .as_ref()
+                    .map(DataWorkspaceScope::workspace_id_str)
+                    .or_else(|| {
+                        saved_ckpt
+                            .as_ref()
+                            .and_then(|c| c.data_workspace_id.clone())
+                    }),
             };
             save_resume_dispatch_state(&resume_journal_path, &terminal_journal)?;
 
@@ -3093,6 +3290,22 @@ pub async fn run_worker_resume_with_options(
 
     if resume_ctx.checkpoint_state == CheckpointState::PausedRetryable {
         let raw = resume_ctx.validate_envelope()?;
+        let parsed_raw = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+        let raw_tenant = parsed_raw
+            .as_ref()
+            .and_then(|v| v.get("tenant_id"))
+            .and_then(serde_json::Value::as_str);
+        let raw_ws = parsed_raw
+            .as_ref()
+            .and_then(|v| v.get("data_workspace_id"))
+            .and_then(serde_json::Value::as_str);
+        verify_checkpoint_workspace_and_tenant(
+            validated_for_origins.trust.data_workspace_scope.as_ref(),
+            validated_for_origins.trust.tenant_id,
+            raw_tenant,
+            raw_ws,
+            "checkpoint PausedRetryable /resume-context",
+        )?;
         let internal = Box::pin(run_worker_claim_start_internal(
             cfg,
             options.bootstrap,
@@ -3175,6 +3388,13 @@ pub async fn run_worker_resume_with_options(
     }
 
     let blob = resume_ctx.validate_suspended_blob()?;
+    verify_checkpoint_workspace_and_tenant(
+        validated_for_origins.trust.data_workspace_scope.as_ref(),
+        validated_for_origins.trust.tenant_id,
+        blob.tenant_id.as_deref(),
+        blob.data_workspace_id.as_deref(),
+        "blob checkpoint /resume-context",
+    )?;
     let approval_request_id = resume_ctx.approval_request_id.clone().ok_or_else(|| {
         BootstrapError::IntegrityViolation {
             reason: String::from("approval_request_id absent après validation resume-context"),
@@ -3216,7 +3436,9 @@ pub async fn run_worker_resume_with_options(
             || ckpt.approval_request_id != approval_request_id
             || ckpt.action_id != action_id_str
             || ckpt.previous_evaluation_id != approval_resolution.previous_evaluation_id
-            || ckpt.action_canonical_digest != action_canonical_digest)
+            || ckpt.action_canonical_digest != action_canonical_digest
+            || ckpt.data_workspace_id != blob.data_workspace_id
+            || ckpt.tenant_id != blob.tenant_id)
     {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("resume-context diverge du checkpoint local persisté sur Pod 1"),
@@ -3252,6 +3474,18 @@ pub async fn run_worker_resume_with_options(
         &clock_now_secs,
     ))
     .await?;
+    let internal_tenant_uuid = internal
+        .tenant_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .or(validated_for_origins.trust.tenant_id);
+    verify_checkpoint_workspace_and_tenant(
+        internal.data_workspace_scope.as_ref(),
+        internal_tenant_uuid,
+        blob.tenant_id.as_deref(),
+        blob.data_workspace_id.as_deref(),
+        "reprise Pod 2 post-claim-start",
+    )?;
     let claim_start = internal.claim_outcome;
     let http_client = internal.http_client;
 
@@ -3323,6 +3557,15 @@ pub async fn run_worker_resume_with_options(
         replayed: None,
         reconcilable: None,
         rejection_code: None,
+        tenant_id: internal
+            .tenant_id
+            .clone()
+            .or_else(|| blob.tenant_id.clone()),
+        data_workspace_id: internal
+            .data_workspace_scope
+            .as_ref()
+            .map(DataWorkspaceScope::workspace_id_str)
+            .or_else(|| blob.data_workspace_id.clone()),
     };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 

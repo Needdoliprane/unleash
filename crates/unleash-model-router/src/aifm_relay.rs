@@ -57,6 +57,9 @@ pub const REQUEST_DIGEST_MODE_RAW_BYTES_V1: &str = "raw-bytes-v1";
 /// Mandatory v2 receipt SHA-256 header emitted on all 2xx responses (`^sha256:[0-9a-f]{64}$`).
 pub const HEADER_RECEIPT_SHA256: &str = "X-AIFM-Receipt-SHA256";
 
+/// Canonical OVPT data workspace scope header (`ovpt.workspaces.v1`, Mandat 55).
+pub const HEADER_OVPT_WORKSPACE_ID: &str = "X-OVPT-Workspace-Id";
+
 /// Default TCP/TLS connect timeout for relay calls.
 pub const DEFAULT_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -160,6 +163,9 @@ pub struct AifmLlmRelayRequest {
     /// Optional C14 provider selector (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    /// Optional canonical non-nil OVPT data workspace UUID (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Must be `true` to allow remote C14 relay dispatch; `false` forces local-only refusal.
     pub allow_external: bool,
 }
@@ -177,6 +183,7 @@ impl fmt::Debug for AifmLlmRelayRequest {
             .field("documents_count", &self.documents.as_ref().map(Vec::len))
             .field("max_output_tokens", &self.max_output_tokens)
             .field("provider_id", &self.provider_id)
+            .field("workspace_id", &self.workspace_id)
             .field("allow_external", &self.allow_external)
             .finish()
     }
@@ -212,10 +219,26 @@ impl AifmLlmRelayRequest {
             documents,
             max_output_tokens,
             provider_id,
+            workspace_id: None,
             allow_external,
         };
         req.validate()?;
         Ok(req)
+    }
+
+    /// Attach a canonical non-nil OVPT data workspace UUID to this relay request (`ovpt.workspaces.v1`).
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::InvalidRequest`] if `workspace_id` is nil.
+    pub fn with_workspace_id(mut self, workspace_id: Uuid) -> Result<Self, AifmRelayError> {
+        if workspace_id.is_nil() {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("workspace_id must be a non-nil canonical UUID"),
+            });
+        }
+        self.workspace_id = Some(workspace_id.hyphenated().to_string());
+        self.validate()?;
+        Ok(self)
     }
 
     /// Construct and validate a `generate` request targeting `POST /llm-relay`.
@@ -289,6 +312,13 @@ impl AifmLlmRelayRequest {
                 reason: String::from("provider_id must match ^[a-z0-9][a-z0-9._-]{0,63}$"),
             });
         }
+        if let Some(ref workspace_id) = self.workspace_id
+            && !is_canonical_non_nil_uuid(workspace_id)
+        {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("workspace_id must be a canonical lowercase non-nil UUID"),
+            });
+        }
         match self.max_output_tokens {
             Some(tokens) if tokens == 0 || tokens > MAX_RELAY_OUTPUT_TOKENS => {
                 return Err(AifmRelayError::InvalidRequest {
@@ -308,6 +338,18 @@ impl AifmLlmRelayRequest {
             }
             _ => {}
         }
+        self.validate_documents()?;
+
+        let canonical = canonical_utf8_json_bytes_for(self)?;
+        if canonical.len() > MAX_RELAY_REQUEST_BYTES {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("serialized relay request exceeds 256 KiB"),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_documents(&self) -> Result<(), AifmRelayError> {
         match &self.documents {
             Some(docs) => {
                 let max_docs = if self.capability == LlmRelayCapability::Embed {
@@ -331,22 +373,15 @@ impl AifmLlmRelayRequest {
                         });
                     }
                 }
+                Ok(())
             }
             None if self.capability == LlmRelayCapability::Rerank => {
-                return Err(AifmRelayError::InvalidRequest {
+                Err(AifmRelayError::InvalidRequest {
                     reason: String::from("documents is required for rerank capability"),
-                });
+                })
             }
-            None => {}
+            None => Ok(()),
         }
-
-        let canonical = canonical_utf8_json_bytes_for(self)?;
-        if canonical.len() > MAX_RELAY_REQUEST_BYTES {
-            return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("serialized relay request exceeds 256 KiB"),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -633,6 +668,9 @@ pub struct AifmC14RelayConfig {
     connect_timeout: Duration,
     request_timeout: Duration,
     max_response_bytes: usize,
+    locked_workspace_id: Option<Uuid>,
+    allow_public_workspace_read: bool,
+    public_workspace_id: Option<Uuid>,
 }
 
 impl fmt::Debug for AifmC14RelayConfig {
@@ -651,6 +689,12 @@ impl fmt::Debug for AifmC14RelayConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("locked_workspace_id", &self.locked_workspace_id)
+            .field(
+                "allow_public_workspace_read",
+                &self.allow_public_workspace_read,
+            )
+            .field("public_workspace_id", &self.public_workspace_id)
             .finish()
     }
 }
@@ -683,7 +727,27 @@ impl AifmC14RelayConfig {
             connect_timeout: DEFAULT_RELAY_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_RELAY_REQUEST_TIMEOUT,
             max_response_bytes: MAX_RELAY_RESPONSE_BYTES,
+            locked_workspace_id: None,
+            allow_public_workspace_read: false,
+            public_workspace_id: None,
         }
+    }
+
+    /// Lock this C14 relay transport to a single OVPT data workspace (`ovpt.workspaces.v1`).
+    ///
+    /// Any request attempting to target a different workspace (outside `public_workspace_id` when
+    /// `allow_public_workspace_read` is `true`) is rejected locally before any network I/O.
+    #[must_use]
+    pub const fn with_locked_workspace_scope(
+        mut self,
+        workspace_id: Uuid,
+        allow_public_workspace_read: bool,
+        public_workspace_id: Option<Uuid>,
+    ) -> Self {
+        self.locked_workspace_id = Some(workspace_id);
+        self.allow_public_workspace_read = allow_public_workspace_read;
+        self.public_workspace_id = public_workspace_id;
+        self
     }
 
     /// Override the TCP/TLS connect timeout.
@@ -748,6 +812,20 @@ impl AifmC14RelayConfig {
                 reason: String::from("mTLS client identity PEM cannot be empty"),
             });
         }
+        if let Some(ws_id) = self.locked_workspace_id
+            && ws_id.is_nil()
+        {
+            return Err(AifmRelayError::InvalidConfig {
+                reason: String::from("locked_workspace_id cannot be a nil UUID"),
+            });
+        }
+        if let Some(pub_id) = self.public_workspace_id
+            && pub_id.is_nil()
+        {
+            return Err(AifmRelayError::InvalidConfig {
+                reason: String::from("public_workspace_id cannot be a nil UUID"),
+            });
+        }
         let identity = Identity::from_pem(&self.client_identity_pem).map_err(|_| {
             AifmRelayError::InvalidConfig {
                 reason: String::from("invalid mTLS client identity PEM"),
@@ -778,6 +856,12 @@ pub enum AifmRelayError {
     /// `DataLocality::LocalOnly` or `allow_external=false` blocked cloud relay before network I/O.
     #[error("local-only data locality or allow_external=false blocks AIFM C14 relay")]
     LocalOnlyBlocksCloudRelay,
+    /// Attempted cross-workspace override blocked locally before network I/O (`ovpt.workspaces.v1`).
+    #[error("AIFM C14 workspace least-privilege violation: {reason}")]
+    WorkspaceScopeViolation {
+        /// Static non-secret description of the blocked workspace override.
+        reason: String,
+    },
     /// Token provider failed or returned an unusable bearer token.
     #[error("AIFM relay bearer token unavailable: {reason}")]
     TokenUnavailable {
@@ -953,6 +1037,55 @@ impl AifmC14RelayTransport {
         .await
     }
 
+    fn resolve_effective_workspace_id(
+        &self,
+        request: &AifmLlmRelayRequest,
+    ) -> Result<Option<String>, AifmRelayError> {
+        let Some(locked_id) = self.config.locked_workspace_id else {
+            return Ok(request.workspace_id.clone());
+        };
+        let locked_str = locked_id.hyphenated().to_string();
+        let public_str = self
+            .config
+            .public_workspace_id
+            .map(|id| id.hyphenated().to_string());
+        match request.workspace_id.as_deref() {
+            None => Ok(Some(locked_str)),
+            Some(req_ws) if req_ws == locked_str => Ok(Some(locked_str)),
+            Some(req_ws)
+                if self.config.allow_public_workspace_read
+                    && public_str.as_deref() == Some(req_ws) =>
+            {
+                Ok(Some(req_ws.to_owned()))
+            }
+            Some(req_ws) => Err(AifmRelayError::WorkspaceScopeViolation {
+                reason: format!(
+                    "requested workspace_id `{req_ws}` is outside locked worker workspace `{locked_str}`"
+                ),
+            }),
+        }
+    }
+
+    fn serialize_scoped_request_body(
+        request: &AifmLlmRelayRequest,
+        effective_workspace_id: Option<&str>,
+    ) -> Result<Vec<u8>, AifmRelayError> {
+        let body_bytes = if request.workspace_id.as_deref() == effective_workspace_id {
+            canonical_utf8_json_bytes_for(request)?
+        } else {
+            let mut cloned = request.clone();
+            cloned.workspace_id = effective_workspace_id.map(str::to_owned);
+            cloned.validate()?;
+            canonical_utf8_json_bytes_for(&cloned)?
+        };
+        if body_bytes.len() > MAX_RELAY_REQUEST_BYTES {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("serialized relay request exceeds 256 KiB"),
+            });
+        }
+        Ok(body_bytes)
+    }
+
     /// Execute one non-retried relay inference call with an explicit correlation UUID.
     ///
     /// # Errors
@@ -975,12 +1108,10 @@ impl AifmC14RelayTransport {
         validate_idempotency_key_header(idempotency_key)?;
         request.validate()?;
 
-        let body_bytes = canonical_utf8_json_bytes_for(request)?;
-        if body_bytes.len() > MAX_RELAY_REQUEST_BYTES {
-            return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("serialized relay request exceeds 256 KiB"),
-            });
-        }
+        // Defense-in-depth workspace least-privilege check BEFORE any token read or network I/O.
+        let effective_workspace_id = self.resolve_effective_workspace_id(request)?;
+        let body_bytes =
+            Self::serialize_scoped_request_body(request, effective_workspace_id.as_deref())?;
         let content_len = body_bytes.len();
         let request_digest = prefixed_sha256_bytes(&body_bytes);
         let correlation_str = correlation_id.hyphenated().to_string();
@@ -1011,6 +1142,9 @@ impl AifmC14RelayTransport {
                 .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
                 .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
                 .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1);
+            if let Some(ref ws_id) = effective_workspace_id {
+                req_builder = req_builder.header(HEADER_OVPT_WORKSPACE_ID, ws_id.as_str());
+            }
             if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
                 req_builder = req_builder
                     .header("x-request-id", trace_ctx.request_id.as_str())
@@ -1663,6 +1797,7 @@ mod tests {
             documents: None,
             max_output_tokens: Some(128),
             provider_id: Some(String::from("openrouter-bounded")),
+            workspace_id: None,
             allow_external: true,
         };
         assert!(base.validate().is_ok());
@@ -1719,6 +1854,7 @@ mod tests {
             documents: None,
             max_output_tokens: Some(64),
             provider_id: None,
+            workspace_id: None,
             allow_external: true,
         };
         let mut resp = AifmLlmRelayResponse {

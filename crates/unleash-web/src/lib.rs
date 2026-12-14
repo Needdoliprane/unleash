@@ -31,8 +31,8 @@ pub mod session;
 pub mod sse;
 
 pub use auth::{
-    AuthRuntime, PersistentWorkspaceStatus, WebAuthStatus, WebCapabilities, WebLoginPayload,
-    WebLogoutResult,
+    AuthRuntime, DataWorkspaceScopeStatus, PersistentWorkspaceStatus, WebAuthStatus,
+    WebCapabilities, WebLoginPayload, WebLogoutResult,
 };
 pub use config::{
     AuthMode, DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS, DEFAULT_LISTEN_ADDR,
@@ -41,8 +41,8 @@ pub use config::{
     LoadedTlsMaterial, MAX_CONFIG_FILE_BYTES, MAX_PUBLIC_PEM_FILE_BYTES, MAX_SECRET_FILE_BYTES,
     NormalizedOrigin, OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig,
     PersistentConfinedUiConfig, TrustedProxyConfig, ValidatedConfig, WebAuthConfig, WebConfig,
-    WebConfigFile, WebTlsConfig, read_confined_secret_bytes, read_confined_secret_string,
-    validate_https_return_url, validate_web_base_path,
+    WebConfigFile, WebTlsConfig, default_oidc_workspace_claim_paths, read_confined_secret_bytes,
+    read_confined_secret_string, validate_https_return_url, validate_web_base_path,
 };
 pub use error::WebError;
 pub use secrets::{

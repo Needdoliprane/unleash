@@ -49,8 +49,8 @@ use zeroize::Zeroizing;
 
 use crate::assets::StaticAssets;
 use crate::auth::{
-    AuthRuntime, PersistentWorkspaceStatus, WebAuthStatus, WebCapabilities, WebLoginPayload,
-    WebLogoutResult,
+    AuthRuntime, DataWorkspaceScopeStatus, PersistentWorkspaceStatus, WebAuthStatus,
+    WebCapabilities, WebLoginPayload, WebLogoutResult,
 };
 use crate::config::{AuthMode, LoadedTlsMaterial, NormalizedOrigin, ValidatedConfig, WebConfig};
 use crate::error::{HttpApiError, WebError};
@@ -532,6 +532,25 @@ async fn serve_single_connection(
 const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const HEADER_TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 
+fn extract_incoming_data_workspace_id(headers: &HeaderMap, state: &WebAppState) -> Option<String> {
+    match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => headers
+            .get(crate::auth::aiguard_proxy::HEADER_AIGUARD_DATA_WORKSPACE_ID)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| {
+                proxy_auth
+                    .config()
+                    .data_workspace_id
+                    .map(|id| id.hyphenated().to_string())
+            }),
+        _ => headers
+            .get("x-unleash-workspace")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    }
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
@@ -565,13 +584,15 @@ async fn handle_request(
             .map(str::to_owned),
         _ => None,
     };
+    let incoming_data_workspace_id = extract_incoming_data_workspace_id(req.headers(), &state);
     let actor_type = resolve_http_actor_type(req.headers(), &state, is_kube_probe);
 
     let trace_ctx = TraceContext::from_incoming(
         incoming_req_id.as_deref(),
         incoming_traceparent.as_deref(),
         incoming_tenant_id.as_deref(),
-    );
+    )
+    .with_workspace_id(incoming_data_workspace_id.as_deref());
     let is_untraced_kube_probe_healthz = is_kube_probe
         && method_str == "GET"
         && stripped_path == "/api/v1/healthz"
@@ -585,12 +606,16 @@ async fn handle_request(
         span_id = trace_ctx.span_id.as_str(),
         parent_span_id = tracing::field::Empty,
         tenant_id = tracing::field::Empty,
+        workspace_id = tracing::field::Empty,
     );
     if let Some(ref parent_span) = trace_ctx.parent_span_id {
         span.record("parent_span_id", parent_span.as_str());
     }
     if let Some(ref tenant_id) = trace_ctx.tenant_id {
         span.record("tenant_id", tenant_id.as_str());
+    }
+    if let Some(ref workspace_id) = trace_ctx.workspace_id {
+        span.record("workspace_id", workspace_id.as_str());
     }
 
     let mut response = if is_untraced_kube_probe_healthz {
@@ -1023,6 +1048,32 @@ fn build_auth_status_with_access(
     read_only: bool,
     csrf_token: Option<String>,
 ) -> WebAuthStatus {
+    build_auth_status_with_workspaces(
+        state,
+        authenticated,
+        actor_label,
+        display_name,
+        read_only,
+        csrf_token,
+        Vec::new(),
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Construit le contrat JSON complet WebAuthStatus incluant data_workspace_scope (Mandat 55)"
+)]
+fn build_auth_status_with_workspaces(
+    state: &WebAppState,
+    authenticated: bool,
+    actor_label: Option<String>,
+    display_name: Option<String>,
+    read_only: bool,
+    csrf_token: Option<String>,
+    authorized_workspaces: Vec<String>,
+    requested_workspace: Option<&str>,
+) -> WebAuthStatus {
     let persistent_workspace = match &state.auth {
         AuthRuntime::PersistentConfinedUi(proxy_auth) => {
             let cfg = proxy_auth.config();
@@ -1041,10 +1092,20 @@ fn build_auth_status_with_access(
                 c14_relay_configured: cfg.c14_relay_configured,
                 model_profile_id: cfg.model_profile_id.clone(),
                 allow_local_api_keys: cfg.allow_local_api_keys,
+                data_workspace_id: cfg.data_workspace_id.map(|id| id.to_string()),
+                data_workspace_slug: cfg.data_workspace_slug.clone(),
+                data_workspace_label: cfg.data_workspace_label.clone(),
+                allow_public_workspace_read: cfg.allow_public_workspace_read,
             })
         }
         _ => None,
     };
+    let data_workspace_scope = build_data_workspace_scope_status(
+        state,
+        authenticated,
+        authorized_workspaces,
+        requested_workspace,
+    );
     let scribe_public_url = if authenticated {
         std::env::var("OVPT_SCRIBE_PUBLIC_URL")
             .ok()
@@ -1069,7 +1130,99 @@ fn build_auth_status_with_access(
         },
         persistent_workspace,
         scribe_public_url,
+        data_workspace_scope,
     }
+}
+
+fn humanize_workspace_slug(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.eq_ignore_ascii_case("public") {
+        return String::from("Commun");
+    }
+    if trimmed.is_empty() || uuid::Uuid::parse_str(trimmed).is_ok() {
+        return String::from("Workspace actif");
+    }
+    let stripped = trimmed
+        .strip_prefix("ws-")
+        .or_else(|| trimmed.strip_prefix("ws_"))
+        .unwrap_or(trimmed);
+    let words: Vec<String> = stripped
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if part.len() <= 3 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+                part.to_ascii_uppercase()
+            } else {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = first.to_uppercase().to_string();
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        String::from("Workspace actif")
+    } else {
+        words.join(" ")
+    }
+}
+
+fn build_data_workspace_scope_status(
+    state: &WebAppState,
+    authenticated: bool,
+    authorized_workspaces: Vec<String>,
+    requested_workspace: Option<&str>,
+) -> Option<DataWorkspaceScopeStatus> {
+    if !authenticated {
+        return None;
+    }
+    if let AuthRuntime::PersistentConfinedUi(ref proxy_auth) = state.auth {
+        let cfg = proxy_auth.config();
+        if cfg.data_workspace_id.is_some() || cfg.data_workspace_slug.is_some() {
+            let slug = cfg
+                .data_workspace_slug
+                .clone()
+                .unwrap_or_else(|| String::from("workspace"));
+            let label = cfg
+                .data_workspace_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && uuid::Uuid::parse_str(s).is_err())
+                .map_or_else(|| humanize_workspace_slug(&slug), ToOwned::to_owned);
+            return Some(DataWorkspaceScopeStatus {
+                workspace_id: cfg.data_workspace_id.map(|id| id.to_string()),
+                slug,
+                label,
+                allow_public_workspace_read: cfg.allow_public_workspace_read,
+                confined: true,
+                authorized_workspaces: Vec::new(),
+            });
+        }
+        return None;
+    }
+
+    if let Some(first_ws) = authorized_workspaces.first() {
+        let active_slug = requested_workspace
+            .map(|w| w.trim().to_ascii_lowercase())
+            .filter(|w| authorized_workspaces.iter().any(|allowed| allowed == w))
+            .unwrap_or_else(|| first_ws.clone());
+        let label = humanize_workspace_slug(&active_slug);
+        let allow_public = authorized_workspaces.iter().any(|w| w == "public");
+        return Some(DataWorkspaceScopeStatus {
+            workspace_id: None,
+            slug: active_slug,
+            label,
+            allow_public_workspace_read: allow_public,
+            confined: false,
+            authorized_workspaces,
+        });
+    }
+    None
 }
 
 fn effective_origin_for_request(state: &WebAppState, is_secure: bool) -> String {
@@ -1122,12 +1275,35 @@ fn require_authenticated_session(
                     display_name: verified.display_name,
                     read_only: false,
                     csrf_token: verified.csrf_token,
+                    authorized_workspaces: Vec::new(),
                 },
             )
         }
         _ => resolve_active_session(headers, peer, state)
             .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
     };
+    if !snapshot.authorized_workspaces.is_empty()
+        && let Some(raw_ws) = headers
+            .get("x-unleash-workspace")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    {
+        let allowed = snapshot
+            .authorized_workspaces
+            .iter()
+            .any(|ws| ws == &raw_ws);
+        if !allowed {
+            tracing::warn!(
+                actor = %snapshot.actor_label,
+                requested_workspace = %raw_ws,
+                "Accès refusé : workspace OIDC non autorisé pour cette session"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : workspace non autorisé pour votre session OIDC.",
+            ));
+        }
+    }
     if require_csrf {
         let Some(presented) = extract_csrf_header(headers) else {
             tracing::warn!(
@@ -1171,13 +1347,18 @@ fn handle_auth_status(
     }
 
     if let Some((_, session)) = resolve_active_session(headers, peer, state) {
-        let status = build_auth_status_with_access(
+        let requested_ws = headers
+            .get("x-unleash-workspace")
+            .and_then(|v| v.to_str().ok());
+        let status = build_auth_status_with_workspaces(
             state,
             true,
             Some(session.actor_label),
             session.display_name,
             session.read_only,
             Some(session.csrf_token.as_str().to_owned()),
+            session.authorized_workspaces,
+            requested_ws,
         );
         return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
     }
@@ -1649,12 +1830,13 @@ async fn handle_oidc_callback(
         .await
     {
         Ok(user) => {
-            match state.sessions.create_or_rotate_with_access(
+            match state.sessions.create_or_rotate_with_access_and_workspaces(
                 previous_session_cookie.as_deref(),
                 user.actor_label.clone(),
                 user.display_name,
                 user.read_only,
                 user.end_session_endpoint,
+                user.authorized_workspaces,
             ) {
                 Ok(outcome) => {
                     cancel_session_outcome_streams(state, &outcome);

@@ -902,6 +902,14 @@ impl UnleashDaemon {
         // 3. Ouvrir et qualifier UnleashStore AVANT de lier le socket IPC (`T-F001-006`)
         let mut store_cfg = StoreConfig::new(&data_root);
         store_cfg.consumer_version = config.consumer_version.clone();
+        if let Some(ws_uuid) = std::env::var("AIFM_DATA_WORKSPACE_ID")
+            .ok()
+            .or_else(|| std::env::var("AIGUARD_DATA_WORKSPACE_ID").ok())
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            .filter(|id| !id.is_nil())
+        {
+            store_cfg = store_cfg.with_data_workspace_id(ws_uuid);
+        }
         apply_store_overrides(&mut store_cfg, &config);
 
         let diagnostic_config = store_cfg.clone();

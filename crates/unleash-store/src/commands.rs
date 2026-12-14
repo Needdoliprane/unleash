@@ -2004,6 +2004,7 @@ pub(crate) struct NewWorkflowRun<'a> {
     pub expected_revision: Revision,
     pub command_id: CommandId,
     pub now: TimestampMs,
+    pub data_workspace_id: Option<&'a str>,
 }
 
 pub(crate) fn insert_workflow_run(
@@ -2022,6 +2023,7 @@ pub(crate) fn insert_workflow_run(
         expected_revision: expected_rev,
         command_id: cmd_id,
         now: now_ms,
+        data_workspace_id,
     } = input;
     ensure_creation_rev(expected_rev, cmd_id)?;
     if let Some(pred) = predecessor_run_id {
@@ -2054,8 +2056,8 @@ pub(crate) fn insert_workflow_run(
     tx.execute(
         "INSERT INTO workflow_runs
          (run_id, mission_id, workflow_version_id, purpose, candidate_ref, predecessor_run_id,
-          selection_reason, selected_via_alias, effective_bundle_hash, state, revision, started_at_ms, ended_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'prepared', 1, ?9, NULL)",
+          selection_reason, selected_via_alias, effective_bundle_hash, state, revision, started_at_ms, ended_at_ms, data_workspace_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'prepared', 1, ?9, NULL, ?10)",
         rusqlite::params![
             run_id.to_string(),
             mission_id.to_string(),
@@ -2065,7 +2067,8 @@ pub(crate) fn insert_workflow_run(
             predecessor_run_id.map(|r| r.to_string()),
             selection_reason,
             effective_bundle_hash.as_prefixed_str(),
-            now_ms.as_i64()
+            now_ms.as_i64(),
+            data_workspace_id
         ],
     )
     .map_err(StoreError::from_rusqlite)?;
@@ -2541,6 +2544,7 @@ fn apply_command_mutation(
                 expected_revision: expected_rev,
                 command_id: cmd_id,
                 now: now_ms,
+                data_workspace_id: config.data_workspace_id.as_deref(),
             },
         ),
         CommandMutation::CreatePreparedWorkflowRun(publication) => {

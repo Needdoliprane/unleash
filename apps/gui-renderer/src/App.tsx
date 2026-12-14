@@ -1023,6 +1023,7 @@ export function App({
   }, [selectSpace]);
 
   const persistentWorkspace = webAuthStatus?.persistent_workspace ?? null;
+  const dataWorkspaceScope = webAuthStatus?.data_workspace_scope ?? null;
   const scribePublicUrl = webAuthStatus?.scribe_public_url ?? null;
   const allowLocalApiKeys = persistentWorkspace ? persistentWorkspace.allow_local_api_keys : true;
 
@@ -1031,6 +1032,7 @@ export function App({
       runtimeMode: effectiveDemoMode ? "demo" : isAutoWebMode ? "web" : "tauri",
       remoteSession: webAuthStatus,
       persistentWorkspace,
+      dataWorkspaceScope,
       scribePublicUrl,
       allowLocalApiKeys,
       hasNativeSecretChannel: Boolean(transport.completeNativeSecretImport),
@@ -1047,6 +1049,7 @@ export function App({
     [
       allowLocalApiKeys,
       connectionState,
+      dataWorkspaceScope,
       effectiveDemoMode,
       isAutoWebMode,
       openDiffWorkspace,
@@ -1184,6 +1187,7 @@ export function App({
             {persistentWorkspace ? (
               <PersistentWorkspaceBanner
                 workspace={persistentWorkspace}
+                dataWorkspaceScope={dataWorkspaceScope}
                 connected={connectionState === "connected"}
               />
             ) : null}

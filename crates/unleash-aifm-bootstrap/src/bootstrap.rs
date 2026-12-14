@@ -44,6 +44,7 @@ use crate::wire::{
     WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest, WorkerModelPolicy,
     WorkerWebhookAttachmentPageRequest, WorkflowExecutionBundleV1, parse_canonical_uuid,
 };
+use crate::workspace_scope::{DataWorkspaceScope, DataWorkspaceSource};
 
 /// Nombre maximal de rejeux `/acknowledge` sur coupure avant persistance serveur (`/acknowledgement` = `409`).
 const MAX_PRE_COMMIT_DROP_REPLAYS: u32 = 1;
@@ -533,10 +534,16 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
     ),
     BootstrapError,
 > {
+    let workspace_id_for_log = validated
+        .trust
+        .data_workspace_scope
+        .as_ref()
+        .map(DataWorkspaceScope::workspace_id_str);
     tracing::info!(
         mission_id = %validated.mission.mission_id,
         attempt_id = %validated.mission.attempt_id,
         daemon_epoch = daemon_identity.daemon_epoch,
+        workspace_id = ?workspace_id_for_log,
         "Prévol bootstrap worker AIFM terminé (zéro exécution métier lancée)"
     );
 
@@ -675,6 +682,19 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
     let probe_acknowledgement_first =
         existing_state.is_some_and(|s| s.ack_dispatched && !s.ack_confirmed && s.report.is_none());
 
+    let resolved_manifest_workspace_id = manifest
+        .workflow_execution_bundle
+        .as_ref()
+        .and_then(|b| b.data_workspace_id.clone())
+        .or_else(|| manifest.mission.data_workspace_id.clone())
+        .or_else(|| {
+            validated
+                .trust
+                .data_workspace_scope
+                .as_ref()
+                .map(DataWorkspaceScope::workspace_id_str)
+        });
+
     let dispatched_state = PersistedBootstrapState {
         schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
         mission_id: validated.mission.mission_id.hyphenated().to_string(),
@@ -697,6 +717,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
         manifest_model_policy: manifest.model_policy,
         manifest_egress_profile: manifest.egress_profile.clone(),
         materialized_bundle: materialized_bundle.clone(),
+        data_workspace_id: resolved_manifest_workspace_id,
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &dispatched_state)?;
@@ -1043,6 +1064,13 @@ fn persist_recovered_acknowledgement_outcome(
         manifest_model_policy: existing.manifest_model_policy,
         manifest_egress_profile: existing.manifest_egress_profile.clone(),
         materialized_bundle: existing.materialized_bundle.clone(),
+        data_workspace_id: existing.data_workspace_id.clone().or_else(|| {
+            validated
+                .trust
+                .data_workspace_scope
+                .as_ref()
+                .map(DataWorkspaceScope::workspace_id_str)
+        }),
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &confirmed_state)?;
@@ -1472,7 +1500,110 @@ fn verify_manifest_against_config(
             ),
         });
     }
+    let _ = resolve_manifest_workspace_scope(manifest, cfg)?;
     Ok(())
+}
+
+/// Extrait et recoupe le périmètre Workspace métier (`ovpt.workspaces.v1`, Mandat 55)
+/// entre le manifeste/bundle C12 et la configuration/environnement AI-Guard verrouillés au démarrage.
+pub(crate) fn resolve_manifest_workspace_scope(
+    manifest: &WorkerMissionManifest,
+    cfg: &ValidatedAifmBootstrapConfig,
+) -> Result<Option<DataWorkspaceScope>, BootstrapError> {
+    let bundle_ws = manifest
+        .workflow_execution_bundle
+        .as_ref()
+        .map(|b| DataWorkspaceSource {
+            data_workspace_id: b.data_workspace_id.clone(),
+            data_workspace_slug: b.data_workspace_slug.clone(),
+            allow_public_workspace_read: b.allow_public_workspace_read,
+            public_workspace_id: b.public_workspace_id.clone(),
+        });
+    let mission_ws = DataWorkspaceSource {
+        data_workspace_id: manifest.mission.data_workspace_id.clone(),
+        data_workspace_slug: manifest.mission.data_workspace_slug.clone(),
+        allow_public_workspace_read: manifest.mission.allow_public_workspace_read,
+        public_workspace_id: manifest.mission.public_workspace_id.clone(),
+    };
+
+    // Cohérence interne manifeste.mission vs bundle C12 si les deux portent un workspace.
+    if let (Some(b), Some(m_id)) = (&bundle_ws, &mission_ws.data_workspace_id)
+        && let Some(ref b_id) = b.data_workspace_id
+        && b_id != m_id
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "divergence data_workspace_id entre manifest.mission ({m_id}) et workflow_execution_bundle ({b_id})"
+            ),
+        });
+    }
+
+    let c12_source = DataWorkspaceSource {
+        data_workspace_id: bundle_ws
+            .as_ref()
+            .and_then(|b| b.data_workspace_id.clone())
+            .or(mission_ws.data_workspace_id),
+        data_workspace_slug: bundle_ws
+            .as_ref()
+            .and_then(|b| b.data_workspace_slug.clone())
+            .or(mission_ws.data_workspace_slug),
+        allow_public_workspace_read: bundle_ws
+            .as_ref()
+            .and_then(|b| b.allow_public_workspace_read)
+            .or(mission_ws.allow_public_workspace_read),
+        public_workspace_id: bundle_ws
+            .as_ref()
+            .and_then(|b| b.public_workspace_id.clone())
+            .or(mission_ws.public_workspace_id),
+    };
+
+    let has_c12_ws = c12_source.data_workspace_id.is_some();
+    if let Some(ref locked) = cfg.trust.data_workspace_scope {
+        if let Some(ref raw_id) = c12_source.data_workspace_id {
+            let parsed =
+                Uuid::parse_str(raw_id.trim()).map_err(|_| BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "data_workspace_id du bundle C12 n'est pas un UUID valide",
+                    ),
+                })?;
+            if parsed != locked.data_workspace_id {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!(
+                        "divergence data_workspace_id entre le bundle C12 ({parsed}) et l'environnement AI-Guard verrouillé ({})",
+                        locked.data_workspace_id
+                    ),
+                });
+            }
+        }
+        if let Some(ref slug) = c12_source.data_workspace_slug {
+            let valid_slug = crate::workspace_scope::validate_workspace_slug(slug)?;
+            if locked.data_workspace_slug != "workspace" && valid_slug != locked.data_workspace_slug
+            {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!(
+                        "divergence data_workspace_slug entre le bundle C12 ('{valid_slug}') et l'environnement AI-Guard ('{}')",
+                        locked.data_workspace_slug
+                    ),
+                });
+            }
+        }
+        if let Some(bundle_pub) = c12_source.allow_public_workspace_read
+            && bundle_pub != locked.allow_public_workspace_read
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "divergence allow_public_workspace_read entre le bundle C12 ({bundle_pub}) et le périmètre verrouillé ({})",
+                    locked.allow_public_workspace_read
+                ),
+            });
+        }
+        return Ok(Some(locked.clone()));
+    }
+
+    if has_c12_ws {
+        return DataWorkspaceScope::resolve_from_process_env(Some(&c12_source), true);
+    }
+    Ok(None)
 }
 
 fn extract_and_verify_workflow_version(
@@ -2240,6 +2371,7 @@ mod tests {
             manifest_model_policy: None,
             manifest_egress_profile: None,
             materialized_bundle: None,
+            data_workspace_id: None,
         };
         let state_path = dir.path().join("state.json");
         save_bootstrap_state(&state_path, &state).unwrap();

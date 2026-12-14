@@ -1031,6 +1031,8 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
             isolation_requirements: IsolationRequirements::from_authority(&authority_local),
             previous_evaluation_id: None,
             approval_resolution: None,
+            data_workspace_id: None,
+            data_workspace_slug: None,
         };
 
         let before = adapter
@@ -1115,6 +1117,8 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
         isolation_requirements: IsolationRequirements::from_authority(&authority_remote),
         previous_evaluation_id: None,
         approval_resolution: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
     };
     let tight_err = adapter_tight.evaluate_action(&tight_req).await.unwrap_err();
     assert!(

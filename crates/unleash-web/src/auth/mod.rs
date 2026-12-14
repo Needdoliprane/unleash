@@ -47,6 +47,38 @@ pub struct PersistentWorkspaceStatus {
     pub model_profile_id: Option<String>,
     /// Indique si la saisie de clés API locales est autorisée (`false` par défaut en mode confiné).
     pub allow_local_api_keys: bool,
+    /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    /// Slug canonique optionnel du workspace métier/données (`ws-rh`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+    /// Libellé humain lisible du workspace métier/données (jamais un UUID brut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_label: Option<String>,
+    /// Indique si la lecture seule du workspace commun `public` est autorisée.
+    #[serde(default)]
+    pub allow_public_workspace_read: bool,
+}
+
+/// Périmètre Workspace métier/données actif exposé au renderer (`ovpt.workspaces.v1`, Mandat 55).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataWorkspaceScopeStatus {
+    /// Identifiant UUID optionnel du workspace métier (utilisé pour l'audit/header, jamais affiché brut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Slug canonique du workspace actif (`ws-rh`, `public`, etc.).
+    pub slug: String,
+    /// Libellé humain lisible affiché dans l'UI (ex. « Ressources Humaines »).
+    pub label: String,
+    /// Indique si la lecture seule du workspace commun `public` est autorisée.
+    pub allow_public_workspace_read: bool,
+    /// `true` lorsque la session est confinée à un unique workspace (mode Atelier AI-Guard).
+    pub confined: bool,
+    /// Liste des slugs de workspaces autorisés pour la session (mode Web autonome OIDC Keycloak).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_workspaces: Vec<String>,
 }
 
 /// Capacités locales exposées au renderer dans `/api/v1/auth/status`.
@@ -98,6 +130,9 @@ pub struct WebAuthStatus {
     /// pour ouvrir les documents AIFM référencés dans Knowledge Studio (`#doc/<doc_id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scribe_public_url: Option<String>,
+    /// Périmètre Workspace métier/données actif (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_scope: Option<DataWorkspaceScopeStatus>,
 }
 
 /// Valide et normalise une URL publique optionnelle OVPT Scribe (`OVPT_SCRIBE_PUBLIC_URL`).

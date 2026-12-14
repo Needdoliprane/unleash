@@ -116,6 +116,10 @@ async fn t_m42_persistent_confined_ui_base_path_assets_api_sse_and_fail_closed_a
                 c14_relay_configured: true,
                 allow_local_api_keys: false,
                 max_clock_skew_secs: 300,
+                data_workspace_id: None,
+                data_workspace_slug: None,
+                data_workspace_label: None,
+                allow_public_workspace_read: false,
             }),
             ..WebAuthConfig::default()
         },
@@ -435,6 +439,138 @@ async fn t_m42_persistent_confined_ui_base_path_assets_api_sse_and_fail_closed_a
         "expected text/event-stream, got {ct}"
     );
     drop(sse_resp);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m55_persistent_confined_ui_rejects_mismatched_or_missing_data_workspace_header_with_403() {
+    let dist = make_dist_dir();
+    let secret_dir = local_test_dir("pui-m55-secret").expect("secret dir");
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x0055_0001));
+    let hmac_key = [0x6Bu8; 32];
+    let key_path = write_confined_hmac_key(secret_dir.path(), &hmac_key);
+
+    let tenant_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let atelier_workspace_id = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_0055);
+    let data_ws_b = Uuid::from_u128(0xbbbb_bbbb_bbbb_4bbb_8bbb_bbbb_bbbb_bbbb);
+    let data_ws_d = Uuid::from_u128(0xdddd_dddd_dddd_4ddd_8ddd_dddd_dddd_dddd);
+    let base_path = format!("/ui-proxy/workspaces/{atelier_workspace_id}");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen"),
+        base_path: Some(base_path.clone()),
+        dist_dir: Some(dist.path().to_path_buf()),
+        auth_mode: AuthMode::PersistentConfinedUi,
+        auth: WebAuthConfig {
+            persistent_confined_ui: Some(PersistentConfinedUiConfig {
+                workspace_id: atelier_workspace_id,
+                tenant_id,
+                owner_principal_id: String::from("user-w"),
+                proxy_auth_key_file: key_path,
+                workspace_label: Some(String::from("Atelier Persistant W")),
+                return_url: Some(String::from("https://hector.qa.k8s.home.arpa/workspaces")),
+                model_profile_id: Some(String::from("c14-sovereign-default")),
+                c14_relay_configured: true,
+                allow_local_api_keys: false,
+                max_clock_skew_secs: 300,
+                data_workspace_id: Some(data_ws_b),
+                data_workspace_slug: Some(String::from("ws-rh")),
+                data_workspace_label: Some(String::from("Ressources Humaines")),
+                allow_public_workspace_read: true,
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let client_cfg = ClientConfig::new(daemon.socket_path.clone(), ClientKind::Gui, "1.0.0");
+    let srv = RunningWebServer::start(cfg, client_cfg, WebServerOptions::default()).await;
+    let http = plain_http_client();
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let apply_v2 = |req: reqwest::RequestBuilder, data_ws: Uuid| -> reqwest::RequestBuilder {
+        let sig = hex::encode(
+            unleash_web::auth::aiguard_proxy::compute_aiguard_identity_hmac_v2(
+                &hmac_key,
+                tenant_id,
+                "user-w",
+                "Utilisateur W",
+                atelier_workspace_id,
+                4,
+                now_ts,
+                data_ws,
+            )
+            .as_ref(),
+        );
+        req.header("x-aiguard-tenant-id", tenant_id.to_string())
+            .header("x-aiguard-owner-principal", "user-w")
+            .header("x-aiguard-owner-display-name", "Utilisateur W")
+            .header("x-aiguard-workspace-id", atelier_workspace_id.to_string())
+            .header("x-aiguard-data-workspace-id", data_ws.to_string())
+            .header("x-aiguard-generation", "4")
+            .header("x-aiguard-auth-ts", now_ts.to_string())
+            .header("x-aiguard-auth-sig", sig)
+    };
+
+    // 1. Valid signed X-AIGuard-Data-Workspace-Id == AIGUARD_DATA_WORKSPACE_ID (B) -> 200 OK
+    let ok_status = apply_v2(
+        http.get(format!("http://{}{base_path}/api/v1/auth/status", srv.addr)),
+        data_ws_b,
+    )
+    .send()
+    .await
+    .expect("ok status");
+    assert_eq!(ok_status.status().as_u16(), 200);
+    let body: Value = recv_json(ok_status).await;
+    let scope = body
+        .get("data_workspace_scope")
+        .expect("data_workspace_scope");
+    assert_eq!(scope.get("slug").and_then(Value::as_str), Some("ws-rh"));
+    assert_eq!(
+        scope.get("label").and_then(Value::as_str),
+        Some("Ressources Humaines")
+    );
+    assert_eq!(
+        scope
+            .get("allow_public_workspace_read")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(scope.get("confined").and_then(Value::as_bool), Some(true));
+
+    // 2. X-AIGuard-Data-Workspace-Id == D != AIGUARD_DATA_WORKSPACE_ID (B) -> HTTP 403 Forbidden!
+    let mismatch_status = apply_v2(
+        http.get(format!("http://{}{base_path}/api/v1/auth/status", srv.addr)),
+        data_ws_d,
+    )
+    .send()
+    .await
+    .expect("mismatch status");
+    assert_eq!(
+        mismatch_status.status().as_u16(),
+        403,
+        "divergent X-AIGuard-Data-Workspace-Id MUST return HTTP 403 Forbidden"
+    );
+
+    // 3. Missing X-AIGuard-Data-Workspace-Id (v1-signed without header) -> HTTP 403 Forbidden!
+    let missing_hdr = apply_aiguard_headers(
+        http.get(format!("http://{}{base_path}/api/v1/auth/status", srv.addr)),
+        &hmac_key,
+        tenant_id,
+        "user-w",
+        "Utilisateur W",
+        atelier_workspace_id,
+        4,
+        now_ts,
+    )
+    .send()
+    .await
+    .expect("missing data ws header");
+    assert_eq!(
+        missing_hdr.status().as_u16(),
+        403,
+        "missing X-AIGuard-Data-Workspace-Id MUST fail closed with HTTP 403 Forbidden"
+    );
 
     srv.shutdown().await;
 }

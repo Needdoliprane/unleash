@@ -545,7 +545,9 @@ async fn run_worker_command(
         WorkerCommand::ClaimStart(args) => {
             worker_bootstrap::run_claim_start(args, socket, timeout).await
         }
-        WorkerCommand::Run(args) => worker_bootstrap::run_pipeline(args, socket, timeout).await,
+        WorkerCommand::Run(args) => {
+            Box::pin(worker_bootstrap::run_pipeline(args, socket, timeout)).await
+        }
         WorkerCommand::Resume(args) => {
             Box::pin(worker_bootstrap::run_resume(args, socket, timeout)).await
         }

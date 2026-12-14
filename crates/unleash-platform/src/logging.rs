@@ -118,6 +118,9 @@ pub struct TraceContext {
     /// Identifiant de tenant non-PII si résolu (UUID ou slug borné).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Identifiant de workspace métier/données non-PII (`ovpt.workspaces.v1`, UUID ou slug borné).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 impl TraceContext {
@@ -143,11 +146,12 @@ impl TraceContext {
             span_id: generate_span_id(),
             parent_span_id,
             tenant_id: tenant_id.and_then(validate_tenant_id),
+            workspace_id: None,
         }
     }
 
     /// Dérive un contexte enfant pour un saut aval (conserve `request_id`, `trace_id`, `tenant_id`,
-    /// promeut `span_id` en `parent_span_id`, génère un nouveau `span_id`).
+    /// `workspace_id`, promeut `span_id` en `parent_span_id`, génère un nouveau `span_id`).
     #[must_use]
     pub fn for_child_hop(&self) -> Self {
         Self {
@@ -156,6 +160,7 @@ impl TraceContext {
             span_id: generate_span_id(),
             parent_span_id: Some(self.span_id.clone()),
             tenant_id: self.tenant_id.clone(),
+            workspace_id: self.workspace_id.clone(),
         }
     }
 
@@ -174,6 +179,15 @@ impl TraceContext {
         self
     }
 
+    /// Retourne une copie enrichie d'un `workspace_id` validé non-PII (`ovpt.workspaces.v1`).
+    #[must_use]
+    pub fn with_workspace_id(mut self, raw_workspace_id: Option<&str>) -> Self {
+        if let Some(valid) = raw_workspace_id.and_then(validate_workspace_id) {
+            self.workspace_id = Some(valid);
+        }
+        self
+    }
+
     /// Valide l'intégralité des champs (utile après désérialisation depuis un transport).
     #[must_use]
     pub fn validated(self) -> Option<Self> {
@@ -188,12 +202,17 @@ impl TraceContext {
             Some(ref raw) => validate_tenant_id(raw),
             None => None,
         };
+        let workspace_id = match self.workspace_id {
+            Some(ref raw) => validate_workspace_id(raw),
+            None => None,
+        };
         Some(Self {
             request_id,
             trace_id,
             span_id,
             parent_span_id,
             tenant_id,
+            workspace_id,
         })
     }
 }
@@ -297,6 +316,12 @@ pub fn validate_tenant_id(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+/// Valide un identifiant `workspace_id` non-PII (`ovpt.workspaces.v1`, UUID ou slug `^[A-Za-z0-9._:-]{1,64}$`).
+#[must_use]
+pub fn validate_workspace_id(raw: &str) -> Option<String> {
+    validate_tenant_id(raw)
 }
 
 /// Retire toute query string d'un chemin HTTP pour empêcher la fuite de `?code=`/`?token=`.

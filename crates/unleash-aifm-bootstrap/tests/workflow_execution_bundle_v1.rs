@@ -440,6 +440,8 @@ fn spawn_mock_mtls_c12_page_server(
         tool_proxy_url: None,
         pod_uid: None,
         checkpoint_digest: None,
+        tenant_id: None,
+        data_workspace_scope: None,
     };
     let material = LoadedTrustMaterial {
         server_ca_pem: ca_pem,

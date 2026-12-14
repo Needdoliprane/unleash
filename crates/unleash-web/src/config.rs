@@ -283,6 +283,42 @@ pub struct OidcAuthConfig {
     /// Liste blanche optionnelle de sujets (`sub` ou `email` vérifié, fail-closed si non vide).
     #[serde(default)]
     pub allowed_subjects: Vec<String>,
+    /// Chemins de claims OIDC inspectés dans l'ordre pour résoudre les workspaces autorisés
+    /// (défaut : `["groups", "affectation"]`, `ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default = "default_oidc_workspace_claim_paths")]
+    pub workspace_claim_paths: Vec<String>,
+    /// Délimiteur optionnel si un claim workspace est une chaîne concaténée (ex. `","` ou `";"`).
+    #[serde(default)]
+    pub workspace_value_delimiter: Option<String>,
+    /// Préfixe optionnel filtrant les valeurs de workspace (ex. `"ws-"` ou `"/workspaces/"`).
+    #[serde(default)]
+    pub workspace_prefix_filter: Option<String>,
+    /// Motifs d'exclusion (préfixes ou valeurs exactes, ex. `"offline_access"`).
+    #[serde(default)]
+    pub workspace_deny_patterns: Vec<String>,
+    /// Liste blanche optionnelle de slugs de workspaces autorisés.
+    #[serde(default)]
+    pub workspace_allow_patterns: Vec<String>,
+}
+
+impl Default for OidcAuthConfig {
+    fn default() -> Self {
+        Self {
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret_file: None,
+            ca_cert_file: None,
+            scopes: default_oidc_scopes(),
+            allowed_roles: Vec::new(),
+            read_only_roles: Vec::new(),
+            allowed_subjects: Vec::new(),
+            workspace_claim_paths: default_oidc_workspace_claim_paths(),
+            workspace_value_delimiter: None,
+            workspace_prefix_filter: None,
+            workspace_deny_patterns: Vec::new(),
+            workspace_allow_patterns: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Debug for OidcAuthConfig {
@@ -299,6 +335,11 @@ impl fmt::Debug for OidcAuthConfig {
             .field("allowed_roles", &self.allowed_roles)
             .field("read_only_roles", &self.read_only_roles)
             .field("allowed_subjects", &self.allowed_subjects)
+            .field("workspace_claim_paths", &self.workspace_claim_paths)
+            .field("workspace_value_delimiter", &self.workspace_value_delimiter)
+            .field("workspace_prefix_filter", &self.workspace_prefix_filter)
+            .field("workspace_deny_patterns", &self.workspace_deny_patterns)
+            .field("workspace_allow_patterns", &self.workspace_allow_patterns)
             .finish()
     }
 }
@@ -405,6 +446,20 @@ pub struct PersistentConfinedUiConfig {
     /// Fenêtre maximale d'écart d'horloge acceptée sur `x-aiguard-auth-ts` (`5..=3600`, défaut `300`).
     #[serde(default = "default_aiguard_proxy_max_clock_skew_secs")]
     pub max_clock_skew_secs: u64,
+    /// Identifiant UUID optionnel du workspace métier/données épinglé au démarrage
+    /// (`AIGUARD_DATA_WORKSPACE_ID` / `AIFM_DATA_WORKSPACE_ID`, `ovpt.workspaces.v1`, Mandat 55).
+    /// Distinct de `workspace_id` (`AIGUARD_WORKSPACE_ID`, identifiant de l'Atelier persistant).
+    #[serde(default)]
+    pub data_workspace_id: Option<Uuid>,
+    /// Slug canonique ASCII optionnel du workspace métier/données (`ws-rh`, etc.).
+    #[serde(default)]
+    pub data_workspace_slug: Option<String>,
+    /// Libellé humain lisible du workspace métier/données affiché dans l'UI (jamais un UUID brut).
+    #[serde(default)]
+    pub data_workspace_label: Option<String>,
+    /// Indique si la lecture seule du workspace commun `public` est autorisée par la politique C12.
+    #[serde(default)]
+    pub allow_public_workspace_read: bool,
 }
 
 impl fmt::Debug for PersistentConfinedUiConfig {
@@ -420,6 +475,13 @@ impl fmt::Debug for PersistentConfinedUiConfig {
             .field("c14_relay_configured", &self.c14_relay_configured)
             .field("allow_local_api_keys", &self.allow_local_api_keys)
             .field("max_clock_skew_secs", &self.max_clock_skew_secs)
+            .field("data_workspace_id", &self.data_workspace_id)
+            .field("data_workspace_slug", &self.data_workspace_slug)
+            .field("data_workspace_label", &self.data_workspace_label)
+            .field(
+                "allow_public_workspace_read",
+                &self.allow_public_workspace_read,
+            )
             .finish()
     }
 }
@@ -988,6 +1050,16 @@ impl WebConfig {
         if let Some(ref ret) = pc.return_url {
             validate_https_return_url(ret)?;
         }
+        if let Some(data_ws_id) = pc.data_workspace_id
+            && data_ws_id.is_nil()
+        {
+            return Err(WebError::Config(String::from(
+                "auth.persistent_confined_ui.data_workspace_id ne doit pas être nul",
+            )));
+        }
+        if let Some(ref slug) = pc.data_workspace_slug {
+            validate_workspace_slug_config(slug)?;
+        }
         let raw_hex = read_confined_secret_string(
             &pc.proxy_auth_key_file,
             "auth.persistent_confined_ui.proxy_auth_key_file",
@@ -1143,6 +1215,31 @@ fn default_oidc_scopes() -> Vec<String> {
         String::from("profile"),
         String::from("email"),
     ]
+}
+
+/// Chemins de claims OIDC inspectés par défaut pour résoudre les workspaces (`ovpt.workspaces.v1`).
+#[must_use]
+pub fn default_oidc_workspace_claim_paths() -> Vec<String> {
+    vec![String::from("groups"), String::from("affectation")]
+}
+
+fn validate_workspace_slug_config(raw: &str) -> Result<(), WebError> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 63
+        && trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(WebError::Config(format!(
+            "auth.persistent_confined_ui.data_workspace_slug `{trimmed}` hors grammaire ^[a-z0-9][a-z0-9-]{{0,62}}$"
+        )));
+    }
+    Ok(())
 }
 
 fn default_user_header() -> String {

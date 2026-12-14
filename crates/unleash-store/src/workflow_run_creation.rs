@@ -580,6 +580,7 @@ pub(crate) fn commit_tx(
             expected_revision: envelope.expected_revision,
             command_id: envelope.command_id,
             now,
+            data_workspace_id: config.data_workspace_id.as_deref(),
         },
     )?;
     tx_publish_owned_reference(

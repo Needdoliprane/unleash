@@ -188,6 +188,11 @@ impl GuardEvaluateRequest {
             req.approval_resolution.as_ref(),
             &mut attributes,
         )?;
+        project_data_workspace_attributes(
+            req.data_workspace_id.as_deref(),
+            req.data_workspace_slug.as_deref(),
+            &mut attributes,
+        )?;
 
         // Vérifier toutes les références de ressource contre les marqueurs sensibles avant sérialisation.
         for (idx, resource) in req.resource_refs.iter().enumerate() {
@@ -802,6 +807,11 @@ impl GuardEvaluateRequestV1_1 {
             attributes.insert(String::from("skill_id"), skill.skill_id.clone());
             attributes.insert(String::from("skill_version"), skill.version.to_string());
         }
+        project_data_workspace_attributes(
+            req.data_workspace_id.as_deref(),
+            req.data_workspace_slug.as_deref(),
+            &mut attributes,
+        )?;
 
         let wire_req = Self {
             schema_version: schema_version.to_owned(),
@@ -2042,6 +2052,36 @@ fn project_subject_attributes(
         }
         attributes.insert(String::from("skill_id"), skill.skill_id.clone());
         attributes.insert(String::from("skill_version"), skill.version.to_string());
+    }
+    Ok(())
+}
+
+fn project_data_workspace_attributes(
+    data_workspace_id: Option<&str>,
+    data_workspace_slug: Option<&str>,
+    attributes: &mut BTreeMap<String, String>,
+) -> Result<(), GuardAdapterError> {
+    if let Some(ws_id) = data_workspace_id {
+        let trimmed = ws_id.trim();
+        let parsed =
+            uuid::Uuid::parse_str(trimmed).map_err(|_| GuardAdapterError::InvalidRequest {
+                reason: String::from("data_workspace_id doit être un UUID canonique valide"),
+            })?;
+        if parsed.is_nil() {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("data_workspace_id ne doit pas être un UUID nul"),
+            });
+        }
+        attributes.insert(
+            String::from("data_workspace_id"),
+            parsed.hyphenated().to_string(),
+        );
+    }
+    if let Some(slug) = data_workspace_slug {
+        let trimmed = slug.trim();
+        validate_non_empty_wire_field("data_workspace_slug", trimmed, 64)?;
+        check_no_sensitive_text("data_workspace_slug", trimmed)?;
+        attributes.insert(String::from("data_workspace_slug"), trimmed.to_owned());
     }
     Ok(())
 }

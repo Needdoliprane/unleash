@@ -128,6 +128,8 @@ fn eval_req(seed: u128) -> BrokerGuardEvaluateRequest {
         action_deadline: TimestampMs::new(1_767_225_900_000),
         isolation_requirements: IsolationRequirements::standard_unconfined(),
         approval_resolution: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
     }
 }
 

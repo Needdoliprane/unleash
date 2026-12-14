@@ -1572,6 +1572,7 @@ CREATE TABLE workflow_runs (
         OR (max_step_activations IS NOT NULL AND step_activations_used IS NOT NULL
             AND step_activations_used BETWEEN 0 AND max_step_activations)
     ),
+    data_workspace_id TEXT,
     CHECK (ended_at_ms IS NULL OR ended_at_ms >= started_at_ms)
 ) STRICT;
 
@@ -1958,7 +1959,8 @@ CREATE TABLE report_snapshots (
     content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
     created_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
     command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    data_workspace_id TEXT
 ) STRICT;
 
 CREATE TABLE guided_setup_validations (
@@ -2149,6 +2151,7 @@ CREATE TABLE supervision_checkpoints (
     revision INTEGER NOT NULL CHECK (revision >= 0),
     created_at_ms INTEGER NOT NULL,
     decided_at_ms INTEGER,
+    data_workspace_id TEXT,
     UNIQUE (run_id, step_id, ordinal),
     CHECK (decided_at_ms IS NULL OR decided_at_ms >= created_at_ms),
     CHECK (observation_status != 'unknown' OR safe_to_continue = 0),

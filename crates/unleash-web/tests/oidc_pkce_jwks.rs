@@ -102,6 +102,7 @@ struct TokenBehavior {
     access_nbf: Option<Value>,
     access_realm_roles: Vec<String>,
     access_client_roles: Vec<String>,
+    extra_id_claims: serde_json::Map<String, Value>,
 }
 
 impl Default for TokenBehavior {
@@ -125,6 +126,7 @@ impl Default for TokenBehavior {
             access_nbf: None,
             access_realm_roles: vec![String::from("unleash-operator")],
             access_client_roles: Vec::new(),
+            extra_id_claims: serde_json::Map::new(),
         }
     }
 }
@@ -574,6 +576,11 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
                     id_claims["email_verified"] = verified_val.clone();
                 }
             }
+            if let Some(obj) = id_claims.as_object_mut() {
+                for (k, v) in &behavior.extra_id_claims {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
 
             let access_sub = behavior
                 .access_sub
@@ -705,6 +712,7 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
                     String::from("user-42"),
                     String::from("allowed@example.com"),
                 ],
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1120,6 +1128,7 @@ async fn t_adr27_b1_oidc_allowed_subjects_email_verified_fail_closed() {
                 allowed_roles: Vec::new(),
                 read_only_roles: Vec::new(),
                 allowed_subjects: vec![String::from("operator@example.com")],
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1214,6 +1223,7 @@ async fn t_adr27_m3_oidc_login_flood_rate_limited_per_ip_without_blocking_other_
                 allowed_roles: Vec::new(),
                 read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1326,6 +1336,7 @@ async fn t_adr27_sec03_and_ui02_oidc_rfc9207_iss_and_browser_html_error_page() {
                 allowed_roles: vec![String::from("unleash-operator")],
                 read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1654,6 +1665,7 @@ async fn rt_sec_oidc_discovery_refuses_302_redirect_without_hitting_sentinel() {
                 allowed_roles: vec![String::from("unleash-operator")],
                 read_only_roles: Vec::new(),
                 allowed_subjects: vec![],
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1724,6 +1736,7 @@ async fn web_approval_records_oidc_operator_identity() {
                 allowed_roles: vec![String::from("unleash-operator")],
                 read_only_roles: Vec::new(),
                 allowed_subjects: vec![String::from("alice"), String::from("bob")],
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -1929,6 +1942,7 @@ async fn t_cdx_unl_008_and_031_oidc_viewer_readonly_and_secret_import_owner_bind
                 ],
                 read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -2237,6 +2251,7 @@ async fn t_m47_ext_oidc_viewer_all_200_ops_ha_failover_zero_privilege_escalation
                 ],
                 read_only_roles: vec![String::from("audit-reader")],
                 allowed_subjects: Vec::new(),
+                ..OidcAuthConfig::default()
             }),
             ..WebAuthConfig::default()
         },
@@ -2404,4 +2419,180 @@ async fn t_m47_ext_oidc_viewer_all_200_ops_ha_failover_zero_privilege_escalation
     );
 
     pod_b.shutdown().await;
+}
+
+#[test]
+fn m55_oidc_extracts_workspaces_from_affectation_when_groups_absent() {
+    let cfg = OidcAuthConfig {
+        issuer_url: String::from("https://sso.ovpt.test/realms/main"),
+        client_id: String::from("unleash-web"),
+        workspace_claim_paths: vec![String::from("groups"), String::from("affectation")],
+        workspace_deny_patterns: vec![
+            String::from("offline_access"),
+            String::from("default-roles-*"),
+        ],
+        ..OidcAuthConfig::default()
+    };
+
+    // No `groups` claim at all — only `affectation` (with role suffix, Keycloak path & accents).
+    let claims = json!({
+        "sub": "user-w",
+        "affectation": [
+            "/workspaces/ws-rh:editor",
+            "Direction Financière",
+            "offline_access",
+            "default-roles-ovpt"
+        ]
+    });
+    let resolved = unleash_web::auth::oidc::extract_workspaces_from_claims(&claims, &cfg);
+    assert_eq!(resolved, vec!["ws-rh", "direction-financiere"]);
+
+    // Delimited string `affectation` without `groups`
+    let delimited_cfg = OidcAuthConfig {
+        workspace_value_delimiter: Some(String::from(";")),
+        ..cfg
+    };
+    let delimited_claims = json!({
+        "sub": "user-w",
+        "affectation": "ws-rh;ws-juridique:viewer;public"
+    });
+    let resolved_delimited =
+        unleash_web::auth::oidc::extract_workspaces_from_claims(&delimited_claims, &delimited_cfg);
+    assert_eq!(resolved_delimited, vec!["ws-rh", "ws-juridique", "public"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_workspace_with_403() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_5501));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-m55";
+    let client_secret = "secret-m55-affectation";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+    let secret_dir = local_test_dir("oidc-m55-affectation").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+                workspace_claim_paths: vec![String::from("groups"), String::from("affectation")],
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // Token carries ONLY `affectation` (NO `groups` claim at all!)
+    let mut extra = serde_json::Map::new();
+    extra.insert(String::from("affectation"), json!(["ws-rh", "ws-finance"]));
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("user-w-oidc"),
+        name: Some(String::from("Utilisateur W")),
+        access_realm_roles: vec![String::from("unleash-operator")],
+        extra_id_claims: extra,
+        ..TokenBehavior::default()
+    });
+
+    let (cb_resp, _code, _state, _tx_cookie) =
+        run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(cb_resp.status(), 302);
+    let (session_tok, _raw) =
+        extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME).expect("session cookie");
+
+    // 1. Auth status exposes resolved workspaces from `affectation` (groups absent)
+    let status_resp = client
+        .get(format!("{web_base}/api/v1/auth/status"))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+        )
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status(), 200);
+    let status_json: Value =
+        serde_json::from_str(&status_resp.text().await.expect("text")).expect("status json");
+    let csrf = status_json
+        .get("csrf_token")
+        .and_then(Value::as_str)
+        .expect("csrf")
+        .to_owned();
+    let scope = status_json
+        .get("data_workspace_scope")
+        .expect("data_workspace_scope");
+    assert_eq!(
+        scope.get("authorized_workspaces"),
+        Some(&json!(["ws-rh", "ws-finance"]))
+    );
+    assert_eq!(scope.get("slug").and_then(Value::as_str), Some("ws-rh"));
+    assert_eq!(scope.get("label").and_then(Value::as_str), Some("RH"));
+
+    // 2. Query targeting authorized workspace `ws-finance` -> 200 OK
+    let ok_query = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("ok ws query");
+    assert_eq!(ok_query.status(), 200);
+
+    // 3. Query targeting unauthorized workspace `ws-rd` -> 403 Forbidden!
+    let forbidden_query = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-rd"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("forbidden ws query");
+    assert_eq!(
+        forbidden_query.status(),
+        403,
+        "unauthorized X-Unleash-Workspace MUST return HTTP 403 Forbidden"
+    );
+
+    server.shutdown().await;
 }

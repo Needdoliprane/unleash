@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createContext, useContext } from "react";
-import type { PersistentWorkspaceStatus, WebAuthStatus } from "./webBridge";
+import type {
+  DataWorkspaceScopeStatus,
+  PersistentWorkspaceStatus,
+  WebAuthStatus,
+} from "./webBridge";
 
 export type AppRuntimeMode = "web" | "tauri" | "demo";
 
@@ -9,6 +13,7 @@ export type RuntimeContextValue = {
   readonly runtimeMode: AppRuntimeMode;
   readonly remoteSession: WebAuthStatus | null;
   readonly persistentWorkspace: PersistentWorkspaceStatus | null;
+  readonly dataWorkspaceScope?: DataWorkspaceScopeStatus | null;
   readonly scribePublicUrl?: string | null;
   readonly allowLocalApiKeys: boolean;
   readonly hasNativeSecretChannel: boolean;
@@ -27,6 +32,7 @@ const DEFAULT_RUNTIME_CONTEXT: RuntimeContextValue = {
   runtimeMode: "tauri",
   remoteSession: null,
   persistentWorkspace: null,
+  dataWorkspaceScope: null,
   scribePublicUrl: null,
   allowLocalApiKeys: true,
   hasNativeSecretChannel: true,

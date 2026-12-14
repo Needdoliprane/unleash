@@ -35,8 +35,11 @@ use zeroize::Zeroizing;
 use crate::config::PersistentConfinedUiConfig;
 use crate::error::{HttpApiError, WebError};
 
-/// Domaine cryptographique canonique des en-têtes d'identité signés par `ai-guard`.
+/// Domaine cryptographique canonique v1 des en-têtes d'identité signés par `ai-guard`.
 pub const AIGUARD_PROXY_IDENTITY_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.identity.v1\0";
+
+/// Domaine cryptographique canonique v2 incluant `x-aiguard-data-workspace-id` (`ovpt.workspaces.v1`, Mandat 55).
+pub const AIGUARD_PROXY_IDENTITY_HMAC_DOMAIN_V2: &[u8] = b"aiguard.ui_proxy.identity.v2\0";
 
 /// Domaine interne de dérivation du jeton CSRF sans cookie par session AI-Guard.
 const PERSISTENT_UI_CSRF_DOMAIN: &[u8] = b"unleash.persistent_ui.csrf.v1\0";
@@ -47,8 +50,10 @@ pub const HEADER_AIGUARD_TENANT_ID: &str = "x-aiguard-tenant-id";
 pub const HEADER_AIGUARD_OWNER_PRINCIPAL: &str = "x-aiguard-owner-principal";
 /// En-tête `owner_display_name` signé par `ai-guard`.
 pub const HEADER_AIGUARD_OWNER_DISPLAY_NAME: &str = "x-aiguard-owner-display-name";
-/// En-tête `workspace_id` signé par `ai-guard`.
+/// En-tête `workspace_id` (Atelier persistant) signé par `ai-guard`.
 pub const HEADER_AIGUARD_WORKSPACE_ID: &str = "x-aiguard-workspace-id";
+/// En-tête `data_workspace_id` (Workspace métier/données `ovpt.workspaces.v1`, Mandat 55) signé par `ai-guard`.
+pub const HEADER_AIGUARD_DATA_WORKSPACE_ID: &str = "x-aiguard-data-workspace-id";
 /// En-tête `generation` de session signé par `ai-guard`.
 pub const HEADER_AIGUARD_GENERATION: &str = "x-aiguard-generation";
 /// En-tête d'horodatage Unix (secondes) signé par `ai-guard`.
@@ -69,6 +74,8 @@ pub struct VerifiedAiGuardIdentity {
     pub csrf_token: Zeroizing<String>,
     /// Génération de session proxy signée par `ai-guard`.
     pub generation: u64,
+    /// Identifiant UUID vérifié du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    pub data_workspace_id: Option<Uuid>,
 }
 
 /// Vérificateur HMAC-SHA256 des requêtes relayées par la passerelle `ai-guard`.
@@ -151,11 +158,14 @@ impl AiGuardProxyAuthenticator {
         let raw_gen = extract_single_header(headers, HEADER_AIGUARD_GENERATION, false)?;
         let raw_ts = extract_single_header(headers, HEADER_AIGUARD_AUTH_TS, false)?;
         let raw_sig = extract_single_header(headers, HEADER_AIGUARD_AUTH_SIG, false)?;
+        let raw_data_workspace =
+            extract_optional_single_header(headers, HEADER_AIGUARD_DATA_WORKSPACE_ID)?;
 
         let tenant_id = Uuid::parse_str(raw_tenant)
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-tenant-id invalide."))?;
         let workspace_id = Uuid::parse_str(raw_workspace)
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-workspace-id invalide."))?;
+        let header_data_workspace_id = self.parse_data_workspace_header(raw_data_workspace)?;
         let generation = raw_gen
             .parse::<u64>()
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-generation invalide."))?;
@@ -172,16 +182,16 @@ impl AiGuardProxyAuthenticator {
             ));
         }
 
-        let expected_sig = compute_aiguard_identity_hmac(
-            &self.hmac_key,
+        if !self.verify_hmac_signature(
             tenant_id,
             raw_owner,
             raw_display,
             workspace_id,
             generation,
             ts_unix,
-        );
-        if !bool::from(expected_sig.as_ref().ct_eq(&presented_sig_bytes)) {
+            header_data_workspace_id,
+            &presented_sig_bytes,
+        ) {
             return Err(HttpApiError::unauthorized(
                 "Signature cryptographique AI-Guard invalide.",
             ));
@@ -217,6 +227,10 @@ impl AiGuardProxyAuthenticator {
             ));
         }
 
+        // Mandat 55 (ovpt.workspaces.v1) : cohérence stricte fail-closed HTTP 403 entre
+        // AIGUARD_DATA_WORKSPACE_ID (config démarrage) et X-AIGuard-Data-Workspace-Id.
+        self.enforce_data_workspace_match(header_data_workspace_id)?;
+
         let display_name = sanitize_display_name(raw_display);
         let csrf_token = self.derive_csrf_token(tenant_id, raw_owner, workspace_id, generation);
         let actor_label = format!("aiguard:{raw_owner}");
@@ -228,7 +242,87 @@ impl AiGuardProxyAuthenticator {
             session_id,
             csrf_token,
             generation,
+            data_workspace_id: header_data_workspace_id.or(self.config.data_workspace_id),
         })
+    }
+
+    fn parse_data_workspace_header(
+        &self,
+        raw_data_workspace: Option<&str>,
+    ) -> Result<Option<Uuid>, HttpApiError> {
+        match raw_data_workspace {
+            Some(raw) => {
+                let parsed = Uuid::parse_str(raw).ok().filter(|id| !id.is_nil());
+                if parsed.is_none() && self.config.data_workspace_id.is_some() {
+                    return Err(HttpApiError::forbidden(
+                        "Accès refusé : en-tête x-aiguard-data-workspace-id invalide ou nul.",
+                    ));
+                }
+                Ok(parsed)
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_hmac_signature(
+        &self,
+        tenant_id: Uuid,
+        raw_owner: &str,
+        raw_display: &str,
+        workspace_id: Uuid,
+        generation: u64,
+        ts_unix: i64,
+        header_data_workspace_id: Option<Uuid>,
+        presented_sig_bytes: &[u8],
+    ) -> bool {
+        let expected_sig_v1 = compute_aiguard_identity_hmac(
+            &self.hmac_key,
+            tenant_id,
+            raw_owner,
+            raw_display,
+            workspace_id,
+            generation,
+            ts_unix,
+        );
+        if bool::from(expected_sig_v1.as_ref().ct_eq(presented_sig_bytes)) {
+            return true;
+        }
+        header_data_workspace_id.is_some_and(|data_ws| {
+            let expected_sig_v2 = compute_aiguard_identity_hmac_v2(
+                &self.hmac_key,
+                tenant_id,
+                raw_owner,
+                raw_display,
+                workspace_id,
+                generation,
+                ts_unix,
+                data_ws,
+            );
+            bool::from(expected_sig_v2.as_ref().ct_eq(presented_sig_bytes))
+        })
+    }
+
+    fn enforce_data_workspace_match(
+        &self,
+        header_data_workspace_id: Option<Uuid>,
+    ) -> Result<(), HttpApiError> {
+        if let Some(expected_data_ws) = self.config.data_workspace_id {
+            match header_data_workspace_id {
+                Some(actual_data_ws) if actual_data_ws == expected_data_ws => {}
+                Some(_) => {
+                    return Err(HttpApiError::forbidden(
+                        "Accès refusé : x-aiguard-data-workspace-id divergent du workspace métier verrouillé au démarrage.",
+                    ));
+                }
+                None => {
+                    return Err(HttpApiError::forbidden(
+                        "Accès refusé : en-tête x-aiguard-data-workspace-id obligatoire absent.",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn derive_csrf_token(
@@ -281,6 +375,67 @@ pub fn compute_aiguard_identity_hmac(
     ctx.update(b"\n");
     ctx.update(ts_unix.to_string().as_bytes());
     ctx.sign()
+}
+
+/// Calcule le tag `HMAC-SHA256` canonique `aiguard.ui_proxy.identity.v2\0` liant également
+/// `x-aiguard-data-workspace-id` (`ovpt.workspaces.v1`, Mandat 55).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Signature cryptographique canonique des 7 champs AI-Guard v2 (ovpt.workspaces.v1)"
+)]
+#[must_use]
+pub fn compute_aiguard_identity_hmac_v2(
+    hmac_key: &[u8],
+    tenant_id: Uuid,
+    owner_principal_id: &str,
+    owner_display_name: &str,
+    workspace_id: Uuid,
+    generation: u64,
+    ts_unix: i64,
+    data_workspace_id: Uuid,
+) -> hmac::Tag {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(AIGUARD_PROXY_IDENTITY_HMAC_DOMAIN_V2);
+    ctx.update(tenant_id.to_string().as_bytes());
+    ctx.update(b"\n");
+    ctx.update(owner_principal_id.as_bytes());
+    ctx.update(b"\n");
+    ctx.update(owner_display_name.as_bytes());
+    ctx.update(b"\n");
+    ctx.update(workspace_id.to_string().as_bytes());
+    ctx.update(b"\n");
+    ctx.update(generation.to_string().as_bytes());
+    ctx.update(b"\n");
+    ctx.update(ts_unix.to_string().as_bytes());
+    ctx.update(b"\n");
+    ctx.update(data_workspace_id.to_string().as_bytes());
+    ctx.sign()
+}
+
+fn extract_optional_single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, HttpApiError> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(HttpApiError::forbidden(format!(
+            "En-tête d'identité AI-Guard dupliqué refusé : {name}."
+        )));
+    }
+    let text = first.to_str().map_err(|_| {
+        HttpApiError::forbidden(format!("En-tête d'identité AI-Guard non ASCII : {name}."))
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(HttpApiError::forbidden(format!(
+            "En-tête d'identité AI-Guard invalide : {name}."
+        )));
+    }
+    Ok(Some(trimmed))
 }
 
 fn extract_single_header<'a>(
@@ -351,6 +506,10 @@ mod tests {
             c14_relay_configured: true,
             allow_local_api_keys: false,
             max_clock_skew_secs: 300,
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            data_workspace_label: None,
+            allow_public_workspace_read: false,
         };
         let auth =
             AiGuardProxyAuthenticator::new(cfg, Zeroizing::new(key.clone())).expect("auth init");

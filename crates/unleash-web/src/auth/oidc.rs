@@ -152,6 +152,9 @@ pub struct OidcAuthenticatedUser {
     pub read_only: bool,
     /// Endpoint `end_session_endpoint` découvert (si présent et strictement HTTPS).
     pub end_session_endpoint: Option<String>,
+    /// Slugs canoniques de workspaces métier résolus depuis `workspace_claim_paths`
+    /// (`["groups", "affectation"]` par défaut, `ovpt.workspaces.v1`, Mandat 55).
+    pub authorized_workspaces: Vec<String>,
 }
 
 impl fmt::Debug for OidcAuthenticatedUser {
@@ -160,6 +163,7 @@ impl fmt::Debug for OidcAuthenticatedUser {
             .field("actor_label", &self.actor_label)
             .field("display_name", &self.display_name)
             .field("read_only", &self.read_only)
+            .field("authorized_workspaces", &self.authorized_workspaces)
             .field("end_session_endpoint", &self.end_session_endpoint)
             .finish()
     }
@@ -433,12 +437,14 @@ impl OidcAuthenticator {
         let mut display_name = extract_human_display_name(&id_claims);
 
         let mut roles = extract_roles_from_claims(&id_claims, &self.config.client_id);
+        let mut workspaces = extract_workspaces_from_claims(&id_claims, &self.config);
         self.merge_verified_access_token_claims(
             access_token.as_deref().map(String::as_str),
             &discovery.issuer,
             &sub,
             now_unix,
             &mut roles,
+            &mut workspaces,
             &mut display_name,
         )
         .await;
@@ -452,9 +458,14 @@ impl OidcAuthenticator {
             display_name,
             read_only,
             end_session_endpoint: discovery.end_session_endpoint,
+            authorized_workspaces: workspaces,
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fusion des claims vérifiés de l'access_token (rôles, workspaces, display_name)"
+    )]
     async fn merge_verified_access_token_claims(
         &self,
         access_token: Option<&str>,
@@ -462,6 +473,7 @@ impl OidcAuthenticator {
         expected_sub: &str,
         now_unix: i64,
         roles: &mut BTreeSet<String>,
+        workspaces: &mut Vec<String>,
         display_name: &mut Option<String>,
     ) {
         let Some(at) = access_token else {
@@ -484,6 +496,11 @@ impl OidcAuthenticator {
                     &at_claims,
                     &self.config.client_id,
                 ));
+                for ws in extract_workspaces_from_claims(&at_claims, &self.config) {
+                    if !workspaces.contains(&ws) {
+                        workspaces.push(ws);
+                    }
+                }
                 if display_name.is_none() {
                     *display_name = extract_human_display_name(&at_claims);
                 }
@@ -1125,6 +1142,166 @@ fn extract_roles_from_claims(claims: &Value, client_id: &str) -> BTreeSet<String
     collect_array(claims.get("groups"));
 
     roles
+}
+
+/// Résout de façon déterministe la liste des slugs de workspaces autorisés depuis des claims OIDC
+/// selon `ovpt.workspaces.v1` (§2.3, `workspace_claim_paths` = `["groups", "affectation"]` par défaut).
+#[must_use]
+pub fn extract_workspaces_from_claims(claims: &Value, cfg: &OidcAuthConfig) -> Vec<String> {
+    let default_paths = crate::config::default_oidc_workspace_claim_paths();
+    let paths: &[String] = if cfg.workspace_claim_paths.is_empty() {
+        &default_paths
+    } else {
+        &cfg.workspace_claim_paths
+    };
+
+    let mut raw_entries: Vec<String> = Vec::new();
+    for path in paths {
+        let Some(val) = resolve_dotted_claim_path(claims, path) else {
+            continue;
+        };
+        match val {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        push_split_workspace_tokens(
+                            s,
+                            cfg.workspace_value_delimiter.as_deref(),
+                            &mut raw_entries,
+                        );
+                    }
+                }
+            }
+            Value::String(s) => {
+                push_split_workspace_tokens(
+                    s,
+                    cfg.workspace_value_delimiter.as_deref(),
+                    &mut raw_entries,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in raw_entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches_any_pattern(trimmed, &cfg.workspace_deny_patterns) {
+            continue;
+        }
+        let after_prefix = match cfg.workspace_prefix_filter.as_deref() {
+            Some(prefix) if !prefix.is_empty() => {
+                let Some(stripped) = trimmed.strip_prefix(prefix) else {
+                    continue;
+                };
+                stripped
+            }
+            _ => trimmed,
+        };
+        let without_role = after_prefix.split(':').next().unwrap_or(after_prefix);
+        let segment = without_role
+            .rsplit('/')
+            .find(|seg| !seg.trim().is_empty())
+            .unwrap_or(without_role);
+        let Some(slug) = normalize_workspace_slug(segment) else {
+            continue;
+        };
+        if matches_any_pattern(&slug, &cfg.workspace_deny_patterns) {
+            continue;
+        }
+        if !cfg.workspace_allow_patterns.is_empty()
+            && !matches_any_pattern(&slug, &cfg.workspace_allow_patterns)
+        {
+            continue;
+        }
+        if seen.insert(slug.clone()) {
+            out.push(slug);
+        }
+    }
+    out
+}
+
+fn resolve_dotted_claim_path<'a>(claims: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = claims;
+    for part in path.split('.').filter(|seg| !seg.is_empty()) {
+        current = current.get(part)?;
+    }
+    Some(current)
+}
+
+fn push_split_workspace_tokens(raw: &str, delimiter: Option<&str>, out: &mut Vec<String>) {
+    if let Some(delim) = delimiter.filter(|d| !d.is_empty()) {
+        for piece in raw.split(delim) {
+            let t = piece.trim();
+            if !t.is_empty() {
+                out.push(t.to_owned());
+            }
+        }
+    } else {
+        let t = raw.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+        }
+    }
+}
+
+fn matches_any_pattern(value: &str, patterns: &[String]) -> bool {
+    let val_lower = value.to_ascii_lowercase();
+    patterns.iter().any(|pat| {
+        let p = pat.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(prefix) = p.strip_suffix('*') {
+            val_lower.starts_with(prefix)
+        } else {
+            val_lower == p
+        }
+    })
+}
+
+fn normalize_workspace_slug(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(63));
+    let mut prev_dash = true;
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' => ch,
+            'à' | 'â' | 'ä' | 'á' | 'À' | 'Â' | 'Ä' | 'Á' => 'a',
+            'ç' | 'Ç' => 'c',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'î' | 'ï' | 'í' | 'Î' | 'Ï' | 'Í' => 'i',
+            'ô' | 'ö' | 'ó' | 'Ô' | 'Ö' | 'Ó' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' | 'Ù' | 'Û' | 'Ü' | 'Ú' => 'u',
+            '-' | '_' | ' ' | '.' => '-',
+            _ => continue,
+        };
+        if mapped == '-' {
+            if !prev_dash && out.len() < 63 {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if out.len() < 63 {
+            out.push(mapped);
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty()
+        || !out
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(out)
 }
 
 fn insert_bounded_oidc_transaction(
