@@ -48,6 +48,7 @@ const MAX_RETAINED_RAW_TERMINAL_ARGS: usize = 512;
 #[derive(Default)]
 struct DaemonGuardState {
     allow_loopback_http_guard: bool,
+    pinned_guard_endpoint: Option<String>,
     terminal_canary_secrets: Vec<SecretString>,
     keyring: Option<Arc<dyn KeyringPort>>,
     raw_terminal_args: BTreeMap<TerminalId, Zeroizing<Vec<String>>>,
@@ -69,21 +70,24 @@ fn states_lock() -> std::sync::MutexGuard<'static, BTreeMap<DaemonInstanceId, Da
 pub(crate) fn register_daemon_options(
     daemon_id: DaemonInstanceId,
     allow_loopback_http_guard: bool,
+    pinned_guard_endpoint: Option<String>,
     terminal_canary_secrets: Vec<SecretString>,
     keyring: Arc<dyn KeyringPort>,
 ) {
     let mut map = states_lock();
     let entry = map.entry(daemon_id).or_default();
     entry.allow_loopback_http_guard = allow_loopback_http_guard;
+    entry.pinned_guard_endpoint = pinned_guard_endpoint;
     entry.terminal_canary_secrets = terminal_canary_secrets;
     entry.keyring = Some(keyring);
 }
 
-/// Resolves trusted daemon runtime Guard options (`allow_loopback_http_guard`, active [`KeyringPort`])
-/// associated with `store`'s active `daemon_state` when started via `UnleashDaemon::start`.
+/// Resolves trusted daemon runtime Guard options (`allow_loopback_http_guard`, active [`KeyringPort`],
+/// pinned Guard endpoint) associated with `store`'s active `daemon_state` when started via
+/// `UnleashDaemon::start`.
 pub(crate) fn lookup_daemon_options_for_store(
     store: &UnleashStore,
-) -> (bool, Option<Arc<dyn KeyringPort>>) {
+) -> (bool, Option<Arc<dyn KeyringPort>>, Option<String>) {
     let Ok(Some(raw_id)) = store.read_snapshot(|conn, _| {
         conn.query_row(
             "SELECT daemon_instance_id FROM daemon_state WHERE singleton = 1",
@@ -93,16 +97,20 @@ pub(crate) fn lookup_daemon_options_for_store(
         .optional()
         .map_err(unleash_store::StoreError::from_rusqlite)
     }) else {
-        return (false, None);
+        return (false, None, None);
     };
     let Ok(daemon_id) = raw_id.parse::<DaemonInstanceId>() else {
-        return (false, None);
+        return (false, None, None);
     };
     let map = states_lock();
     if let Some(entry) = map.get(&daemon_id) {
-        (entry.allow_loopback_http_guard, entry.keyring.clone())
+        (
+            entry.allow_loopback_http_guard,
+            entry.keyring.clone(),
+            entry.pinned_guard_endpoint.clone(),
+        )
     } else {
-        (false, None)
+        (false, None, None)
     }
 }
 
@@ -112,6 +120,28 @@ pub(crate) fn allow_loopback_http_guard(state: &DaemonRuntimeState) -> bool {
     states_lock()
         .get(&state.daemon_instance_id)
         .is_some_and(|s| s.allow_loopback_http_guard)
+}
+
+/// Returns the AI-Guard endpoint pinned in `guard_required` at startup (`--pinned-guard-endpoint`).
+#[must_use]
+pub(crate) fn pinned_guard_endpoint(state: &DaemonRuntimeState) -> Option<String> {
+    states_lock()
+        .get(&state.daemon_instance_id)
+        .and_then(|s| s.pinned_guard_endpoint.clone())
+}
+
+/// Under a startup pin, only `guard_required` towards exactly the pinned endpoint is admissible;
+/// any other or missing Guard configuration fails closed (`persistent_confined_ui`).
+pub(crate) fn check_guard_pin(
+    pinned: Option<&str>,
+    configured: Option<(GuardPolicyMode, Option<&str>)>,
+) -> Result<(), ActionBrokerError> {
+    if pinned.is_some_and(|pin| configured != Some((GuardPolicyMode::GuardRequired, Some(pin)))) {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: String::from("Configuration Guard hors de l'épingle du processus"),
+        });
+    }
+    Ok(())
 }
 
 /// Returns the configured terminal canary secrets for this daemon.
@@ -814,10 +844,16 @@ pub(crate) struct ExecutorBrokerSpec<'a> {
 ///
 /// # Errors
 /// Fails closed if `guard_config` cannot construct a valid Guard adapter under `GuardRequired` or
-/// references an unknown mapping profile or revoked/unavailable credentials.
+/// references an unknown mapping profile or revoked/unavailable credentials, or deviates from the
+/// startup Guard pin.
 pub(crate) async fn build_action_broker_for_executor(
     spec: ExecutorBrokerSpec<'_>,
 ) -> Result<ActionBroker, ActionBrokerError> {
+    check_guard_pin(
+        pinned_guard_endpoint(spec.state).as_deref(),
+        spec.guard_config
+            .map(|cfg| (cfg.guard_mode, cfg.endpoint.as_deref())),
+    )?;
     build_action_broker_from_parts(
         &spec.state.store,
         allow_loopback_http_guard(spec.state),
@@ -859,7 +895,11 @@ pub(crate) async fn build_action_broker_without_daemon_state(
     canaries_to_redact: Vec<SecretString>,
     allow_async_approval: bool,
 ) -> Result<ActionBroker, ActionBrokerError> {
-    let (daemon_loopback, daemon_keyring) = lookup_daemon_options_for_store(store);
+    let (daemon_loopback, daemon_keyring, pinned) = lookup_daemon_options_for_store(store);
+    check_guard_pin(
+        pinned.as_deref(),
+        guard_config.map(|cfg| (cfg.guard_mode, cfg.endpoint.as_deref())),
+    )?;
     let allow_loopback = allow_loopback_http_override.unwrap_or(daemon_loopback);
     let resolved_keyring = keyring_override.cloned().or(daemon_keyring);
     build_action_broker_from_parts(
@@ -1496,6 +1536,7 @@ mod tests {
         register_daemon_options(
             daemon_id,
             true,
+            None,
             vec![SecretString::from("canary-1".to_owned())],
             Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
         );
@@ -1560,14 +1601,14 @@ mod tests {
         crate::recovery::classify_and_finish_recovery(&store, prev, ev.event_id).unwrap();
 
         // Before registration, store lookup fails closed to (false, None)
-        let (loopback_before, keyring_before) = lookup_daemon_options_for_store(&store);
+        let (loopback_before, keyring_before, _) = lookup_daemon_options_for_store(&store);
         assert!(!loopback_before);
         assert!(keyring_before.is_none());
 
         // After daemon option registration, store lookup resolves daemon's keyring & loopback flag
         let kr: Arc<dyn KeyringPort> = Arc::new(unleash_platform::LocalSecureKeyring::new());
-        register_daemon_options(daemon_id, true, Vec::new(), Arc::clone(&kr));
-        let (loopback_after, keyring_after) = lookup_daemon_options_for_store(&store);
+        register_daemon_options(daemon_id, true, None, Vec::new(), Arc::clone(&kr));
+        let (loopback_after, keyring_after, _) = lookup_daemon_options_for_store(&store);
         assert!(loopback_after);
         assert_eq!(
             keyring_after.as_ref().map(|k| k.backend_kind()),
@@ -1588,6 +1629,7 @@ mod tests {
         register_daemon_options(
             daemon_id,
             false,
+            None,
             vec![SecretString::from("SECRET_1".to_owned())],
             Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
         );

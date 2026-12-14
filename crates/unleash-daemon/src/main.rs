@@ -64,6 +64,9 @@ struct Args {
     /// Print one JSON readiness line to stdout once ready.
     #[arg(long)]
     ready_json: bool,
+    /// Pin `guard_required` towards this AI-Guard endpoint for the whole process lifetime.
+    #[arg(long)]
+    pinned_guard_endpoint: Option<String>,
 }
 
 #[tokio::main]
@@ -157,6 +160,7 @@ async fn main() -> ExitCode {
         data_root: args.data_root.clone(),
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
+        pinned_guard_endpoint: args.pinned_guard_endpoint,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
         store_overrides,
         ..DaemonConfig::default()

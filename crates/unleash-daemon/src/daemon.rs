@@ -970,6 +970,7 @@ impl UnleashDaemon {
         crate::guard_runtime::register_daemon_options(
             recovery_row.daemon_instance_id,
             config.allow_loopback_http_guard,
+            config.pinned_guard_endpoint.clone(),
             config.terminal_canary_secrets.clone(),
             Arc::clone(&config.provider_keyring),
         );

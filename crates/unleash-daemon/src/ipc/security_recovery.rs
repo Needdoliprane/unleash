@@ -712,6 +712,11 @@ fn prepare_guard_mutation(
             )?;
         }
     }
+    crate::guard_runtime::check_guard_pin(
+        crate::guard_runtime::pinned_guard_endpoint(state).as_deref(),
+        Some((config.guard_mode, config.endpoint.as_deref())),
+    )
+    .map_err(|_| invalid())?;
     Ok((
         AggregateKind::GuardConfig,
         CommandMutation::ConfigureGuard { config, caller },

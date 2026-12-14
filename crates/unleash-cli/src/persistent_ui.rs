@@ -7,8 +7,9 @@
 //! 1. Contrôle pré-vol Zero-Secret (aucune clé API LLM/OAuth dans l'environnement) et validation
 //!    stricte `UNLEASH_GUARD_MODE=required_fail_closed` (jamais `GuardOptional` ni `BrokerOnly`).
 //! 2. Initialise ou rouvre `/workspace/.unleash-state` (`0700`) et lance `unleashd` avec
-//!    `--verify-integrity-on-boot` (`PRAGMA integrity_check` fail-closed) et un socket Unix `0600`
-//!    dans `/tmp` (zéro écriture hors `/workspace` et `/tmp`).
+//!    `--verify-integrity-on-boot` (`PRAGMA integrity_check` fail-closed), un socket Unix `0600`
+//!    dans `/tmp` (zéro écriture hors `/workspace` et `/tmp`) et `--pinned-guard-endpoint`
+//!    (`UNLEASH_GUARD_URL`) : le daemon refuse ensuite toute autre configuration Guard.
 //! 3. Configure de manière idempotente via IPC (`UnleashClient`) :
 //!    - `ConfigureGuard` (`guard_required`, `unleash.guard_mapping.approval_v1`),
 //!    - `SetProviderProfile` (`aifm_relay` Zero-Secret vers `UNLEASH_C14_RELAY_URL` / `UNLEASH_MODEL_PROFILE`).
@@ -620,6 +621,8 @@ fn spawn_confined_daemon(
         .arg("--rendezvous-dir")
         .arg(rdv_dir)
         .args(["--foreground", "--ready-json", "--verify-integrity-on-boot"])
+        .arg("--pinned-guard-endpoint")
+        .arg(&cfg.guard_url)
         .env("HOME", cfg.state_dir.join("home"))
         .env("XDG_CONFIG_HOME", cfg.state_dir.join("config"))
         .env("XDG_STATE_HOME", cfg.state_dir.join("state"))

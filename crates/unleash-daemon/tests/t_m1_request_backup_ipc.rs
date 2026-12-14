@@ -456,6 +456,206 @@ async fn assert_unqualified_profile_blocks_backup(strict: bool) {
     handle.shutdown_graceful("test").await.unwrap();
 }
 
+// OPUS-001 : sous `unleashd --pinned-guard-endpoint` (posé par `unleash worker persistent-ui`),
+// seule `guard_required` vers l'endpoint épinglé est admise, à la mutation comme à l'autorisation.
+const OPUS_001_PIN: &str = "https://127.0.0.1:9";
+
+async fn opus_001_daemon(
+    rdv: &std::path::Path,
+    data: &std::path::Path,
+    pinned: Option<&str>,
+) -> (DaemonHandle, UnleashClient) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.to_path_buf()),
+        rendezvous_dir: Some(rdv.to_path_buf()),
+        pinned_guard_endpoint: pinned.map(Into::into),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu")
+    };
+    // Client Cli porteur de la preuve admin : même rôle Administer que l'UI confinée ou un terminal.
+    let admin = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "opus-001",
+    ))
+    .await
+    .unwrap();
+    (handle, admin)
+}
+
+fn opus_001_command(
+    generation: unleash_domain::AuthorityGeneration,
+    id: u128,
+    command_type: &str,
+    aggregate_id: uuid::Uuid,
+    revision: u64,
+    payload: Map<String, serde_json::Value>,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        authority_generation: generation,
+        actor_ref: None,
+        project_id: None,
+        aggregate_id,
+        expected_revision: Revision::new(revision),
+        command_type: command_type.into(),
+        payload,
+    }
+}
+
+fn opus_001_configure_guard(
+    generation: unleash_domain::AuthorityGeneration,
+    id: u128,
+    revision: u64,
+    mode: &str,
+    endpoint: Option<&str>,
+) -> CommandEnvelope {
+    let (transport, profile) = match endpoint {
+        Some(_) => ("https_tls", "unleash.guard_mapping.approval_v1"),
+        None => ("none", "none_accepted"),
+    };
+    let payload = json!({"config": {
+        "config_id": "default", "guard_mode": mode, "endpoint": endpoint, "transport": transport,
+        "secret_ref_id": null, "evaluate_timeout_ms": 5000, "health_check_interval_s": 30,
+        "decision_cache_max_age_s": 0, "fallback_policy_ref": null,
+        "guard_mapping_profile": profile, "reason": "opus-001"
+    }});
+    let payload = payload.as_object().unwrap().clone();
+    opus_001_command(
+        generation,
+        id,
+        "ConfigureGuard",
+        generation.as_uuid(),
+        revision,
+        payload,
+    )
+}
+
+#[tokio::test]
+async fn opus_001_pinned_guard_refuses_broker_only_downgrade_and_other_endpoint() {
+    let rdv = local_test_dir("opus-001a-rdv").unwrap();
+    let data = local_test_dir("opus-001a-data").unwrap();
+    let (handle, mut admin) = opus_001_daemon(rdv.path(), data.path(), Some(OPUS_001_PIN)).await;
+    let generation = admin.hello().authority_generation;
+
+    // Rétrogradation `broker_only` par une session Administer : refusée.
+    let downgrade = admin
+        .send_command(&opus_001_configure_guard(
+            generation,
+            0x0010_0001,
+            0,
+            "broker_only",
+            None,
+        ))
+        .await;
+    assert!(
+        matches!(&downgrade, Err(ClientError::Remote(e)) if e.code == ErrorCode::InvalidArgument),
+        "ConfigureGuard broker_only doit être refusé sous épingle guard_required, obtenu {downgrade:?}"
+    );
+
+    // Le réalignement de `persistent-ui` reste admis ; la même charge vers un autre endpoint est refusée.
+    let aligned = admin
+        .send_command(&opus_001_configure_guard(
+            generation,
+            0x0010_0002,
+            0,
+            "guard_required",
+            Some(OPUS_001_PIN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aligned.new_revision, Revision::new(1));
+    let rerouted = admin
+        .send_command(&opus_001_configure_guard(
+            generation,
+            0x0010_0003,
+            1,
+            "guard_required",
+            Some("https://127.0.0.1:10"),
+        ))
+        .await;
+    assert!(
+        matches!(&rerouted, Err(ClientError::Remote(e)) if e.code == ErrorCode::InvalidArgument),
+        "ConfigureGuard vers un autre endpoint doit être refusé, obtenu {rerouted:?}"
+    );
+    handle.shutdown_graceful("test").await.unwrap();
+}
+
+#[tokio::test]
+async fn opus_001_pinned_guard_refuses_local_fallback_from_persisted_config() {
+    let rdv = local_test_dir("opus-001b-rdv").unwrap();
+    let data = local_test_dir("opus-001b-data").unwrap();
+    // Configuration persistée hors épingle (antérieure, restaurée ou éditée dans le SQLite) :
+    // `guard_optional` avec repli local préautorisé vers un Guard injoignable.
+    let (unpinned, mut admin) = opus_001_daemon(rdv.path(), data.path(), None).await;
+    let generation = admin.hello().authority_generation;
+    let mut optional = opus_001_configure_guard(
+        generation,
+        0x0010_0100,
+        0,
+        "guard_optional",
+        Some(OPUS_001_PIN),
+    );
+    optional.payload.get_mut("config").unwrap()["fallback_policy_ref"] =
+        json!("policy.local.fallback.v1");
+    admin.send_command(&optional).await.unwrap();
+    drop(admin);
+    unpinned.shutdown_graceful("test").await.unwrap();
+
+    let (handle, mut admin) = opus_001_daemon(rdv.path(), data.path(), Some(OPUS_001_PIN)).await;
+    let backup_id = uuid::Uuid::from_u128(0x0010_0200);
+    let receipt = admin
+        .send_command(&opus_001_command(
+            admin.hello().authority_generation,
+            0x0010_0201,
+            "RequestBackup",
+            backup_id,
+            0,
+            Map::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x0010_0202),
+        query_type: "GetBackupManifest".into(),
+        project_id: None,
+        payload: json!({"backup_id": backup_id}).as_object().unwrap().clone(),
+    };
+    let manifest = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let result = admin.query(&query).await.unwrap();
+            if matches!(
+                result.result["state"].as_str(),
+                Some("blocked" | "completed")
+            ) {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("issue terminale de la sauvegarde attendue");
+    assert_eq!(
+        manifest.result["state"], "blocked",
+        "repli local sans GuardPort sous épingle : {}",
+        manifest.result
+    );
+    assert_eq!(
+        manifest.result["blocked_reason"],
+        "guard_profile_unavailable"
+    );
+    handle.shutdown_graceful("test").await.unwrap();
+}
+
 // T-F017-013 / AC-F017-007 / REQ-SEC-007 : une politique validée ne refuse pas la sauvegarde interne.
 // Le courtier réservé à `RequestBackup` doit être lié à la révision de politique que la
 // demande a engagée : construit à la révision initiale, il répond `PolicyDenied` dès qu'une

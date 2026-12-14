@@ -12,6 +12,7 @@ Quand un contexte de trace OVPT est actif, l’adaptateur transmet `X-Request-ID
   - `broker_only` : courtier interne seul sans Guard externe.
   - `guard_optional` : Guard externe avec repli pré-autorisé explicite uniquement sur indisponibilité/timeout (`Unavailable`/`Timeout`) ; un refus d'authentification ou de signature (`Unauthorized`, HTTP 401/403) reste **strictement fail-closed** sans repli local.
   - `guard_required` : fail-closed total — aucune action sensible ne s'exécute si AI-Guard est indisponible ou sa référence secrète révoquée.
+  - Épingle de processus : `unleashd --pinned-guard-endpoint <url>`, posée par `unleash worker persistent-ui` avec `UNLEASH_GUARD_URL`, n'admet que `guard_required` vers cet endpoint. Tout autre `ConfigureGuard` est refusé (`InvalidArgument`). Une configuration non conforme en base (fenêtre de démarrage, édition SQLite, restauration) bloque chaque action (`GuardUnavailable`) jusqu'au réalignement.
 
 ## 2. Les 3 décisions & boucle d'approbation humaine (`approval_v1`)
 

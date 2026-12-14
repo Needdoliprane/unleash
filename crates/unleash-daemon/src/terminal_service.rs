@@ -2303,6 +2303,7 @@ mod track_b_point4_tests {
         crate::guard_runtime::register_daemon_options(
             daemon_id,
             false,
+            None,
             Vec::new(),
             Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
         );
