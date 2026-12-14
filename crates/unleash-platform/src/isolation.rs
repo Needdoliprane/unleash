@@ -1194,6 +1194,7 @@ pub fn build_macos_seatbelt_profile(
     let mut sbpl = String::new();
     sbpl.push_str("(version 1)\n");
     sbpl.push_str("(allow default)\n");
+    append_seatbelt_ipc_and_signal_rules(&mut sbpl);
 
     append_seatbelt_read_denials(&mut sbpl, spec.profile_kind, &validated.deny_reads, BACKEND)?;
     append_nested_worktree_read_allows(&mut sbpl, &validated, BACKEND)?;
@@ -1845,6 +1846,19 @@ fn dedup_sorted_ports(ports: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+fn append_seatbelt_ipc_and_signal_rules(sbpl: &mut String) {
+    // Bloquer les relais d'évasion hors sandbox (LaunchServices / lsd / AppleEvents) et confiner
+    // l'envoi de signaux aux seuls processus du même sandbox Seatbelt (OPUS-186).
+    sbpl.push_str("(deny mach-lookup\n");
+    sbpl.push_str("  (global-name \"com.apple.coreservices.launchservicesd\")\n");
+    sbpl.push_str("  (global-name-regex #\"^com\\.apple\\.lsd\\.\")\n");
+    sbpl.push_str("  (global-name \"com.apple.coreservices.appleevents\")\n");
+    sbpl.push_str(")\n");
+    sbpl.push_str("(deny appleevent-send)\n");
+    sbpl.push_str("(deny signal)\n");
+    sbpl.push_str("(allow signal (target same-sandbox))\n");
+}
+
 fn append_seatbelt_read_denials(
     sbpl: &mut String,
     profile_kind: IsolationProfileKind,
@@ -1982,7 +1996,6 @@ fn append_seatbelt_write_rules(
     sbpl.push_str("  (literal \"/dev/zero\")\n");
     sbpl.push_str("  (literal \"/dev/tty\")\n");
     sbpl.push_str("  (literal \"/dev/dtracehelper\")\n");
-    sbpl.push_str("  (regex #\"^/dev/ttys[0-9]+$\")\n");
     sbpl.push_str(")\n");
     sbpl.push_str("(deny file-write*\n");
     append_claude_ere_lines(sbpl);
@@ -2571,5 +2584,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn opus_186_seatbelt_profile_confines_mach_appleevents_signals_and_ttys() {
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus186-w")],
+            data_root: PathBuf::from("/tmp/opus186-d"),
+            socket_dir: PathBuf::from("/tmp/opus186-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus186-p"),
+        };
+        let sbpl = render_macos_seatbelt_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains("com.apple.coreservices.launchservicesd"),
+            "LaunchServices mach-lookup must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("com\\.apple\\.lsd\\."),
+            "lsd mach-lookup regex must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("com.apple.coreservices.appleevents"),
+            "AppleEvents mach-lookup must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny appleevent-send)"),
+            "appleevent-send must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny signal)\n(allow signal (target same-sandbox))"),
+            "signal must be confined to same-sandbox:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("/dev/ttys[0-9]+"),
+            "arbitrary /dev/ttys* write access must be removed:\n{sbpl}"
+        );
+        assert!(sbpl.contains("(literal \"/dev/tty\")"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opus_186_macos_sandbox_exec_blocks_signaling_sibling_process() {
+        let sandbox_exec = Path::new(DEFAULT_MACOS_SANDBOX_EXEC_PATH);
+        if !is_executable_file(sandbox_exec) {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus186-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let work = base.join("work");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![work],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof.clone(),
+        };
+        let sbpl = render_macos_seatbelt_profile(&spec).unwrap();
+        let sbpl_path = prof.join("strict.sb");
+        fs::write(&sbpl_path, &sbpl).unwrap();
+
+        let mut sibling = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sibling_pid = sibling.id();
+
+        let out = Command::new(sandbox_exec)
+            .arg("-f")
+            .arg(&sbpl_path)
+            .arg("/bin/kill")
+            .arg("-0")
+            .arg(sibling_pid.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            !out.status.success(),
+            "Seatbelt strict child must NOT be able to signal sibling process pid={sibling_pid} (stderr={})",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
