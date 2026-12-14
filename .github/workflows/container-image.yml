@@ -276,6 +276,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export TMPDIR="${RUNNER_TEMP}/docker-scout-tmp"
+          export DOCKER_SCOUT_CACHE_DIR="${RUNNER_TEMP}/docker-scout-cache"
+          mkdir -p "${TMPDIR}" "${DOCKER_SCOUT_CACHE_DIR}"
           docker scout quickview "local://unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}" || true
           docker scout cves \
             --platform linux/amd64 \
@@ -403,6 +406,9 @@ jobs:
             echo "::error::DOCKERHUB_REF is empty despite Docker Hub publishing being enabled." >&2
             exit 1
           fi
+          export TMPDIR="${RUNNER_TEMP}/docker-scout-tmp"
+          export DOCKER_SCOUT_CACHE_DIR="${RUNNER_TEMP}/docker-scout-cache"
+          mkdir -p "${TMPDIR}" "${DOCKER_SCOUT_CACHE_DIR}"
           docker scout quickview "${DOCKERHUB_REF}" || true
           docker scout cves \
             --platform linux/amd64 \
