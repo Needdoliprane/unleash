@@ -762,13 +762,14 @@ export class DemoSession {
     if (!this.page.isClosed()) {
       await this.page.close();
     }
-    const rawVideo = videoHandle ? await videoHandle.path() : null;
-    if (!rawVideo || !existsSync(rawVideo)) {
+    const webmDest = join(this.outDir, "demo.webm");
+    if (!videoHandle) {
       throw new Error(`Playwright n'a produit aucune vidéo pour ${this.slug}`);
     }
-
-    const webmDest = join(this.outDir, "demo.webm");
-    copyFileSync(rawVideo, webmDest);
+    await videoHandle.saveAs(webmDest);
+    if (!existsSync(webmDest)) {
+      throw new Error(`Playwright n'a produit aucune vidéo pour ${this.slug}`);
+    }
     const stat = statSync(webmDest);
     expect(
       stat.size,

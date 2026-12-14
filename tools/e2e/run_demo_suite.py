@@ -136,6 +136,7 @@ CATALOGUE_DEMOS = [
     ("22-workspaces-metier-moindre-privilege-m55", "22 — Moindre Privilège Workspaces Métier (Mandat 55 : Proxy AI-Guard v2 & OIDC `affectation`)", "22-workspaces-metier-moindre-privilege-m55.spec.ts", "Confinement par workspace métier (`ovpt.workspaces.v1`) : badge humain `Direction Financière` (0 UUID), rejet `403` cross-workspace & `401` HMAC v2 altéré + OIDC PKCE/JWKS via `affectation` sans `groups` bloquant `403` mutation et SSE"),
     ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "23 — Chaos Live : `SIGKILL` `unleashd`, Reprise SSE Automatique & Intégrité SQLite", "23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite.spec.ts", "Kill brutal `SIGKILL` d'`unleashd` en plein affichage Web (`/healthz` `200 → 503 → 200`), zéro crash React, redémarrage sur le même socket `0600`, `F5` intact & sonde SQLite `PRAGMA integrity_check == ok`"),
     ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "24 — Souveraineté Locale (`local_only`), `model_policy=forbidden` & Sentinelle TCP `0` Hit Cloud", "24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts", "Garde-fou anti-fuite `?key=` Google Gemini (`INV-052`), profils `local_only` sans repli cloud, exécution déterministe `model_policy=forbidden` (`model_calls_delta = 0`) & sentinelle TCP prouvant `0` connexion cloud sortante"),
+    ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports & CLI M55 Fail-Closed", "25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu.spec.ts", "Navigation 100 % clavier alignée TUI (`1..0`, `⌘K`, `Escape`), révision inline `ReviseProject` + `F5`, `CreateReportSnapshot` + `CompareReports`, audit DOM WCAG (`0` bouton sans nom, Sombre + Zoom `125 %` `0 px` overflow), refus CLI binaires Mandat 55 & SQLite v35"),
 ]
 
 
@@ -606,6 +607,13 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
     def _query_scalar(conn: sqlite3.Connection, sql: str) -> int:
         return int(conn.execute(sql).fetchone()[0])
 
+    def _query_scalar_optional(conn: sqlite3.Connection, sql: str, default: int = 0) -> int:
+        try:
+            row = conn.execute(sql).fetchone()
+            return int(row[0]) if row and row[0] is not None else default
+        except sqlite3.OperationalError:
+            return default
+
     def _probe() -> dict[str, Any]:
         db_path = _find_sqlite_db()
         sqlite_tables: dict[str, Any] = {}
@@ -675,6 +683,19 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
                     "conversation_messages_total": _query_scalar(conn, "SELECT COUNT(*) FROM conversation_messages"),
                     "events_total": _query_scalar(conn, "SELECT COUNT(*) FROM events"),
                     "events_max_sequence": _query_scalar(conn, "SELECT COALESCE(MAX(sequence), 0) FROM events"),
+                    "schema_version": _query_scalar_optional(conn, "PRAGMA user_version"),
+                    "workflow_runs_with_data_workspace": _query_scalar_optional(
+                        conn,
+                        "SELECT COUNT(*) FROM workflow_runs WHERE data_workspace_id IS NOT NULL AND TRIM(data_workspace_id) != ''",
+                    ),
+                    "supervision_checkpoints_with_data_workspace": _query_scalar_optional(
+                        conn,
+                        "SELECT COUNT(*) FROM supervision_checkpoints WHERE data_workspace_id IS NOT NULL AND TRIM(data_workspace_id) != ''",
+                    ),
+                    "report_snapshots_with_data_workspace": _query_scalar_optional(
+                        conn,
+                        "SELECT COUNT(*) FROM report_snapshots WHERE data_workspace_id IS NOT NULL AND TRIM(data_workspace_id) != ''",
+                    ),
                 }
             finally:
                 conn.close()
@@ -2068,6 +2089,17 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Garde-fou ?key= Google Gemini bloqué (en-tête x-goog-api-key uniquement)"),
             "B4": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Sentinelle TCP piège cloud : 0 connexion sortante (0 octet vers le cloud)"),
             "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Transition /healthz 200->503->200, F5 intact & PRAGMA integrity_check == ok"),
+        },
+    },
+    {
+        "feature_id": "F-GOV-A11Y-AUDIT",
+        "feature": "Gouvernance Clavier TUI, Édition Inline, Audit Rapports WCAG & CLI M55 Fail-Closed",
+        "branches": {
+            "B1": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Navigation 100 % clavier alignée TUI (2->5->9->⌘K/Escape->1->0) & persistance F5"),
+            "B2": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Création projet + ReviseProject inline (nom & mandat) + relecture après F5"),
+            "B3": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Refus fail-closed CLI binaires M55 (aifm_workflow sans WS + divergence AIGUARD/AIFM)"),
+            "B4": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Audit DOM WCAG réel (0 bouton sans nom accessible) + Mode Sombre & Zoom 125 % 0 px overflow"),
+            "B5": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "CreateReportSnapshot + CompareReports structuré & intégrité SQLite v35 (0 worker bloqué)"),
         },
     },
 ]

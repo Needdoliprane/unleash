@@ -380,6 +380,9 @@ function RunDetail({
   const verified = read.state === "ready" ? read.data : null;
   const previous = read.state === "ready" ? undefined : read.previousData;
   const detail = verified ?? (previous?.runId === target.runId ? previous : null);
+  // Keep run controls interactive across background SSE refreshes while detail matches this run;
+  // executeRunControlWithRetry reconciles the latest revision cleanly on the server.
+  const controllable = verified ?? (read.state === "loading" ? detail : null);
   const waiting =
     feedback?.kind === "observing" &&
     (verified === null || verified.isPrepared || verified.revision <= feedback.previousRevision);
@@ -466,7 +469,7 @@ function RunDetail({
   }, [daemonReady, rawState, refresh, target.projectId, target.runId, transport]);
 
   async function sendRunControl(op: "PauseRun" | "ResumeRun" | "CancelRun") {
-    if (!verified || controlling) {
+    if (!controllable || controlling) {
       return;
     }
     setControlling(true);
@@ -475,7 +478,7 @@ function RunDetail({
         op,
         projectId: target.projectId,
         runId: target.runId,
-        initialRevision: verified.revision,
+        initialRevision: controllable.revision,
         reason:
           op === "CancelRun"
             ? "Annulation demandée depuis la fiche du run"
@@ -710,7 +713,7 @@ function RunDetail({
             {detail.rawState === "running" ? (
               <Button
                 className="control-button"
-                isDisabled={controlling || !verified}
+                isDisabled={controlling || !controllable}
                 onPress={() => {
                   void sendRunControl("PauseRun");
                 }}
@@ -720,7 +723,7 @@ function RunDetail({
             ) : (
               <Button
                 className="control-button"
-                isDisabled={controlling || !verified}
+                isDisabled={controlling || !controllable}
                 onPress={() => {
                   void sendRunControl("ResumeRun");
                 }}
@@ -730,7 +733,7 @@ function RunDetail({
             )}
             <Button
               className="control-button"
-              isDisabled={controlling || !verified}
+              isDisabled={controlling || !controllable}
               onPress={() => {
                 void sendRunControl("CancelRun");
               }}

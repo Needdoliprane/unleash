@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WorkflowRunFlowChart,
@@ -324,5 +325,135 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
       ],
     });
     expect(bound).toBeGreaterThanOrEqual(103);
+  });
+
+  it("maintient le bouton Mettre en pause actif et envoie PauseRun pendant un rafraîchissement SSE GetRun en vol", async () => {
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const runId = "22222222-2222-4222-8222-222222222222";
+    const versionId = "33333333-3333-4333-8333-333333333333";
+    let subscriber: EventSubscriber | null = null;
+    let getRunCount = 0;
+    let releasePendingGetRun: (() => void) | null = null;
+
+    const makeRunningRun = (rev: number) => ({
+      project_id: projectId,
+      run_id: runId,
+      state: "running",
+      purpose: "operational",
+      revision: rev,
+      mission_id: "44444444-4444-4444-8444-444444444444",
+      workflow_version_id: versionId,
+      definition_hash: "sha256:abc",
+      effective_bundle_hash: "sha256:def",
+      steps: [{ step_id: "s1", definition_node_id: "collecte_factures", state: "running" }],
+      replay_actions: [],
+      replay_workers: [],
+      for_each_cursors: [],
+    });
+
+    const submitCommandSpy = vi.fn(
+      (op: string, req: { command_id: string; aggregate_id: string }) =>
+        Promise.resolve({
+          command_id: req.command_id,
+          aggregate_id: req.aggregate_id,
+          new_revision: 3,
+          state: "completed",
+          operation_id: null,
+          result_ref: `${op}:${req.aggregate_id}`,
+        }),
+    );
+
+    const transport: TransportAdapter = {
+      isConnected: () => true,
+      executeQuery: vi.fn((op) => {
+        if (op === "ListProjects") {
+          return Promise.resolve({
+            result: {
+              items: [{ project_id: projectId, name: "Astérive Systèmes", root_path: "/tmp" }],
+              coverage: { status: "complete" },
+              next_cursor: null,
+            },
+          });
+        }
+        if (op === "ListRuns") {
+          return Promise.resolve({
+            result: {
+              project_id: projectId,
+              items: [
+                { run_id: runId, workflow_version_id: versionId, state: "running", revision: 2 },
+              ],
+              coverage: { status: "complete" },
+              next_cursor: null,
+            },
+          });
+        }
+        if (op === "ListWorkflows") {
+          return Promise.resolve({ result: { items: [] } });
+        }
+        if (op === "GetRun") {
+          getRunCount += 1;
+          if (getRunCount === 1) {
+            return Promise.resolve({ result: makeRunningRun(2) });
+          }
+          if (getRunCount === 2) {
+            // Simule un rafraîchissement SSE GetRun lent en vol (read.state === "loading").
+            return new Promise((resolve) => {
+              releasePendingGetRun = () => {
+                resolve({ result: makeRunningRun(3) });
+              };
+            });
+          }
+          // Relecture fraîche effectuée par executeRunControlWithRetry avant PauseRun.
+          return Promise.resolve({ result: makeRunningRun(3) });
+        }
+        return Promise.resolve({ result: {} });
+      }),
+      submitCommand: submitCommandSpy,
+      subscribeEvents: vi.fn((_req: unknown, cb: EventSubscriber) => {
+        subscriber = cb;
+        return Promise.resolve({ close: vi.fn() });
+      }),
+      close: vi.fn(),
+    } as unknown as TransportAdapter;
+
+    render(<WorkflowRunPanel transport={transport} daemonReady />);
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(runId) }));
+
+    const pauseBtn = await screen.findByRole("button", { name: "Mettre en pause" });
+    await waitFor(() => {
+      expect(pauseBtn).toBeEnabled();
+    });
+
+    // Déclenche un rafraîchissement SSE qui laisse GetRun en cours (loading).
+    const fireSub = subscriber as EventSubscriber | null;
+    fireSub?.({
+      kind: "events",
+      events: [
+        {
+          event_id: "ev-2",
+          seq: 2,
+          aggregate_id: runId,
+          event_type: "StepProgress",
+          payload: { run_id: runId },
+        },
+      ],
+    } as unknown as EventNotif);
+
+    await waitFor(() => {
+      expect(getRunCount).toBeGreaterThanOrEqual(2);
+    });
+
+    // Le bouton reste actif sans clignoter et transmet immédiatement PauseRun.
+    expect(pauseBtn).toBeEnabled();
+    await userEvent.setup().click(pauseBtn);
+    await waitFor(() => {
+      expect(submitCommandSpy).toHaveBeenCalledWith(
+        "PauseRun",
+        expect.objectContaining({ aggregate_id: runId, expected_revision: 3 }),
+      );
+    });
+
+    const release = releasePendingGetRun as (() => void) | null;
+    release?.();
   });
 });

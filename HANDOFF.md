@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-14T06:34:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-14T10:24:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (clôture intégrée Mandat Actif 51 + Mandat 55 sur `dev`, prête pour promotion `--ff-only` vers `main` sans tag `v*`)
-- **SHA Git de départ (Mandat 51)** : `2952b6eb` (`origin/main`) · **SHA intégré qualifié (Mandat 51 + Mandat 55)** : `5297d17e65809a59c0bb48890014c03d3491814b`
+- **Branche active** : `feat/e2e-videos-m55-workspaces-and-beyond` → intégration sur `dev` (campagne vidéo Full HD 1080p `29/29` + matrice `60/60` + 2 correctifs UX `RED → GREEN` + Demo 25 Gouvernance/Clavier WCAG/CLI M55)
+- **SHA Git de départ (Mandat 51)** : `2952b6eb` (`origin/main`) · **SHA intégré qualifié (Mandat 51 + Mandat 55)** : `5297d17e65809a59c0bb48890014c03d3491814b` · **Base `dev` M56** : `8337a1d7`
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `5297d17e65809a59c0bb48890014c03d3491814b` (`sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
-- **État `git status`** : **`[DONE]`** — Lots 1–4 100 % PASS (`25/25` vidéos YouTube 1080p, `45/45` matrice `B1..B5`, `ci` `#49202821914` `5/5`, `container-image` `#49202821777` `6/6` + Docker Scout `0C/0H fixable` pré-/post-push, Harbor DEV miroir bit-à-bit, K8s DEV `10/10`, K8s QA `11/11` + parité DEV↔QA + HA `0 GAP` + pod-kill `PASS` + logs QA `100.0 % JSON / 0 leaks`), pins K8s `dev`/`qa`/`prod-ha` committés sur `dev`, promotion `dev → main` (`--ff-only`, zéro tag `v*`).
+- **État `git status`** : **`[DONE]`** — Campagne vidéo Full HD `1920×1080` **`29/29` PASS** (`17.9 min`, `183/183` liens `0` mort, `60/60` branches `B1..B5` `100.0 %`, `130` fichiers texte `0` fuite `INV-052`), Vitest **`73/73` (`571/571` PASS)**, Python `40/40 OK`, SPDX `1298/1298` (`missing: 0`), `validate.py` `0 errors, 0 warnings`.
 
 ### Runs CI / Pipelines asynchrones
 - `ci` (`dev`) sur `5297d17e` (Mandat 51 + Mandat 55) : https://github.com/Needdoliprane/unleash/actions/runs/49202821914 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
@@ -24,6 +24,17 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0be. **`2026-12-14T10:24:00+01:00` — `[DONE]` Campagne Vidéo E2E 1080p `29/29` Post-Mandats 55/56, Demo 25 (Gouvernance Clavier WCAG / Inline / Rapports / CLI M55), Sondes SQLite v35 & 2 Correctifs UX `RED → GREEN`** :
+     - **2 bugs UX produits réels découverts en harcèlement vidéo séquentiel et corrigés `RED → GREEN`** :
+       1. **Republication 1-clic d'un preset déjà publié (`apps/gui-renderer/src/spaces/WorkflowDraftsSection.tsx` + `src/__tests__/workflowScaleAndPresets.test.tsx`)** : `activateDraftSource` aligne automatiquement la propriété JSON `"version"` sur `publishedVersion + 1` lorsque `workflow_id` existe déjà dans le projet (corrige le `HTTP 400 PublicationConflict` exposé lors de l'enchaînement `Demo 18 → Palier 1`, re-prouvé live en vidéo avec publication v1 puis v2 sans erreur).
+       2. **Stabilité des contrôles d'exécution durant le streaming SSE (`apps/gui-renderer/src/components/WorkflowRunPanel.tsx` + `src/__tests__/workflowFluidProgress.test.tsx`)** : `controllable` maintient `Mettre en pause` / `Reprendre l'exécution` / `Annuler l'exécution` interactifs pendant les rafraîchissements `GetRun` SSE en vol (`40 ms`/`400 ms`), évitant la perte silencieuse de clics sur les boucles `for_each` rapides (`Palier 4` pausé au 1er clic à `6/450` et complété `450/450` à `100 %`, prouvé en photo Oracle 4).
+       3. **Flush vidéo Playwright sans race (`apps/gui-renderer/e2e/demos/demoHelper.ts`)** : passage à `await videoHandle.saveAs(webmDest)` avant encodage `ffmpeg` 1080p.
+     - **Demo 25 & Sondes SQLite v35 (`apps/gui-renderer/e2e/demos/25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu.spec.ts`, `tools/e2e/run_demo_suite.py`)** :
+       - Navigation `100 %` clavier alignée TUI (`2→5→9→⌘K/Escape→1→0`), `CreateProject` + révision inline `ReviseProject` + `F5`, `CreateReportSnapshot` + `CompareReports`, audit DOM WCAG (`0` bouton visible sans nom accessible) + Mode Sombre + Zoom `125 %` (`0 px` overflow), vérification réelle CLI binaire fail-closed Mandat 55 (`unleash worker run` sans `AIFM_DATA_WORKSPACE_ID` + `unleash auto-entrypoint` divergence `AIGUARD_DATA_WORKSPACE_ID != AIFM_DATA_WORKSPACE_ID`), et sondes Oracle 2 SQLite v35 (`PRAGMA user_version == 35` + compteurs `data_workspace_id` sur `workflow_runs`, `supervision_checkpoints`, `report_snapshots`).
+     - **Preuves & Livrables vérifiés (`/Volumes/Home/MacStudioData/demo/unleash/`)** :
+       - **`29/29` vidéos Full HD `1920×1080` PASS** (`L01..L04` + `01..25`, `17.9 min`, `29/29` `ffprobe` `1920×1080 h264 yuv420p +faststart`, toutes rafraîchies le `2026-12-14` post-Mandats 55/56 dont `Demo 20` contre K8s QA `sha-5297d17e@sha256:f0663157…`), **`183/183` liens `INDEX.md` valides (`0` mort)**, **`functional-matrix.{md,json}` = `60/60` branches `B1..B5` PASS (`12` features, `100.0 %`, `0` skip, `0` mock)**, `gallery.html` (`43.7 Ko`), `YOUTUBE_PLAYLIST.md` (`12.7 Ko`), Zero-Leak `INV-052` (`130` fichiers texte audités, `0` fuite), `visual-ux-audit.md` & `resilience-report.md` mis à jour après inspection photo Oracle 4 (`read_file`).
+       - **Portes locales (`100 % PASS`)** : `tsc --noEmit` OK, `eslint . --max-warnings 0` (`0` warning), `prettier --check` OK, Vitest **`73/73` fichiers (`571/571` tests PASS)**, `vite build` OK, Python `unittest` (`test_demo_suite_safety`, `test_extensions_runner`, `test_container_hardening`, `test_sbom`) **`40/40 OK`**, `generate_sbom.py --root . --check-spdx --check` **`1298/1298` (`missing: 0`)**, `design-package/validate.py .` **`0 errors, 0 warnings`**.
 
 0bd. **`2026-12-14T09:50:00+01:00` — `[DONE]` M56 (« Aller plus loin : Démos 1080p `25 → 28` + Galerie Offline `gallery.html` + Tests par Extensions `14 → 20` Suites », intégré sur `dev`)** :
      - **Lot 1 (`[DONE]`, Extensions `14 → 20` suites & 4 nouveaux tests Rust adversariaux)** :
