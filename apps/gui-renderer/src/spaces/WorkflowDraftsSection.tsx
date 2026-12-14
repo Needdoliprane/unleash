@@ -645,10 +645,14 @@ export function WorkflowDraftsSection({
     const publishedVersion = workflowRows
       .filter((row) => row.id === nextWorkflowId)
       .reduce((max, row) => Math.max(max, row.version), 0);
+    const effectiveSource =
+      parsed && publishedVersion > 0 && readNumber(parsed, "version", 1) !== publishedVersion + 1
+        ? JSON.stringify({ ...parsed, version: publishedVersion + 1 }, null, 2)
+        : nextSource;
     const freshDraftId = newUuid();
     latestDraftIdRef.current = freshDraftId;
     setDraftId(freshDraftId);
-    setDraftSource(nextSource);
+    setDraftSource(effectiveSource);
     setWorkflowId(nextWorkflowId);
     setExpectedPrevVersion(publishedVersion);
     latestRevisionRef.current = 0;
@@ -668,7 +672,7 @@ export function WorkflowDraftsSection({
           projectId: activeProject,
           aggregateId: freshDraftId,
           expectedRevision: 0,
-          payload: { source: { kind: "text", text: nextSource } },
+          payload: { source: { kind: "text", text: effectiveSource } },
         })
         .then((created) => {
           pendingValidateAfterSaveRef.current = false;

@@ -223,6 +223,95 @@ describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) &
     const doc = JSON.parse(payload.text) as Record<string, unknown>;
     expect(summarizeWorkflowScale(doc).actionSteps).toBe(2);
   });
+
+  it("aligne automatiquement la version JSON sur publishedVersion + 1 lors du rechargement d'un preset déjà publié", async () => {
+    const user = userEvent.setup();
+    let lastDraftId = "";
+    let publishedQueryServed = false;
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListWorkflows: ({ payload }) => {
+          const req = payload as { visibility?: string };
+          if (req.visibility === "draft") {
+            return okQuery({ items: [] });
+          }
+          publishedQueryServed = true;
+          return okQuery({
+            items: [
+              {
+                workflow_id: "wf.palier1.debutant",
+                workflow_version_id: "wf.palier1.debutant@1",
+                version: 1,
+                status: "published",
+              },
+            ],
+          });
+        },
+        ListRuns: okQuery({ items: [] }),
+        SearchRoles: okQuery({ items: [] }),
+        GetWorkflowValidation: () =>
+          okQuery({
+            project_id: PROJECT_ID,
+            draft_id: lastDraftId,
+            draft_revision: 1,
+            validation_report_id: REPORT_ID,
+            status: "valid",
+            normalized_digest: DIGEST,
+            diagnostics: [],
+          }),
+      },
+      commands: {
+        CreateWorkflowDraft: (input) => {
+          lastDraftId = input.aggregate_id;
+          return okReceipt(input, 1, `workflow-draft:${lastDraftId}`);
+        },
+        ValidateWorkflowDraft: (input) => okReceipt(input, 1, `workflow-validation:${REPORT_ID}`),
+        PublishWorkflowVersion: (input) =>
+          okReceipt(input, 2, "workflow-version:wf.palier1.debutant@2"),
+      },
+    });
+
+    render(
+      <WorkflowDraftsSection
+        transport={transport}
+        projectId={PROJECT_ID}
+        onNavigateRuns={vi.fn()}
+      />,
+    );
+
+    // Attend que ListWorkflows ait chargé la v1 publiée avant de charger le preset.
+    await waitFor(() => {
+      expect(publishedQueryServed).toBe(true);
+    });
+
+    await user.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
+
+    await waitFor(() => {
+      expect(transport.commands("CreateWorkflowDraft")).toHaveLength(1);
+    });
+    const source = transport.commands("CreateWorkflowDraft")[0]?.request.payload.source as {
+      text: string;
+    };
+    const parsed = JSON.parse(source.text) as { workflow_id?: string; version?: number };
+    expect(parsed.workflow_id).toBe("wf.palier1.debutant");
+    expect(parsed.version).toBe(2);
+
+    await user.click(screen.getByRole("button", { name: "Continuer vers la vérification" }));
+    await user.click(screen.getByRole("button", { name: "Valider brouillon" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("workflow-validation-report")).toHaveTextContent(/Valide/i);
+    });
+    await user.click(screen.getByRole("button", { name: "Continuer vers la publication" }));
+    await user.click(screen.getByRole("button", { name: "Publier version" }));
+    await waitFor(() => {
+      expect(transport.commands("PublishWorkflowVersion")).toHaveLength(1);
+    });
+    expect(transport.commands("PublishWorkflowVersion")[0]?.request.payload).toMatchObject({
+      workflow_id: "wf.palier1.debutant",
+      expected_previous_version: 1,
+    });
+  });
 });
 
 describe("Mission B — Non-régression GuardSettings (zéro UUID façade) & OverviewSpace qualification", () => {
