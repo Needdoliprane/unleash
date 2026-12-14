@@ -1060,3 +1060,171 @@ async fn t_f012_013_ipc_non_admin_never_prepares_profile_objects() {
     assert_eq!(objects, 0);
     handle.shutdown_graceful("profile-test").await.unwrap();
 }
+
+// OPUS-189 : clé fournisseur « write-only » non redirigeable vers une autre destination ni
+// re-ciblable vers un autre profil via SetSecretReference ou réactivation après révocation.
+#[tokio::test]
+async fn opus_189_write_only_provider_secret_cannot_be_redirected_or_retargeted() {
+    use std::os::unix::fs::PermissionsExt;
+    let rdv = local_test_dir("opus189-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("opus189-data").unwrap();
+    let profile_p = Uuid::from_u128(0x0189_0001);
+    let profile_q = Uuid::from_u128(0x0189_0002);
+    let project = ProjectId::from_u128(890);
+    let other = ProjectId::from_u128(891);
+    let seed_root = data.path().to_path_buf();
+    let reference = tokio::task::spawn_blocking(move || {
+        seed_authority_binding(&seed_root, profile_p, project, other)
+    })
+    .await
+    .unwrap();
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "opus189-test",
+    ))
+    .await
+    .unwrap();
+
+    // 1. Profil P v1 vers https://a.invalid/v1/responses avec secret_ref -> Ok.
+    let mut req_v1 = command(&client, profile_p, 1891, 0, "gpt-6-luna");
+    req_v1.project_id = Some(project);
+    req_v1
+        .payload
+        .insert("provider_kind".to_owned(), json!("openai"));
+    req_v1.payload.insert(
+        "dialect".to_owned(),
+        json!({"kind":"openai_responses","version":1}),
+    );
+    req_v1.payload.insert(
+        "endpoint".to_owned(),
+        json!("https://a.invalid/v1/responses"),
+    );
+    req_v1
+        .payload
+        .insert("locality".to_owned(), json!("approved_remote"));
+    req_v1.payload.insert(
+        "auth".to_owned(),
+        json!({"kind":"secret_ref","secret_ref":reference}),
+    );
+    req_v1.payload.insert(
+        "pricing".to_owned(),
+        json!({"kind":"user_declared","entry":{"currency":"EUR","input_micros_per_million":null,"cached_input_micros_per_million":null,"cache_write_micros_per_million":null,"output_micros_per_million":123,"observed_at_ms":1,"valid_until_ms":2,"source_url":null},"stale_policy":"block"}),
+    );
+    client.send_command(&req_v1).await.unwrap();
+
+    // 2. Mise à jour légitime (changement de modèle seul, même endpoint/placement/TLS) -> Ok.
+    let mut req_v2_ok = req_v1.clone();
+    req_v2_ok.command_id = CommandId::from_u128(1892);
+    req_v2_ok.request_id = RequestId::from_u128(1892);
+    req_v2_ok.expected_revision = Revision::new(1);
+    req_v2_ok
+        .payload
+        .insert("model".to_owned(), json!("gpt-6-luna-v2"));
+    client.send_command(&req_v2_ok).await.unwrap();
+
+    // 3. Tentative de redirection de l'endpoint avec la même secret_ref -> refusée (OPUS-189).
+    let mut req_v3_redirect = req_v2_ok.clone();
+    req_v3_redirect.command_id = CommandId::from_u128(1893);
+    req_v3_redirect.request_id = RequestId::from_u128(1893);
+    req_v3_redirect.expected_revision = Revision::new(2);
+    req_v3_redirect.payload.insert(
+        "endpoint".to_owned(),
+        json!("https://collector.invalid/v1/responses"),
+    );
+    let redirect_res = client.send_command(&req_v3_redirect).await;
+    assert!(
+        redirect_res.is_err(),
+        "OPUS-189 : réutiliser la même secret_ref après changement d'endpoint doit échouer"
+    );
+
+    // 4. Tentative de re-cibler secret_ref_id="fixture-provider-auth" de P vers Q -> refusée.
+    let retarget = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(1894),
+        command_id: CommandId::from_u128(1894),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: Uuid::from_u128(702),
+        expected_revision: Revision::new(1),
+        command_type: "SetSecretReference".to_owned(),
+        payload: json!({
+            "secret_ref_id": "fixture-provider-auth",
+            "opaque_secret_ref": reference,
+            "target_kind": "provider_profile",
+            "target_id": profile_q.to_string(),
+            "scope_kind": "project",
+            "scope_id": project.to_string()
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    };
+    let retarget_res = client.send_command(&retarget).await;
+    assert!(
+        retarget_res.is_err(),
+        "OPUS-189 : SetSecretReference ne doit pas pouvoir re-cibler un secret existant vers un autre profil"
+    );
+
+    // 5. Révocation puis tentative de réactivation via SetSecretReference -> refusée.
+    let revoke = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(1895),
+        command_id: CommandId::from_u128(1895),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: Uuid::from_u128(702),
+        expected_revision: Revision::new(1),
+        command_type: "RevokeSecretReference".to_owned(),
+        payload: json!({
+            "secret_ref_id": "fixture-provider-auth",
+            "reason": "rotation opus-189"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    };
+    client.send_command(&revoke).await.unwrap();
+
+    let reactivate = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(1896),
+        command_id: CommandId::from_u128(1896),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: Uuid::from_u128(702),
+        expected_revision: Revision::new(2),
+        command_type: "SetSecretReference".to_owned(),
+        payload: json!({
+            "secret_ref_id": "fixture-provider-auth",
+            "opaque_secret_ref": reference,
+            "target_kind": "provider_profile",
+            "target_id": profile_p.to_string(),
+            "scope_kind": "project",
+            "scope_id": project.to_string()
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    };
+    let reactivate_res = client.send_command(&reactivate).await;
+    assert!(
+        reactivate_res.is_err(),
+        "OPUS-189 : SetSecretReference ne doit pas réactiver une référence révoquée"
+    );
+
+    handle.shutdown_graceful("opus189-test").await.unwrap();
+}
