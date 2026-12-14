@@ -663,4 +663,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn opus_190_validate_endpoint_url_rejects_nat64_and_ipv6_imds_literals() {
+        for bad in [
+            "https://[64:ff9b::a9fe:a9fe]/v1/chat/completions",
+            "https://[64:ff9b:1::a9fe:a9fe]/v1/chat/completions",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://[fd20:ce::254]/v1/models",
+            "https://100.100.100.200/v1/models",
+        ] {
+            assert!(
+                validate_endpoint_url_for_placement(bad, PlacementClass::SelfHostedPrivate)
+                    .is_err(),
+                "OPUS-190 : endpoint IMDS/NAT64 interdit doit être refusé : {bad}"
+            );
+        }
+    }
 }
