@@ -160,6 +160,36 @@ pub fn launch_from_env(get: Lookup<'_>, state_root: &Path) -> Result<MissionLaun
     Ok(MissionLaunch { mode, cfg })
 }
 
+fn spawn_mission_daemon(
+    args: &WorkerMissionArgs,
+    state: &Path,
+    data_dir: &Path,
+    rdv: &Path,
+) -> Result<tokio::process::Child, CliError> {
+    let daemon_bin = match (&args.daemon_bin, std::env::var_os("UNLEASH_DAEMON_BIN")) {
+        (Some(p), _) => p.clone(),
+        (None, Some(p)) => PathBuf::from(p),
+        (None, None) => persistent_ui::sibling_daemon_bin()?,
+    };
+    tokio::process::Command::new(&daemon_bin)
+        .arg("--data-root")
+        .arg(data_dir)
+        .arg("--rendezvous-dir")
+        .arg(rdv)
+        .args(["--foreground", "--ready-json", "--verify-integrity-on-boot"])
+        .env("HOME", state.join("home"))
+        .env("XDG_CONFIG_HOME", state.join("config"))
+        .env("XDG_STATE_HOME", state.join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| {
+            CliError::InvalidArgument(format!("démarrage de unleashd impossible : {err}"))
+        })
+}
+
 /// Supervise un daemon `unleashd` confiné et exécute la mission AI-Guard (`initial` ou `resume`).
 ///
 /// # Errors
@@ -182,31 +212,11 @@ pub async fn run_mission(
         .unwrap_or_else(|| PathBuf::from("/workspace/.unleash-mission"));
     // Validation complète du contrat d'environnement AVANT tout effet de bord (répertoire ou processus).
     let mut launch = launch_from_env(&|k: &str| std::env::var(k).ok(), &state)?;
+    persistent_ui::enforce_zero_secret_env(std::env::vars())?;
     assert_not_under_claude(&state)?;
     let data_dir = persistent_ui::prepare_confined_state_dirs(&state)?;
     let rdv = persistent_ui::create_ephemeral_rdv_dir()?;
-    let daemon_bin = match (&args.daemon_bin, std::env::var_os("UNLEASH_DAEMON_BIN")) {
-        (Some(p), _) => p.clone(),
-        (None, Some(p)) => PathBuf::from(p),
-        (None, None) => persistent_ui::sibling_daemon_bin()?,
-    };
-    let mut child = tokio::process::Command::new(&daemon_bin)
-        .arg("--data-root")
-        .arg(&data_dir)
-        .arg("--rendezvous-dir")
-        .arg(&rdv)
-        .args(["--foreground", "--ready-json", "--verify-integrity-on-boot"])
-        .env("HOME", state.join("home"))
-        .env("XDG_CONFIG_HOME", state.join("config"))
-        .env("XDG_STATE_HOME", state.join("state"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| {
-            CliError::InvalidArgument(format!("démarrage de unleashd impossible : {err}"))
-        })?;
+    let mut child = spawn_mission_daemon(args, &state, &data_dir, &rdv)?;
     let socket = persistent_ui::wait_daemon_ready(&mut child, timeout).await?;
     tracing::info!(
         guard_mode = "broker_only",

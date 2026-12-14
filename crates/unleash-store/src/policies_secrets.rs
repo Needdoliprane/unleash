@@ -1825,6 +1825,76 @@ fn validate_opaque_secret_ref(secret_ref: &SecretRef) -> Result<(), StoreError> 
     Ok(())
 }
 
+struct ExistingSecretRefRow {
+    revision: i64,
+    created_at_ms: i64,
+    namespace: String,
+    purpose: String,
+    target_kind: String,
+    target_id: String,
+    scope_kind: String,
+    scope_id: String,
+    status: String,
+}
+
+fn load_existing_secret_ref(
+    tx: &Transaction<'_>,
+    secret_ref_id: &str,
+) -> Result<Option<ExistingSecretRefRow>, StoreError> {
+    tx.query_row(
+        "SELECT revision, created_at_ms, namespace, purpose, target_kind, target_id,
+                scope_kind, scope_id, status
+         FROM secret_references WHERE secret_ref_id = ?1",
+        [secret_ref_id],
+        |r| {
+            Ok(ExistingSecretRefRow {
+                revision: r.get(0)?,
+                created_at_ms: r.get(1)?,
+                namespace: r.get(2)?,
+                purpose: r.get(3)?,
+                target_kind: r.get(4)?,
+                target_id: r.get(5)?,
+                scope_kind: r.get(6)?,
+                scope_id: r.get(7)?,
+                status: r.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from_rusqlite)
+}
+
+fn verify_secret_reference_immutability(
+    existing: &ExistingSecretRefRow,
+    new_binding: (&str, &str, &str, &str, &str, &str),
+) -> Result<(), StoreError> {
+    if existing.status != "active" {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!(
+                "une référence secrète en état '{}' ne peut pas être réactivée",
+                existing.status
+            ),
+        });
+    }
+    let prev_binding = (
+        existing.namespace.as_str(),
+        existing.purpose.as_str(),
+        existing.target_kind.as_str(),
+        existing.target_id.as_str(),
+        existing.scope_kind.as_str(),
+        existing.scope_id.as_str(),
+    );
+    if prev_binding != new_binding {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "le ciblage et la portée d'une référence secrète existante (namespace/purpose/target/scope) sont immuables"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn tx_set_secret_reference(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
@@ -1845,29 +1915,10 @@ pub(crate) fn tx_set_secret_reference(
     let backend_kind = require_non_empty(&input.backend_kind, "backend_kind")?;
     validate_opaque_secret_ref(&input.secret_ref)?;
 
-    let existing: Option<(i64, i64, String, String, String, String, String)> = tx
-        .query_row(
-            "SELECT revision, created_at_ms, namespace, purpose, target_kind, target_id, status
-             FROM secret_references WHERE secret_ref_id = ?1",
-            [&secret_ref_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(StoreError::from_rusqlite)?;
-
-    let (cur_rev, created_at) = existing
-        .as_ref()
-        .map_or((0, now_ms.as_i64()), |row| (row.0, row.1));
+    let existing = load_existing_secret_ref(tx, &secret_ref_id)?;
+    let (cur_rev, created_at) = existing.as_ref().map_or((0, now_ms.as_i64()), |row| {
+        (row.revision, row.created_at_ms)
+    });
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(i64::MAX);
     if cur_rev != exp_i64 {
         return Err(StoreError::RevisionConflict {
@@ -1876,26 +1927,18 @@ pub(crate) fn tx_set_secret_reference(
             command_id: Some(cmd_id),
         });
     }
-    if let Some((_, _, prev_ns, prev_purpose, prev_target_kind, prev_target_id, prev_status)) =
-        existing
-    {
-        if prev_status.starts_with("revoked") {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "une référence secrète révoquée ne peut pas être réactivée".to_owned(),
-            });
-        }
-        if prev_ns != namespace
-            || prev_purpose != purpose
-            || prev_target_kind != target_kind
-            || prev_target_id != target_id
-        {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "le ciblage d'une référence secrète existante (namespace/purpose/target_kind/target_id) est immuable"
-                    .to_owned(),
-            });
-        }
+    if let Some(ref prev) = existing {
+        verify_secret_reference_immutability(
+            prev,
+            (
+                &namespace,
+                &purpose,
+                &target_kind,
+                &target_id,
+                &scope_kind,
+                &scope_id,
+            ),
+        )?;
     }
     let next_rev = cur_rev.saturating_add(1);
 

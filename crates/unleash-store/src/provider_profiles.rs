@@ -391,14 +391,14 @@ fn auth_secret_ref(auth: &ProviderAuthentication) -> Option<&unleash_domain::Sec
     match auth {
         ProviderAuthentication::SecretRef { secret_ref }
         | ProviderAuthentication::CustomHeader { secret_ref, .. } => Some(secret_ref),
-        ProviderAuthentication::None => None,
         _ => None,
     }
 }
 
 /// OPUS-189 : une clé fournisseur « write-only » ne peut pas être redirigée silencieusement vers
 /// une autre destination (`endpoint_destination`, `effective_placement_class` ou `tls`) sur une
-/// nouvelle version du profil sans dépôt d'un nouveau secret.
+/// nouvelle version du profil — y compris par contournement multi-versions (`v1(S1, A) -> v2(S2, B)
+/// -> v3(S1, B)`) — sans dépôt d'un nouveau secret.
 fn verify_secret_destination_binding(
     tx: &Transaction<'_>,
     doc: &ProviderProfileConfiguration,
@@ -410,33 +410,32 @@ fn verify_secret_destination_binding(
     let Some(new_ref) = auth_secret_ref(doc.payload.auth()) else {
         return Ok(());
     };
-    let prev_json: Option<String> = tx
-        .query_row(
-            "SELECT config_json FROM provider_profiles WHERE profile_id=?1 AND profile_version=?2",
-            params![doc.profile_id.to_string(), integer(expected.as_u64())?],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(prev_json) = prev_json else {
-        return Ok(());
-    };
-    let prev: ProviderProfileConfiguration = serde_json::from_str(&prev_json)?;
-    if auth_secret_ref(prev.payload.auth()) != Some(new_ref) {
-        return Ok(());
-    }
-    let prev_dest = prev
-        .payload
-        .endpoint_destination()
-        .map_err(|_| invalid("destination précédente invalide"))?;
     let next_dest = doc
         .payload
         .endpoint_destination()
         .map_err(|_| invalid("destination courante invalide"))?;
-    if prev_dest != next_dest
-        || prev.payload.effective_placement_class() != doc.payload.effective_placement_class()
-        || prev.payload.tls() != doc.payload.tls()
-    {
-        return Err(invalid("changement de destination : nouveau secret requis"));
+    let mut stmt = tx.prepare(
+        "SELECT config_json FROM provider_profiles WHERE profile_id=?1 ORDER BY profile_version ASC",
+    )?;
+    let rows = stmt.query_map(params![doc.profile_id.to_string()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let prev_json = row?;
+        let prev: ProviderProfileConfiguration = serde_json::from_str(&prev_json)?;
+        if auth_secret_ref(prev.payload.auth()) != Some(new_ref) {
+            continue;
+        }
+        let prev_dest = prev
+            .payload
+            .endpoint_destination()
+            .map_err(|_| invalid("destination précédente invalide"))?;
+        if prev_dest != next_dest
+            || prev.payload.effective_placement_class() != doc.payload.effective_placement_class()
+            || prev.payload.tls() != doc.payload.tls()
+        {
+            return Err(invalid("changement de destination : nouveau secret requis"));
+        }
     }
     Ok(())
 }

@@ -2730,7 +2730,10 @@ mod tests {
                 );
             }
         }
+    }
 
+    #[test]
+    fn opus_184_bwrap_plan_disables_nested_user_namespaces() {
         // bwrap plan must disable nested user namespaces explicitly
         let spec = StrictIsolationSpec {
             profile_kind: IsolationProfileKind::WorkspaceCommand,
@@ -2934,46 +2937,44 @@ mod tests {
         for d in [&home, &work, &data, &sock, &prof] {
             fs::create_dir_all(d).unwrap();
         }
-        let extra_files = [
-            ".cargo/credentials.toml",
-            ".vault-token",
-            ".azure/msal_token_cache.json",
-            ".terraform.d/credentials.tfrc.json",
-            ".pgpass",
-            ".my.cnf",
-            ".bash_history",
-            ".zsh_history",
-            ".m2/settings.xml",
-            ".gradle/gradle.properties",
-            ".yarnrc.yml",
-            ".oci/config",
-            ".password-store/prod.gpg",
-            ".gem/credentials",
-            ".s3cfg",
-            ".boto",
-            ".databrickscfg",
-            ".Xauthority",
+        let cases = [
+            (".cargo/credentials.toml", ".cargo/credentials.toml"),
+            (".vault-token", ".vault-token"),
+            (".azure/msal_token_cache.json", ".azure"),
+            (".terraform.d/credentials.tfrc.json", ".terraform.d"),
+            (".pgpass", ".pgpass"),
+            (".my.cnf", ".my.cnf"),
+            (".bash_history", ".bash_history"),
+            (".zsh_history", ".zsh_history"),
+            (".m2/settings.xml", ".m2/settings.xml"),
+            (".gradle/gradle.properties", ".gradle/gradle.properties"),
+            (".yarnrc.yml", ".yarnrc.yml"),
+            (".oci/config", ".oci"),
+            (".password-store/prod.gpg", ".password-store"),
+            (".gem/credentials", ".gem/credentials"),
+            (".s3cfg", ".s3cfg"),
+            (".boto", ".boto"),
+            (".databrickscfg", ".databrickscfg"),
+            (".Xauthority", ".Xauthority"),
         ];
-        for rel in extra_files {
+        for (rel, _) in cases {
             let p = home.join(rel);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
             }
             fs::write(&p, b"secret-canary").unwrap();
         }
-        // Fichier utilisateur hors liste noire (ne doit pas être visible par LocalManagedService).
-        fs::write(home.join("personal-notes.txt"), b"private").unwrap();
 
         let ws_spec = StrictIsolationSpec {
             profile_kind: IsolationProfileKind::WorkspaceCommand,
             assigned_write_roots: vec![work.clone()],
-            data_root: data.clone(),
-            socket_dir: sock.clone(),
+            data_root: data,
+            socket_dir: sock,
             keychain_paths: vec![],
             declared_credential_paths: vec![],
             egress_proxy_addr: None,
             extra_loopback_control_ports: vec![],
-            profile_output_dir: prof.clone(),
+            profile_output_dir: prof,
         };
         let ws_plan = build_linux_bwrap_plan_with_context(
             "/bin/echo",
@@ -2985,26 +2986,7 @@ mod tests {
             Some(&work),
         )
         .unwrap();
-        for expected_sub in [
-            ".cargo/credentials.toml",
-            ".vault-token",
-            ".azure",
-            ".terraform.d",
-            ".pgpass",
-            ".my.cnf",
-            ".bash_history",
-            ".zsh_history",
-            ".m2/settings.xml",
-            ".gradle/gradle.properties",
-            ".yarnrc.yml",
-            ".oci",
-            ".password-store",
-            ".gem/credentials",
-            ".s3cfg",
-            ".boto",
-            ".databrickscfg",
-            ".Xauthority",
-        ] {
+        for (_, expected_sub) in cases {
             let full = home.join(expected_sub).display().to_string();
             assert!(
                 ws_plan.bwrap_args.iter().any(|arg| arg == &full),
@@ -3026,10 +3008,39 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opus_187_local_managed_service_masks_whole_home_and_reallows_write_root() {
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus187-svc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let home = base.join("home-user");
+        let work = home.join("worktree");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&home, &work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
         // LocalManagedService doit masquer $HOME entier (tmpfs $HOME avant --bind write_root,
         // et regex ^/Users/[^/]+/ dans SBPL avec ré-autorisation des seules racines assignées).
-        let mut svc_spec = ws_spec;
-        svc_spec.profile_kind = IsolationProfileKind::LocalManagedService;
+        let svc_spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![work.clone()],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof,
+        };
         let svc_plan = build_linux_bwrap_plan_with_context(
             "/bin/echo",
             &[],

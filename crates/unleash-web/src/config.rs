@@ -970,9 +970,9 @@ impl WebConfig {
                 "auth.oidc.scopes doit contenir \"openid\"",
             )));
         }
-        if oidc.allowed_roles.is_empty() {
+        if oidc.allowed_roles.is_empty() || oidc.allowed_roles.iter().any(|r| r.trim().is_empty()) {
             return Err(WebError::Config(String::from(
-                "auth.oidc.allowed_roles doit lister au moins un rôle autorisé (une liste vide admettrait tout le realm)",
+                "auth.oidc.allowed_roles doit lister au moins un rôle non vide autorisé (une liste vide admettrait tout le realm)",
             )));
         }
         let secret = match &oidc.client_secret_file {

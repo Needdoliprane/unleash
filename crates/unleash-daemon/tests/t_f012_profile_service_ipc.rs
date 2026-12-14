@@ -1064,6 +1064,10 @@ async fn t_f012_013_ipc_non_admin_never_prepares_profile_objects() {
 // OPUS-189 : clé fournisseur « write-only » non redirigeable vers une autre destination ni
 // re-ciblable vers un autre profil via SetSecretReference ou réactivation après révocation.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scénario complet OPUS-189 multi-étapes (redirection directe, contournement 2 étapes, re-ciblage, révocation)"
+)]
 async fn opus_189_write_only_provider_secret_cannot_be_redirected_or_retargeted() {
     use std::os::unix::fs::PermissionsExt;
     let rdv = local_test_dir("opus189-rdv").unwrap();
@@ -1074,8 +1078,62 @@ async fn opus_189_write_only_provider_secret_cannot_be_redirected_or_retargeted(
     let project = ProjectId::from_u128(890);
     let other = ProjectId::from_u128(891);
     let seed_root = data.path().to_path_buf();
-    let reference = tokio::task::spawn_blocking(move || {
-        seed_authority_binding(&seed_root, profile_p, project, other)
+    let (reference, dummy_reference) = tokio::task::spawn_blocking(move || {
+        let primary = seed_authority_binding(&seed_root, profile_p, project, other);
+        let store =
+            unleash_store::UnleashStore::open(unleash_store::StoreConfig::new(&seed_root)).unwrap();
+        let actor =
+            unleash_domain::ActorId::new(format!("uid:{}", unleash_platform::effective_uid()))
+                .unwrap();
+        let dummy =
+            unleash_domain::SecretRef::new("secret://fixture/provider-profile-auth-dummy").unwrap();
+        let envelope = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(703),
+            command_id: CommandId::from_u128(703),
+            authority_generation: store.active_authority_generation().unwrap(),
+            actor_ref: Some(actor.to_string()),
+            project_id: Some(project),
+            aggregate_id: Uuid::from_u128(703),
+            expected_revision: Revision::INITIAL,
+            command_type: "SetSecretReference".to_owned(),
+            payload: Map::new(),
+        };
+        store
+            .commit_command(unleash_store::CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope,
+                target_aggregate: unleash_store::AggregateKind::SecretReference,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: unleash_store::CommandMutation::SetSecretReference {
+                    input: unleash_store::SecretReferenceInput {
+                        secret_ref_id: "fixture-provider-auth-dummy".to_owned(),
+                        secret_ref: dummy.clone(),
+                        namespace: "provider".to_owned(),
+                        purpose: "api_key".to_owned(),
+                        secret_kind: "bearer_token".to_owned(),
+                        target_kind: "provider_profile".to_owned(),
+                        target_id: profile_p.to_string(),
+                        scope_kind: "project".to_owned(),
+                        scope_id: project.to_string(),
+                        backend_kind: "os_keychain".to_owned(),
+                    },
+                    caller: unleash_store::CallerAuthority {
+                        actor_id: actor,
+                        role: unleash_store::CallerRole::HumanOperator,
+                    },
+                },
+                events: vec![],
+                capacity_reservations: vec![],
+                budget_reservations: vec![],
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+        (primary, dummy)
     })
     .await
     .unwrap();
@@ -1146,6 +1204,32 @@ async fn opus_189_write_only_provider_secret_cannot_be_redirected_or_retargeted(
     assert!(
         redirect_res.is_err(),
         "OPUS-189 : réutiliser la même secret_ref après changement d'endpoint doit échouer"
+    );
+
+    // 3b. Tentative de contournement en 2 étapes : v1/v2(S1, a.invalid) -> v3(S2, collector.invalid)
+    //     -> v4(S1, collector.invalid). S1 reste actif mais a déjà été lié à a.invalid -> refusée !
+    let mut req_v3_hop_dummy = req_v3_redirect.clone();
+    req_v3_hop_dummy.command_id = CommandId::from_u128(18932);
+    req_v3_hop_dummy.request_id = RequestId::from_u128(18932);
+    req_v3_hop_dummy.expected_revision = Revision::new(2);
+    req_v3_hop_dummy.payload.insert(
+        "auth".to_owned(),
+        json!({"kind":"secret_ref","secret_ref":dummy_reference}),
+    );
+    client.send_command(&req_v3_hop_dummy).await.unwrap();
+
+    let mut req_v4_reattach_s1 = req_v3_hop_dummy.clone();
+    req_v4_reattach_s1.command_id = CommandId::from_u128(18933);
+    req_v4_reattach_s1.request_id = RequestId::from_u128(18933);
+    req_v4_reattach_s1.expected_revision = Revision::new(3);
+    req_v4_reattach_s1.payload.insert(
+        "auth".to_owned(),
+        json!({"kind":"secret_ref","secret_ref":reference}),
+    );
+    let hop_res = client.send_command(&req_v4_reattach_s1).await;
+    assert!(
+        hop_res.is_err(),
+        "OPUS-189 : contournement en 2 étapes v1(S1, A) -> v3(S2, B) -> v4(S1, B) doit être refusé"
     );
 
     // 4. Tentative de re-cibler secret_ref_id="fixture-provider-auth" de P vers Q -> refusée.
