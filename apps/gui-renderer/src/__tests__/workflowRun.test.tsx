@@ -1248,9 +1248,40 @@ it("relit les références automation et le plan engagé du run CSV", async () =
   expect(await screen.findByText("Données engagées du run")).toBeVisible();
   expect(screen.getByText(automation.data_revision_id)).toBeVisible();
   expect(screen.getByText(automation.automation_version_id)).toBeVisible();
-  expect(screen.getByText(automation.automation_mode)).toBeVisible();
+  expect(screen.getByText("Revue contrôlée")).toBeVisible();
   await userEvent.setup().click(screen.getByText("Plan engagé relu"));
   expect(screen.getByTestId("run-committed-plan")).toHaveTextContent(definition);
+});
+
+it("M58 — masque les empreintes SHA-256 av-/dr- derrière un tiroir technique et traduit automation_mode en français", async () => {
+  const opaqueAv = "av-424a40cc8f67457957520c0613f20123f08cb4c995e61e85d7a8aa482ab92f12";
+  const opaqueDr = "dr-13a13c670385da399927a8228dd6ee460f0f24ba8e4fcbc889e4f198fe008fd4";
+  const transport = new FixtureTransport({
+    queries: {
+      GetRun: response({
+        ...prepared,
+        automation: {
+          automation_version_id: opaqueAv,
+          data_revision_id: opaqueDr,
+          automation_mode: "replay",
+        },
+      }),
+      GetWorkflowVersion: response({}),
+    },
+  });
+  render(<WorkflowRunViewer transport={transport} projectId={projectId} runId={runId} />);
+  const section = await screen.findByRole("region", { name: "Données engagées du run" });
+  expect(within(section).getByText("Rejeu déterministe")).toBeVisible();
+  expect(within(section).getByText("Procédure scellée (vérifiée)")).toBeVisible();
+  expect(within(section).getByText("Révision validée (scellée)")).toBeVisible();
+  const sealDetails = within(section)
+    .getByText("Empreintes techniques de scellement")
+    .closest("details");
+  expect(sealDetails).not.toBeNull();
+  expect(sealDetails?.open).toBe(false);
+  await userEvent.setup().click(within(section).getByText("Empreintes techniques de scellement"));
+  expect(within(section).getByText(opaqueAv)).toBeVisible();
+  expect(within(section).getByText(opaqueDr)).toBeVisible();
 });
 
 it("distingue la fin du rapprochement CSV de la concordance et montre les résultats observés", async () => {

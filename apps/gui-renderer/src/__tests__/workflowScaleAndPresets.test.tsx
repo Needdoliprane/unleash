@@ -361,6 +361,14 @@ describe("Mission B — Non-régression GuardSettings (zéro UUID façade) & Ove
     const examinePanel = screen.getByTestId("approval-examine-panel");
     expect(within(examinePanel).getByText("Opération protégée (périmètre vérifié)")).toBeVisible();
     expect(screen.getByText("Opérationnel")).toBeVisible();
+    // M58 UX fix: zero stacked duplicate "Détails techniques" accordions while examining, and clear Masquer toggle
+    expect(
+      within(approvalRegion).getAllByText("Détails techniques", { selector: "summary" }),
+    ).toHaveLength(1);
+    const hideBtn = within(approvalRegion).getByRole("button", { name: "Masquer" });
+    expect(hideBtn).toHaveAttribute("aria-expanded", "true");
+    await user.click(hideBtn);
+    expect(screen.queryByTestId("approval-examine-panel")).not.toBeInTheDocument();
   });
 
   it("synchronise 1/2 modèles prêts dans OverviewSpace via GetProviderProfile et replie Démarrer en 3 étapes", async () => {

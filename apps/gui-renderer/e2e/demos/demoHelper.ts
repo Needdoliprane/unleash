@@ -636,21 +636,22 @@ export class DemoSession {
     index: number,
     shortName: string,
     title?: string,
-    opts?: { readonly isThumbnail?: boolean },
+    opts?: { readonly isThumbnail?: boolean; readonly page?: Page },
   ): Promise<string> {
-    await this.page
+    const target = opts?.page ?? this.page;
+    await target
       .evaluate(() => {
         document.getElementById("unleash-demo-chapter-pill")?.remove();
       })
       .catch(() => undefined);
-    await assertZeroHorizontalOverflow(this.page);
-    await this.assertNoSecretLeakInDom();
+    await assertZeroHorizontalOverflow(target);
+    await this.assertNoSecretLeakInDom(target);
     const padded = String(index).padStart(2, "0");
     const safeName = shortName.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
     const filename = `${padded}-${safeName}.png`;
     const fullPath = join(this.stepsDir, filename);
     const elapsedSeconds = Math.max(0, Math.round((Date.now() - this.startedAtMs) / 1000));
-    const visual = await this.page.evaluate(() => {
+    const visual = await target.evaluate(() => {
       const doc = document as {
         documentElement: HTMLElement;
         body: HTMLElement | null;
@@ -689,7 +690,7 @@ export class DemoSession {
         mainTextLength: visibleText.trim().length,
       };
     });
-    await this.page.screenshot({ path: fullPath, fullPage: false });
+    await target.screenshot({ path: fullPath, fullPage: false });
     this.steps.push({
       index,
       filename,
@@ -708,8 +709,9 @@ export class DemoSession {
     return fullPath;
   }
 
-  async assertNoSecretLeakInDom(): Promise<void> {
-    const bodyText = await this.page.evaluate(() => {
+  async assertNoSecretLeakInDom(targetPage?: Page): Promise<void> {
+    const target = targetPage ?? this.page;
+    const bodyText = await target.evaluate(() => {
       const doc = document as { body: HTMLElement | null };
       return doc.body?.innerText ?? "";
     });

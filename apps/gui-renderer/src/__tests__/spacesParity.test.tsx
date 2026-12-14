@@ -947,6 +947,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         ]),
         ReadPolicySummary: okQuery({ global_policy: { policy_version: "v1" } }),
         BrowseResources: okQuery([]),
+        GetCommandReceipt: okQuery({ catalog_revision: 7 }),
       },
       commands: {
         DeclareWorkIntent: ({ command_id, aggregate_id }) =>
@@ -988,7 +989,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       intent_revision: 1,
       resource_kinds: ["technical_resource"],
       required_freshness: "current_or_explicitly_partial",
-      scope: { project_id: PROJECT_ID, repo_ids: ["repo-unleash"], registry_scopes: ["project"] },
+      scope: { project_id: PROJECT_ID, repo_ids: [], registry_scopes: ["project"] },
     });
 
     await user.type(screen.getByLabelText("Motif de création"), "Ressource absente");
@@ -998,6 +999,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       decision: "create",
       strategy: "new",
       candidate_ids: [],
+      expected_catalog_revision: 7,
     });
     unmount();
 

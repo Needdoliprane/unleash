@@ -1413,15 +1413,10 @@ fn upsert_conversation_tx(
         Ok((conv_id, next_rev, conv.project_id))
     } else {
         let initial_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
-        let title = req.title.clone().unwrap_or_else(|| {
-            req.body_text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(80)
-                .collect()
-        });
+        let title = req
+            .title
+            .clone()
+            .unwrap_or_else(|| derive_conversation_title(&req.body_text));
         tx.execute(
             "INSERT INTO conversations(
                 conversation_id, project_id, mission_id, subject_kind, subject_id,
@@ -3276,6 +3271,24 @@ pub(crate) fn require_active_principal_tx(
             "principal '{principal_id}' absent ou inactif"
         ))),
     }
+}
+
+/// Dérive un titre lisible (<= 80 caractères Unicode) sans troncature au milieu d'un mot.
+fn derive_conversation_title(body_text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let normalized = body_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= MAX_CHARS {
+        return normalized;
+    }
+    let prefix: String = normalized.chars().take(MAX_CHARS - 1).collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if prefix[..idx].chars().count() >= 24 => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    let clean = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—' | '(' | '[')
+    });
+    format!("{clean}…")
 }
 
 /// Borne une limite de pagination entre 1 et `max_val`.

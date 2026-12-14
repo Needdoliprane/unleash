@@ -5,7 +5,13 @@ import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import type { TransportAdapter } from "../ipc/types";
 import { CatalogDetails, CatalogSteps } from "./catalogPresentation";
-import { CommandFeedbackBox, ParityOperationDrawer, useSpaceCommand } from "./shared";
+import {
+  CommandFeedbackBox,
+  ParityOperationDrawer,
+  asOptionalRecord,
+  readOptionalNumber,
+  useSpaceCommand,
+} from "./shared";
 
 const categories = [
   { value: "technical_resource", label: "Ressource technique" },
@@ -20,13 +26,12 @@ const categories = [
 export function KnowledgeDiscovery({
   transport,
   activeProject,
-  activeRepoId,
   searchQuery,
   onChange,
 }: {
   transport: TransportAdapter;
   activeProject: string | null;
-  activeRepoId: string | null;
+  activeRepoId?: string | null;
   searchQuery: string;
   onChange: () => void;
 }) {
@@ -40,6 +45,8 @@ export function KnowledgeDiscovery({
     objective: string;
   } | null>(null);
   const [queryId, setQueryId] = useState<string | null>(null);
+  const [catalogRevision, setCatalogRevision] = useState<number>(0);
+  const [loadingCatalogRevision, setLoadingCatalogRevision] = useState(false);
   const submittedIntent = useRef<{ category: string; objective: string } | null>(null);
   const objective = objectiveInput ?? searchQuery;
 
@@ -51,9 +58,33 @@ export function KnowledgeDiscovery({
         ...submittedIntent.current,
       });
       setQueryId(null);
+      setCatalogRevision(0);
     }
     if (operation === "DiscoverResources") {
       setQueryId(receipt.aggregate_id);
+      setCatalogRevision(0);
+      if (activeProject) {
+        setLoadingCatalogRevision(true);
+        const resultRef = receipt.result_ref ?? `discovery-query:${receipt.aggregate_id}`;
+        void transport
+          .executeQuery("GetCommandReceipt", {
+            project_id: activeProject,
+            payload: { command_id: receipt.command_id, result_ref: resultRef },
+          })
+          .then((resp) => {
+            const page = asOptionalRecord(resp.result);
+            const rev = page ? readOptionalNumber(page, "catalog_revision") : null;
+            if (rev !== null && Number.isInteger(rev) && rev >= 0) {
+              setCatalogRevision(rev);
+            }
+          })
+          .catch(() => {
+            // Fallback sûr à 0 si le transport de test ne renvoie pas de reçu détaillé
+          })
+          .finally(() => {
+            setLoadingCatalogRevision(false);
+          });
+      }
     }
     onChange();
   });
@@ -120,7 +151,7 @@ export function KnowledgeDiscovery({
                       query: searchQuery.trim() || intent.objective,
                       scope: {
                         project_id: activeProject,
-                        repo_ids: activeRepoId ? [activeRepoId] : [],
+                        repo_ids: [],
                         source_binding_ids: [],
                         registry_scopes: ["project"],
                       },
@@ -152,7 +183,7 @@ export function KnowledgeDiscovery({
               <div className="space-actions">
                 <Button
                   className="control-button"
-                  isDisabled={busy || !justification.trim()}
+                  isDisabled={busy || loadingCatalogRevision || !justification.trim()}
                   onPress={() => {
                     void command.submit("RecordDiscoveryDecision", {
                       projectId: activeProject,
@@ -169,7 +200,7 @@ export function KnowledgeDiscovery({
                         target_version_ref: null,
                         supersedes_receipt_id: null,
                         creation_use_id: null,
-                        expected_catalog_revision: 0,
+                        expected_catalog_revision: catalogRevision,
                       },
                     });
                   }}

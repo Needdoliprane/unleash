@@ -456,4 +456,40 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     const release = releasePendingGetRun as (() => void) | null;
     release?.();
   });
+
+  it("aligne la barre Réussis sur sa propre ligne sans décalage d'animation sur Échoués (UX-M58-07)", () => {
+    const { container, rerender } = render(
+      <WorkflowRunFlowChart
+        state="running"
+        stepCount={3}
+        batchCompleted={0}
+        batchFailed={0}
+        batchTotal={450}
+      />,
+    );
+    rerender(
+      <WorkflowRunFlowChart
+        state="running"
+        stepCount={3}
+        batchCompleted={213}
+        batchFailed={0}
+        batchTotal={450}
+      />,
+    );
+    const rects = Array.from(container.querySelectorAll(".recharts-bar-rectangle path"));
+    const byFill = (token: string) => rects.find((el) => el.getAttribute("fill") === token);
+    const successBar = byFill("var(--color-success)");
+    const failedBar = byFill("var(--color-danger)");
+    const remainingBar = byFill("var(--color-text-secondary)");
+    expect(successBar).toBeTruthy();
+    expect(remainingBar).toBeTruthy();
+    expect(failedBar).toBeUndefined();
+    const successY = Number(successBar?.getAttribute("y") ?? Number.NaN);
+    const remainingY = Number(remainingBar?.getAttribute("y") ?? Number.NaN);
+    expect(Number.isFinite(successY)).toBe(true);
+    expect(Number.isFinite(remainingY)).toBe(true);
+    expect(successY).toBeLessThan(remainingY);
+    // La barre verte Réussis reste strictement dans le tiers supérieur (jamais glissée sur Échoués).
+    expect(remainingY - successY).toBeGreaterThanOrEqual(40);
+  });
 });
