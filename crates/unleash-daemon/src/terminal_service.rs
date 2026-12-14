@@ -2438,6 +2438,7 @@ mod track_b_point4_tests {
             drain_started_tx,
             stop_tx,
             supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         });
 
         let mut child = std::process::Command::new("/bin/sh")

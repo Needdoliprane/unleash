@@ -1182,6 +1182,7 @@ impl GenerationEnvironment {
             drain_started_tx,
             stop_tx,
             supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         }))
     }
 }
@@ -1922,6 +1923,7 @@ fn build_runtime_state_for_q09(
         drain_started_tx,
         stop_tx,
         supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+        restore_activation_supported: true,
     }))
 }
 

@@ -659,6 +659,8 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) drain_started_tx: watch::Sender<bool>,
     pub(crate) stop_tx: mpsc::Sender<StopRequest>,
     pub(crate) supported_execution_versions: crate::config::ExecutionVersionsAvailability,
+    /// Copie de `DaemonConfig::restore_activation_supported`, lue avant toute barrière de restauration.
+    pub(crate) restore_activation_supported: bool,
 }
 
 impl DaemonRuntimeState {

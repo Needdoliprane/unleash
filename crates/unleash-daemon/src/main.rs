@@ -163,6 +163,7 @@ async fn main() -> ExitCode {
         pinned_guard_endpoint: args.pinned_guard_endpoint,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
         store_overrides,
+        restore_activation_supported: args.persist_sync_dir.is_none(),
         ..DaemonConfig::default()
     };
 

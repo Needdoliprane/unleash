@@ -209,6 +209,10 @@ pub struct DaemonConfig {
     pub terminal_canary_secrets: Vec<unleash_platform::keyring::SecretString>,
     /// Versions locales disponibles de compilateur, d'évaluateur et de catalogue (`REQ-ROLE-005`).
     pub supported_execution_versions: ExecutionVersionsAvailability,
+    /// `RestoreBackup` activable sur cette racine (défaut `true`). `unleashd` le désactive sous
+    /// `--persist-sync-dir` : la base restaurée sous `restored/<cid>` n'y serait ni publiée ni
+    /// adoptée, et la source figée en `read_only_recovery` serait réhydratée à chaque pod.
+    pub restore_activation_supported: bool,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -255,6 +259,7 @@ impl Default for DaemonConfig {
             pinned_guard_endpoint: None,
             terminal_canary_secrets: Vec::new(),
             supported_execution_versions: ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         }
     }
 }
