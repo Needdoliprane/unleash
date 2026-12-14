@@ -97,9 +97,9 @@ async fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if let Err(error) = unleash_daemon::ha_leader::validate_daemon_ha_mode(
-        std::env::var_os("UNLEASH_HA_MODE").as_deref(),
-    ) {
+    if let Err(error) =
+        unleash_daemon::ha_leader::validate_daemon_ha_environment(std::env::vars_os())
+    {
         tracing::error!(error_code = "HA_COORDINATOR_UNAVAILABLE", %error, "Démarrage refusé");
         return ExitCode::FAILURE;
     }
