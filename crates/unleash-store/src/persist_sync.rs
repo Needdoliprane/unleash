@@ -200,7 +200,10 @@ fn local_ledger_covers(published_dir: &Path, local_data_root: &Path) -> Result<b
         return Ok(false);
     }
     let local = crate::backup::read_snapshot_lineage(&conn)?;
-    Ok(crate::backup::ensure_monotonic_snapshot(&published, &local, true).is_ok())
+    Ok(
+        crate::backup::ensure_monotonic_snapshot(&published, &local, true).is_ok()
+            && crate::backup::ensure_snapshot_filiation(&published, &conn).is_ok(),
+    )
 }
 
 /// Produit un instantané à chaud cohérent de `local_data_root` vers `persist_root` et promeut
@@ -285,6 +288,9 @@ pub fn sync_live_snapshot(
                 StoreError::RestoreIncomplete("instantané candidat sans lignée".to_owned())
             })?;
             crate::backup::ensure_monotonic_snapshot(&previous, &candidate, true)?;
+            let candidate_conn =
+                Connection::open_with_flags(&dst_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            crate::backup::ensure_snapshot_filiation(&previous, &candidate_conn)?;
         }
         let marker = PersistSnapshotMarker {
             schema_version: SNAPSHOT_MARKER_SCHEMA_VERSION.to_owned(),
@@ -1145,6 +1151,106 @@ fn t_opus_026_hydration_rerun_keeps_local_ledger_ahead_after_crash() {
         .unwrap();
     assert!(hydrate().is_err());
     assert_eq!(last(), 21);
+}
+
+// OPUS-104 : un fork de ledger issu de deux écrivains doit être refusé par la garde monotone
+// même lorsque le candidat porte une époque et une séquence supérieures à la génération publiée.
+#[test]
+fn t_opus_104_monotonic_guard_rejects_forked_ledger_even_at_higher_epoch_and_sequence() {
+    let base_a = tempfile::tempdir().unwrap();
+    let writer_z = tempfile::tempdir().unwrap();
+    let writer_r = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+
+    // 1. Base A commune : epoch 3, événements 1..=20 avec event_id déterministe.
+    {
+        let conn = Connection::open(base_a.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+             INSERT INTO daemon_state VALUES(1, 'authority', 'stream', 3);
+             CREATE TABLE events(sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL);",
+        )
+        .unwrap();
+        for seq in 1..=20_i64 {
+            conn.execute(
+                "INSERT INTO events(sequence, event_id) VALUES(?1, ?2)",
+                rusqlite::params![seq, format!("a-{seq}")],
+            )
+            .unwrap();
+        }
+    }
+    sync_live_snapshot(base_a.path(), dest.path(), 3).unwrap();
+
+    // 2. Copie A -> Z, insère 21..=25 (z-*), publie : devient la référence publiée (3, 25, z-25).
+    fs::copy(
+        base_a.path().join(AUTHORITY_DB_FILENAME),
+        writer_z.path().join(AUTHORITY_DB_FILENAME),
+    )
+    .unwrap();
+    {
+        let conn = Connection::open(writer_z.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        for seq in 21..=25_i64 {
+            conn.execute(
+                "INSERT INTO events(sequence, event_id) VALUES(?1, ?2)",
+                rusqlite::params![seq, format!("z-{seq}")],
+            )
+            .unwrap();
+        }
+    }
+    let z_outcome = sync_live_snapshot(writer_z.path(), dest.path(), 3).unwrap();
+    let current_before = fs::read_link(dest.path().join(CURRENT_LINK_NAME)).unwrap();
+    assert_eq!(
+        current_before.file_name(),
+        z_outcome.generation_dir.file_name()
+    );
+
+    // 3. Copie A initial -> R (fork), passe en epoch 4, insère 21..=26 (r-*), tente de publier.
+    fs::copy(
+        base_a.path().join(AUTHORITY_DB_FILENAME),
+        writer_r.path().join(AUTHORITY_DB_FILENAME),
+    )
+    .unwrap();
+    {
+        let conn = Connection::open(writer_r.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        conn.execute_batch("UPDATE daemon_state SET daemon_epoch = 4")
+            .unwrap();
+        for seq in 21..=26_i64 {
+            conn.execute(
+                "INSERT INTO events(sequence, event_id) VALUES(?1, ?2)",
+                rusqlite::params![seq, format!("r-{seq}")],
+            )
+            .unwrap();
+        }
+    }
+    let fork_err = sync_live_snapshot(writer_r.path(), dest.path(), 3);
+    assert!(
+        matches!(fork_err, Err(StoreError::StaleFence { .. })),
+        "OPUS-104 : un fork de ledger (4, 26, r-*) ne doit jamais écraser (3, 25, z-*), obtenu {fork_err:?}"
+    );
+    assert_eq!(
+        fs::read_link(dest.path().join(CURRENT_LINK_NAME)).unwrap(),
+        current_before,
+        "current doit rester pointé sur la génération Z"
+    );
+    // Et une réhydratation sur un disque local portant R (fork) refuse aussi de retenir R.
+    assert!(
+        hydrate_from_persist_root(dest.path(), writer_r.path()).is_err(),
+        "OPUS-104/026 : hydrate ne doit pas retenir un ledger local issu d'un fork"
+    );
+
+    // Témoin positif : Z poursuit légitimement en epoch 4 avec événement 26 -> accepté.
+    {
+        let conn = Connection::open(writer_z.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        conn.execute_batch(
+            "UPDATE daemon_state SET daemon_epoch = 4;
+             INSERT INTO events(sequence, event_id) VALUES(26, 'z-26');",
+        )
+        .unwrap();
+    }
+    assert!(
+        sync_live_snapshot(writer_z.path(), dest.path(), 3).is_ok(),
+        "une progression de la même filiation doit rester admise"
+    );
 }
 
 #[test]
