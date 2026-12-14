@@ -43,8 +43,8 @@ pub const SECURE_PREAUTH_CSRF_COOKIE_NAME: &str = "__Host-unleash_preauth_csrf";
 /// Nom du cookie CSRF pré-authentification en loopback HTTP local.
 pub const LOCAL_PREAUTH_CSRF_COOKIE_NAME: &str = "unleash_preauth_csrf";
 
-/// Nom du cookie de liaison de transaction OIDC en contexte HTTPS (`Path=/api/v1/auth/oidc/callback`).
-pub const SECURE_OIDC_TX_COOKIE_NAME: &str = "__Secure-unleash_oidc_tx";
+/// Nom du cookie de liaison de transaction OIDC en contexte HTTPS (`__Host-` impose `Secure; Path=/`, sans `Domain`, contre le cookie-tossing inter-sous-domaines, `OPUS-188`).
+pub const SECURE_OIDC_TX_COOKIE_NAME: &str = "__Host-unleash_oidc_tx";
 
 /// Nom du cookie de liaison de transaction OIDC en loopback HTTP local.
 pub const LOCAL_OIDC_TX_COOKIE_NAME: &str = "unleash_oidc_tx";
@@ -515,13 +515,13 @@ pub fn format_clear_preauth_csrf_cookie(is_secure: bool) -> String {
     }
 }
 
-/// Construit la valeur `Set-Cookie` de liaison de transaction OIDC (`SameSite=Lax`, scoped au callback).
+/// Construit la valeur `Set-Cookie` de liaison de transaction OIDC (`SameSite=Lax`, `__Host-` + `Path=/` sous HTTPS contre la fixation inter-origines, `OPUS-188`).
 #[must_use]
 pub fn format_oidc_tx_cookie(binding_token: &str, is_secure: bool, max_age_secs: u64) -> String {
     let name = oidc_tx_cookie_name(is_secure);
     if is_secure {
         format!(
-            "{name}={binding_token}; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth/oidc/callback; Max-Age={max_age_secs}"
+            "{name}={binding_token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
         )
     } else {
         format!(
@@ -535,9 +535,7 @@ pub fn format_oidc_tx_cookie(binding_token: &str, is_secure: bool, max_age_secs:
 pub fn format_clear_oidc_tx_cookie(is_secure: bool) -> String {
     let name = oidc_tx_cookie_name(is_secure);
     if is_secure {
-        format!(
-            "{name}=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth/oidc/callback; Max-Age=0"
-        )
+        format!("{name}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0")
     } else {
         format!("{name}=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc/callback; Max-Age=0")
     }
@@ -1009,5 +1007,21 @@ mod tests {
             extract_cookie(&identical, "__Host-unleash_session").as_deref(),
             Some("same")
         );
+    }
+
+    #[test]
+    fn opus_188_oidc_tx_cookie_uses_host_prefix_and_root_path() {
+        assert_eq!(SECURE_OIDC_TX_COOKIE_NAME, "__Host-unleash_oidc_tx");
+        let set = format_oidc_tx_cookie("t1.abc.def", true, 300);
+        assert!(
+            set.starts_with("__Host-unleash_oidc_tx=t1.abc.def;"),
+            "set={set}"
+        );
+        assert!(set.contains("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=300"));
+        assert!(!set.contains("Domain="));
+
+        let clear = format_clear_oidc_tx_cookie(true);
+        assert!(clear.starts_with("__Host-unleash_oidc_tx=;"));
+        assert!(clear.contains("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"));
     }
 }

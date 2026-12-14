@@ -646,7 +646,8 @@ async fn run_oidc_login_and_callback(
     assert!(raw_tx_cookie.contains("HttpOnly"));
     assert!(raw_tx_cookie.contains("Secure"));
     assert!(raw_tx_cookie.contains("SameSite=Lax"));
-    assert!(raw_tx_cookie.contains("Path=/api/v1/auth/oidc/callback"));
+    assert!(raw_tx_cookie.contains("Path=/;"));
+    assert!(!raw_tx_cookie.contains("Domain="));
 
     let location = login_resp
         .headers()
