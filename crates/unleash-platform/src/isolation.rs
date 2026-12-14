@@ -1493,11 +1493,13 @@ fn build_base_bwrap_args(
         String::from("--clearenv"),
     ];
 
-    if egress_bridge.is_some() {
-        // Sous `--ro-bind / /`, `/run` est en lecture seule : monter un tmpfs sur `/run` avant
-        // les masques et montages suivants permet de créer `/run/unleash/egress` sans EROFS.
+    // Masquer systématiquement `/run`, `/tmp` et `/var/tmp` sous `--ro-bind / /` afin qu'aucun
+    // socket Unix hôte (tmux, D-Bus utilisateur, docker.sock, X11, ssh-agent) ni secret `/run`
+    // ne reste joignable malgré `--unshare-net` (un bind RO n'empêche pas `connect(2)`). Les
+    // racines d'écriture assignées (y compris sous `/tmp`) et le pont egress sont montés ensuite.
+    for dir in ["/run", "/tmp", "/var/tmp"] {
         bwrap_args.push(String::from("--tmpfs"));
-        bwrap_args.push(String::from("/run"));
+        bwrap_args.push(String::from(dir));
     }
 
     for (key, val) in clean_env {
@@ -2519,5 +2521,55 @@ mod tests {
             plan.bwrap_args
                 .contains(&String::from("--assert-userns-disabled"))
         );
+    }
+
+    #[test]
+    fn opus_185_bwrap_unconditionally_masks_run_tmp_and_var_tmp() {
+        let base_spec = |egress: Option<SocketAddr>| StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus185-w")],
+            data_root: PathBuf::from("/tmp/opus185-d"),
+            socket_dir: PathBuf::from("/tmp/opus185-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: egress,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus185-p"),
+        };
+
+        for egress in [None, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 18080)))] {
+            let spec = base_spec(egress);
+            let plan = build_linux_bwrap_plan_with_context(
+                "/bin/echo",
+                &[],
+                &BTreeMap::new(),
+                &spec,
+                LinuxSeccompArch::X86_64,
+                None,
+                None,
+            )
+            .unwrap();
+            let bind_write_pos = plan
+                .bwrap_args
+                .windows(3)
+                .position(|w| w == ["--bind", "/tmp/opus185-w", "/tmp/opus185-w"])
+                .expect("assigned write root bind expected");
+            for dir in ["/run", "/tmp", "/var/tmp"] {
+                let pos = plan
+                    .bwrap_args
+                    .windows(2)
+                    .position(|w| w == ["--tmpfs", dir])
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing unconditional --tmpfs {dir} (egress={egress:?}): {:?}",
+                            plan.bwrap_args
+                        )
+                    });
+                assert!(
+                    pos < bind_write_pos,
+                    "--tmpfs {dir} ({pos}) must precede write root bind ({bind_write_pos})"
+                );
+            }
+        }
     }
 }
