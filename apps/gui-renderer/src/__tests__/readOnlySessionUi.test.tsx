@@ -2,9 +2,19 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "../components/CommandPalette";
+import { ProjectContext } from "../ipc/projectContext";
 import { RuntimeContext, type RuntimeContextValue } from "../ipc/runtimeContext";
+import type { QueryResponse } from "../ipc/types";
 import { WorkflowsSpace } from "../spaces/WorkflowsSpace";
 import { FixtureTransport } from "../test/fixtureTransport";
+
+function queryResp(result: unknown): QueryResponse {
+  return {
+    request_id: "00000000-0000-4000-8000-000000000001",
+    watermark: { stream_id: "00000000-0000-4000-8000-000000000002", sequence: 1 },
+    result,
+  };
+}
 
 function makeReadOnlyRuntime(): RuntimeContextValue {
   return {
@@ -64,14 +74,33 @@ describe("HYP-UNL-043 — secondary mutation controls disabled for read-only vie
     expect(screen.getByText("Sécurité & approbations")).toBeInTheDocument();
   });
 
-  it("disables the workflow creation trigger in WorkflowsSpace for read-only sessions", () => {
+  it("disables the workflow creation trigger and omits empty-state CTA in WorkflowsSpace for read-only sessions", async () => {
+    const projectId = "00000000-0000-4000-8000-000000000058";
+    const transport = new FixtureTransport({
+      queries: {
+        ListRuns: () =>
+          queryResp({
+            project_id: projectId,
+            coverage: { status: "complete" },
+            items: [],
+            next_cursor: null,
+          }),
+        ListProjects: () =>
+          queryResp({ items: [{ project_id: projectId, name: "Astérive", state: "active" }] }),
+      },
+    });
     render(
       <RuntimeContext.Provider value={makeReadOnlyRuntime()}>
-        <WorkflowsSpace transport={new FixtureTransport()} demoMode />
+        <ProjectContext.Provider value={{ projectId, setProjectId: vi.fn(), workspace: null }}>
+          <WorkflowsSpace transport={transport} daemonReady />
+        </ProjectContext.Provider>
       </RuntimeContext.Provider>,
     );
 
     const button = screen.getByTestId("workflow-wizard-open");
     expect(button).toBeDisabled();
+    expect(await screen.findByText("Aucun run sur cette page.")).toBeVisible();
+    // M58 UX fix: empty-state CTA button inside WorkflowRunPanel must also be omitted in read-only mode
+    expect(screen.queryByRole("button", { name: "Créer un workflow guidé" })).toBeNull();
   });
 });

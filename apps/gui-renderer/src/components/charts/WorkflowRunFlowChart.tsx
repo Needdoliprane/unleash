@@ -295,6 +295,7 @@ export function WorkflowRunFlowChart({
             >
               <XAxis
                 type="number"
+                domain={[0, batchTotal]}
                 allowDecimals={false}
                 tick={{ fill: "var(--color-text-secondary)", fontSize: 11 }}
                 axisLine={false}
@@ -315,7 +316,7 @@ export function WorkflowRunFlowChart({
                 labelStyle={CHART_TOOLTIP_LABEL_STYLE}
                 itemStyle={CHART_TOOLTIP_ITEM_STYLE}
               />
-              <Bar dataKey="count" radius={[0, 6, 6, 0]} barSize={16} isAnimationActive={animate} />
+              <Bar dataKey="count" radius={[0, 6, 6, 0]} barSize={16} isAnimationActive={false} />
             </BarChart>
           )}
         </ChartFrame>

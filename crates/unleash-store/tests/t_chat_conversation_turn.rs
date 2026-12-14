@@ -238,3 +238,44 @@ fn t_chat_nonhuman_principal_cannot_activate_a_root_interlocutor() {
     assert!(store.queued_conversation_turns().unwrap().is_empty());
     store.shutdown().unwrap();
 }
+
+#[test]
+fn t_m58_chat_auto_title_truncates_on_word_boundary_with_ellipsis() {
+    let (store, _dir) = fixture();
+    let mut req = request(&store, 107);
+    req.body_text =
+        "[OVPT-UNLEASH-LIVE-CHAT-20261214-ABCD12] Présente en 3 points concis comment maîtriser le coût et la souveraineté d'un workflow IA multi-fournisseurs."
+            .into();
+    store
+        .send_human_message_with_assistant(
+            req,
+            assistant(),
+            unleash_store::decisions::active_progress_policy(),
+        )
+        .unwrap();
+    let detail = store
+        .get_conversation(GetConversationQuery {
+            conversation_id: CONV,
+            limit: None,
+            offset: None,
+        })
+        .unwrap()
+        .value;
+    assert!(
+        detail.conversation.title.chars().count() <= 80,
+        "auto-title must stay <= 80 chars: {:?}",
+        detail.conversation.title
+    );
+    assert!(
+        detail.conversation.title.ends_with('…'),
+        "truncated auto-title must end with ellipsis: {:?}",
+        detail.conversation.title
+    );
+    assert!(
+        !detail.conversation.title.contains("maît…")
+            && !detail.conversation.title.ends_with("maît"),
+        "auto-title must break cleanly on a word boundary: {:?}",
+        detail.conversation.title
+    );
+    store.shutdown().unwrap();
+}

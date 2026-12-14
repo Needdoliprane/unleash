@@ -335,6 +335,8 @@ export function formatEnumLabel(value: string): string {
     confirmed_success: "Succès confirmé par preuve",
     abandon_effect: "Abandonner l'effet incertain",
     accept_risk_retry: "Autoriser une nouvelle action liée",
+    external_effect: "Effet externe",
+    model_dispatch: "Appel modèle",
     external_effect_confirmed_by_evidence: "Effet externe confirmé hors bande",
     forbidden: "Sans modèle (replay déterministe)",
     allowed_bounded: "Modèle borné autorisé",

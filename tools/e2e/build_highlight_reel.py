@@ -26,8 +26,13 @@ REEL_CLIPS: list[tuple[str, float, float]] = [
     ("08-guardport-securite-et-approbation", 5.0, 8.0),
     ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", 4.0, 8.0),
     ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", 2.0, 7.0),
-    ("22-workspaces-metier-moindre-privilege-m55", 4.0, 8.0),
-    ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 8.0),
+    ("22-workspaces-metier-moindre-privilege-m55", 4.0, 7.0),
+    ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", 3.0, 8.0),
+    ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", 3.0, 8.0),
+    ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", 4.0, 8.0),
+    ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", 4.0, 8.0),
+    ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", 4.0, 8.0),
+    ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 7.0),
 ]
 
 

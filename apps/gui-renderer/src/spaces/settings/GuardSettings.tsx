@@ -385,12 +385,9 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                   ? new Date(item.expiresAtMs).toLocaleString("fr-FR")
                   : null;
                 const humanReason = formatApprovalReason(item.reason, item.commandSummary);
+                const isExamined = examinedApproval?.actionId === item.actionId;
                 return (
-                  <li
-                    key={item.actionId}
-                    className="space-list-row"
-                    data-selected={examinedApproval?.actionId === item.actionId}
-                  >
+                  <li key={item.actionId} className="space-list-row" data-selected={isExamined}>
                     <div>
                       <strong>{humanReason}</strong>
                       <p className="space-subtitle">
@@ -415,23 +412,29 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                           )}
                         </p>
                       ) : null}
-                      <TechnicalDetails
-                        title="Détails techniques"
-                        entries={[
-                          { label: "Identifiant d’action", value: item.actionId, copyable: true },
-                          {
-                            label: "Projet",
-                            value: item.projectId ? `Projet ${item.projectId}` : null,
-                            copyable: Boolean(item.projectId),
-                          },
-                          { label: "Demandée le", value: requestedAtLabel, mono: false },
-                          { label: "État", value: formatEnumLabel(item.state), mono: false },
-                        ]}
-                      />
+                      {!isExamined ? (
+                        <TechnicalDetails
+                          title="Détails techniques"
+                          entries={[
+                            {
+                              label: "Identifiant d’action",
+                              value: item.actionId,
+                              copyable: true,
+                            },
+                            {
+                              label: "Projet",
+                              value: item.projectId ? `Projet ${item.projectId}` : null,
+                              copyable: Boolean(item.projectId),
+                            },
+                            { label: "Demandée le", value: requestedAtLabel, mono: false },
+                            { label: "État", value: formatEnumLabel(item.state), mono: false },
+                          ]}
+                        />
+                      ) : null}
                     </div>
                     <Button
                       className="control-button"
-                      aria-expanded={examinedApproval?.actionId === item.actionId}
+                      aria-expanded={isExamined}
                       onPress={() => {
                         setExaminedApprovalId((prev) =>
                           prev === item.actionId ? null : item.actionId,
@@ -439,7 +442,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                         setApprovalReason("");
                       }}
                     >
-                      Examiner
+                      {isExamined ? "Masquer" : "Examiner"}
                     </Button>
                   </li>
                 );
@@ -474,6 +477,14 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                   )}
                 </dd>
               </div>
+              {activeWorkspaceLabel && activeWorkspaceTooltip ? (
+                <div data-testid="approval-examine-workspace" title={activeWorkspaceTooltip}>
+                  <dt>Workspace</dt>
+                  <dd>
+                    <span className="badge">{activeWorkspaceLabel}</span>
+                  </dd>
+                </div>
+              ) : null}
             </dl>
             <TechnicalDetails
               title="Détails techniques"
