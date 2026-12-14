@@ -3,8 +3,10 @@
 //!
 //! - Découverte `.well-known/openid-configuration` via `reqwest` (`rustls`, HTTPS strict,
 //!   `redirect::Policy::none()`, CA personnalisée PEM optionnelle).
-//! - Transactions PKCE S256 bornées en mémoire (`state`, `nonce`, `code_verifier`, liaison cookie
-//!   `HttpOnly; SameSite=Lax`, TTL 5 min, consommation atomique à usage unique).
+//! - Transactions PKCE S256 scellées AES-256-GCM dans le cookie de liaison `HttpOnly;
+//!   SameSite=Lax` (`state`, `nonce`, `code_verifier`, TTL 5 min) : tout réplica partageant
+//!   `session_signing_key_file` termine le callback (`OPUS-025`) ; l'usage unique repose sur le
+//!   `code` à usage unique de l'`IdP`.
 //! - Vérification cryptographique complète de la signature JWT via `ring` (`RS256`/`RS384`/`RS512`,
 //!   `PS256`/`PS384`/`PS512`, `ES256`/`ES384`, `EdDSA`), rejet absolu de `alg: none`, `HS*` et
 //!   extensions critiques `crit`.
@@ -18,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -30,18 +32,16 @@ use ring::signature::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::auth::oidc_tx::{OidcTxSealer, SealedOidcTx};
 use crate::config::OidcAuthConfig;
 use crate::error::{HttpApiError, WebError};
 use crate::session::{constant_time_eq_str, generate_random_token_256, sha256_digest};
 
-const MAX_PENDING_OIDC_TRANSACTIONS: usize = 512;
-const MAX_PENDING_OIDC_TX_PER_IP: usize = 16;
-const OIDC_TX_TTL: Duration = Duration::from_secs(300);
+const OIDC_TX_TTL_SECS: i64 = 300;
 const OIDC_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3_600);
 const OIDC_JWKS_CACHE_TTL: Duration = Duration::from_secs(3_600);
 const JWKS_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -104,15 +104,6 @@ struct CachedDiscovery {
 struct CachedJwks {
     doc: JwksDocument,
     fetched_at: Instant,
-}
-
-struct OidcTransaction {
-    client_ip: IpAddr,
-    binding_token_hash: [u8; 32],
-    nonce: Zeroizing<String>,
-    code_verifier: Zeroizing<String>,
-    redirect_uri: String,
-    created_at: Instant,
 }
 
 #[derive(Deserialize)]
@@ -195,14 +186,14 @@ fn is_oidc_session_read_only(roles: &BTreeSet<String>, cfg: &OidcAuthConfig) -> 
     !operator && roles.iter().any(|role| is_viewer_role_name(role, cfg))
 }
 
-/// Client OIDC BFF complet avec cache discovery/JWKS et magasin borné de transactions PKCE.
+/// Client OIDC BFF complet avec cache discovery/JWKS et transactions PKCE scellées (`OPUS-025`).
 pub struct OidcAuthenticator {
     config: OidcAuthConfig,
     client_secret: Option<Zeroizing<String>>,
     http: reqwest::Client,
     discovery: RwLock<Option<CachedDiscovery>>,
     jwks: RwLock<Option<CachedJwks>>,
-    transactions: Mutex<HashMap<String, OidcTransaction>>,
+    tx_sealer: OidcTxSealer,
 }
 
 impl fmt::Debug for OidcAuthenticator {
@@ -219,13 +210,19 @@ impl OidcAuthenticator {
     /// Construit l'authentificateur OIDC avec client `reqwest` durci (`rustls`, HTTPS strict,
     /// sans proxy ni redirections, CA personnalisée optionnelle).
     ///
+    /// `tx_key` : clé `session_signing_key_file` partagée entre réplicas ; `None` : clé propre
+    /// au processus.
+    ///
     /// # Errors
-    /// Retourne [`WebError::Tls`] si la configuration TLS/CA échoue.
+    /// Retourne [`WebError::Tls`] si la configuration TLS/CA échoue, [`WebError::Server`] si la
+    /// clé de scellement des transactions ne peut être dérivée.
     pub fn new(
         config: OidcAuthConfig,
         client_secret: Option<Zeroizing<String>>,
         ca_cert_pem: Option<&[u8]>,
+        tx_key: Option<&[u8]>,
     ) -> Result<Self, WebError> {
+        let tx_sealer = OidcTxSealer::new(tx_key, &config.issuer_url, &config.client_id)?;
         let allowed_issuer_link_local_ip = Url::parse(&config.issuer_url)
             .ok()
             .and_then(|u| extract_url_ip(&u))
@@ -267,22 +264,19 @@ impl OidcAuthenticator {
             http,
             discovery: RwLock::new(None),
             jwks: RwLock::new(None),
-            transactions: Mutex::new(HashMap::new()),
+            tx_sealer,
         })
     }
 
     /// Amorce le flux OIDC Authorization Code + PKCE S256 (`GET /api/v1/auth/oidc/login`).
     ///
-    /// Applique un plafond de transactions en attente par IP (`16`, avec éviction de la plus
-    /// ancienne de cette IP) et un plafond global (`512`, avec éviction de la plus ancienne)
-    /// afin qu'aucune IP ne puisse bloquer globalement les opérateurs légitimes.
+    /// La transaction est scellée dans le cookie de liaison : aucun état serveur (`OPUS-025`).
     ///
     /// # Errors
-    /// Retourne [`HttpApiError`] si la découverte OIDC échoue.
+    /// Retourne [`HttpApiError`] si la découverte OIDC ou le scellement échoue.
     pub(crate) async fn begin_login(
         &self,
         callback_origin: &str,
-        client_ip: IpAddr,
     ) -> Result<OidcLoginRedirect, HttpApiError> {
         let discovery = self.get_discovery().await?;
 
@@ -292,11 +286,8 @@ impl OidcAuthenticator {
             .map_err(|_| HttpApiError::internal("Échec génération nonce OIDC."))?;
         let code_verifier = generate_random_token_256()
             .map_err(|_| HttpApiError::internal("Échec génération PKCE verifier."))?;
-        let binding_cookie_value = generate_random_token_256()
-            .map_err(|_| HttpApiError::internal("Échec génération cookie de liaison OIDC."))?;
 
         let code_challenge = URL_SAFE_NO_PAD.encode(sha256_digest(code_verifier.as_bytes()));
-        let binding_token_hash = sha256_digest(binding_cookie_value.as_bytes());
         let redirect_uri = format!(
             "{}/api/v1/auth/oidc/callback",
             callback_origin.trim_end_matches('/')
@@ -317,32 +308,22 @@ impl OidcAuthenticator {
             pairs.append_pair("code_challenge_method", "S256");
         }
 
-        let canonical_ip = client_ip.to_canonical();
-        let now = Instant::now();
-        {
-            let mut guard = self
-                .transactions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            insert_bounded_oidc_transaction(
-                &mut guard,
-                state.as_str().to_owned(),
-                OidcTransaction {
-                    client_ip: canonical_ip,
-                    binding_token_hash,
-                    nonce,
-                    code_verifier,
-                    redirect_uri,
-                    created_at: now,
-                },
-                now,
-            );
-        }
+        let binding_cookie_value = self
+            .tx_sealer
+            .seal(&SealedOidcTx {
+                v: 1,
+                state: state.as_str().to_owned(),
+                nonce: nonce.as_str().to_owned(),
+                code_verifier: code_verifier.as_str().to_owned(),
+                redirect_uri,
+                iat: current_unix_secs(),
+            })
+            .map_err(|_| HttpApiError::internal("Échec du scellement de la transaction OIDC."))?;
 
         Ok(OidcLoginRedirect {
             authorization_url: auth_url.into(),
             binding_cookie_value,
-            max_age_secs: OIDC_TX_TTL.as_secs(),
+            max_age_secs: OIDC_TX_TTL_SECS.unsigned_abs(),
         })
     }
 
@@ -382,28 +363,26 @@ impl OidcAuthenticator {
             ));
         };
 
-        // Consommation atomique à usage unique : un rejeu échoue immédiatement.
-        let tx = {
-            let mut guard = self
-                .transactions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.remove(state.as_str())
-        }
-        .ok_or_else(|| {
-            HttpApiError::unauthorized("Transaction OIDC inconnue, expirée ou déjà utilisée.")
-        })?;
-
-        if Instant::now().saturating_duration_since(tx.created_at) >= OIDC_TX_TTL {
-            return Err(HttpApiError::unauthorized("Transaction OIDC expirée."));
-        }
-
-        let presented_hash = sha256_digest(cookie_val.as_bytes());
-        if !bool::from(presented_hash.ct_eq(&tx.binding_token_hash)) {
+        // Transaction scellée : tout réplica partageant la clé l'ouvre (`OPUS-025`). Usage unique :
+        // cookie effacé par la réponse et `code` à usage unique côté IdP (RFC 6749 §4.1.2).
+        let tx = self
+            .tx_sealer
+            .open(
+                cookie_val,
+                current_unix_secs(),
+                OIDC_TX_TTL_SECS,
+                MAX_CLOCK_SKEW_SECS,
+            )
+            .ok_or_else(|| {
+                HttpApiError::unauthorized("Transaction OIDC inconnue, expirée ou altérée.")
+            })?;
+        if !constant_time_eq_str(state, &tx.state) {
             return Err(HttpApiError::unauthorized(
                 "Liaison cookie/state OIDC invalide.",
             ));
         }
+        let code_verifier = Zeroizing::new(tx.code_verifier);
+        let tx_nonce = Zeroizing::new(tx.nonce);
 
         let discovery = self.get_discovery().await?;
 
@@ -422,7 +401,7 @@ impl OidcAuthenticator {
         }
 
         let token_resp = self
-            .exchange_code_for_tokens(&discovery, code, &tx.code_verifier, &tx.redirect_uri)
+            .exchange_code_for_tokens(&discovery, code, &code_verifier, &tx.redirect_uri)
             .await?;
 
         let id_token = Zeroizing::new(token_resp.id_token);
@@ -434,7 +413,7 @@ impl OidcAuthenticator {
             &id_claims,
             &discovery.issuer,
             &self.config.client_id,
-            tx.nonce.as_str(),
+            tx_nonce.as_str(),
             now_unix,
         )?;
         let mut display_name = extract_human_display_name(&id_claims);
@@ -1307,46 +1286,6 @@ fn normalize_workspace_slug(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn insert_bounded_oidc_transaction(
-    map: &mut HashMap<String, OidcTransaction>,
-    state: String,
-    tx: OidcTransaction,
-    now: Instant,
-) {
-    map.retain(|_, existing| now.saturating_duration_since(existing.created_at) < OIDC_TX_TTL);
-
-    let ip = tx.client_ip;
-    while map
-        .values()
-        .filter(|existing| existing.client_ip == ip)
-        .count()
-        >= MAX_PENDING_OIDC_TX_PER_IP
-    {
-        let Some(oldest_for_ip) = map
-            .iter()
-            .filter(|(_, existing)| existing.client_ip == ip)
-            .min_by_key(|(_, existing)| existing.created_at)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest_for_ip);
-    }
-
-    while map.len() >= MAX_PENDING_OIDC_TRANSACTIONS {
-        let Some(oldest_global) = map
-            .iter()
-            .min_by_key(|(_, existing)| existing.created_at)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest_global);
-    }
-
-    map.insert(state, tx);
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OidcDnsResolver {
     allowed_issuer_link_local_ip: Option<IpAddr>,
@@ -1499,8 +1438,6 @@ fn current_unix_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
 
     #[test]
@@ -1604,50 +1541,5 @@ mod tests {
         let ok = parse_query_params("code=abc&state=xyz").expect("unique params");
         assert_eq!(ok.get("code").map(String::as_str), Some("abc"));
         assert_eq!(ok.get("state").map(String::as_str), Some("xyz"));
-    }
-
-    #[test]
-    fn bounded_oidc_transactions_evict_per_ip_and_globally_without_blocking_other_ips() {
-        let mut map = HashMap::new();
-        let base = Instant::now();
-        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
-
-        let mk_tx = |ip: IpAddr, offset_ms: u64| OidcTransaction {
-            client_ip: ip,
-            binding_token_hash: [0u8; 32],
-            nonce: Zeroizing::new(String::from("n")),
-            code_verifier: Zeroizing::new(String::from("v")),
-            redirect_uri: String::from("https://unleash.example.com/api/v1/auth/oidc/callback"),
-            created_at: base + Duration::from_millis(offset_ms),
-        };
-
-        // 25 transactions depuis ip_a -> plafonné à MAX_PENDING_OIDC_TX_PER_IP (16), les plus anciennes évincées.
-        for i in 0..25u64 {
-            let t = base + Duration::from_millis(i);
-            insert_bounded_oidc_transaction(&mut map, format!("a-{i}"), mk_tx(ip_a, i), t);
-        }
-        assert_eq!(map.len(), MAX_PENDING_OIDC_TX_PER_IP);
-        assert!(!map.contains_key("a-0"));
-        assert!(map.contains_key("a-24"));
-
-        // Saturation globale à 512 sur de multiples IP -> éviction globale de la plus ancienne, ip_b passe toujours.
-        for i in 0..600u64 {
-            let oct3 = u8::try_from((i / 200) + 10).unwrap_or(10);
-            let oct4 = u8::try_from((i % 200) + 1).unwrap_or(1);
-            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, oct3, oct4));
-            let t = base + Duration::from_millis(100 + i);
-            insert_bounded_oidc_transaction(&mut map, format!("g-{i}"), mk_tx(ip, 100 + i), t);
-        }
-        assert_eq!(map.len(), MAX_PENDING_OIDC_TRANSACTIONS);
-        let t_legit = base + Duration::from_millis(900);
-        insert_bounded_oidc_transaction(
-            &mut map,
-            String::from("legit-b"),
-            mk_tx(ip_b, 900),
-            t_legit,
-        );
-        assert_eq!(map.len(), MAX_PENDING_OIDC_TRANSACTIONS);
-        assert!(map.contains_key("legit-b"));
     }
 }

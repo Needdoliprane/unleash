@@ -2421,6 +2421,156 @@ async fn t_m47_ext_oidc_viewer_all_200_ops_ha_failover_zero_privilege_escalation
     pod_b.shutdown().await;
 }
 
+/// OPUS-025 : `prod-ha` sert `unleash-web` sur 3 réplicas sans affinité. Le login amorcé sur le
+/// Pod A doit aboutir quand l'`IdP` renvoie le navigateur vers le Pod B ; une clé différente, un
+/// cookie altéré ou un autre `state` restent refusés `401` avant tout appel au `token_endpoint`,
+/// et le rejeu du même callback sur le Pod C échoue (code à usage unique côté `IdP`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_opus_025_oidc_login_on_pod_a_callback_on_pod_b_with_shared_key() {
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-opus-025";
+    let client_secret = "oidc-opus-025-secret-0123456789abcdef";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x0025_0025));
+    let dir = local_test_dir("opus-025-oidc-ha").expect("dir");
+    let write_0600 = |name: &str, contents: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        path
+    };
+    let secret_path = write_0600("oidc_secret", &format!("{client_secret}\n"));
+    let shared_key = write_0600("shared.key", &"25".repeat(32));
+    let foreign_key = write_0600("foreign.key", &"52".repeat(32));
+    let cfg = |key: &Path| WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        session_signing_key_file: Some(key.to_path_buf()),
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path.clone()),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                allowed_roles: vec![String::from("unleash-operator")],
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let start = |key: &Path| {
+        RunningWebServer::start(
+            cfg(key),
+            daemon.client_config(),
+            WebServerOptions::default(),
+        )
+    };
+    let pod_a = start(&shared_key).await;
+    let pod_b = start(&shared_key).await;
+    let pod_c = start(&shared_key).await;
+    let pod_x = start(&foreign_key).await;
+    let client = pki.https_client();
+
+    let login = client
+        .get(format!("https://{}/api/v1/auth/oidc/login", pod_a.addr))
+        .send()
+        .await
+        .expect("login A");
+    assert_eq!(login.status(), 302);
+    let (tx_cookie, _) =
+        extract_set_cookie_pair(&login, SECURE_OIDC_TX_COOKIE_NAME).expect("tx cookie");
+    let location = login
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let (code, state) = idp.mint_authorization_code(&location);
+    let callback = |pod: SocketAddr, state: &str, cookie: &str| {
+        client
+            .get(format!(
+                "https://{pod}/api/v1/auth/oidc/callback?code={code}&state={state}"
+            ))
+            .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={cookie}"))
+            .send()
+    };
+
+    let calls_before = idp.state.token_exchange_calls.load(Ordering::Relaxed);
+    let mid = tx_cookie.len() / 2;
+    let flipped = if &tx_cookie[mid..=mid] == "A" {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{}{flipped}{}", &tx_cookie[..mid], &tx_cookie[mid + 1..]);
+    for (pod, st, cookie, case) in [
+        (
+            pod_x.addr,
+            state.as_str(),
+            tx_cookie.as_str(),
+            "clé étrangère",
+        ),
+        (
+            pod_b.addr,
+            state.as_str(),
+            tampered.as_str(),
+            "cookie altéré",
+        ),
+        (
+            pod_b.addr,
+            "autre-state",
+            tx_cookie.as_str(),
+            "state d'une autre transaction",
+        ),
+    ] {
+        let resp = callback(pod, st, cookie).await.expect("callback négatif");
+        assert_eq!(resp.status(), 401, "{case}");
+        assert!(extract_set_cookie_pair(&resp, SECURE_SESSION_COOKIE_NAME).is_none());
+    }
+    assert_eq!(
+        idp.state.token_exchange_calls.load(Ordering::Relaxed),
+        calls_before,
+        "aucun échange de code avant validation de la transaction"
+    );
+
+    let on_b = callback(pod_b.addr, &state, &tx_cookie)
+        .await
+        .expect("callback B");
+    assert_eq!(
+        on_b.status(),
+        302,
+        "OPUS-025 : le callback routé vers un autre réplica doit aboutir"
+    );
+    let (session, _) =
+        extract_set_cookie_pair(&on_b, SECURE_SESSION_COOKIE_NAME).expect("session B");
+    assert!(session.starts_with("u1."), "session signée multi-Pod");
+
+    let replay = callback(pod_c.addr, &state, &tx_cookie)
+        .await
+        .expect("rejeu C");
+    assert_eq!(replay.status(), 401, "rejeu refusé : code à usage unique");
+
+    let status = client
+        .get(format!("https://{}/api/v1/auth/status", pod_c.addr))
+        .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={session}"))
+        .send()
+        .await
+        .expect("status C");
+    assert_eq!(status.status(), 200);
+    let status: WebAuthStatus = recv_json(status).await;
+    assert!(status.authenticated);
+    assert_eq!(status.actor_label.as_deref(), Some("oidc:user-42"));
+
+    for pod in [pod_a, pod_b, pod_c, pod_x] {
+        pod.shutdown().await;
+    }
+}
+
 #[test]
 fn m55_oidc_extracts_workspaces_from_affectation_when_groups_absent() {
     let cfg = OidcAuthConfig {

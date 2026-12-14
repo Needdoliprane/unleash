@@ -1797,7 +1797,7 @@ async fn handle_oidc_login(
         );
     }
     let callback_origin = effective_origin_for_request(state, peer.is_secure);
-    match oidc.begin_login(&callback_origin, peer.client_ip).await {
+    match oidc.begin_login(&callback_origin).await {
         Ok(redirect) => {
             let tx_cookie = format_oidc_tx_cookie(
                 redirect.binding_cookie_value.as_str(),

@@ -8,6 +8,7 @@
 
 pub mod aiguard_proxy;
 pub mod oidc;
+mod oidc_tx;
 pub mod otp;
 pub mod password;
 pub mod proxy;
@@ -300,6 +301,7 @@ impl AuthRuntime {
                     oidc_cfg,
                     validated.oidc_client_secret.clone(),
                     validated.oidc_ca_pem.as_deref(),
+                    validated.session_signing_key.as_deref().map(Vec::as_slice),
                 )?;
                 Ok((Self::Oidc(Box::new(auth)), None))
             }
