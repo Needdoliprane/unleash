@@ -137,7 +137,7 @@ password_hash_file = "/run/secrets/unleash-web/unleash_web_argon2.hash"
      - **Token Claim Name** : `roles` (ou `resource_access.unleash-web.roles`)
      - **Claim JSON Type** : `String`, **Multivalued** : `true`
      - **Add to ID token** : `true` et **Add to access token** : `true`
-   - Configurer `allowed_roles = ["unleash-operator"]` dans `[web.auth.oidc]` (et optionnellement `allowed_subjects` pour une liste blanche stricte de `sub`/e-mails).
+   - Configurer `allowed_roles = ["unleash-operator"]` dans `[web.auth.oidc]` (obligatoire : une liste vide est refusée au démarrage ; optionnellement `allowed_subjects` pour une liste blanche stricte de `sub`/e-mails).
 5. **PKI interne** : si Keycloak utilise une autorité de certification privée, renseigner `ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"` avec **la seule chaîne publique d'AC** (jamais de clé privée d'AC, jamais de désactivation TLS).
 6. **Essai isolé local** : le dépôt `AI-Guard` fournit une pile de démonstration Keycloak 26.8.1 (`deploy/keycloak-demo/`). Ses comptes et son realm de démo sont strictement réservés aux tests locaux isolés et ne doivent jamais être importés en production.
 

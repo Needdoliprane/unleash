@@ -1125,7 +1125,7 @@ async fn t_adr27_b1_oidc_allowed_subjects_email_verified_fail_closed() {
                 client_secret_file: Some(secret_path),
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![String::from("openid"), String::from("email")],
-                allowed_roles: Vec::new(),
+                allowed_roles: vec![String::from("unleash-operator")],
                 read_only_roles: Vec::new(),
                 allowed_subjects: vec![String::from("operator@example.com")],
                 ..OidcAuthConfig::default()
@@ -1220,7 +1220,7 @@ async fn t_adr27_m3_oidc_login_flood_rate_limited_per_ip_without_blocking_other_
                 client_secret_file: Some(secret_path),
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![String::from("openid")],
-                allowed_roles: Vec::new(),
+                allowed_roles: vec![String::from("unleash-operator")],
                 read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
                 ..OidcAuthConfig::default()

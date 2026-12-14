@@ -55,7 +55,7 @@ client_id = "unleash-web"
 client_secret_file = "/run/secrets/unleash_oidc_client_secret"  # Mode 0600/0400 (ou 0440 K8s `..data/`), optionnel si client public PKCE
 ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"                # Optionnel : chaîne publique d'AC pour PKI interne (rustls)
 scopes = ["openid", "profile", "email"]
-allowed_roles = ["unleash-operator"]    # Filtrage optionnel sur claim roles/groups
+allowed_roles = ["unleash-operator"]    # Obligatoire en OIDC (liste vide refusée au démarrage)
 allowed_subjects = []                   # Liste blanche optionnelle de sub/email
 
 [web.auth.password]

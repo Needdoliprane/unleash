@@ -9,7 +9,7 @@
 | **`none`** | Poste local (`127.0.0.1` uniquement) | Refusé hors loopback sauf opt-in `--allow-unauthenticated-remote` (VPN/tunnel privé) |
 | **`one_time_code`** | Accès ponctuel sans annuaire | Code haute entropie (>= 128 bits), TTL court, usage unique |
 | **`password`** | Équipe légère | Identifiant + hash PHC Argon2id dans fichier `0600`/`0400`, anti brute-force |
-| **`oidc`** | SSO entreprise (Keycloak, IdP OIDC) | Authorization Code + PKCE `S256` côté serveur (BFF) : zéro jeton OIDC exposé au navigateur |
+| **`oidc`** | SSO entreprise (Keycloak, IdP OIDC) | Authorization Code + PKCE `S256` côté serveur (BFF) : zéro jeton OIDC exposé au navigateur ; `allowed_roles` obligatoire (liste vide refusée au démarrage) |
 | **`trusted_proxy`** | Proxy authentifiant frontal (mTLS / oauth2-proxy) | En-têtes acceptés uniquement depuis les CIDR listés dans `trusted_proxies` |
 
 ## 2. Protections réseau & navigateur

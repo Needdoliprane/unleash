@@ -28,7 +28,7 @@ use unleash_domain::{CommandId, SecretRef, StreamId};
 use unleash_platform::{KeyringPort as _, LocalSecureKeyring};
 use unleash_testkit::local_test_dir;
 use unleash_web::{
-    AuthMode, LOCAL_SESSION_COOKIE_NAME, OneTimeCodeConfig, PasswordAuthConfig,
+    AuthMode, LOCAL_SESSION_COOKIE_NAME, OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig,
     SECURE_SESSION_COOKIE_NAME, STRICT_CSP, TrustedProxyConfig, WebAuthConfig, WebAuthStatus,
     WebConfig, WebError, WebLogoutResult, WebSecretImportOutcome, WebSecretImportState,
     WebServerOptions, WebTlsConfig, read_confined_secret_string,
@@ -238,6 +238,45 @@ fn t_adr27_fail_closed_startup_rejections_and_secret_file_confinement() {
         read_confined_secret_string(&escape, "password_hash_file"),
         Err(WebError::SecretFile { .. })
     ));
+}
+
+// OPUS-102 : `auth_mode = "oidc"` sans `allowed_roles` admettrait tout compte du realm en écriture -> REFUS
+#[test]
+fn opus_102_oidc_without_allowed_roles_is_rejected_at_startup() {
+    let oidc_cfg = |allowed_roles: Vec<String>, allowed_subjects: Vec<String>| WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: String::from("https://sso.example.com/realms/unleash"),
+                client_id: String::from("unleash-web"),
+                client_secret_file: None,
+                ca_cert_file: None,
+                scopes: vec![String::from("openid")],
+                allowed_roles,
+                read_only_roles: Vec::new(),
+                allowed_subjects,
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let operator = || vec![String::from("unleash-operator")];
+    let subject = || vec![String::from("operator@example.com")];
+
+    for (label, cfg) in [
+        ("listes vides", oidc_cfg(Vec::new(), Vec::new())),
+        ("allowed_subjects seul", oidc_cfg(Vec::new(), subject())),
+    ] {
+        let result = cfg.validate();
+        assert!(
+            matches!(&result, Err(WebError::Config(msg)) if msg.contains("allowed_roles")),
+            "OPUS-102 ({label}) : allowed_roles vide doit être refusé au démarrage"
+        );
+    }
+    assert!(oidc_cfg(operator(), Vec::new()).validate().is_ok());
+    assert!(oidc_cfg(operator(), subject()).validate().is_ok());
 }
 
 // T-ADR27-SEC-002 : CSRF, Origin, Sec-Fetch-Site, Host DNS-rebinding, headers sécurité et assets statiques

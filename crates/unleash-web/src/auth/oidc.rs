@@ -184,6 +184,9 @@ fn is_viewer_role_name(role: &str, cfg: &OidcAuthConfig) -> bool {
 /// Un groupe de connexion ou un rôle de realm courant ne confère pas de droit
 /// d’écriture à un lecteur. Seuls les rôles Unleash de gestion admis le permettent.
 fn is_oidc_session_read_only(roles: &BTreeSet<String>, cfg: &OidcAuthConfig) -> bool {
+    if roles.is_empty() {
+        return true;
+    }
     let operator = roles.iter().any(|role| {
         matches!(role.as_str(), "unleash-operator" | "unleash-admin")
             && (cfg.allowed_roles.is_empty() || cfg.allowed_roles.contains(role))
@@ -1532,6 +1535,8 @@ mod tests {
         assert!(!is_oidc_session_read_only(&admin, &cfg));
         cfg.read_only_roles.push("unleash-admin".into());
         assert!(is_oidc_session_read_only(&admin, &cfg));
+        // OPUS-102 : un jeton sans aucun rôle échoue fermé en lecture seule.
+        assert!(is_oidc_session_read_only(&BTreeSet::new(), &cfg));
     }
 
     #[test]
