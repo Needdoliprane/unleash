@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-14T06:34:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-14T11:50:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (clôture intégrée Mandat Actif 51 + Mandat 55 sur `dev`, prête pour promotion `--ff-only` vers `main` sans tag `v*`)
-- **SHA Git de départ (Mandat 51)** : `2952b6eb` (`origin/main`) · **SHA intégré qualifié (Mandat 51 + Mandat 55)** : `5297d17e65809a59c0bb48890014c03d3491814b`
+- **Branche active** : `dev` (M57 intégré et poussé sur `origin/dev` — `26/26` suites d'extensions `3 320` tests PASS, `32/32` vidéos 1080p YouTube, matrice `75/75`, `0` tag `v*`)
+- **SHA Git de départ (M57)** : `8337a1d7` (`origin/dev`, M56) · **SHA qualifié `origin/main`** : `c171328e` (image OCI `sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `5297d17e65809a59c0bb48890014c03d3491814b` (`sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
-- **État `git status`** : **`[DONE]`** — Lots 1–4 100 % PASS (`25/25` vidéos YouTube 1080p, `45/45` matrice `B1..B5`, `ci` `#49202821914` `5/5`, `container-image` `#49202821777` `6/6` + Docker Scout `0C/0H fixable` pré-/post-push, Harbor DEV miroir bit-à-bit, K8s DEV `10/10`, K8s QA `11/11` + parité DEV↔QA + HA `0 GAP` + pod-kill `PASS` + logs QA `100.0 % JSON / 0 leaks`), pins K8s `dev`/`qa`/`prod-ha` committés sur `dev`, promotion `dev → main` (`--ff-only`, zéro tag `v*`).
+- **État `git status`** : **`[DONE]`** — M57 intégré sur `dev` (`26/26` suites d'extensions **`3 320` tests PASS / `0` FAIL**, `32/32` vidéos YouTube `1920×1080` + `gallery.html` + `YOUTUBE_PLAYLIST.md`, matrice **`75/75` branches `B1..B5` (`15` features, `100.0 %`)**, `INDEX.md` **`201/201` liens valides (`0` mort)**, Zero-Leak `INV-052` `142` fichiers / `0` fuite, `fmt` / `clippy -D warnings` / `prettier` / `eslint --max-warnings 0` / `tsc --noEmit` / `generate_sbom.py --check-spdx --check` `1304/1304` / `validate.py` `0 errors, 0 warnings`).
 
 ### Runs CI / Pipelines asynchrones
 - `ci` (`dev`) sur `5297d17e` (Mandat 51 + Mandat 55) : https://github.com/Needdoliprane/unleash/actions/runs/49202821914 — `DONE` (`5/5 success` : Ubuntu, macOS, GUI, cargo-deny, Dossier).
@@ -24,6 +24,28 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0be. **`2026-12-14T11:50:00+01:00` — `[DONE]` M57 (« Couverture Profonde & Qualité Maximale : `20 → 26` Suites d'Extensions `3 320` Tests + 6 Nouvelles Suites Rust Adversaires + Démos 1080p `28 → 32` & Matrice `75/75` », intégré sur `dev`)** :
+     - **Lot 1 (`[DONE]`, 6 nouvelles suites Rust adversaires + expansion `20 → 26` suites d'extensions + correctif course CI daemon)** :
+       - Nouvelles suites Rust adversaires :
+         - `crates/unleash-harness/tests/m57_ext_workflow_dsl_adversarial_and_csv_torture.rs` (`2/2 PASS` : torture RFC 4180 CSV BOM/CRLF/Unicode/formules OWASP, `ModelDispatchGate::forbidden` sur 9 `ModelRequestKind`, 5 canaris `contains_literal_secret`).
+         - `crates/unleash-protocol/tests/m57_ext_wire_jcs_and_closed_schema_fuzz.rs` (`2/2 PASS` : RFC 8785 JCS surrogates UTF-16, `-0.0 → 0`, invariance par permutation, `deny_unknown_fields` & trailing garbage, borne `const` `MAX_FRAME_BYTES`).
+         - `crates/unleash-browser/tests/m57_ext_egress_ssrf_ipv6_and_redirect_matrix.rs` (`2/2 PASS` : 19 vecteurs SSRF / IPv4-mapped IPv6 / metadata / userinfo, `ModelPolicyEnforcer` sur 6 `ModelAttemptKind`).
+         - `crates/unleash-process-host/tests/m57_ext_pty_env_scrubbing_and_signal_cleanup.rs` (`2/2 PASS` : `explicit_environment_v1`, `TMPDIR` isolé, 0 fuite env ambiante, rejet fail-closed `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / octets nuls).
+         - `crates/unleash-connectors/tests/m57_ext_oauth_pkce_ssrf_and_scope_boundary.rs` (`2/2 PASS` : traversal/CRLF `validate_remote_id`, `redact_url` `?key=`/`?access_token=`, RFC 8252 loopback redirect, bornes `ConnectorGrant`).
+         - `crates/unleash-gui-core/tests/m57_ext_parity_200_ops_and_markdown_xss.rs` (`2/2 PASS` : matrice XSS `sanitize_external_url` + `parse_markdown_ast`, bornes DoS, parité exacte `58` `PAR-*` / `>= 200` ops & refus `FORBIDDEN_GUI_OPERATIONS`).
+       - Correctif course temporelle daemon (`RED → GREEN`) découvert pendant la campagne intégrale : `crates/unleash-daemon/src/start_assignment_attestation_tests.rs` gère désormais `StoreError::RevisionConflict` aux côtés de `StoreError::StaleFence` dans la boucle de réessai de `assert_recovered_admission`.
+       - Expansion `tools/e2e/run_extensions_test_suite.py` (`20 → 26` suites, ajout `ext-store-all-contracts` `594 passed`, `ext-daemon-core-and-ipc` `236 passed`, `ext-daemon-integration-workflows` `--test '*'` `389 passed`, `ext-adversarial-security-matrix` `45 passed`, `ext-gui-static-and-build-gates` `4 passed`, `ext-docs-examples-and-contracts` `58 passed`) + `tools/test_extensions_runner.py` (`5/5 OK`).
+       - **Preuve unifiée exécutée** : `python3 -B tools/e2e/run_extensions_test_suite.py` → **`26/26` suites PASS, `3 320` tests réels PASS, `0` FAIL** (`/Volumes/Home/MacStudioData/demo/unleash/extensions-tests-report.{md,json}`).
+     - **Lot 2 (`[DONE]`, 4 nouvelles démos Full HD `1920×1080` zéro mock `28 → 32` + Matrice `75/75` + Inspection Oracle 4)** :
+       - **Demo 25** (`apps/gui-renderer/e2e/demos/25-chat-xss-sanitization-export-markdown-et-palette-cmdk.spec.ts`) : charges XSS (`<script>`, `img[onerror]`, `javascript:`) envoyées contre le vrai OpenAI `gpt-4o-mini` (`0` exécution DOM/JS) + palette `⌘K` + export Markdown + `F5`.
+       - **Demo 26** (`apps/gui-renderer/e2e/demos/26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre.spec.ts`) : `unleash-web` réel avec `max_concurrent_sse_per_session = 2` — rejet `403` sans `X-Unleash-CSRF`, rejet `429` au 3e flux SSE, propagation live `ProjectCreated` Onglet 1 → Onglet 2 (`TimelinePanel`) sans `F5`, fermeture Onglet 2 → libération immédiate du slot (`200 OK`) + `F5`.
+       - **Demo 27** (`apps/gui-renderer/e2e/demos/27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation.spec.ts`) : construction manuelle 3 étapes (`WorkflowCreationWizard` + `VisualWorkflowEditor`, zéro import JSON), validation serveur, publication, exécution fluide `0 % → 100 %`, `F5` & sonde SQLite `workflow_runs_total`.
+       - **Demo 28** (`apps/gui-renderer/e2e/demos/28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre.spec.ts`) : `1920×1080` Sombre + `768×1024` Tablette + `390×844` Mobile + `1920×1080` Zoom `125 %` (`0 px` overflow, landmarks ARIA `<main>`/`<nav>`/`tablist`, `0` UUID brut).
+       - Optimisation `tools/e2e/run_demo_suite.py` (`sync_and_build_frontend` n'exécute que le sync `e2e/` lorsque `--skip-build` et le cache APFS est déjà construit) + matrice étendue `11 → 15` features (`55 → 75` branches `B1..B5`, **`75/75` = `100.0 %`**, `0` skip, `0` mock).
+       - **Inspection photo Oracle 4 (`read_file`)** validée sur `25/thumbnail.png`, `26/thumbnail.png`, `26/steps/02-after-tab-close-slot-freed-and-f5.png`, `27/thumbnail.png`, `28/thumbnail.png`, `28/steps/04-mobile-390-chat.png`.
+       - **Catalogue & Zero-Leak** : **`32/32` démos `1920×1080` YouTube PASS**, `INDEX.md` **`201/201` liens valides (`0` mort)**, `gallery.html` (`47,5 Ko` offline) & `YOUTUBE_PLAYLIST.md` régénérés, **Zero-Leak `INV-052` : `142` fichiers audités, `0` fuite**.
+     - **Portes locales (`100 % PASS`)** : `cargo fmt --all -- --check` OK, `cargo clippy --locked --tests --all-features -- -D warnings` (7 crates modifiés) **0 warning**, `prettier --check` / `eslint --max-warnings 0` / `tsc --noEmit` OK, `generate_sbom.py --root . --check-spdx --check` **`1304/1304` (`missing: 0`)**, `validate.py .` **`0 errors, 0 warnings`**, `unittest tools/test_extensions_runner.py` **`5/5 OK`**.
 
 0bd. **`2026-12-14T09:50:00+01:00` — `[DONE]` M56 (« Aller plus loin : Démos 1080p `25 → 28` + Galerie Offline `gallery.html` + Tests par Extensions `14 → 20` Suites », intégré sur `dev`)** :
      - **Lot 1 (`[DONE]`, Extensions `14 → 20` suites & 4 nouveaux tests Rust adversariaux)** :

@@ -306,6 +306,124 @@ EXTENSION_SUITES: tuple[ExtensionSuite, ...] = (
             "tools/test_extensions_runner.py",
         ),
     ),
+    ExtensionSuite(
+        slug="ext-store-all-contracts",
+        title="unleash-store (Intégral) — 62 Suites Contrats SQLite WAL, Outbox, Agents, Workflows, Terminaux & Approvals",
+        category="Couverture Intégrale Persistance (F002..F019)",
+        scope="crates/unleash-store (all targets)",
+        cargo_args=("test", "--locked", "-p", "unleash-store", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-daemon-core-and-ipc",
+        title="unleash-daemon (--lib) — 250+ Tests Cœur Daemon, IPC, SSE, Admissions, Probes & Workflows",
+        category="Couverture Intégrale Daemon (ADR-01..ADR-28)",
+        scope="crates/unleash-daemon (--lib)",
+        cargo_args=("test", "--locked", "-p", "unleash-daemon", "--lib", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-daemon-integration-workflows",
+        title="unleash-daemon (--test '*') — Suites Intégration Bout-en-Bout Daemon, IPC, HA, Chat & Browser",
+        category="Intégration Daemon Bout-en-Bout",
+        scope="crates/unleash-daemon/tests/*",
+        cargo_args=("test", "--locked", "-p", "unleash-daemon", "--test", "*", "--all-features"),
+    ),
+    ExtensionSuite(
+        slug="ext-adversarial-security-matrix",
+        title="Gate Sécurité Adversaire Transversale — Suites Red-Team, M48, M56 & M57 sur 10 Crates",
+        category="Sécurité Adversaire & Red-Team (INV-032 / INV-035 / INV-052)",
+        scope="10 crates (m48_*, m56_*, m57_*, redteam_*, security_hardening)",
+        cargo_args=(
+            "test",
+            "--locked",
+            "--all-features",
+            "-p",
+            "unleash-web",
+            "--test",
+            "security_hardening",
+            "--test",
+            "m48_ha_3pods_revocation_and_sse_isolation",
+            "--test",
+            "m56_ext_data_workspace_and_sse_isolation",
+            "-p",
+            "unleash-model-router",
+            "--test",
+            "redteam_sovereignty_and_redirects",
+            "--test",
+            "m48_ext_gemini_vertex_local_matrix",
+            "-p",
+            "unleash-guard-adapter",
+            "--test",
+            "redteam_guard_fail_closed",
+            "--test",
+            "m48_ext_guardport_revocation_and_failclosed",
+            "-p",
+            "unleash-process-host",
+            "--test",
+            "redteam_injection_and_traversal",
+            "--test",
+            "m57_ext_pty_env_scrubbing_and_signal_cleanup",
+            "-p",
+            "unleash-browser",
+            "--test",
+            "m57_ext_egress_ssrf_ipv6_and_redirect_matrix",
+            "-p",
+            "unleash-connectors",
+            "--test",
+            "t_m47_ext_connectors_ssrf_and_scopes",
+            "--test",
+            "m57_ext_oauth_pkce_ssrf_and_scope_boundary",
+            "-p",
+            "unleash-harness",
+            "--test",
+            "m57_ext_workflow_dsl_adversarial_and_csv_torture",
+            "-p",
+            "unleash-protocol",
+            "--test",
+            "m57_ext_wire_jcs_and_closed_schema_fuzz",
+            "-p",
+            "unleash-gui-core",
+            "--test",
+            "m57_ext_parity_200_ops_and_markdown_xss",
+            "-p",
+            "unleash-platform",
+            "--test",
+            "m56_ext_zero_secret_logging_and_ndjson",
+            "-p",
+            "unleash-scheduler",
+            "--test",
+            "m56_ext_admission_saturation_and_budget_fairness",
+            "-p",
+            "unleash-store",
+            "--test",
+            "m56_ext_schema_v35_isolation_and_checkpoint_fencing",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-gui-static-and-build-gates",
+        title="apps/gui-renderer — Gates Statiques & Bundle (Prettier, TypeScript Strict, ESLint 0 Warning & Vite Build)",
+        category="Qualité Statique & Build Frontend",
+        scope="apps/gui-renderer (format/typecheck/lint/build)",
+        cargo_args=(),
+        runner="gui_gates",
+        custom_cmd=("pnpm", "run", "format:check", "&&", "typecheck", "&&", "lint", "&&", "build"),
+    ),
+    ExtensionSuite(
+        slug="ext-docs-examples-and-contracts",
+        title="Dossier Design-Package Unittest, `current_state.py --check` & Exemples Canoniques (`examples-check`)",
+        category="Contrats Documentaires & Exemples Canoniques",
+        scope="tools/design-package/, examples/, .claude/state/",
+        cargo_args=(),
+        runner="python",
+        custom_cmd=(
+            "python3",
+            "-B",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tools/design-package",
+        ),
+    ),
 )
 
 
@@ -410,7 +528,7 @@ def run_extension_suite(
     run_env = env.copy()
     if suite.runner == "cargo":
         cmd = ["cargo", *suite.cargo_args, "--", f"--test-threads={test_threads}"]
-    elif suite.runner == "vitest":
+    elif suite.runner == "vitest" or suite.runner == "gui_gates":
         gui_cache = Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer")
         if gui_cache.is_dir():
             # Synchronise les sources du repo vers le cache APFS unique sans toucher node_modules.
@@ -459,6 +577,46 @@ def run_extension_suite(
         )
 
     t0 = time.monotonic()
+    if suite.runner == "gui_gates":
+        passed = 0
+        failed = 0
+        ignored = 0
+        combined = ""
+        rc = 0
+        for script in ("format:check", "typecheck", "lint", "build"):
+            p = subprocess.run(
+                ["pnpm", "run", script],
+                cwd=str(cwd),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined += f"\n=== pnpm run {script} (rc={p.returncode}) ===\n{p.stdout}\n{p.stderr}"
+            if p.returncode == 0:
+                passed += 1
+            else:
+                failed += 1
+                rc = p.returncode or 1
+        elapsed = round(time.monotonic() - t0, 2)
+        ok = rc == 0 and failed == 0 and passed == 4
+        if not ok:
+            tail = "\n".join(combined.splitlines()[-40:])
+            print(f"[FAIL] {suite.slug} (rc={rc}, passed={passed}, failed={failed}):\n{tail}", file=sys.stderr)
+        return SuiteRunResult(
+            slug=suite.slug,
+            title=suite.title,
+            category=suite.category,
+            scope=suite.scope,
+            command=cmd_str,
+            status="PASS" if ok else "FAIL",
+            exit_code=rc,
+            passed=passed,
+            failed=failed,
+            ignored=ignored,
+            duration_s=elapsed,
+        )
+
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
@@ -475,20 +633,25 @@ def run_extension_suite(
         passed, failed, ignored = parse_vitest_totals(combined)
     else:
         passed, failed, ignored = parse_python_unittest_totals(combined)
-        # Pour ext-packaging-k8s-supplychain, vérifie aussi SBOM SPDX + validate.py .
+        extra_cmds: list[list[str]] = []
         if proc.returncode == 0 and suite.slug == "ext-packaging-k8s-supplychain":
             extra_cmds = [
                 ["python3", "-B", "tools/generate_sbom.py", "--root", ".", "--check-spdx", "--check"],
                 ["python3", "-B", "tools/design-package/validate.py", "."],
             ]
-            for extra in extra_cmds:
-                ep = subprocess.run(extra, cwd=str(repo_root), env=run_env, capture_output=True, text=True, check=False)
-                if ep.returncode == 0:
-                    passed += 1
-                else:
-                    failed += 1
-                    combined += f"\n[EXTRA FAIL {' '.join(extra)}]\n{ep.stdout}\n{ep.stderr}"
-            elapsed = round(time.monotonic() - t0, 2)
+        elif proc.returncode == 0 and suite.slug == "ext-docs-examples-and-contracts":
+            extra_cmds = [
+                ["python3", "-B", "tools/design-package/current_state.py", "--check", "."],
+                ["make", "examples-check"],
+            ]
+        for extra in extra_cmds:
+            ep = subprocess.run(extra, cwd=str(repo_root), env=run_env, capture_output=True, text=True, check=False)
+            if ep.returncode == 0:
+                passed += 1
+            else:
+                failed += 1
+                combined += f"\n[EXTRA FAIL {' '.join(extra)}]\n{ep.stdout}\n{ep.stderr}"
+        elapsed = round(time.monotonic() - t0, 2)
 
     ok = proc.returncode == 0 and failed == 0 and passed > 0
     if not ok:

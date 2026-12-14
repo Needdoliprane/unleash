@@ -17,13 +17,13 @@ class TestExtensionsRunner(unittest.TestCase):
     def test_catalog_has_unique_slugs_and_locked_cargo_args(self) -> None:
         slugs = [s.slug for s in runner.EXTENSION_SUITES]
         self.assertEqual(len(slugs), len(set(slugs)))
-        self.assertGreaterEqual(len(slugs), 20)
+        self.assertGreaterEqual(len(slugs), 26)
         for suite in runner.EXTENSION_SUITES:
             if suite.runner == "cargo":
                 self.assertEqual(suite.cargo_args[0], "test")
                 self.assertIn("--locked", suite.cargo_args)
             else:
-                self.assertIn(suite.runner, ("vitest", "python"))
+                self.assertIn(suite.runner, ("vitest", "python", "gui_gates"))
                 self.assertTrue(suite.custom_cmd)
 
     def test_parse_vitest_and_python_unittest_totals(self) -> None:

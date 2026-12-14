@@ -136,6 +136,10 @@ CATALOGUE_DEMOS = [
     ("22-workspaces-metier-moindre-privilege-m55", "22 — Moindre Privilège Workspaces Métier (Mandat 55 : Proxy AI-Guard v2 & OIDC `affectation`)", "22-workspaces-metier-moindre-privilege-m55.spec.ts", "Confinement par workspace métier (`ovpt.workspaces.v1`) : badge humain `Direction Financière` (0 UUID), rejet `403` cross-workspace & `401` HMAC v2 altéré + OIDC PKCE/JWKS via `affectation` sans `groups` bloquant `403` mutation et SSE"),
     ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "23 — Chaos Live : `SIGKILL` `unleashd`, Reprise SSE Automatique & Intégrité SQLite", "23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite.spec.ts", "Kill brutal `SIGKILL` d'`unleashd` en plein affichage Web (`/healthz` `200 → 503 → 200`), zéro crash React, redémarrage sur le même socket `0600`, `F5` intact & sonde SQLite `PRAGMA integrity_check == ok`"),
     ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "24 — Souveraineté Locale (`local_only`), `model_policy=forbidden` & Sentinelle TCP `0` Hit Cloud", "24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts", "Garde-fou anti-fuite `?key=` Google Gemini (`INV-052`), profils `local_only` sans repli cloud, exécution déterministe `model_policy=forbidden` (`model_calls_delta = 0`) & sentinelle TCP prouvant `0` connexion cloud sortante"),
+    ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "25 — Sécurité Chat Anti-XSS Markdown, Palette `⌘K` & Export Propre", "25-chat-xss-sanitization-export-markdown-et-palette-cmdk.spec.ts", "Charges XSS (`<script>`, `onerror`, `javascript:`) neutralisées dans un vrai dialogue OpenAI (`0` exécution), navigation clavier `⌘K`, export Markdown & `F5`"),
+    ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "26 — Stress Multi-Onglets SSE : Sync Temps Réel, Plafond `429` & Libération", "26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre.spec.ts", "2 vrais onglets Chromium synchronisés temps réel via SSE sans `F5`, rejet propre `HTTP 429` au 3e flux (`max_concurrent_sse=2`), puis libération immédiate du slot (`200 OK`) à la fermeture"),
+    ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "27 — Cycle Ingénieur Workflow : Création Manuelle, Duplication & Édition à Chaud", "27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation.spec.ts", "Création manuelle d'un brouillon *Astérive* dans l'éditeur visuel (zéro import JSON), ajout/duplication d'étape à chaud, sauvegarde & persistance `F5` SQLite"),
+    ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "28 — Vitrine Produit 2026 : WCAG 2.2 AA, Responsive `390/768/1920px` & Sombre", "28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre.spec.ts", "Audit multi-formats (`1920×1080` Sombre, Tablette `768×1024`, Mobile `390×844`, Zoom `125 %`) : `0 px` overflow, landmarks ARIA `<main>`/`<nav>`/`tablist`, focus clavier & `0` UUID brut"),
 ]
 
 
@@ -839,24 +843,45 @@ def run_checked(cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None,
 def sync_and_build_frontend(*, rebuild: bool) -> Path:
     src_gui = REPO_ROOT / "apps" / "gui-renderer"
     CACHE_GUI_ROOT.parent.mkdir(parents=True, exist_ok=True)
-    run_checked(
-        [
-            "rsync",
-            "-a",
-            "--delete",
-            "--exclude",
-            "node_modules",
-            "--exclude",
-            "test-results",
-            "--exclude",
-            "playwright-report",
-            "--exclude",
-            "dist",
-            f"{src_gui}/",
-            f"{CACHE_GUI_ROOT}/",
-        ],
-        cwd=REPO_ROOT,
+    need_full_sync = (
+        rebuild
+        or not (DEFAULT_CACHE_DIST / "index.html").is_file()
+        or not (CACHE_GUI_ROOT / "node_modules").is_dir()
     )
+    if need_full_sync:
+        run_checked(
+            [
+                "rsync",
+                "-a",
+                "--delete",
+                "--exclude",
+                "node_modules",
+                "--exclude",
+                "test-results",
+                "--exclude",
+                "playwright-report",
+                "--exclude",
+                "dist",
+                f"{src_gui}/",
+                f"{CACHE_GUI_ROOT}/",
+            ],
+            cwd=REPO_ROOT,
+        )
+    else:
+        (CACHE_GUI_ROOT / "e2e").mkdir(parents=True, exist_ok=True)
+        run_checked(
+            [
+                "rsync",
+                "-a",
+                f"{src_gui / 'e2e'}/",
+                f"{CACHE_GUI_ROOT / 'e2e'}/",
+            ],
+            cwd=REPO_ROOT,
+        )
+        shutil.copy2(
+            src_gui / "playwright.demos.config.ts",
+            CACHE_GUI_ROOT / "playwright.demos.config.ts",
+        )
     env = load_bench_env()
     env["PNPM_STORE_DIR"] = str(PNPM_STORE_DIR)
     if not (CACHE_GUI_ROOT / "node_modules").is_dir():
@@ -2070,6 +2095,50 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Transition /healthz 200->503->200, F5 intact & PRAGMA integrity_check == ok"),
         },
     },
+    {
+        "feature_id": "F-XSS-CMDK-EXPORT",
+        "feature": "Anti-XSS Markdown Live, Navigation Clavier ⌘K & Export Propre",
+        "branches": {
+            "B1": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Dialogue OpenAI réel + rendu Markdown sûr & persistance F5"),
+            "B2": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Navigation 100 % clavier via palette ⌘K & export Rapports"),
+            "B3": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Charges <script>, img[onerror] & javascript: neutralisées (0 exécution DOM)"),
+            "B4": ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "Palette ⌘K filtrée en lecture seule pour session viewer"),
+            "B5": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Persistance fil sécurisé après F5 & 0 worker bloqué SQLite"),
+        },
+    },
+    {
+        "feature_id": "F-SSE-MULTI-TAB",
+        "feature": "Concurrence SSE Multi-Onglets, Plafond 429 & Libération de Slots",
+        "branches": {
+            "B1": ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "Sync temps réel Onglet 1 -> Onglet 2 via SSE sans F5"),
+            "B2": ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "Fermeture Onglet 2 -> libération immédiate du slot SSE (HTTP 200)"),
+            "B3": ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "Dépassement max_concurrent_sse_per_session=2 -> rejet propre HTTP 429"),
+            "B4": ("22-workspaces-metier-moindre-privilege-m55", "Flux SSE /api/v1/events cross-workspace rejeté en HTTP 403 avant ouverture"),
+            "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Reconnexion SSE automatique après SIGKILL unleashd & F5"),
+        },
+    },
+    {
+        "feature_id": "F-WORKFLOW-AUTHORING",
+        "feature": "Cycle Ingénieur Workflow : Création Manuelle, Duplication & Édition à Chaud",
+        "branches": {
+            "B1": ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "Création manuelle brouillon Astérive sans import JSON"),
+            "B2": ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "Ajout & duplication d'étape à chaud dans l'éditeur visuel"),
+            "B3": ("03-workflow-complexe-multi-etapes-et-reprise", "Détection & correction IA OpenAI d'incohérence DSL avec diff visuel"),
+            "B4": ("22-workspaces-metier-moindre-privilege-m55", "Badge confinement Direction Financière affiché sur brouillons workflows"),
+            "B5": ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "Sauvegarde & persistance F5 vérifiée dans SQLite (0 worker bloqué)"),
+        },
+    },
+    {
+        "feature_id": "F-WCAG-RESPONSIVE",
+        "feature": "Accessibilité WCAG 2.2 AA, Responsive 390/768/1920px, Sombre & Zoom 125 %",
+        "branches": {
+            "B1": ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "Desktop 1920x1080 Sombre (Recharts, Vue d'ensemble, Paramètres) 0 overflow"),
+            "B2": ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "Tablette 768x1024 Clair & Mobile 390x844 (0 px overflow horizontal)"),
+            "B3": ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "Zoom accessibilité 125 % & landmarks ARIA (<main>/<nav>/tablist)"),
+            "B4": ("21-matrice-complete-b1-b5-boutons-et-branches", "Unicode lourd & 0 UUID/JSON brut sur tous les formats"),
+            "B5": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Persistance préférences d'accessibilité & thème après F5"),
+        },
+    },
 ]
 
 
@@ -2226,9 +2295,9 @@ def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
 def _demo_category(slug: str) -> str:
     if slug.startswith("level-"):
         return "paliers"
-    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-")):
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-")):
         return "securite"
-    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-")):
+    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-")):
         return "resilience"
     return "socle"
 
