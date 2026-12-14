@@ -375,6 +375,14 @@ fn run_hydrate_only(args: &Args) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Ok(HydrationOutcome::LocalRetained { published_dir }) => {
+            tracing::info!(
+                published_dir = %published_dir.display(),
+                data_root = %data_root.display(),
+                "Base locale conservée : même lignée, position au moins égale à la publication"
+            );
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             tracing::error!(
                 error_code = "HYDRATION_FAILED",

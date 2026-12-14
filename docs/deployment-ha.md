@@ -41,7 +41,7 @@ Après un redémarrage, comparez séparément l’époque et la séquence dans l
 
 En cas de perte du lien `current`, la publication et la restauration comparent les positions des générations vérifiées. Ne déduisez pas leur ordre du seul nom de répertoire. Une divergence de lignée ou deux positions incomparables nécessitent une réconciliation hors ligne.
 
-Lancez `--hydrate-only` avant tout démarrage du daemon sur un disque local réservé à cette instance. Une seconde passe reprend les fichiers identiques et complète les absents. Si une base ou un objet diffère, ou si un fichier SQLite annexe subsiste, conservez le disque et rapprochez-le du dernier état publié avant de reprendre. L’installation atomique de chaque fichier nécessite les liens physiques sur le disque local.
+Lancez `--hydrate-only` avant tout démarrage du daemon sur un disque local réservé à cette instance. Une seconde passe reprend les fichiers identiques et complète les absents. Si la base locale est intègre (WAL rejoué), de même lignée et au moins aussi avancée que la génération publiée, c’est-à-dire publiable par-dessus elle, elle est conservée telle quelle : un arrêt brutal ne bloque donc pas la relance de l’init sur le même disque. Sinon, si une base ou un objet diffère, ou si un fichier SQLite annexe subsiste, conservez le disque et rapprochez-le du dernier état publié avant de reprendre. L’installation atomique de chaque fichier nécessite les liens physiques sur le disque local.
 
 ```sh
 source ~/homelab-k8s/env.sh

@@ -120,6 +120,12 @@ pub enum HydrationOutcome {
         /// Empreinte `SHA-256` hexadécimale vérifiée de `unleash-authority.db`.
         db_sha256: String,
     },
+    /// Base locale intègre (WAL rejoué), de même lignée et au moins aussi avancée que la
+    /// génération retenue : conservée sans copie, seuls les objets absents sont complétés.
+    LocalRetained {
+        /// Génération publiée servant de référence.
+        published_dir: PathBuf,
+    },
 }
 
 /// Calcule une empreinte légère de l'état local (`db`, `wal` et `artifacts/`).
@@ -176,6 +182,25 @@ fn ledger_position(path: &Path) -> Result<Option<crate::backup::SnapshotLineage>
         return Ok(None);
     }
     crate::backup::read_snapshot_lineage(&db).map(Some)
+}
+
+/// Vrai si la base locale, WAL rejoué, est intègre et publiable par-dessus `published_dir`
+/// selon la règle de [`sync_live_snapshot`] (même lignée, position au moins égale).
+fn local_ledger_covers(published_dir: &Path, local_data_root: &Path) -> Result<bool, StoreError> {
+    let local_db = local_data_root.join(AUTHORITY_DB_FILENAME);
+    if !fs::symlink_metadata(&local_db).is_ok_and(|meta| meta.is_file()) {
+        return Ok(false);
+    }
+    let Some(published) = ledger_position(&published_dir.join(AUTHORITY_DB_FILENAME))? else {
+        return Ok(false);
+    };
+    let conn = Connection::open(&local_db)?;
+    verify_sqlite_conn_integrity(&conn).map_err(StoreError::EvidenceUnavailable)?;
+    if !conn.table_exists(None, "daemon_state")? {
+        return Ok(false);
+    }
+    let local = crate::backup::read_snapshot_lineage(&conn)?;
+    Ok(crate::backup::ensure_monotonic_snapshot(&published, &local, true).is_ok())
 }
 
 /// Produit un instantané à chaud cohérent de `local_data_root` vers `persist_root` et promeut
@@ -309,6 +334,8 @@ pub fn sync_live_snapshot(
 ///   2. la génération `gen-*` complète à la position de ledger la plus avancée,
 ///   3. le répertoire historique `data/` (migration transparente),
 ///   4. le répertoire orphelin `data.old.*` ou `data.next.*` le plus récent dont la base passe `integrity_check`.
+/// - Pour 1 et 2, une base locale que la publication accepterait par-dessus la génération retenue
+///   est conservée ([`HydrationOutcome::LocalRetained`]) : l'init peut être relancé sans perte.
 /// - Si des artefacts existent sur `persist_root` mais qu'aucun n'est intègre, échoue **fail-closed**
 ///   et ne démarre jamais sur un ledger vide.
 ///
@@ -338,7 +365,11 @@ pub fn hydrate_from_persist_root(
     if let Some(current_target) = resolve_current_symlink(persist_root, &mut rejection_reasons) {
         match verify_generation_dir(&current_target) {
             Ok(db_sha256) => {
-                restore_dir_into_local(&current_target, local_data_root, false)?;
+                if restore_dir_into_local(&current_target, local_data_root, false)? {
+                    return Ok(HydrationOutcome::LocalRetained {
+                        published_dir: current_target,
+                    });
+                }
                 verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
                 return Ok(HydrationOutcome::Restored {
                     source_dir: current_target,
@@ -356,7 +387,11 @@ pub fn hydrate_from_persist_root(
     if let Some((source_dir, db_sha256)) =
         fallback_generation(inventory.generations_newest_first, &mut rejection_reasons)?
     {
-        restore_dir_into_local(&source_dir, local_data_root, false)?;
+        if restore_dir_into_local(&source_dir, local_data_root, false)? {
+            return Ok(HydrationOutcome::LocalRetained {
+                published_dir: source_dir,
+            });
+        }
         verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
         return Ok(HydrationOutcome::Restored {
             source_dir,
@@ -682,7 +717,9 @@ fn restore_dir_into_local(
     src_dir: &Path,
     local_data_root: &Path,
     copy_wal_sidecars: bool,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
+    // Générations publiées seulement : `data/` historique n'a pas de lignée comparable.
+    let retained = !copy_wal_sidecars && local_ledger_covers(src_dir, local_data_root)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let path = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
         match fs::symlink_metadata(path) {
@@ -696,7 +733,9 @@ fn restore_dir_into_local(
     let dst_db = local_data_root.join(AUTHORITY_DB_FILENAME);
     let config = crate::StoreConfig::new(local_data_root);
     let install = |src: &Path, dst: &Path| crate::backup::hydrate_snapshot_file(&config, src, dst);
-    install(&src_db, &dst_db)?;
+    if !retained {
+        install(&src_db, &dst_db)?;
+    }
 
     if copy_wal_sidecars {
         for suffix in ["-wal", "-shm"] {
@@ -718,7 +757,7 @@ fn restore_dir_into_local(
     fs::create_dir_all(local_data_root.join("maintenance"))?;
     set_dir_permissions_0700(local_data_root)?;
     sync_dir(local_data_root)?;
-    Ok(())
+    Ok(retained)
 }
 
 /// Vérifie `PRAGMA integrity_check` sur `unleash-authority.db` s'il existe déjà sous `local_data_root`.
@@ -1057,6 +1096,55 @@ fn t_f002_m37_hydration_preserves_local_progress_and_sidecars() {
     let before = hash_file(&db).unwrap();
     assert!(hydrate().is_err());
     assert_eq!(hash_file(&db).unwrap(), before);
+}
+
+// OPUS-026 : l’init relancé sur l’emptyDir conservé après un arrêt brutal garde le ledger local.
+#[test]
+fn t_opus_026_hydration_rerun_keeps_local_ledger_ahead_after_crash() {
+    use rusqlite::config::DbConfig;
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    Connection::open(source.path().join(AUTHORITY_DB_FILENAME))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+            INSERT INTO daemon_state VALUES(1,'authority','stream',3);
+            CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
+        )
+        .unwrap();
+    sync_live_snapshot(source.path(), dest.path(), 3).unwrap();
+    let hydrate = || hydrate_from_persist_root(dest.path(), local.path());
+    hydrate().unwrap();
+    let db = local.path().join(AUTHORITY_DB_FILENAME);
+    let last = || -> i64 {
+        Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT MAX(sequence) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+    // SIGKILL simulé : l’événement 21 n’existe que dans le WAL local, -wal et -shm subsistent.
+    let conn = Connection::open(&db).unwrap();
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO events VALUES(21);")
+        .unwrap();
+    drop(conn);
+    let wal = local.path().join(format!("{AUTHORITY_DB_FILENAME}-wal"));
+    assert!(wal.is_file());
+    let outcome = hydrate();
+    assert!(
+        matches!(outcome, Ok(HydrationOutcome::LocalRetained { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(last(), 21);
+    // Position locale non monotone : refus, sans écraser la base locale.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE daemon_state SET daemon_epoch=2")
+        .unwrap();
+    assert!(hydrate().is_err());
+    assert_eq!(last(), 21);
 }
 
 #[test]
