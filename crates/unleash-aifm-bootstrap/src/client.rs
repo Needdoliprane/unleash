@@ -46,19 +46,20 @@ use crate::wire::{
 };
 use crate::wire_v2::{
     ERR_IDEMPOTENCY_CONFLICT, ERR_TOOL_PROXY_OUTCOME_UNKNOWN, HEADER_CORRELATION_ID,
-    HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_DIGEST, HEADER_REQUEST_DIGEST_MODE,
-    MAX_ARTIFACT_RECEIPT_BYTES, MAX_ARTIFACT_REQUEST_BYTES, MAX_CHECKPOINT_REQUEST_BYTES,
-    MAX_EVENT_REQUEST_BYTES, MAX_LLM_RELAY_REQUEST_BYTES, MAX_LLM_RELAY_RESPONSE_BYTES,
-    MAX_RESUME_CONTEXT_BYTES, MAX_RESUME_CONTEXT_REQUEST_BYTES, MAX_TOOL_PROXY_BYTES,
-    REQUEST_DIGEST_MODE_RAW_BYTES_V1, ToolProxyExecuteRequest, ToolProxyExecuteResponse,
-    WorkerArtifactReceipt, WorkerArtifactRequest, WorkerCheckpointReceipt, WorkerCheckpointRequest,
-    WorkerEventReceipt, WorkerEventRequest, WorkerLlmRelayRequest, WorkerLlmRelayResponse,
-    WorkerResumeContext, WorkerResumeContextRequest, decode_artifact_receipt_strict,
-    decode_checkpoint_receipt_strict, decode_event_receipt_strict,
+    HEADER_IDEMPOTENCY_KEY, HEADER_OVPT_WORKSPACE_ID, HEADER_REQUEST_DIGEST,
+    HEADER_REQUEST_DIGEST_MODE, MAX_ARTIFACT_RECEIPT_BYTES, MAX_ARTIFACT_REQUEST_BYTES,
+    MAX_CHECKPOINT_REQUEST_BYTES, MAX_EVENT_REQUEST_BYTES, MAX_LLM_RELAY_REQUEST_BYTES,
+    MAX_LLM_RELAY_RESPONSE_BYTES, MAX_RESUME_CONTEXT_BYTES, MAX_RESUME_CONTEXT_REQUEST_BYTES,
+    MAX_TOOL_PROXY_BYTES, REQUEST_DIGEST_MODE_RAW_BYTES_V1, ToolProxyExecuteRequest,
+    ToolProxyExecuteResponse, WorkerArtifactReceipt, WorkerArtifactRequest,
+    WorkerCheckpointReceipt, WorkerCheckpointRequest, WorkerEventReceipt, WorkerEventRequest,
+    WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext, WorkerResumeContextRequest,
+    decode_artifact_receipt_strict, decode_checkpoint_receipt_strict, decode_event_receipt_strict,
     decode_llm_relay_response_strict, decode_resume_context_strict,
     decode_tool_proxy_response_strict, decode_v2_error_strict, validate_idempotency_key,
     validate_strict_https_endpoint_url,
 };
+use crate::workspace_scope::DataWorkspaceScope;
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
 const WEBHOOK_ATTACHMENT_PAGE_PATH: &str = "/internal/v1/worker-missions/webhook-attachment-page";
@@ -142,6 +143,7 @@ pub struct AifmHttpClient {
     bearer_token_path: Option<PathBuf>,
     fallback_bearer_token: Option<Zeroizing<String>>,
     allow_external: bool,
+    data_workspace_scope: Option<DataWorkspaceScope>,
 }
 
 impl std::fmt::Debug for AifmHttpClient {
@@ -149,6 +151,7 @@ impl std::fmt::Debug for AifmHttpClient {
         f.debug_struct("AifmHttpClient")
             .field("base_origin", &redact_url_for_audit(&self.base_origin))
             .field("allow_external", &self.allow_external)
+            .field("data_workspace_scope", &self.data_workspace_scope)
             .field(
                 "bearer_token_path",
                 &self.bearer_token_path.as_ref().map(|_| "<REDACTED_PATH>"),
@@ -217,6 +220,7 @@ impl AifmHttpClient {
                 material.bearer_token.clone()
             },
             allow_external: trust.allow_external,
+            data_workspace_scope: trust.data_workspace_scope.clone(),
         })
     }
 
@@ -225,6 +229,39 @@ impl AifmHttpClient {
     pub const fn with_allow_external(mut self, allow_external: bool) -> Self {
         self.allow_external = allow_external;
         self
+    }
+
+    /// Verrouille le périmètre Workspace métier/données pour tous les appels C12 / C14 / RAG.
+    #[must_use]
+    pub fn with_data_workspace_scope(mut self, scope: Option<DataWorkspaceScope>) -> Self {
+        self.data_workspace_scope = scope;
+        self
+    }
+
+    /// Retourne le périmètre Workspace métier/données verrouillé, le cas échéant.
+    #[must_use]
+    pub const fn data_workspace_scope(&self) -> Option<&DataWorkspaceScope> {
+        self.data_workspace_scope.as_ref()
+    }
+
+    /// Défense en profondeur pré-réseau pour les outils documentaires / RAG AIFM :
+    /// rejette localement tout accès vers un autre workspace que celui verrouillé
+    /// (hors lecture seule sur `public` lorsque `allow_public_workspace_read == true`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::ConfigValidation`] si la cible sort du périmètre verrouillé.
+    pub fn enforce_scoped_document_access(
+        &self,
+        requested_workspace_id: Option<Uuid>,
+        requested_slug: Option<&str>,
+        is_write: bool,
+    ) -> Result<Option<Uuid>, BootstrapError> {
+        let Some(ref scope) = self.data_workspace_scope else {
+            return Ok(requested_workspace_id);
+        };
+        let resolved =
+            scope.enforce_target_workspace(requested_workspace_id, requested_slug, is_write)?;
+        Ok(Some(resolved))
     }
 
     /// Indique si les appels relais LLM externes (`aifm_c14_relay`) sont autorisés.
@@ -894,22 +931,50 @@ impl AifmHttpClient {
             .map_err(|err| BootstrapError::IntegrityViolation {
                 reason: err.to_string(),
             })?;
+
+        // Défense en profondeur pré-réseau (Mandat 55, ovpt.workspaces.v1) :
+        // verrouiller le workspace_id avant tout appel C14 / RAG et bloquer tout override.
+        let mut scoped_req = req.clone();
+        let header_workspace_override = if let Some(ref scope) = self.data_workspace_scope {
+            let requested_ws =
+                match scoped_req.workspace_id.as_deref() {
+                    Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
+                        BootstrapError::ConfigValidation {
+                            reason: String::from(
+                                "workspace_id invalide dans la requête relais LLM C14",
+                            ),
+                        }
+                    })?),
+                    None => None,
+                };
+            let resolved_ws = scope.enforce_target_workspace(requested_ws, None, false)?;
+            scoped_req.workspace_id = Some(resolved_ws.hyphenated().to_string());
+            Some(resolved_ws)
+        } else {
+            scoped_req
+                .workspace_id
+                .as_deref()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+        };
+
+        let url = format!("{}{}", self.base_origin, LLM_RELAY_PATH);
         match self
-            .post_v2_json(
+            .post_v2_json_to_url_with_workspace(
                 "llm-relay",
-                LLM_RELAY_PATH,
+                (&url, &self.base_origin),
                 idempotency_key,
                 Uuid::new_v4(),
-                req,
+                &scoped_req,
                 MAX_LLM_RELAY_REQUEST_BYTES,
                 MAX_LLM_RELAY_RESPONSE_BYTES,
                 false,
+                header_workspace_override,
             )
             .await?
         {
             EndpointOutcome::Ok(reply) => {
                 let resp = decode_llm_relay_response_strict(&reply.body)?;
-                resp.validate_against_request(req, &reply.correlation_id)
+                resp.validate_against_request(&scoped_req, &reply.correlation_id)
                     .map_err(|err| BootstrapError::IntegrityViolation {
                         reason: err.to_string(),
                     })?;
@@ -1397,6 +1462,9 @@ impl AifmHttpClient {
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, content_len);
+        if let Some(ref scope) = self.data_workspace_scope {
+            builder = builder.header(HEADER_OVPT_WORKSPACE_ID, scope.workspace_id_str());
+        }
         if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
             builder = builder
                 .header("x-request-id", trace_ctx.request_id.as_str())
@@ -1488,6 +1556,36 @@ impl AifmHttpClient {
         max_success_bytes: usize,
         accept_created_201: bool,
     ) -> Result<EndpointOutcome<V2HttpReply>, BootstrapError> {
+        self.post_v2_json_to_url_with_workspace(
+            operation,
+            target,
+            idempotency_key,
+            correlation_id,
+            payload,
+            max_request_bytes,
+            max_success_bytes,
+            accept_created_201,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Envoi HTTP v2 avec en-têtes X-Correlation-Id, Idempotency-Key, X-Request-Digest et X-OVPT-Workspace-Id"
+    )]
+    async fn post_v2_json_to_url_with_workspace<T: serde::Serialize>(
+        &self,
+        operation: &'static str,
+        target: (&str, &str),
+        idempotency_key: &str,
+        correlation_id: Uuid,
+        payload: &T,
+        max_request_bytes: usize,
+        max_success_bytes: usize,
+        accept_created_201: bool,
+        workspace_override: Option<Uuid>,
+    ) -> Result<EndpointOutcome<V2HttpReply>, BootstrapError> {
         let (url, audit_origin) = target;
         validate_idempotency_key(idempotency_key)?;
         let body_bytes = encode_bounded_utf8_request_with_limit(payload, max_request_bytes)?;
@@ -1506,6 +1604,13 @@ impl AifmHttpClient {
             .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
             .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
             .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1);
+        if let Some(ws_id) = workspace_override.or_else(|| {
+            self.data_workspace_scope
+                .as_ref()
+                .map(|s| s.data_workspace_id)
+        }) {
+            builder = builder.header(HEADER_OVPT_WORKSPACE_ID, ws_id.hyphenated().to_string());
+        }
         if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
             builder = builder
                 .header("x-request-id", trace_ctx.request_id.as_str())

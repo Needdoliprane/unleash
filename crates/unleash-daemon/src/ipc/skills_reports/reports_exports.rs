@@ -755,6 +755,7 @@ type ReportRowTuple = (
     String,
     String,
     i64,
+    Option<String>,
 );
 
 pub(super) fn read_report_snapshot_row_conn(
@@ -766,7 +767,7 @@ pub(super) fn read_report_snapshot_row_conn(
             "SELECT report_id, project_id, subject_kind, subject_id, schema_version,
                     boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
                     format, sections_json, missing_sources_json, content_hash,
-                    created_by_principal_id, command_receipt_id, created_at_ms
+                    created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
                FROM report_snapshots
               WHERE report_id = ?1",
             [report_id.to_string()],
@@ -788,6 +789,7 @@ pub(super) fn read_report_snapshot_row_conn(
                     r.get(13)?,
                     r.get(14)?,
                     r.get(15)?,
+                    r.get(16)?,
                 ))
             },
         )
@@ -818,6 +820,7 @@ fn parse_report_snapshot_row(row: ReportRowTuple) -> Result<ReportSnapshotRecord
         creator,
         receipt_str,
         created_at_ms,
+        data_workspace_id,
     ) = row;
 
     let parsed_rid = Uuid::parse_str(rid_str.trim()).map_err(|_| {
@@ -875,6 +878,7 @@ fn parse_report_snapshot_row(row: ReportRowTuple) -> Result<ReportSnapshotRecord
         created_by_principal_id: creator,
         command_receipt_id,
         created_at_ms: TimestampMs::new(created_at_ms),
+        data_workspace_id,
     })
 }
 

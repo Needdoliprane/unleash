@@ -413,6 +413,8 @@ pub struct StoreConfig {
     pub cutpoints: Arc<dyn CutpointObserver>,
     /// Injecteur de pannes de stockage injecté.
     pub fault_injector: Arc<dyn StorageFaultInjector>,
+    /// Identifiant UUID optionnel du workspace métier/données actif (`ovpt.workspaces.v1`, Mandat 55).
+    pub data_workspace_id: Option<String>,
 }
 
 impl std::fmt::Debug for StoreConfig {
@@ -425,6 +427,7 @@ impl std::fmt::Debug for StoreConfig {
             .field("wal_stop_bytes", &self.wal_stop_bytes)
             .field("max_tx_wal_growth_bytes", &self.max_tx_wal_growth_bytes)
             .field("export_max_bytes", &self.export_max_bytes)
+            .field("data_workspace_id", &self.data_workspace_id)
             .finish_non_exhaustive()
     }
 }
@@ -463,7 +466,18 @@ impl StoreConfig {
             disk_space_probe: Arc::new(DfDiskSpaceProbe),
             cutpoints: Arc::new(NoopCutpointObserver),
             fault_injector: Arc::new(NoopFaultInjector),
+            data_workspace_id: None,
         }
+    }
+
+    /// Attache l'identifiant canonique non-nil `data_workspace_id` (`ovpt.workspaces.v1`, Mandat 55)
+    /// propagé automatiquement aux runs, checkpoints et rapports créés dans ce store.
+    #[must_use]
+    pub fn with_data_workspace_id(mut self, workspace_id: uuid::Uuid) -> Self {
+        if !workspace_id.is_nil() {
+            self.data_workspace_id = Some(workspace_id.hyphenated().to_string());
+        }
+        self
     }
 }
 

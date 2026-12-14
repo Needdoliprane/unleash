@@ -34,6 +34,7 @@ pub mod runner;
 pub mod v2;
 pub mod wire;
 pub mod wire_v2;
+pub mod workspace_scope;
 
 pub use bootstrap::{
     AcknowledgementSummary, BootstrapOptions, BootstrapOutcome, DaemonBootstrapIdentity,
@@ -158,4 +159,12 @@ pub use wire_v2::{
     validate_idempotency_key, validate_pod_uid, validate_provenance_source_url,
     validate_sanitized_action_payload, validate_scrubbed_event_text, validate_step_identifier,
     validate_strict_https_endpoint_url,
+};
+pub use workspace_scope::{
+    DataWorkspaceScope, DataWorkspaceSource, ENV_AIFM_ALLOW_PUBLIC_WORKSPACE_READ,
+    ENV_AIFM_DATA_WORKSPACE_ID, ENV_AIFM_DATA_WORKSPACE_SLUG, ENV_AIFM_PUBLIC_WORKSPACE_ID,
+    ENV_AIGUARD_ALLOW_PUBLIC_WORKSPACE_READ, ENV_AIGUARD_DATA_WORKSPACE_ID,
+    ENV_AIGUARD_DATA_WORKSPACE_SLUG, ENV_AIGUARD_PUBLIC_WORKSPACE_ID, ENV_UNLEASH_MODE,
+    HEADER_OVPT_WORKSPACE_ID, PUBLIC_WORKSPACE_SLUG, UNLEASH_MODE_AIFM_WORKFLOW,
+    validate_workspace_slug,
 };

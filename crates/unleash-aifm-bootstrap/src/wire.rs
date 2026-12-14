@@ -182,6 +182,18 @@ pub struct ManifestMission {
     /// Échéance Unix en secondes de l'attribution (`>= 1`).
     #[serde(deserialize_with = "deserialize_positive_i64")]
     pub expires_at: i64,
+    /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    /// Slug canonique optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+    /// Autorisation optionnelle de lecture seule du workspace `public` (`ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_public_workspace_read: Option<bool>,
+    /// Identifiant UUID optionnel du workspace `public` du tenant (`ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_workspace_id: Option<String>,
 }
 
 /// Définition de workflow publiée incluse dans le manifeste `/fetch`.
@@ -366,6 +378,18 @@ pub struct WorkflowExecutionBundleV1 {
     pub c14_relay: WorkflowExecutionC14RelayV1,
     /// Politique `GuardPort` v1.1 d'approbation humaine 4-yeux.
     pub guardport: WorkflowExecutionGuardPortV1,
+    /// Identifiant UUID non-nil du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    /// Slug canonique ASCII du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+    /// Indique si la lecture seule du workspace `public` est autorisée par la politique C12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_public_workspace_read: Option<bool>,
+    /// Identifiant UUID optionnel du workspace `public` du tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_workspace_id: Option<String>,
 }
 
 impl WorkflowExecutionBundleV1 {
@@ -374,7 +398,7 @@ impl WorkflowExecutionBundleV1 {
     /// # Errors
     ///
     /// Retourne une erreur si la version de schéma, le `trust_mode`, l'invariant Zero-Secret,
-    /// le statut CDR ou le type MIME d'une page assainie viole le contrat.
+    /// le statut CDR, le périmètre workspace ou le type MIME d'une page assainie viole le contrat.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_WORKFLOW_EXECUTION_V1 {
             return Err(format!("schema_version inattendu: {}", self.schema_version));
@@ -384,6 +408,24 @@ impl WorkflowExecutionBundleV1 {
         }
         if !self.c14_relay.zero_secret {
             return Err("Invariant Worker Zero-Secret violé (c14_relay.zero_secret=false)".into());
+        }
+        if let Some(ref ws_id) = self.data_workspace_id {
+            let parsed = parse_canonical_uuid(ws_id)
+                .map_err(|reason| format!("data_workspace_id invalide dans le bundle: {reason}"))?;
+            if parsed.is_nil() {
+                return Err("data_workspace_id nul interdit dans le bundle".into());
+            }
+        }
+        if let Some(ref slug) = self.data_workspace_slug {
+            crate::workspace_scope::validate_workspace_slug(slug).map_err(|err| err.to_string())?;
+        }
+        if let Some(ref pub_id) = self.public_workspace_id {
+            let parsed = parse_canonical_uuid(pub_id).map_err(|reason| {
+                format!("public_workspace_id invalide dans le bundle: {reason}")
+            })?;
+            if parsed.is_nil() {
+                return Err("public_workspace_id nul interdit dans le bundle".into());
+            }
         }
         for att in &self.attachments {
             if att.cdr_status == "REJECTED_ATTACHMENT" {

@@ -230,23 +230,34 @@ fn assert_enriched_and_extended_columns(conn: &Connection) -> Result<(), rusqlit
     }
     let sim_cols = table_columns(conn, "workflow_simulations")?;
     assert!(sim_cols.contains("validation_report_id"));
+    for tbl in [
+        "workflow_runs",
+        "supervision_checkpoints",
+        "report_snapshots",
+    ] {
+        let cols = table_columns(conn, tbl)?;
+        assert!(
+            cols.contains("data_workspace_id"),
+            "colonne data_workspace_id manquante dans {tbl}"
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn t_v1_schema_complete_version_and_all_137_tables_present()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 34);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
 
     let directory = local_test_dir("v1-schema-complete-tables")?;
     let config = StoreConfig::new(directory.path().join("store"));
     let store = UnleashStore::open(config.clone())?;
     let identity = store.daemon_state()?;
-    assert_eq!(identity.schema_version, 34);
+    assert_eq!(identity.schema_version, 35);
 
     store.read_snapshot(|conn, _| {
         let user_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(user_version, 34);
+        assert_eq!(user_version, 35);
 
         let has_migrations: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations')",

@@ -1153,6 +1153,7 @@ fn decode_trace_context_frame(frame: &[u8]) -> Option<TraceContext> {
                 span_id: decoded.trace_context.span_id,
                 parent_span_id: decoded.trace_context.parent_span_id,
                 tenant_id: decoded.trace_context.tenant_id,
+                workspace_id: None,
             }
             .validated()
         })

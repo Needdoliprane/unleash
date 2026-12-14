@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 pub use unleash_model_router::aifm_relay::{
     AifmLlmRelayRequest, AifmLlmRelayResponse, AifmV2ErrorResponse, HEADER_CORRELATION_ID,
-    HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_DIGEST, HEADER_REQUEST_DIGEST_MODE,
-    LlmRelayAccountingStatus, LlmRelayCapability, LlmRelayEgressClass,
+    HEADER_IDEMPOTENCY_KEY, HEADER_OVPT_WORKSPACE_ID, HEADER_REQUEST_DIGEST,
+    HEADER_REQUEST_DIGEST_MODE, LlmRelayAccountingStatus, LlmRelayCapability, LlmRelayEgressClass,
     MAX_RELAY_OUTPUT_TOKENS as MAX_LLM_OUTPUT_TOKENS,
     MAX_RELAY_REQUEST_BYTES as MAX_LLM_RELAY_REQUEST_BYTES,
     MAX_RELAY_RESPONSE_BYTES as MAX_LLM_RELAY_RESPONSE_BYTES, REQUEST_DIGEST_MODE_RAW_BYTES_V1,
@@ -684,6 +684,12 @@ pub struct SuspendedCheckpointBlob {
     /// strictement monotone sur la partition `worker-events:{mission_id}` côté AIFM C12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_sequence: Option<u64>,
+    /// Identifiant UUID optionnel du tenant propriétaire scellé au checkpoint (`ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Identifiant UUID optionnel du workspace métier/données scellé au checkpoint (zéro reprise croisée).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
 }
 
 fn default_checkpoint_blob_schema() -> String {
@@ -762,6 +768,9 @@ pub struct WorkerCheckpointRequest {
     /// Horodatage Unix d'expiration (secondes, `>= 1`) émis par `ai-guard` Phase 1 — optionnel si `WAITING_HUMAN_APPROVAL`, interdit si `PAUSED_RETRYABLE`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_expires_at: Option<i64>,
+    /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
 }
 
 /// Alias `OpenAPI` canonique de [`WorkerCheckpointRequest`].
@@ -804,9 +813,25 @@ impl WorkerCheckpointRequest {
             action_canonical_digest: Some(action_canonical_digest),
             guard_approval_digest,
             approval_expires_at,
+            data_workspace_id: None,
         };
         req.validate()?;
         Ok(req)
+    }
+
+    /// Attache explicitement l'identifiant canonique `data_workspace_id` non-nil à la requête `/checkpoint`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si l'UUID est nul.
+    pub fn with_data_workspace_id(mut self, workspace_id: Uuid) -> Result<Self, BootstrapError> {
+        if workspace_id.is_nil() {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from("data_workspace_id nul interdit sur /checkpoint"),
+            });
+        }
+        self.data_workspace_id = Some(workspace_id.hyphenated().to_string());
+        self.validate()?;
+        Ok(self)
     }
 
     /// Construit et vérifie une requête `/checkpoint` en état `PAUSED_RETRYABLE`
@@ -835,6 +860,7 @@ impl WorkerCheckpointRequest {
             action_canonical_digest: None,
             guard_approval_digest: None,
             approval_expires_at: None,
+            data_workspace_id: None,
         };
         req.validate()?;
         Ok(req)
@@ -855,6 +881,9 @@ impl WorkerCheckpointRequest {
         }
         require_canonical_uuid(&self.mission_id, "mission_id")?;
         require_canonical_uuid(&self.attempt_id, "attempt_id")?;
+        if let Some(ref ws_id) = self.data_workspace_id {
+            let _ = require_non_nil_canonical_uuid(ws_id, "data_workspace_id")?;
+        }
         validate_step_identifier(&self.step_id, "step_id")?;
         let raw = decode_checkpoint_b64_and_verify(
             &self.checkpoint_payload_b64,
@@ -2567,6 +2596,8 @@ mod tests {
             action_payload: Some(serde_json::json!({ "sensor": "H25", "qty": 4 })),
             local_state_cursor: None,
             last_event_sequence: Some(2),
+            tenant_id: None,
+            data_workspace_id: None,
         };
         let (b64, ckpt_digest) = blob.to_canonical_b64_with_digest().unwrap();
 

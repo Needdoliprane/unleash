@@ -47,6 +47,8 @@ struct SignedSessionPayload {
     exp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ws: Vec<String>,
 }
 
 fn sign_session_payload(
@@ -150,6 +152,7 @@ struct SessionEntry {
     signed_expiry: Option<i64>,
     last_seen: Instant,
     oidc_end_session_endpoint: Option<String>,
+    authorized_workspaces: Vec<String>,
 }
 
 /// Vue non secrète d'une session authentifiée active.
@@ -165,6 +168,8 @@ pub struct SessionSnapshot {
     pub read_only: bool,
     /// Jeton CSRF associé à cette session (envoyé au navigateur dans `/api/v1/auth/status`).
     pub csrf_token: Zeroizing<String>,
+    /// Slugs canoniques de workspaces métier autorisés pour la session (mode Web autonome OIDC).
+    pub authorized_workspaces: Vec<String>,
 }
 
 impl fmt::Debug for SessionSnapshot {
@@ -174,6 +179,7 @@ impl fmt::Debug for SessionSnapshot {
             .field("actor_label", &self.actor_label)
             .field("display_name", &self.display_name)
             .field("read_only", &self.read_only)
+            .field("authorized_workspaces", &self.authorized_workspaces)
             .field("csrf_token", &"[REDACTED]")
             .finish()
     }
@@ -376,6 +382,30 @@ impl SessionStore {
         read_only: bool,
         oidc_end_session_endpoint: Option<String>,
     ) -> Result<SessionCreateOutcome, WebError> {
+        self.create_or_rotate_with_access_and_workspaces(
+            previous_token,
+            actor_label,
+            display_name,
+            read_only,
+            oidc_end_session_endpoint,
+            Vec::new(),
+        )
+    }
+
+    /// Crée ou fait tourner une session avec son niveau d'accès et ses workspaces autorisés
+    /// (`ovpt.workspaces.v1`, Mandat 55).
+    ///
+    /// # Errors
+    /// Retourne [`WebError::Server`] si l'aléa cryptographique échoue.
+    pub fn create_or_rotate_with_access_and_workspaces(
+        &self,
+        previous_token: Option<&str>,
+        actor_label: String,
+        display_name: Option<String>,
+        read_only: bool,
+        oidc_end_session_endpoint: Option<String>,
+        authorized_workspaces: Vec<String>,
+    ) -> Result<SessionCreateOutcome, WebError> {
         let csrf_token = generate_random_token_256()?;
         let session_id = generate_session_id()?;
         let now_unix = Utc::now().timestamp();
@@ -393,6 +423,7 @@ impl SessionStore {
                     iat: now_unix,
                     exp: now_unix.saturating_add(ttl_secs),
                     end: oidc_end_session_endpoint.clone(),
+                    ws: authorized_workspaces.clone(),
                 },
             )?
         } else {
@@ -440,6 +471,7 @@ impl SessionStore {
             display_name: display_name.clone(),
             read_only,
             csrf_token: csrf_token.clone(),
+            authorized_workspaces: authorized_workspaces.clone(),
         };
 
         guard.insert(
@@ -458,6 +490,7 @@ impl SessionStore {
                     .map(|_| now_unix.saturating_add(ttl_secs)),
                 last_seen: now,
                 oidc_end_session_endpoint,
+                authorized_workspaces,
             },
         );
         drop(guard);
@@ -506,6 +539,7 @@ impl SessionStore {
                 display_name: entry.display_name.clone(),
                 read_only: entry.read_only,
                 csrf_token: entry.csrf_token.clone(),
+                authorized_workspaces: entry.authorized_workspaces.clone(),
             });
         }
 
@@ -541,6 +575,7 @@ impl SessionStore {
             display_name: payload.dn.clone(),
             read_only: payload.ro,
             csrf_token: csrf_token.clone(),
+            authorized_workspaces: payload.ws.clone(),
         };
         guard.insert(
             key,
@@ -555,6 +590,7 @@ impl SessionStore {
                 signed_expiry: Some(payload.exp),
                 last_seen: now,
                 oidc_end_session_endpoint: payload.end,
+                authorized_workspaces: payload.ws,
             },
         );
         Some(snapshot)
@@ -760,6 +796,7 @@ mod tests {
                 iat: now_unix - 540,
                 exp: now_unix + 60,
                 end: None,
+                ws: Vec::new(),
             },
         )
         .unwrap();

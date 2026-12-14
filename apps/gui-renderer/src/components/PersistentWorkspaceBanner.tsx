@@ -1,19 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { ArrowLeft, Cpu, ShieldCheck } from "lucide-react";
-import { sanitizeHttpsUrl, type PersistentWorkspaceStatus } from "../ipc/webBridge";
+import { ArrowLeft, Cpu, Lock, ShieldCheck } from "lucide-react";
+import {
+  formatReadableWorkspaceLabel,
+  formatWorkspaceScopeTooltip,
+  sanitizeHttpsUrl,
+  type DataWorkspaceScopeStatus,
+  type PersistentWorkspaceStatus,
+} from "../ipc/webBridge";
 
 export type PersistentWorkspaceBannerProps = {
   readonly workspace: PersistentWorkspaceStatus;
+  readonly dataWorkspaceScope?: DataWorkspaceScopeStatus | null;
   readonly connected: boolean;
 };
 
 export function PersistentWorkspaceBanner({
   workspace,
+  dataWorkspaceScope = null,
   connected,
 }: PersistentWorkspaceBannerProps) {
   const safeReturnUrl = workspace.return_url ? sanitizeHttpsUrl(workspace.return_url) : null;
   const guardRequired = workspace.guardport_mode === "required_fail_closed";
+  const effectiveScope: DataWorkspaceScopeStatus | null =
+    dataWorkspaceScope ??
+    (workspace.data_workspace_id || workspace.data_workspace_slug || workspace.data_workspace_label
+      ? {
+          workspace_id: workspace.data_workspace_id ?? null,
+          slug: workspace.data_workspace_slug ?? "workspace",
+          label: formatReadableWorkspaceLabel(
+            workspace.data_workspace_label,
+            workspace.data_workspace_slug,
+          ),
+          allow_public_workspace_read: workspace.allow_public_workspace_read === true,
+          confined: true,
+          authorized_workspaces: [],
+        }
+      : null);
+  const scopeLabel = effectiveScope
+    ? formatReadableWorkspaceLabel(effectiveScope.label, effectiveScope.slug)
+    : null;
+  const scopeTooltip = effectiveScope ? formatWorkspaceScopeTooltip(effectiveScope) : null;
 
   return (
     <div
@@ -31,6 +58,17 @@ export function PersistentWorkspaceBanner({
           <strong className="persistent-workspace-name" data-testid="persistent-workspace-label">
             {workspace.label}
           </strong>
+        ) : null}
+        {scopeLabel && scopeTooltip ? (
+          <span
+            className="persistent-workspace-pill persistent-workspace-pill-ok"
+            data-testid="data-workspace-scope-badge"
+            title={scopeTooltip}
+            aria-label={`Workspace : ${scopeLabel} — ${scopeTooltip}`}
+          >
+            <Lock size={13} strokeWidth={2} aria-hidden="true" />
+            <span>Workspace : {scopeLabel}</span>
+          </span>
         ) : null}
       </div>
 

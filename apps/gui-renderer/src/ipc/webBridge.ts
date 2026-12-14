@@ -24,6 +24,15 @@ export type WebCapabilities = {
   readonly remote_oauth: boolean;
 };
 
+export type DataWorkspaceScopeStatus = {
+  readonly workspace_id: string | null;
+  readonly slug: string;
+  readonly label: string;
+  readonly allow_public_workspace_read: boolean;
+  readonly confined: boolean;
+  readonly authorized_workspaces: readonly string[];
+};
+
 export type PersistentWorkspaceStatus = {
   readonly workspace_id: string;
   readonly tenant_id: string;
@@ -33,6 +42,10 @@ export type PersistentWorkspaceStatus = {
   readonly c14_relay_configured: boolean;
   readonly model_profile_id: string | null;
   readonly allow_local_api_keys: boolean;
+  readonly data_workspace_id?: string | null;
+  readonly data_workspace_slug?: string | null;
+  readonly data_workspace_label?: string | null;
+  readonly allow_public_workspace_read?: boolean;
 };
 
 export type WebAuthStatus = {
@@ -48,6 +61,7 @@ export type WebAuthStatus = {
   readonly capabilities: WebCapabilities;
   readonly persistent_workspace?: PersistentWorkspaceStatus | null;
   readonly scribe_public_url?: string | null;
+  readonly data_workspace_scope?: DataWorkspaceScopeStatus | null;
 };
 
 export type WebLogoutResult = {
@@ -176,6 +190,45 @@ export function sanitizeScribePublicUrl(rawUrl: string): string | null {
   }
 }
 
+const UUID_V4_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function formatReadableWorkspaceLabel(label?: string | null, slug?: string | null): string {
+  const cleanLabel = typeof label === "string" ? label.trim() : "";
+  if (cleanLabel.length > 0 && !UUID_V4_LIKE_RE.test(cleanLabel)) {
+    return cleanLabel;
+  }
+  const cleanSlug = typeof slug === "string" ? slug.trim() : "";
+  if (cleanSlug.length === 0 || UUID_V4_LIKE_RE.test(cleanSlug)) {
+    return "Workspace actif";
+  }
+  if (cleanSlug.toLowerCase() === "public") {
+    return "Commun";
+  }
+  const stripped = cleanSlug.replace(/^ws[-_]/i, "");
+  const parts = stripped
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) =>
+      part.length <= 3 && /^[a-z]+$/i.test(part)
+        ? part.toUpperCase()
+        : `${part.slice(0, 1).toUpperCase()}${part.slice(1)}`,
+    );
+  return parts.length > 0 ? parts.join(" ") : "Workspace actif";
+}
+
+export function formatWorkspaceScopeTooltip(
+  scope: Pick<DataWorkspaceScopeStatus, "allow_public_workspace_read" | "confined">,
+): string {
+  if (scope.confined) {
+    return scope.allow_public_workspace_read
+      ? "Confiné à ce workspace (+ Commun en lecture)"
+      : "Confiné à ce workspace uniquement";
+  }
+  return scope.allow_public_workspace_read
+    ? "Périmètre actif (+ Commun en lecture)"
+    : "Périmètre actif pour vos workflows";
+}
+
 export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   const rec = asPlainObject(value);
   if (!rec) {
@@ -261,6 +314,18 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
         typeof pw.model_profile_id === "string" && pw.model_profile_id.trim().length > 0
           ? pw.model_profile_id.trim()
           : null;
+      const dataWorkspaceId =
+        typeof pw.data_workspace_id === "string" && pw.data_workspace_id.trim().length > 0
+          ? pw.data_workspace_id.trim()
+          : null;
+      const dataWorkspaceSlug =
+        typeof pw.data_workspace_slug === "string" && pw.data_workspace_slug.trim().length > 0
+          ? pw.data_workspace_slug.trim()
+          : null;
+      const dataWorkspaceLabel =
+        typeof pw.data_workspace_label === "string" && pw.data_workspace_label.trim().length > 0
+          ? pw.data_workspace_label.trim()
+          : null;
       persistentWorkspace = {
         workspace_id: pw.workspace_id.trim(),
         tenant_id: pw.tenant_id.trim(),
@@ -270,6 +335,48 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
         c14_relay_configured: pw.c14_relay_configured,
         model_profile_id: modelProfileId,
         allow_local_api_keys: pw.allow_local_api_keys,
+        ...(dataWorkspaceId !== null ? { data_workspace_id: dataWorkspaceId } : {}),
+        ...(dataWorkspaceSlug !== null ? { data_workspace_slug: dataWorkspaceSlug } : {}),
+        ...(dataWorkspaceLabel !== null ? { data_workspace_label: dataWorkspaceLabel } : {}),
+        ...(typeof pw.allow_public_workspace_read === "boolean"
+          ? { allow_public_workspace_read: pw.allow_public_workspace_read }
+          : {}),
+      };
+    }
+  }
+
+  let dataWorkspaceScope: DataWorkspaceScopeStatus | null | undefined;
+  if (rec.data_workspace_scope !== undefined) {
+    if (rec.data_workspace_scope === null) {
+      dataWorkspaceScope = null;
+    } else {
+      const ws = asPlainObject(rec.data_workspace_scope);
+      if (
+        !ws ||
+        typeof ws.slug !== "string" ||
+        ws.slug.trim().length === 0 ||
+        typeof ws.label !== "string" ||
+        typeof ws.allow_public_workspace_read !== "boolean" ||
+        typeof ws.confined !== "boolean"
+      ) {
+        return null;
+      }
+      const wsId =
+        typeof ws.workspace_id === "string" && ws.workspace_id.trim().length > 0
+          ? ws.workspace_id.trim()
+          : null;
+      const authorizedWorkspaces = Array.isArray(ws.authorized_workspaces)
+        ? ws.authorized_workspaces
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => item.trim())
+        : [];
+      dataWorkspaceScope = {
+        workspace_id: wsId,
+        slug: ws.slug.trim(),
+        label: formatReadableWorkspaceLabel(ws.label, ws.slug),
+        allow_public_workspace_read: ws.allow_public_workspace_read,
+        confined: ws.confined,
+        authorized_workspaces: authorizedWorkspaces,
       };
     }
   }
@@ -295,6 +402,7 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     },
     ...(persistentWorkspace !== undefined ? { persistent_workspace: persistentWorkspace } : {}),
     ...(scribePublicUrl !== null ? { scribe_public_url: scribePublicUrl } : {}),
+    ...(dataWorkspaceScope !== undefined ? { data_workspace_scope: dataWorkspaceScope } : {}),
   };
 }
 

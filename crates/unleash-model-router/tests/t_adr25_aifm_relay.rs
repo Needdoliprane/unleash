@@ -457,6 +457,7 @@ fn sample_request(allow_external: bool) -> AifmLlmRelayRequest {
         documents: None,
         max_output_tokens: Some(512),
         provider_id: Some(String::from("c14-haiku")),
+        workspace_id: None,
         allow_external,
     }
 }
@@ -1092,5 +1093,123 @@ fn t_adr25_canonical_utf8_json_uses_serde_json_ryu_floats_and_unicode() -> TestR
         text,
         "{\"accent\":\"é\",\"del\":\"\u{007f}\",\"emoji\":\"🚀\",\"large16\":1e+16,\"large20\":1e+20,\"neg_zero\":-0.0,\"small\":0.00001,\"tiny\":1e-7}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_m55_c14_relay_enforces_workspace_least_privilege_before_network_io() -> TestResult {
+    let mat = generate_mtls_test_material()?;
+    let server = LoopbackMtlsRelayServer::start(Arc::clone(&mat.server_config)).await?;
+    let ws_b = Uuid::from_u128(0xbbbb_bbbb_bbbb_4bbb_8bbb_bbbb_bbbb_bbbb);
+    let ws_c = Uuid::from_u128(0xcccc_cccc_cccc_4ccc_8ccc_cccc_cccc_cccc);
+    let ws_d = Uuid::from_u128(0xdddd_dddd_dddd_4ddd_8ddd_dddd_dddd_dddd);
+    let ws_pub = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+
+    let tokens: Arc<dyn AifmRelayTokenProvider> =
+        Arc::new(RotatingTokenProvider::new(["m55-tok-1", "m55-tok-2"]));
+    let cfg = AifmC14RelayConfig::new(
+        server.base_url(),
+        mat.ca_pem.clone(),
+        mat.client_identity_pem.clone(),
+    )
+    .with_locked_workspace_scope(ws_b, true, Some(ws_pub));
+    let transport = AifmC14RelayTransport::new(cfg, Arc::clone(&tokens))?;
+    let corr1 = Uuid::parse_str(CORR_1)?;
+
+    // 1. Call without override -> auto-attaches X-OVPT-Workspace-Id: B and JSON body workspace_id: B.
+    server.push_v2_json(CORR_1, &sample_response_json(CORR_1));
+    let resp_b = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-m55-ws-b",
+            corr1,
+            &sample_request(true),
+        )
+        .await?;
+    assert_eq!(resp_b.correlation_id, CORR_1);
+    let captured_b = server.captured();
+    assert_eq!(captured_b.len(), 1);
+    assert_eq!(
+        captured_b[0]
+            .headers
+            .get("x-ovpt-workspace-id")
+            .map(String::as_str),
+        Some(ws_b.hyphenated().to_string().as_str())
+    );
+    let body_b_json: serde_json::Value = serde_json::from_slice(&captured_b[0].body)?;
+    assert_eq!(
+        body_b_json.get("workspace_id").and_then(|v| v.as_str()),
+        Some(ws_b.hyphenated().to_string().as_str())
+    );
+
+    // 2. Read targeting public workspace P -> allowed when allow_public_workspace_read == true.
+    server.push_v2_json(CORR_1, &sample_response_json(CORR_1));
+    let req_pub = sample_request(true).with_workspace_id(ws_pub)?;
+    let resp_pub = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-m55-ws-pub",
+            corr1,
+            &req_pub,
+        )
+        .await?;
+    assert_eq!(resp_pub.correlation_id, CORR_1);
+    let captured_pub = server.captured();
+    assert_eq!(captured_pub.len(), 2);
+    assert_eq!(
+        captured_pub[1]
+            .headers
+            .get("x-ovpt-workspace-id")
+            .map(String::as_str),
+        Some(ws_pub.hyphenated().to_string().as_str())
+    );
+
+    // 3. Prompt/tool override attempting to query workspace D or C -> REJECTED LOCALLY with 0 TCP hits!
+    for forbidden_ws in [ws_d, ws_c] {
+        let req_override = sample_request(true).with_workspace_id(forbidden_ws)?;
+        let err = transport
+            .relay_with_correlation(
+                ModelPolicy::AllowedBounded,
+                DataLocality::ApprovedRemote,
+                "idem-m55-override",
+                corr1,
+                &req_override,
+            )
+            .await
+            .expect_err("cross-workspace override must fail closed before network I/O");
+        assert!(
+            matches!(err, AifmRelayError::WorkspaceScopeViolation { .. }),
+            "expected WorkspaceScopeViolation for {forbidden_ws}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        server.captured().len(),
+        2,
+        "0 TCP requests may leave the worker on cross-workspace override attempts"
+    );
+
+    // 4. When allow_public_workspace_read == false, even public workspace P is denied locally (0 hits).
+    let strict_cfg =
+        AifmC14RelayConfig::new(server.base_url(), mat.ca_pem, mat.client_identity_pem)
+            .with_locked_workspace_scope(ws_b, false, Some(ws_pub));
+    let strict_transport = AifmC14RelayTransport::new(strict_cfg, tokens)?;
+    let err_pub_denied = strict_transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-m55-pub-denied",
+            corr1,
+            &req_pub,
+        )
+        .await
+        .expect_err("public read must be denied when allow_public_workspace_read=false");
+    assert!(matches!(
+        err_pub_denied,
+        AifmRelayError::WorkspaceScopeViolation { .. }
+    ));
+    assert_eq!(server.captured().len(), 2);
+
     Ok(())
 }

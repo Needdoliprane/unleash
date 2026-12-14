@@ -543,6 +543,43 @@ pub struct GuardEvaluateRequest {
     /// Résolution humaine d'approbation soumise en Phase 2 (`Option::None` en Phase 1).
     #[serde(default)]
     pub approval_resolution: Option<GuardApprovalResolution>,
+    /// Identifiant UUID canonique du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    /// Slug normalisé optionnel du workspace métier/données (`ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+}
+
+fn read_runtime_data_workspace_env() -> (Option<String>, Option<String>) {
+    let raw_id = std::env::var("AIFM_DATA_WORKSPACE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AIGUARD_DATA_WORKSPACE_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let id = raw_id.and_then(|s| {
+        let parsed = uuid::Uuid::parse_str(s.trim()).ok()?;
+        (!parsed.is_nil()).then(|| parsed.hyphenated().to_string())
+    });
+    let slug = std::env::var("AIFM_DATA_WORKSPACE_SLUG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AIGUARD_DATA_WORKSPACE_SLUG")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    (id, slug)
 }
 
 impl GuardEvaluateRequest {
@@ -554,6 +591,7 @@ impl GuardEvaluateRequest {
     ) -> Self {
         let is_invocation = intent.subject.kind() == SubjectKind::Invocation;
         let is_replay = intent.subject.kind() == SubjectKind::Replay;
+        let (data_workspace_id, data_workspace_slug) = read_runtime_data_workspace_env();
         Self {
             evaluation_id,
             previous_evaluation_id: None,
@@ -588,7 +626,21 @@ impl GuardEvaluateRequest {
             action_deadline: intent.action_deadline,
             isolation_requirements: intent.isolation_requirements.clone(),
             approval_resolution: None,
+            data_workspace_id,
+            data_workspace_slug,
         }
+    }
+
+    /// Attache explicitement le périmètre workspace métier (`ovpt.workspaces.v1`) à la requête `GuardPort`.
+    #[must_use]
+    pub fn with_data_workspace(
+        mut self,
+        data_workspace_id: impl Into<String>,
+        data_workspace_slug: Option<String>,
+    ) -> Self {
+        self.data_workspace_id = Some(data_workspace_id.into());
+        self.data_workspace_slug = data_workspace_slug;
+        self
     }
 }
 

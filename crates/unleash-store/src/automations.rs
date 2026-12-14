@@ -1128,6 +1128,9 @@ pub struct SupervisionCheckpointRecord {
     pub created_at_ms: TimestampMs,
     /// Horodatage de décision éventuel.
     pub decided_at_ms: Option<TimestampMs>,
+    /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
 }
 
 /// Résultat d'une mutation sur `supervision_checkpoints`.
@@ -1803,21 +1806,7 @@ impl UnleashStore {
         &self,
         req: RecordSupervisionCheckpointRequest,
     ) -> Result<SupervisionCheckpointCommit, StoreError> {
-        require_non_empty(&req.checkpoint_id, "checkpoint_id")?;
-        require_non_empty(&req.checkpoint_name, "checkpoint_name")?;
-        require_non_empty(&req.effect_state, "effect_state")?;
-        if req.ordinal == 0 {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "ordinal de checkpoint doit être >= 1".to_owned(),
-            });
-        }
-        if req.observation_status == SupervisionObservationStatus::Unknown && req.safe_to_continue {
-            return Err(contract_err(
-                ReasonCode::ContractRejected,
-                "observation_status='unknown' interdit safe_to_continue=true",
-            ));
-        }
+        validate_record_supervision_checkpoint_req(&req)?;
         let digest = compute_idempotent_command_digest(
             "RecordSupervisionCheckpoint",
             req.authority_generation,
@@ -1874,13 +1863,18 @@ impl UnleashStore {
                     result_ref: Some(format!("supervision-checkpoint:{}", req.checkpoint_id)),
                 },
             )?;
+            let run_workspace_id = resolve_run_data_workspace_id_tx(
+                tx,
+                req.run_id,
+                cfg.data_workspace_id.as_deref(),
+            )?;
             tx.execute(
                 "INSERT INTO supervision_checkpoints
                  (checkpoint_id, run_id, step_id, checkpoint_name, ordinal, observation_status,
                   safe_to_continue, effect_state, observation_evidence_id, supervisor_invocation_id,
                   decision, decision_reason, decision_evidence_bundle_id, state, revision,
-                  created_at_ms, decided_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, 'open', 1, ?11, NULL)",
+                  created_at_ms, decided_at_ms, data_workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, 'open', 1, ?11, NULL, ?12)",
                 params![
                     req.checkpoint_id,
                     req.run_id.to_string(),
@@ -1893,6 +1887,7 @@ impl UnleashStore {
                     req.observation_evidence_id,
                     req.supervisor_invocation_id.map(|id| id.to_string()),
                     now.as_i64(),
+                    run_workspace_id,
                 ],
             )?;
             let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
@@ -1924,6 +1919,48 @@ impl UnleashStore {
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             decide_supervision_checkpoint_tx(tx, &cfg, now, &req, digest)
+        })
+    }
+
+    /// Vérifie fail-closed qu'un point de contrôle persisté appartient exactement au
+    /// `data_workspace_id` attendu avant toute reprise (zéro reprise croisée entre workspaces, Mandat 55).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si le checkpoint est absent, ou
+    /// [`StoreError::ContractViolation`] si `expected_data_workspace_id` est nul ou diverge
+    /// du `data_workspace_id` scellé sur le checkpoint.
+    pub fn verify_checkpoint_workspace_identity(
+        &self,
+        checkpoint_id: &str,
+        expected_data_workspace_id: Uuid,
+    ) -> Result<SupervisionCheckpointRecord, StoreError> {
+        if expected_data_workspace_id.is_nil() {
+            return Err(StoreError::ContractViolation {
+                reason: None,
+                message: String::from("expected_data_workspace_id nul interdit"),
+            });
+        }
+        let expected_str = expected_data_workspace_id.hyphenated().to_string();
+        let checkpoint_id_owned = checkpoint_id.to_owned();
+        self.read_snapshot(move |conn, _| {
+            let ckpt = read_supervision_checkpoint_conn(conn, &checkpoint_id_owned)?;
+            match ckpt.data_workspace_id.as_deref() {
+                Some(actual) if actual == expected_str => Ok(ckpt),
+                Some(actual) => Err(StoreError::ContractViolation {
+                    reason: None,
+                    message: format!(
+                        "reprise checkpoint croisée interdite : checkpoint '{}' appartient au workspace '{actual}', refusé pour '{expected_str}'",
+                        ckpt.checkpoint_id
+                    ),
+                }),
+                None => Err(StoreError::ContractViolation {
+                    reason: None,
+                    message: format!(
+                        "reprise checkpoint refusée : checkpoint '{}' sans data_workspace_id scellé",
+                        ckpt.checkpoint_id
+                    ),
+                }),
+            }
         })
     }
 
@@ -3830,7 +3867,7 @@ fn read_supervision_checkpoint_conn(
             "SELECT checkpoint_id, run_id, step_id, checkpoint_name, ordinal, observation_status,
                     safe_to_continue, effect_state, observation_evidence_id, supervisor_invocation_id,
                     decision, decision_reason, decision_evidence_bundle_id, state, revision,
-                    created_at_ms, decided_at_ms
+                    created_at_ms, decided_at_ms, data_workspace_id
              FROM supervision_checkpoints
              WHERE checkpoint_id = ?1",
             [checkpoint_id],
@@ -3866,6 +3903,7 @@ fn parse_checkpoint_row(
     let revision_i64: i64 = row.get(14)?;
     let created_at_ms: i64 = row.get(15)?;
     let decided_at_ms: Option<i64> = row.get(16)?;
+    let data_workspace_id: Option<String> = row.get(17)?;
 
     let parsed = (|| -> Result<SupervisionCheckpointRecord, StoreError> {
         Ok(SupervisionCheckpointRecord {
@@ -3889,6 +3927,7 @@ fn parse_checkpoint_row(
             revision: Revision::new(u64::try_from(revision_i64).unwrap_or(0)),
             created_at_ms: TimestampMs::new(created_at_ms),
             decided_at_ms: decided_at_ms.map(TimestampMs::new),
+            data_workspace_id,
         })
     })();
     Ok(parsed)
@@ -4208,4 +4247,41 @@ pub(crate) fn contract_err(reason: ReasonCode, message: impl Into<String>) -> St
         reason: Some(reason),
         message: message.into(),
     }
+}
+
+fn validate_record_supervision_checkpoint_req(
+    req: &RecordSupervisionCheckpointRequest,
+) -> Result<(), StoreError> {
+    require_non_empty(&req.checkpoint_id, "checkpoint_id")?;
+    require_non_empty(&req.checkpoint_name, "checkpoint_name")?;
+    require_non_empty(&req.effect_state, "effect_state")?;
+    if req.ordinal == 0 {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "ordinal de checkpoint doit être >= 1".to_owned(),
+        });
+    }
+    if req.observation_status == SupervisionObservationStatus::Unknown && req.safe_to_continue {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            "observation_status='unknown' interdit safe_to_continue=true",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_run_data_workspace_id_tx(
+    tx: &Transaction<'_>,
+    run_id: RunId,
+    fallback: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    let from_run: Option<String> = tx
+        .query_row(
+            "SELECT data_workspace_id FROM workflow_runs WHERE run_id = ?1",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(from_run.or_else(|| fallback.map(str::to_owned)))
 }

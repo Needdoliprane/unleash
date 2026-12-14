@@ -365,6 +365,8 @@ fn sample_invocation_broker_request(seed: u128) -> BrokerGuardEvaluateRequest {
             ]),
         },
         approval_resolution: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
     }
 }
 
@@ -1259,5 +1261,37 @@ async fn t_adr25_sec01_broker_propagates_ai_guard_canonical_approval_digest_in_p
         "Phase 2 MUST propagate AI-Guard's canonical approval_digest from Phase 1 verbatim!"
     );
 
+    Ok(())
+}
+
+#[test]
+fn t_m55_guard_v1_1_projects_data_workspace_attributes_within_closed_schema() -> TestResult {
+    let ws_b = uuid::Uuid::from_u128(0xbbbb_bbbb_bbbb_4bbb_8bbb_bbbb_bbbb_bbbb);
+    let broker_req = sample_invocation_broker_request(9_000)
+        .with_data_workspace(ws_b.hyphenated().to_string(), Some(String::from("ws-rh")));
+    let wire_req = GuardEvaluateRequestV1_1::from_broker_request(
+        &broker_req,
+        CONTRACT_VERSION_V1_1,
+        String::from("req-m55-ws-b"),
+        APPROVAL_V1_PROFILE_ID,
+    )?;
+    assert_eq!(
+        wire_req
+            .attributes
+            .get("data_workspace_id")
+            .map(String::as_str),
+        Some(ws_b.hyphenated().to_string().as_str())
+    );
+    assert_eq!(
+        wire_req
+            .attributes
+            .get("data_workspace_slug")
+            .map(String::as_str),
+        Some("ws-rh")
+    );
+    // Strict JSON round-trip with #[serde(deny_unknown_fields)] (matches ai-guard wire contract)
+    let json_text = serde_json::to_string(&wire_req)?;
+    let decoded: GuardEvaluateRequestV1_1 = unleash_protocol::from_json_str_strict(&json_text)?;
+    assert_eq!(decoded.attributes, wire_req.attributes);
     Ok(())
 }

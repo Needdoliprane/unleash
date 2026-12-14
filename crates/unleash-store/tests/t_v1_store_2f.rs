@@ -2926,3 +2926,134 @@ fn t_wave2f_authority_lineage_unknown_outcomes_and_scope_freezes() -> TestResult
     store.shutdown()?;
     Ok(())
 }
+
+fn commit_m55_scoped_workflow_run(
+    store: &UnleashStore,
+    fx: &CoreFixture,
+    ws_run_id: RunId,
+) -> TestResult {
+    let mut payload = serde_json::Map::new();
+    payload.insert("run_id".to_owned(), json!(ws_run_id.to_string()));
+    store.commit_command(unleash_store::CommitCommandRequest {
+        actor_id: fx.actor_id.clone(),
+        envelope: unleash_protocol::CommandEnvelope {
+            protocol_version: unleash_protocol::ProtocolVersion,
+            request_id: req_id(901),
+            command_id: cmd_id(901),
+            authority_generation: fx.authority,
+            actor_ref: Some(fx.actor_id.to_string()),
+            project_id: Some(fx.project_id),
+            aggregate_id: ws_run_id.as_uuid(),
+            expected_revision: Revision::new(0),
+            command_type: "CreateWorkflowRun".to_owned(),
+            payload,
+        },
+        target_aggregate: unleash_store::AggregateKind::WorkflowRun,
+        operation_id: None,
+        receipt_state: unleash_protocol::ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: unleash_store::CommandMutation::CreateWorkflowRun {
+            run_id: ws_run_id,
+            mission_id: fx.mission_id,
+            workflow_version_id: fx.workflow_version_id.clone(),
+            purpose: "operational".to_owned(),
+            candidate_ref: None,
+            predecessor_run_id: None,
+            selection_reason: "m55-workspace-b".to_owned(),
+            effective_bundle_hash: fx.bundle_hash,
+        },
+        events: Vec::new(),
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    })?;
+    Ok(())
+}
+
+#[test]
+fn t_m55_store_persists_data_workspace_id_and_blocks_cross_workspace_checkpoint_resume()
+-> TestResult {
+    let ws_b = Uuid::from_u128(0xbbbb_bbbb_bbbb_4bbb_8bbb_bbbb_bbbb_bbbb);
+    let ws_d = Uuid::from_u128(0xdddd_dddd_dddd_4ddd_8ddd_dddd_dddd_dddd);
+    let ws_b_str = ws_b.hyphenated().to_string();
+
+    let dir = local_test_dir("m55-store-ws-b")?;
+    let cfg = StoreConfig::new(dir.path().join("store")).with_data_workspace_id(ws_b);
+    let store = UnleashStore::open(cfg)?;
+    store.initialize_daemon_principals()?;
+    let fx = seed_core_fixture(&store)?;
+
+    // 1. Create a workflow_run via CommandMutation -> data_workspace_id persisted in workflow_runs
+    let ws_run_id = RunId::from_uuid(Uuid::from_u128(0x5501_0000_4000_8000_0000_0000_0000_0001));
+    commit_m55_scoped_workflow_run(&store, &fx, ws_run_id)?;
+
+    let persisted_run_ws: Option<String> = store.read_snapshot({
+        let run_str = ws_run_id.to_string();
+        move |conn, _| {
+            Ok(conn.query_row(
+                "SELECT data_workspace_id FROM workflow_runs WHERE run_id = ?1",
+                [run_str],
+                |r| r.get(0),
+            )?)
+        }
+    })?;
+    assert_eq!(persisted_run_ws.as_deref(), Some(ws_b_str.as_str()));
+
+    // 2. Record supervision checkpoint -> inherits data_workspace_id = B
+    let cp_commit = store.record_supervision_checkpoint(RecordSupervisionCheckpointRequest {
+        command_id: cmd_id(902),
+        request_id: req_id(902),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        checkpoint_id: "cp-m55-ws-b".to_owned(),
+        run_id: fx.run_id,
+        step_id: fx.step_id,
+        checkpoint_name: "guardport-approval".to_owned(),
+        ordinal: 1,
+        observation_status: SupervisionObservationStatus::Observed,
+        safe_to_continue: true,
+        effect_state: "waiting_human_approval".to_owned(),
+        observation_evidence_id: None,
+        supervisor_invocation_id: Some(fx.invocation_id),
+    })?;
+    assert_eq!(
+        cp_commit.checkpoint.data_workspace_id.as_deref(),
+        Some(ws_b_str.as_str())
+    );
+
+    // 3. Cross-workspace checkpoint resume: worker on B succeeds, worker on D is REJECTED fail-closed!
+    let verified_b = store.verify_checkpoint_workspace_identity("cp-m55-ws-b", ws_b)?;
+    assert_eq!(
+        verified_b.data_workspace_id.as_deref(),
+        Some(ws_b_str.as_str())
+    );
+    let denied_d = store.verify_checkpoint_workspace_identity("cp-m55-ws-b", ws_d);
+    assert!(
+        matches!(denied_d, Err(StoreError::ContractViolation { .. })),
+        "checkpoint belonging to B must NEVER be resumed by worker started on D, got: {denied_d:?}"
+    );
+
+    // 4. Create report snapshot -> persists data_workspace_id = B
+    let report =
+        store.create_report_snapshot(unleash_store::reports::CreateReportSnapshotRequest {
+            command_id: cmd_id(903),
+            request_id: req_id(903),
+            actor_id: fx.actor_id,
+            authority_generation: fx.authority,
+            project_id: Some(fx.project_id),
+            subject_kind: "run".to_owned(),
+            subject_id: ws_run_id.to_string(),
+            boundary: unleash_store::reports::REPORT_BOUNDARY_CURRENT_SNAPSHOT.to_owned(),
+            format: unleash_store::reports::ReportFormat::Markdown,
+            sections: vec!["outcome".to_owned()],
+            created_by_principal_id: fx.principal_id,
+        })?;
+    assert_eq!(
+        report.report.data_workspace_id.as_deref(),
+        Some(ws_b_str.as_str())
+    );
+
+    store.shutdown()?;
+    Ok(())
+}

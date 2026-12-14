@@ -368,6 +368,10 @@ impl PairedLocalProConfig {
             generation: Some(self.generation),
             pod_uid: None,
             checkpoint_digest: None,
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            allow_public_workspace_read: None,
+            public_workspace_id: None,
         })
     }
 

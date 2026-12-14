@@ -7,6 +7,8 @@ import { AiLogicAssistButton } from "../../components/ui/AiLogicAssistModal";
 import { StructuredDetailModal } from "../../components/ui/StructuredDetailModal";
 import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
 import { SmartField } from "../../components/SmartField";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
+import { formatReadableWorkspaceLabel, formatWorkspaceScopeTooltip } from "../../ipc/webBridge";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import {
@@ -175,6 +177,13 @@ function decodePolicySummary(value: unknown): PolicySummaryView {
 }
 
 export function GuardSettings({ transport }: { transport: TransportAdapter }) {
+  const { dataWorkspaceScope } = useRuntimeContext();
+  const activeWorkspaceLabel = dataWorkspaceScope
+    ? formatReadableWorkspaceLabel(dataWorkspaceScope.label, dataWorkspaceScope.slug)
+    : null;
+  const activeWorkspaceTooltip = dataWorkspaceScope
+    ? formatWorkspaceScopeTooltip(dataWorkspaceScope)
+    : null;
   const [attempt, setAttempt] = useState(0);
   const [policyScopeKind, setPolicyScopeKind] = useState<"project" | "global">("project");
   const [targetIsolationEdit, setTargetIsolation] = useState<{
@@ -387,6 +396,15 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                       <p className="space-subtitle">
                         {targetLabel} · {formatEnumLabel(item.classification)}
                       </p>
+                      {activeWorkspaceLabel && activeWorkspaceTooltip ? (
+                        <p
+                          className="space-subtitle"
+                          data-testid="guard-approval-workspace-badge"
+                          title={activeWorkspaceTooltip}
+                        >
+                          <span className="badge">Workspace : {activeWorkspaceLabel}</span>
+                        </p>
+                      ) : null}
                       {expiresAtLabel ? (
                         <p className="space-subtitle">
                           Échéance{" "}

@@ -30,6 +30,7 @@ use crate::wire::{
     validate_git_revision_40,
 };
 use crate::wire_v2::{validate_pod_uid, validate_strict_https_endpoint_url};
+use crate::workspace_scope::{DataWorkspaceScope, DataWorkspaceSource};
 
 /// Seuil minimal par défaut d'espace disque libre exigé sur `data_root` (`1 GiB`).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1_073_741_824;
@@ -178,6 +179,10 @@ pub struct InstallationTrustConfig {
     pub pod_uid: Option<String>,
     /// Empreinte `checkpoint_digest` (`sha256:<64hex>`) attendue pour la reprise Pod 2.
     pub checkpoint_digest: Option<String>,
+    /// Identifiant UUID optionnel du tenant associé (utilisé pour l'étanchéité de reprise checkpoint).
+    pub tenant_id: Option<Uuid>,
+    /// Périmètre immuable Workspace métier/données verrouillé au démarrage (`ovpt.workspaces.v1`, Mandat 55).
+    pub data_workspace_scope: Option<DataWorkspaceScope>,
 }
 
 impl fmt::Debug for InstallationTrustConfig {
@@ -205,6 +210,8 @@ impl fmt::Debug for InstallationTrustConfig {
             )
             .field("pod_uid", &self.pod_uid)
             .field("checkpoint_digest", &self.checkpoint_digest)
+            .field("tenant_id", &self.tenant_id)
+            .field("data_workspace_scope", &self.data_workspace_scope)
             .finish()
     }
 }
@@ -298,6 +305,28 @@ pub struct WorkerBootstrapConfigV2 {
     /// Empreinte `checkpoint_digest` (`sha256:<64hex>`) attendue pour la reprise Pod 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_digest: Option<String>,
+    /// Identifiant UUID non-nil du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_uuid_strict",
+        serialize_with = "serialize_optional_uuid_canonical"
+    )]
+    pub data_workspace_id: Option<Uuid>,
+    /// Slug canonique ASCII du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+    /// Autorise la lecture seule du workspace `public` selon la politique C12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_public_workspace_read: Option<bool>,
+    /// Identifiant UUID non-nil optionnel du workspace `public` du tenant.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_uuid_strict",
+        serialize_with = "serialize_optional_uuid_canonical"
+    )]
+    pub public_workspace_id: Option<Uuid>,
 }
 
 impl fmt::Debug for WorkerBootstrapConfigV2 {
@@ -336,6 +365,13 @@ impl fmt::Debug for WorkerBootstrapConfigV2 {
             .field("generation", &self.generation)
             .field("pod_uid", &self.pod_uid)
             .field("checkpoint_digest", &self.checkpoint_digest)
+            .field("data_workspace_id", &self.data_workspace_id)
+            .field("data_workspace_slug", &self.data_workspace_slug)
+            .field(
+                "allow_public_workspace_read",
+                &self.allow_public_workspace_read,
+            )
+            .field("public_workspace_id", &self.public_workspace_id)
             .finish()
     }
 }
@@ -430,8 +466,18 @@ impl WorkerBootstrapConfigV2 {
             })?;
         }
 
+        let cfg_ws_source = DataWorkspaceSource {
+            data_workspace_id: self.data_workspace_id.map(|id| id.hyphenated().to_string()),
+            data_workspace_slug: self.data_workspace_slug.clone(),
+            allow_public_workspace_read: self.allow_public_workspace_read,
+            public_workspace_id: self
+                .public_workspace_id
+                .map(|id| id.hyphenated().to_string()),
+        };
+
         let v1 = self.as_v1_projection();
-        let (mut validated, material) = v1.validate_and_load()?;
+        let (mut validated, material) =
+            v1.validate_and_load_with_workspace_source(Some(&cfg_ws_source))?;
         validated.trust.allow_external = self.allow_external;
         validated.trust.model_policy = self.model_policy;
         validated
@@ -444,12 +490,17 @@ impl WorkerBootstrapConfigV2 {
             .trust
             .checkpoint_digest
             .clone_from(&self.checkpoint_digest);
+        validated.trust.tenant_id = self.tenant_id;
         Ok((validated, material))
     }
 }
 
 /// Configuration bootstrap unifiée `v1` (`ADR-24`) ou `v2` (`ADR-25`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Configuration bootstrap chargée une seule fois au démarrage du worker ; préserve la compatibilité API publique V1/V2 sans double indirection."
+)]
 pub enum WorkerBootstrapConfig {
     /// Configuration historique `unleash.aifm-bootstrap-config.v1`.
     V1(AifmBootstrapConfig),
@@ -705,7 +756,14 @@ impl AifmBootstrapConfig {
     pub fn validate_and_load(
         &self,
     ) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
-        let trust = self.validate_trust_config()?;
+        self.validate_and_load_with_workspace_source(None)
+    }
+
+    pub(crate) fn validate_and_load_with_workspace_source(
+        &self,
+        workspace_source: Option<&DataWorkspaceSource>,
+    ) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
+        let trust = self.validate_trust_config(workspace_source)?;
         let min_free_bytes = self.validate_local_coordinates()?;
         let material = self.load_trust_material()?;
 
@@ -725,7 +783,10 @@ impl AifmBootstrapConfig {
         Ok((validated, material))
     }
 
-    fn validate_trust_config(&self) -> Result<InstallationTrustConfig, BootstrapError> {
+    fn validate_trust_config(
+        &self,
+        workspace_source: Option<&DataWorkspaceSource>,
+    ) -> Result<InstallationTrustConfig, BootstrapError> {
         if let Some(ref version) = self.schema_version
             && version != SCHEMA_BOOTSTRAP_CONFIG_V1
         {
@@ -779,6 +840,9 @@ impl AifmBootstrapConfig {
             let _ = validate_bearer_token_path(token_path)?;
         }
 
+        let data_workspace_scope =
+            DataWorkspaceScope::resolve_from_process_env(workspace_source, false)?;
+
         Ok(InstallationTrustConfig {
             base_origin,
             allowed_bootstrap_origins: allowlist,
@@ -796,6 +860,8 @@ impl AifmBootstrapConfig {
             tool_proxy_url: None,
             pod_uid: None,
             checkpoint_digest: None,
+            tenant_id: None,
+            data_workspace_scope,
         })
     }
 
@@ -2064,6 +2130,10 @@ mod tests {
             generation: Some(1),
             pod_uid: Some(String::from("pod-local-pro-001")),
             checkpoint_digest: None,
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            allow_public_workspace_read: None,
+            public_workspace_id: None,
         };
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let loaded = WorkerBootstrapConfig::load_from_path(&cfg_path).unwrap();

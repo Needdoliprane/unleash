@@ -133,6 +133,8 @@ pub(crate) struct PersistedBootstrapState {
     pub(crate) manifest_egress_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_workspace_id: Option<String>,
 }
 
 impl PersistedBootstrapState {
@@ -203,6 +205,10 @@ pub(crate) struct PersistedCheckpointState {
     pub(crate) pod_release_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_event_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_workspace_id: Option<String>,
 }
 
 /// Étape durcie du journal privé de reprise (`Pod 2`, `<state>.resume.json`).
@@ -273,6 +279,10 @@ pub(crate) struct PersistedResumeDispatchState {
     pub(crate) reconcilable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rejection_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_workspace_id: Option<String>,
 }
 
 /// Verrou exclusif `flock` porté par un fichier compagnon `0600` (`<state>.lock`).
@@ -1016,6 +1026,7 @@ mod tests {
             manifest_model_policy: None,
             manifest_egress_profile: None,
             materialized_bundle: None,
+            data_workspace_id: None,
         };
         save_bootstrap_state(&state_path, &st).unwrap();
         let hl = dir.path().join("state-hl.json");
@@ -1060,6 +1071,7 @@ mod tests {
             manifest_model_policy: None,
             manifest_egress_profile: None,
             materialized_bundle: None,
+            data_workspace_id: None,
         };
         assert_eq!(base.effective_stage(), BootstrapStage::AckDispatched);
 
