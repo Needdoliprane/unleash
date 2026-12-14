@@ -47,7 +47,7 @@ pub const CONTAINER_EGRESS_BRIDGE_SOCKET: &str = "/run/unleash/egress/proxy.sock
 
 const MINIMAL_SEATBELT_PREFLIGHT_PROFILE: &str = "(version 1)\n(allow default)\n(deny network*)\n";
 
-const HOME_SENSITIVE_SUBPATHS: [&str; 17] = [
+const HOME_SENSITIVE_SUBPATHS: [&str; 36] = [
     ".claude",
     ".ssh",
     ".aws",
@@ -65,6 +65,25 @@ const HOME_SENSITIVE_SUBPATHS: [&str; 17] = [
     "Library/Application Support/Unleash",
     "Library/Cookies",
     "Library/Accounts",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".vault-token",
+    ".azure",
+    ".terraform.d",
+    ".pgpass",
+    ".my.cnf",
+    ".bash_history",
+    ".zsh_history",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+    ".yarnrc.yml",
+    ".oci",
+    ".password-store",
+    ".gem/credentials",
+    ".s3cfg",
+    ".boto",
+    ".databrickscfg",
+    ".Xauthority",
 ];
 
 const BROWSER_SENSITIVE_HOME_SUBPATHS: [&str; 6] = [
@@ -1186,6 +1205,18 @@ pub fn probe_host_isolation_with(
 pub fn build_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<MacOsSeatbeltProfile, StrictIsolationError> {
+    build_macos_seatbelt_profile_with_program(spec, None)
+}
+
+/// Variante de [`build_macos_seatbelt_profile`] prenant le chemin du binaire cible afin de
+/// conserver son exécution lorsqu'un service `LocalManagedService` masque tout `$HOME` (`OPUS-187`).
+///
+/// # Errors
+/// Mêmes conditions d'erreur que [`build_macos_seatbelt_profile`].
+pub fn build_macos_seatbelt_profile_with_program(
+    spec: &StrictIsolationSpec,
+    program: Option<&Path>,
+) -> Result<MacOsSeatbeltProfile, StrictIsolationError> {
     const BACKEND: &str = "macos-seatbelt";
     let ports = validate_network_spec(spec, BACKEND)?;
     let control_ports = dedup_sorted_ports(&spec.extra_loopback_control_ports);
@@ -1197,7 +1228,7 @@ pub fn build_macos_seatbelt_profile(
     append_seatbelt_ipc_and_signal_rules(&mut sbpl);
 
     append_seatbelt_read_denials(&mut sbpl, spec.profile_kind, &validated.deny_reads, BACKEND)?;
-    append_nested_worktree_read_allows(&mut sbpl, &validated, BACKEND)?;
+    append_nested_worktree_read_allows(&mut sbpl, spec.profile_kind, &validated, program, BACKEND)?;
     append_seatbelt_claude_read_denials(&mut sbpl);
     append_seatbelt_write_rules(&mut sbpl, &validated.write_roots, BACKEND)?;
     append_sbpl_network_rules(
@@ -1225,6 +1256,18 @@ pub fn render_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<String, StrictIsolationError> {
     build_macos_seatbelt_profile(spec).map(|profile| profile.sbpl)
+}
+
+/// Variante de [`render_macos_seatbelt_profile`] exposant le binaire cible pour les services
+/// locaux gérés (`OPUS-187`).
+///
+/// # Errors
+/// Mêmes conditions d'erreur que [`build_macos_seatbelt_profile_with_program`].
+pub fn render_macos_seatbelt_profile_with_program(
+    spec: &StrictIsolationSpec,
+    program: Option<&Path>,
+) -> Result<String, StrictIsolationError> {
+    build_macos_seatbelt_profile_with_program(spec, program).map(|profile| profile.sbpl)
 }
 
 /// Construit le plan complet Linux `bubblewrap` (`--unshare-all`, `--unshare-net`, `seccomp`,
@@ -1373,6 +1416,7 @@ pub fn build_linux_bwrap_plan_with_context(
     }
 
     let mut bwrap_args = build_base_bwrap_args(
+        program,
         clean_env,
         &validated,
         spec.profile_kind,
@@ -1469,7 +1513,9 @@ fn validate_bwrap_command_inputs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_base_bwrap_args(
+    program: &str,
     clean_env: &BTreeMap<String, String>,
     validated: &ValidatedIsolationPaths,
     profile_kind: IsolationProfileKind,
@@ -1542,11 +1588,30 @@ fn build_base_bwrap_args(
         append_bwrap_mask(&mut bwrap_args, target, false, backend)?;
     }
 
+    let masked_homes = if profile_kind == IsolationProfileKind::LocalManagedService {
+        collect_whole_home_mask_dirs(home_dir, &validated.write_roots)
+    } else {
+        Vec::new()
+    };
+    for home_target in &masked_homes {
+        bwrap_args.push(String::from("--tmpfs"));
+        bwrap_args.push(home_target.display().to_string());
+    }
+
     for wr in &validated.write_roots {
         let s = wr.display().to_string();
         bwrap_args.push(String::from("--bind"));
         bwrap_args.push(s.clone());
         bwrap_args.push(s);
+    }
+
+    if !masked_homes.is_empty() {
+        append_bwrap_service_program_ro_bind(
+            &mut bwrap_args,
+            Path::new(program),
+            &masked_homes,
+            validated,
+        );
     }
 
     for target in &post_bind_claude_masks {
@@ -1560,6 +1625,100 @@ fn build_base_bwrap_args(
     }
 
     Ok(bwrap_args)
+}
+
+fn collect_whole_home_mask_dirs(home_dir: Option<&Path>, write_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(home) = home_dir else {
+        return Vec::new();
+    };
+    if home.as_os_str().is_empty()
+        || !home.is_absolute()
+        || home
+            .to_str()
+            .is_none_or(|s| s.chars().any(char::is_control))
+    {
+        return Vec::new();
+    }
+    let mut variants = vec![normalize_curdir(home)];
+    if let Ok(canon) = fs::canonicalize(home)
+        && !variants.contains(&canon)
+    {
+        variants.push(canon);
+    }
+    let mut masked = Vec::new();
+    for dir in variants {
+        if write_roots
+            .iter()
+            .any(|wr| dir == *wr || dir.starts_with(wr))
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            masked.push(dir);
+        }
+    }
+    masked
+}
+
+fn append_bwrap_service_program_ro_bind(
+    bwrap_args: &mut Vec<String>,
+    program: &Path,
+    masked_homes: &[PathBuf],
+    validated: &ValidatedIsolationPaths,
+) {
+    if !program.is_absolute() {
+        return;
+    }
+    let mut candidates = vec![normalize_curdir(program)];
+    if let Ok(canon) = fs::canonicalize(program)
+        && !candidates.contains(&canon)
+    {
+        candidates.push(canon);
+    }
+    for cand in candidates {
+        let under_masked_home = masked_homes.iter().any(|h| cand.starts_with(h));
+        if !under_masked_home
+            || validated.write_roots.iter().any(|wr| cand.starts_with(wr))
+            || validated.deny_reads.iter().any(|d| cand.starts_with(d))
+            || is_path_under_sensitive_home_subpath(&cand, masked_homes)
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&cand)
+            && meta.is_file()
+        {
+            let s = cand.display().to_string();
+            bwrap_args.push(String::from("--ro-bind"));
+            bwrap_args.push(s.clone());
+            bwrap_args.push(s);
+        }
+    }
+}
+
+fn is_path_under_sensitive_home_subpath(path: &Path, homes: &[PathBuf]) -> bool {
+    for home in homes {
+        if let Ok(rel) = path.strip_prefix(home)
+            && is_relative_path_sensitive_home_subpath(rel)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_relative_path_sensitive_home_subpath(rel: &Path) -> bool {
+    let rel_str = rel.to_string_lossy();
+    let rel_lower = rel_str.to_ascii_lowercase();
+    for sub in HOME_SENSITIVE_SUBPATHS {
+        let sub_lower = sub.to_ascii_lowercase();
+        if rel_lower == sub_lower || rel_lower.starts_with(&format!("{sub_lower}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_mask_target(
@@ -1889,6 +2048,18 @@ fn append_seatbelt_read_denials(
     for sub in HOME_SENSITIVE_SUBPATHS {
         append_home_regex_denials(sbpl, sub);
     }
+    if profile_kind == IsolationProfileKind::LocalManagedService {
+        // Un service local géré n'a pas à lire le répertoire personnel utilisateur : refuser
+        // tout $HOME par défaut, les racines assignées (et le binaire cible) étant ré-autorisées
+        // ensuite par `append_nested_worktree_read_allows` avant le ré-interdit `.claude` (OPUS-187).
+        for home_prefix in [
+            "^/Users/[^/]+/",
+            "^/System/Volumes/Data/Users/[^/]+/",
+            "^/home/[^/]+/",
+        ] {
+            let _ = writeln!(sbpl, "  (regex #\"{home_prefix}\")");
+        }
+    }
     if profile_kind == IsolationProfileKind::BrowserEngine {
         for sub in BROWSER_SENSITIVE_HOME_SUBPATHS {
             append_home_regex_denials(sbpl, sub);
@@ -1952,31 +2123,84 @@ fn escape_ere_case_insensitive(raw: &str) -> String {
 
 fn append_nested_worktree_read_allows(
     sbpl: &mut String,
+    profile_kind: IsolationProfileKind,
     validated: &ValidatedIsolationPaths,
+    program: Option<&Path>,
     backend: &'static str,
 ) -> Result<(), StrictIsolationError> {
     use std::fmt::Write as _;
 
-    let nested: Vec<&PathBuf> = validated
-        .write_roots
-        .iter()
-        .filter(|wr| {
-            validated
-                .data_root_variants
-                .iter()
-                .any(|dr| wr.starts_with(dr) && *wr != dr)
-        })
-        .collect();
-    if nested.is_empty() {
+    let allow_subpaths: Vec<&PathBuf> = if profile_kind == IsolationProfileKind::LocalManagedService
+    {
+        validated.write_roots.iter().collect()
+    } else {
+        validated
+            .write_roots
+            .iter()
+            .filter(|wr| {
+                validated
+                    .data_root_variants
+                    .iter()
+                    .any(|dr| wr.starts_with(dr) && *wr != dr)
+            })
+            .collect()
+    };
+
+    let mut allow_program_literals = Vec::new();
+    if profile_kind == IsolationProfileKind::LocalManagedService
+        && let Some(prog) = program
+        && prog.is_absolute()
+        && validate_no_claude_or_control(prog, backend).is_ok()
+    {
+        let mut variants = vec![normalize_curdir(prog)];
+        if let Some(canon) = canonicalize_with_existing_prefix(prog)
+            && validate_no_claude_or_control(&canon, backend).is_ok()
+            && !variants.contains(&canon)
+        {
+            variants.push(canon);
+        }
+        for cand in variants {
+            let under_home = strip_os_home_prefix(&cand);
+            if let Some(rel) = under_home
+                && !is_relative_path_sensitive_home_subpath(rel)
+                && !validated.write_roots.iter().any(|wr| cand.starts_with(wr))
+                && !validated.deny_reads.iter().any(|d| cand.starts_with(d))
+            {
+                allow_program_literals.push(cand);
+            }
+        }
+    }
+
+    if allow_subpaths.is_empty() && allow_program_literals.is_empty() {
         return Ok(());
     }
     sbpl.push_str("(allow file-read*\n");
-    for path in nested {
+    for path in allow_subpaths {
         let escaped = escape_sbpl_path(path, backend)?;
         let _ = writeln!(sbpl, "  (subpath \"{escaped}\")");
     }
+    for path in allow_program_literals {
+        let escaped = escape_sbpl_path(&path, backend)?;
+        let _ = writeln!(sbpl, "  (literal \"{escaped}\")");
+    }
     sbpl.push_str(")\n");
     Ok(())
+}
+
+fn strip_os_home_prefix(path: &Path) -> Option<&Path> {
+    for root in [
+        Path::new("/System/Volumes/Data/Users"),
+        Path::new("/Users"),
+        Path::new("/home"),
+    ] {
+        if let Ok(after_root) = path.strip_prefix(root) {
+            let mut comps = after_root.components();
+            if matches!(comps.next(), Some(Component::Normal(_))) {
+                return Some(comps.as_path());
+            }
+        }
+    }
+    None
 }
 
 fn append_seatbelt_write_rules(
@@ -2691,5 +2915,164 @@ mod tests {
             "Seatbelt strict child must NOT be able to signal sibling process pid={sibling_pid} (stderr={})",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn opus_187_home_masking_covers_credential_stores_and_local_managed_service() {
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus187-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let home = base.join("home-user");
+        let work = home.join("worktree");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&home, &work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let extra_files = [
+            ".cargo/credentials.toml",
+            ".vault-token",
+            ".azure/msal_token_cache.json",
+            ".terraform.d/credentials.tfrc.json",
+            ".pgpass",
+            ".my.cnf",
+            ".bash_history",
+            ".zsh_history",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties",
+            ".yarnrc.yml",
+            ".oci/config",
+            ".password-store/prod.gpg",
+            ".gem/credentials",
+            ".s3cfg",
+            ".boto",
+            ".databrickscfg",
+            ".Xauthority",
+        ];
+        for rel in extra_files {
+            let p = home.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, b"secret-canary").unwrap();
+        }
+        // Fichier utilisateur hors liste noire (ne doit pas être visible par LocalManagedService).
+        fs::write(home.join("personal-notes.txt"), b"private").unwrap();
+
+        let ws_spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            assigned_write_roots: vec![work.clone()],
+            data_root: data.clone(),
+            socket_dir: sock.clone(),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof.clone(),
+        };
+        let ws_plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &ws_spec,
+            LinuxSeccompArch::X86_64,
+            Some(&home),
+            Some(&work),
+        )
+        .unwrap();
+        for expected_sub in [
+            ".cargo/credentials.toml",
+            ".vault-token",
+            ".azure",
+            ".terraform.d",
+            ".pgpass",
+            ".my.cnf",
+            ".bash_history",
+            ".zsh_history",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties",
+            ".yarnrc.yml",
+            ".oci",
+            ".password-store",
+            ".gem/credentials",
+            ".s3cfg",
+            ".boto",
+            ".databrickscfg",
+            ".Xauthority",
+        ] {
+            let full = home.join(expected_sub).display().to_string();
+            assert!(
+                ws_plan.bwrap_args.iter().any(|arg| arg == &full),
+                "WorkspaceCommand bwrap must mask {expected_sub} ({full}): {:?}",
+                ws_plan.bwrap_args
+            );
+        }
+
+        let ws_sbpl = render_macos_seatbelt_profile(&ws_spec).unwrap();
+        for token in [
+            "[cC][aA][rR][gG][oO]/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][.][tT][oO][mM][lL]",
+            "[.][vV][aA][uU][lL][tT]-[tT][oO][kK][eE][nN]",
+            "[.][pP][gG][pP][aA][sS][sS]",
+            "[.][xX][aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+        ] {
+            assert!(
+                ws_sbpl.contains(token),
+                "SBPL must deny sensitive HOME subpath regex {token}"
+            );
+        }
+
+        // LocalManagedService doit masquer $HOME entier (tmpfs $HOME avant --bind write_root,
+        // et regex ^/Users/[^/]+/ dans SBPL avec ré-autorisation des seules racines assignées).
+        let mut svc_spec = ws_spec;
+        svc_spec.profile_kind = IsolationProfileKind::LocalManagedService;
+        let svc_plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &svc_spec,
+            LinuxSeccompArch::X86_64,
+            Some(&home),
+            Some(&work),
+        )
+        .unwrap();
+        let home_str = home.display().to_string();
+        let work_str = work.display().to_string();
+        let tmpfs_home_pos = svc_plan
+            .bwrap_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", &home_str])
+            .unwrap_or_else(|| {
+                panic!(
+                    "LocalManagedService bwrap must mount --tmpfs {home_str}: {:?}",
+                    svc_plan.bwrap_args
+                )
+            });
+        let bind_work_pos = svc_plan
+            .bwrap_args
+            .windows(3)
+            .position(|w| w == ["--bind", &work_str, &work_str])
+            .expect("assigned write_root must be re-bound after --tmpfs $HOME");
+        assert!(tmpfs_home_pos < bind_work_pos);
+
+        let svc_sbpl = render_macos_seatbelt_profile(&svc_spec).unwrap();
+        assert!(
+            svc_sbpl.contains("(regex #\"^/Users/[^/]+/\")"),
+            "LocalManagedService SBPL must deny whole /Users/<user>/ by default:\n{svc_sbpl}"
+        );
+        assert!(
+            svc_sbpl.contains("(regex #\"^/home/[^/]+/\")"),
+            "LocalManagedService SBPL must deny whole /home/<user>/ by default:\n{svc_sbpl}"
+        );
+        assert!(
+            svc_sbpl.contains(&format!("(subpath \"{work_str}\")")),
+            "LocalManagedService SBPL must re-allow assigned write_root:\n{svc_sbpl}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

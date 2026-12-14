@@ -72,8 +72,9 @@ pub use isolation::{
     LinuxEgressBridgePlan, LinuxSeccompArch, LinuxSeccompFilter, MacOsSeatbeltProfile,
     OsIsolationPreflight, StrictIsolationError, StrictIsolationSpec, build_linux_bwrap_plan,
     build_linux_bwrap_plan_for_arch, build_linux_bwrap_plan_with_context,
-    build_macos_seatbelt_profile, probe_host_isolation, probe_host_isolation_with,
-    render_macos_seatbelt_profile,
+    build_macos_seatbelt_profile, build_macos_seatbelt_profile_with_program, probe_host_isolation,
+    probe_host_isolation_with, render_macos_seatbelt_profile,
+    render_macos_seatbelt_profile_with_program,
 };
 pub use keyring::{
     KeyringBackendKind, KeyringError, KeyringPort, LocalSecureKeyring, SecretStatus,
