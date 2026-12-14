@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use unleash_action_broker::{ActionBrokerError, ActionReceipt, BoxFuture, NormalizedResourceRef};
 use unleash_domain::{ActionId, DataLocality, DispatchId, SecretRef, Sha256Digest, TimestampMs};
-use unleash_protocol::{ProviderTlsConfig, canonical_sha256, canonicalize_to_vec};
+use unleash_protocol::{PlacementClass, ProviderTlsConfig, canonical_sha256, canonicalize_to_vec};
 
 /// Exact broker verb for every remote conversational dialect.
 pub const REMOTE_CONVERSATION_VERB: &str = "model.conversation.remote";
@@ -155,6 +155,7 @@ impl ConversationDialect {
 /// Frozen HTTPS route and canonical payload. No credential value is retained here.
 pub struct FrozenRemoteConversationRequest {
     endpoint: reqwest::Url,
+    placement: PlacementClass,
     provider: String,
     dialect: ConversationDialect,
     model: String,
@@ -175,7 +176,7 @@ impl fmt::Debug for FrozenRemoteConversationRequest {
     }
 }
 impl FrozenRemoteConversationRequest {
-    /// Freeze one configured remote route. The caller must enforce actual profile placement.
+    /// Freeze one configured remote route. Bind the profile placement with [`Self::with_placement`].
     /// # Errors
     /// Rejects local-only data, invalid TLS routes, identities, histories or bounds.
     #[expect(
@@ -256,6 +257,7 @@ impl FrozenRemoteConversationRequest {
         }
         Ok(Self {
             endpoint,
+            placement: PlacementClass::ExternalCloud,
             provider: provider.into(),
             dialect,
             model: model.into(),
@@ -324,6 +326,27 @@ impl FrozenRemoteConversationRequest {
         }
         self.extra_headers = headers;
         Ok(self)
+    }
+
+    /// Bind the profile placement (`ADR-28`, `OPUS-191`): `self_hosted_private` refuses a
+    /// non-private IP literal here and is resolved through the placement-aware resolver.
+    ///
+    /// # Errors
+    /// Rejects an IP literal outside the network class of `self_hosted_private`.
+    pub fn with_placement(mut self, placement: PlacementClass) -> Result<Self, TransportError> {
+        if placement == PlacementClass::SelfHostedPrivate
+            && !crate::tls::url_literal_ip_allowed(&self.endpoint, placement, cfg!(test))
+        {
+            return Err(TransportError::InvalidRequest);
+        }
+        self.placement = placement;
+        Ok(self)
+    }
+
+    /// Placement bound to this request.
+    #[must_use]
+    pub const fn placement(&self) -> PlacementClass {
+        self.placement
     }
     /// Canonical native body, without secret material.
     pub fn request_body(&self) -> Value {

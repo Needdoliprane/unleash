@@ -275,7 +275,7 @@ pub(crate) fn validate_observed_peer(
             peer.ip().is_loopback() && address_matches
         } else {
             destination.scheme() == "https"
-                && !unleash_protocol::is_forbidden_remote_ip(peer.ip())
+                && remote_peer_matches_placement(placement, peer.ip())
                 && destination
                     .host()
                     .parse::<std::net::IpAddr>()
@@ -977,4 +977,55 @@ pub(crate) fn finish_projection(
             generation: None,
         },
     )
+}
+
+const fn remote_peer_matches_placement(
+    placement: unleash_protocol::PlacementClass,
+    ip: std::net::IpAddr,
+) -> bool {
+    !unleash_protocol::is_forbidden_remote_ip(ip)
+        && (!matches!(
+            placement,
+            unleash_protocol::PlacementClass::SelfHostedPrivate
+        ) || unleash_protocol::is_private_network_ip(ip)
+            || unleash_protocol::is_loopback_ip(ip))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::remote_peer_matches_placement;
+    use unleash_protocol::PlacementClass;
+
+    #[test]
+    fn opus_191_remote_peer_matches_placement_rejects_public_for_self_hosted_private() {
+        assert!(!remote_peer_matches_placement(
+            PlacementClass::SelfHostedPrivate,
+            "8.8.8.8".parse().unwrap(),
+        ));
+        assert!(!remote_peer_matches_placement(
+            PlacementClass::SelfHostedPrivate,
+            "fd00:ec2::254".parse().unwrap(),
+        ));
+        assert!(!remote_peer_matches_placement(
+            PlacementClass::SelfHostedPrivate,
+            "100.100.100.200".parse().unwrap(),
+        ));
+        assert!(remote_peer_matches_placement(
+            PlacementClass::SelfHostedPrivate,
+            "10.0.0.5".parse().unwrap(),
+        ));
+        assert!(remote_peer_matches_placement(
+            PlacementClass::SelfHostedPrivate,
+            "127.0.0.1".parse().unwrap(),
+        ));
+        assert!(remote_peer_matches_placement(
+            PlacementClass::ExternalCloud,
+            "8.8.8.8".parse().unwrap(),
+        ));
+        assert!(remote_peer_matches_placement(
+            PlacementClass::ExternalCloud,
+            "10.0.0.5".parse().unwrap(),
+        ));
+    }
 }

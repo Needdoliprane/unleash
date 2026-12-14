@@ -159,6 +159,11 @@ pub(super) async fn exchange(
         extra_headers: extra_headers.clone(),
         allow_loopback_for_tests: roots.is_pinned() || cfg!(test),
     };
+    if placement == PlacementClass::SelfHostedPrivate
+        && !crate::tls::url_literal_ip_allowed(url, placement, security.allow_loopback_for_tests)
+    {
+        return Err(ExchangeFailure::Unknown);
+    }
     let client = build_provider_http_client_with_fixture_roots(&security, roots.pinned_certs())
         .map_err(|_| ExchangeFailure::Unknown)?;
     let request = client

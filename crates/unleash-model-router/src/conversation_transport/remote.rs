@@ -22,6 +22,7 @@ use unleash_action_broker::{
     AuthorizationDecision, EffectsClass, ExecutorKind, ResolvedSecret,
 };
 use unleash_domain::{ActionState, ClockPort};
+use unleash_protocol::PlacementClass;
 use zeroize::Zeroizing;
 
 /// Execute once through the caller's durable action broker.
@@ -256,6 +257,12 @@ impl RemoteExecutor<'_> {
         }
         builder =
             apply_extra_headers(builder, &self.request.extra_headers).map_err(|()| denied())?;
+        if self.request.placement == PlacementClass::SelfHostedPrivate {
+            builder = builder.dns_resolver(Arc::new(crate::tls::PlacementAwareDnsResolver {
+                placement: PlacementClass::SelfHostedPrivate,
+                allow_loopback_for_tests: cfg!(test),
+            }));
+        }
         #[cfg(test)]
         let builder = if let Some(ca) = &self.ca {
             builder.tls_certs_only([ca.clone()])

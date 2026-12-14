@@ -141,8 +141,9 @@ impl ProviderKind {
 
 /// Classe de placement et de souveraineté déclarée pour un profil fournisseur (ADR-28).
 ///
-/// Ne prouve pas à elle seule le placement réel : le serveur recoupe l'endpoint, le transport TLS
-/// et les observations de probe avant d'autoriser une admission.
+/// Ne prouve pas à elle seule le placement réel. Le décodage refuse `self_hosted_private` pour un
+/// fournisseur cloud public ; le transport (sonde, inventaire, conversation) exige pour
+/// `self_hosted_private` une adresse RFC 1918, CGNAT ou ULA, résolue ou littérale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -852,6 +853,28 @@ pub const fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when an address belongs to a private network admissible for
+/// `self_hosted_private`: RFC 1918, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, or an IPv4-mapped
+/// wrapper around those IPv4 ranges. Loopback, link-local and global addresses are excluded.
+#[must_use]
+pub const fn is_private_network_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_private_network_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || match v6.to_ipv4_mapped() {
+                    Some(v4) => is_private_network_ipv4(v4),
+                    None => false,
+                }
+        }
+    }
+}
+
+const fn is_private_network_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+}
+
 // Vérification uniquement structurelle. Placement, TLS, DNS et autorisation sont serveur.
 fn endpoint_shape(s: &str) -> bool {
     if !s.is_ascii()
@@ -1144,6 +1167,8 @@ impl TryFrom<RawProviderProfile> for SetProviderProfilePayload {
             || (effective_placement == PlacementClass::LocalLoopback && !is_loopback)
             || (raw.endpoint.starts_with("http://")
                 && effective_placement != PlacementClass::LocalLoopback)
+            || (effective_placement == PlacementClass::SelfHostedPrivate
+                && !raw.provider_kind.supports_self_hosted_private())
         {
             return Err(ProviderProfilePayloadError::InvalidReference);
         }

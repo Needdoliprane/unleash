@@ -32,8 +32,8 @@ Les protocoles (`unleash-protocol`) et le routeur (`unleash-model-router`) sépa
   - `ollama_chat` (`/api/chat`, `/api/tags`, `/api/show`).
 - **Classe de placement (`PlacementClass`)** :
   - `local_loopback` : machine locale vérifiée (`127.0.0.1` / `::1` / `localhost`, anti-faux-local, aucune redirection ni proxy silencieux),
-  - `self_hosted_private` : serveur LAN / VPC / Kubernetes / On-Premise privé (HTTPS obligatoire, CA privée PEM et/ou mTLS client optionnels),
-  - `external_cloud` : API cloud publique (HTTPS obligatoire, racines plateforme ou CA explicite).
+  - `self_hosted_private` : serveur LAN / VPC / Kubernetes / On-Premise privé (HTTPS obligatoire, CA privée PEM et/ou mTLS client optionnels ; adresse privée RFC 1918, CGNAT ou ULA vérifiée par le transport, interdite pour les fournisseurs cloud publics),
+  - `external_cloud` : API cloud (HTTPS obligatoire, racines plateforme ou CA explicite, PrivateLink / Private Endpoint admis).
 
 ### 2. Catalogue signé enrichi et liberté totale d’identifiant modèle
 
