@@ -188,6 +188,13 @@ impl LinuxSeccompArch {
         }
     }
 
+    const fn clone_syscall_nr(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
+
     const fn blocked_syscall_table(self) -> &'static [(&'static str, u32)] {
         match self {
             Self::X86_64 => &[
@@ -200,11 +207,16 @@ impl LinuxSeccompArch {
                 ("mount", 165),
                 ("umount2", 166),
                 ("pivot_root", 155),
+                ("iopl", 172),
+                ("ioperm", 173),
                 ("bpf", 321),
                 ("userfaultfd", 323),
+                ("perf_event_open", 298),
+                ("name_to_handle_at", 303),
                 ("open_by_handle_at", 304),
                 ("unshare", 272),
                 ("setns", 308),
+                ("kcmp", 312),
                 ("reboot", 169),
                 ("swapon", 167),
                 ("swapoff", 168),
@@ -213,6 +225,17 @@ impl LinuxSeccompArch {
                 ("add_key", 248),
                 ("request_key", 249),
                 ("keyctl", 250),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("pidfd_getfd", 438),
+                ("mount_setattr", 442),
             ],
             Self::Aarch64 => &[
                 ("ptrace", 117),
@@ -226,9 +249,12 @@ impl LinuxSeccompArch {
                 ("pivot_root", 41),
                 ("bpf", 280),
                 ("userfaultfd", 282),
+                ("perf_event_open", 241),
+                ("name_to_handle_at", 264),
                 ("open_by_handle_at", 265),
                 ("unshare", 97),
                 ("setns", 268),
+                ("kcmp", 272),
                 ("reboot", 142),
                 ("swapon", 224),
                 ("swapoff", 225),
@@ -237,6 +263,17 @@ impl LinuxSeccompArch {
                 ("add_key", 217),
                 ("request_key", 218),
                 ("keyctl", 219),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("pidfd_getfd", 438),
+                ("mount_setattr", 442),
             ],
         }
     }
@@ -247,7 +284,7 @@ impl LinuxSeccompArch {
 pub struct LinuxSeccompFilter {
     /// Architecture ciblée par les numéros d'appels système et `AUDIT_ARCH`.
     pub arch: LinuxSeccompArch,
-    /// Noms des appels système bloqués (`EPERM`).
+    /// Noms des appels système bloqués (`EPERM` ou `ENOSYS` pour `clone3`).
     pub blocked_syscalls: Vec<&'static str>,
     /// Instructions `struct sock_filter` encodées en octets (`[u16 code, u8 jt, u8 jf, u32 k]`).
     pub bpf_instructions: Vec<[u8; 8]>,
@@ -259,41 +296,49 @@ impl LinuxSeccompFilter {
     /// Construit le filtre `seccomp-bpf` déterministe pour `arch`.
     ///
     /// Bloque l'ABI `x32` sous `x86_64` (`nr >= 0x4000_0000` → `EPERM`), impose `AUDIT_ARCH`
-    /// exact (`SECCOMP_RET_KILL_THREAD` sinon) et retourne `EPERM` sur tous les appels système
-    /// dangereux du profil strict.
+    /// exact (`SECCOMP_RET_KILL_THREAD` sinon), force `clone3` en `ENOSYS` (repli glibc sur
+    /// `clone`), filtre les bits d'espace de noms `CLONE_NEW*` de `clone(2)` (`args[0]` &
+    /// `0x7E02_0000` → `EPERM`) et retourne `EPERM` sur tous les appels système dangereux du
+    /// profil strict.
     ///
     /// # Errors
     /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si la table d'appels système
     /// dépasse la capacité d'offset de saut relatif (`u8::MAX`).
     pub fn for_arch(arch: LinuxSeccompArch) -> Result<Self, StrictIsolationError> {
         const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_ALU_AND_K: u16 = 0x54;
         const BPF_JMP_JEQ_K: u16 = 0x15;
         const BPF_JMP_JGE_K: u16 = 0x35;
         const BPF_RET_K: u16 = 0x06;
         const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
         const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
+        const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026;
         const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
         const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const SYS_CLONE3: u32 = 435;
+        // CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET (jamais 0x80 qui est CSIGNAL dans clone(2)).
+        const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0000;
+        const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
 
         const {
             assert!(
-                LinuxSeccompArch::X86_64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+                LinuxSeccompArch::X86_64.blocked_syscall_table().len() <= (u8::MAX as usize) - 7
             );
             assert!(
-                LinuxSeccompArch::Aarch64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+                LinuxSeccompArch::Aarch64.blocked_syscall_table().len() <= (u8::MAX as usize) - 7
             );
         }
 
         let table = arch.blocked_syscall_table();
         let count = table.len();
-        let mut insns = Vec::with_capacity(count + 7);
+        let mut insns = Vec::with_capacity(count + 13);
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 4));
         insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 0, arch.audit_arch()));
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_THREAD));
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 0));
 
         if arch == LinuxSeccompArch::X86_64 {
-            let x32_jump = u8::try_from(count + 1).map_err(|_| {
+            let x32_jump = u8::try_from(count + 7).map_err(|_| {
                 StrictIsolationError::ObligationUnenforceable {
                     backend: String::from("linux-bubblewrap"),
                     reason: String::from("table seccomp trop grande pour saut relatif BPF (x32)"),
@@ -308,9 +353,9 @@ impl LinuxSeccompFilter {
             ));
         }
 
-        let mut blocked_syscalls = Vec::with_capacity(count);
+        let mut blocked_syscalls = Vec::with_capacity(count + 1);
         for (idx, &(name, nr)) in table.iter().enumerate() {
-            let jump_to_deny = u8::try_from(count - idx).map_err(|_| {
+            let jump_to_deny = u8::try_from(count - idx + 6).map_err(|_| {
                 StrictIsolationError::ObligationUnenforceable {
                     backend: String::from("linux-bubblewrap"),
                     reason: String::from("dépassement d'offset de saut relatif seccomp-bpf"),
@@ -320,7 +365,43 @@ impl LinuxSeccompFilter {
             insns.push(encode_sock_filter(BPF_JMP_JEQ_K, jump_to_deny, 0, nr));
             blocked_syscalls.push(name);
         }
+        blocked_syscalls.push("clone3");
+
+        // T+0: clone3 -> T+5 (ENOSYS, repli propre glibc vers clone(2))
+        insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 4, 0, SYS_CLONE3));
+        // T+1: clone -> T+2 si égal, sinon T+6 (ALLOW)
+        insns.push(encode_sock_filter(
+            BPF_JMP_JEQ_K,
+            0,
+            4,
+            arch.clone_syscall_nr(),
+        ));
+        // T+2: charger args[0] (drapeaux 32 bits de clone)
+        insns.push(encode_sock_filter(
+            BPF_LD_W_ABS,
+            0,
+            0,
+            SECCOMP_DATA_ARG0_LO_OFFSET,
+        ));
+        // T+3: isoler les bits CLONE_NEW*
+        insns.push(encode_sock_filter(
+            BPF_ALU_AND_K,
+            0,
+            0,
+            CLONE_NEW_NAMESPACE_MASK,
+        ));
+        // T+4: aucun bit CLONE_NEW* -> T+6 (ALLOW), sinon T+7 (EPERM)
+        insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 2, 0));
+        // T+5: ENOSYS
+        insns.push(encode_sock_filter(
+            BPF_RET_K,
+            0,
+            0,
+            SECCOMP_RET_ERRNO_ENOSYS,
+        ));
+        // T+6 (len-2): ALLOW
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+        // T+7 (len-1): EPERM
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
 
         let mut flat = Vec::with_capacity(insns.len() * 8);
@@ -922,6 +1003,8 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
     let base_args = vec![
         String::from("--unshare-all"),
         String::from("--unshare-net"),
+        String::from("--disable-userns"),
+        String::from("--assert-userns-disabled"),
         String::from("--ro-bind"),
         String::from("/"),
         String::from("/"),
@@ -1397,6 +1480,8 @@ fn build_base_bwrap_args(
     let mut bwrap_args = vec![
         String::from("--unshare-all"),
         String::from("--unshare-net"),
+        String::from("--disable-userns"),
+        String::from("--assert-userns-disabled"),
         String::from("--die-with-parent"),
         String::from("--ro-bind"),
         String::from("/"),
@@ -2161,7 +2246,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn eval_cbpf(insns: &[[u8; 8]], arch: u32, nr: u32) -> u32 {
+    fn eval_cbpf_with_arg0(insns: &[[u8; 8]], arch: u32, nr: u32, arg0: u32) -> u32 {
         let mut pc = 0_usize;
         let mut acc = 0_u32;
         for _step in 0..1024 {
@@ -2176,9 +2261,11 @@ mod tests {
                     acc = match k {
                         0 => nr,
                         4 => arch,
+                        16 => arg0,
                         _ => panic!("unexpected seccomp_data offset {k}"),
                     };
                 }
+                0x54 => acc &= k,
                 0x15 => pc += if acc == k { jt } else { jf },
                 0x35 => pc += if acc >= k { jt } else { jf },
                 0x06 => return k,
@@ -2186,6 +2273,10 @@ mod tests {
             }
         }
         panic!("BPF program did not terminate");
+    }
+
+    fn eval_cbpf(insns: &[[u8; 8]], arch: u32, nr: u32) -> u32 {
+        eval_cbpf_with_arg0(insns, arch, nr, 0)
     }
 
     #[test]
@@ -2303,5 +2394,130 @@ mod tests {
         assert!(!ws_sbpl.contains("network-bind"));
         assert!(!ws_sbpl.contains("network-inbound"));
         assert!(!ws_sbpl.contains("network-outbound"));
+    }
+
+    #[test]
+    fn opus_184_seccomp_blocks_clone_namespaces_clone3_mount_api_and_io_uring() {
+        const ALLOW: u32 = 0x7FFF_0000;
+        const EPERM: u32 = 0x0005_0001;
+        const ENOSYS: u32 = 0x0005_0026;
+        const CLONE_THREAD_FLAGS: u32 = 0x003D_0F00; // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+        const CLONE_FORK_WITH_SIGCHLD: u32 = 0x0120_0011; // CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD (includes 0x11)
+        const CLONE_SIG_0X80: u32 = 0x0000_0080; // low byte is CSIGNAL, never CLONE_NEWTIME
+        const CLONE_NEW_FLAGS: [u32; 7] = [
+            0x0002_0000, // CLONE_NEWNS
+            0x0200_0000, // CLONE_NEWCGROUP
+            0x0400_0000, // CLONE_NEWUTS
+            0x0800_0000, // CLONE_NEWIPC
+            0x1000_0000, // CLONE_NEWUSER
+            0x2000_0000, // CLONE_NEWPID
+            0x4000_0000, // CLONE_NEWNET
+        ];
+
+        let x86 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64).unwrap();
+        let arm = LinuxSeccompFilter::for_arch(LinuxSeccompArch::Aarch64).unwrap();
+
+        for (filter, arch_id, clone_nr, extra_blocked) in [
+            (
+                &x86,
+                0xC000_003E_u32,
+                56_u32,
+                &[
+                    172_u32, 173, 298, 303, 312, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438,
+                    442,
+                ][..],
+            ),
+            (
+                &arm,
+                0xC000_00B7_u32,
+                220_u32,
+                &[
+                    241_u32, 264, 272, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438, 442,
+                ][..],
+            ),
+        ] {
+            // clone3 (435) -> ENOSYS so glibc cleanly falls back to clone(2)
+            assert_eq!(
+                eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, 435, 0),
+                ENOSYS,
+                "clone3 must return ENOSYS on arch {arch_id:#x}"
+            );
+            assert!(filter.blocked_syscalls.contains(&"clone3"));
+
+            // Normal clone (threads / fork / CSIGNAL including bit 0x80) -> ALLOW
+            assert_eq!(
+                eval_cbpf_with_arg0(
+                    &filter.bpf_instructions,
+                    arch_id,
+                    clone_nr,
+                    CLONE_THREAD_FLAGS
+                ),
+                ALLOW
+            );
+            assert_eq!(
+                eval_cbpf_with_arg0(
+                    &filter.bpf_instructions,
+                    arch_id,
+                    clone_nr,
+                    CLONE_FORK_WITH_SIGCHLD
+                ),
+                ALLOW
+            );
+            assert_eq!(
+                eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, clone_nr, CLONE_SIG_0X80),
+                ALLOW
+            );
+
+            // clone with any CLONE_NEW* bit -> EPERM
+            for flag in CLONE_NEW_FLAGS {
+                assert_eq!(
+                    eval_cbpf_with_arg0(
+                        &filter.bpf_instructions,
+                        arch_id,
+                        clone_nr,
+                        CLONE_FORK_WITH_SIGCHLD | flag
+                    ),
+                    EPERM,
+                    "clone flag {flag:#x} must be denied with EPERM on arch {arch_id:#x}"
+                );
+            }
+
+            // New mount API, io_uring, perf_event_open, pidfd_getfd, name_to_handle_at, kcmp, iopl/ioperm -> EPERM
+            for &nr in extra_blocked {
+                assert_eq!(
+                    eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, nr, 0),
+                    EPERM,
+                    "syscall nr={nr} must be denied with EPERM on arch {arch_id:#x}"
+                );
+            }
+        }
+
+        // bwrap plan must disable nested user namespaces explicitly
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus184-w")],
+            data_root: PathBuf::from("/tmp/opus184-d"),
+            socket_dir: PathBuf::from("/tmp/opus184-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus184-p"),
+        };
+        let plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &spec,
+            LinuxSeccompArch::X86_64,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan.bwrap_args.contains(&String::from("--disable-userns")));
+        assert!(
+            plan.bwrap_args
+                .contains(&String::from("--assert-userns-disabled"))
+        );
     }
 }
