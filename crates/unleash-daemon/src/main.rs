@@ -510,8 +510,7 @@ async fn wait_and_snapshot(
                 return Ok::<_, unleash_store::StoreError>(fp);
             }
             match unleash_store::backup::publish_snapshot(&root, &dest) {
-                Ok(()) => Ok(fp),
-                Err(unleash_store::StoreError::StaleFence { .. }) if exists => Ok(fp),
+                Ok(()) | Err(unleash_store::StoreError::SnapshotUnchanged) => Ok(fp),
                 Err(err) => Err(err),
             }
         });

@@ -498,6 +498,7 @@ fn copy_and_verify_backup_objects(
 ///
 /// # Errors
 /// Refuse toute erreur de lecture, de vérification, de régression d'époque/séquence ou de publication durable.
+/// Un candidat de lignée identique à l'instantané publié renvoie [`StoreError::SnapshotUnchanged`] sans écriture.
 pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
     let local = StoreConfig::new(root);
     let stage = StagingFileGuard::snapshot(&local, root)?;
@@ -538,6 +539,9 @@ pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
             Connection::open_with_flags(&published_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let existing_lineage = read_snapshot_lineage(&existing_conn)?;
         drop(existing_conn);
+        if existing_lineage == candidate_lineage {
+            return Err(StoreError::SnapshotUnchanged);
+        }
         ensure_monotonic_snapshot(&existing_lineage, &candidate_lineage, false)?;
     }
 

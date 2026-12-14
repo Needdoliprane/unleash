@@ -8,6 +8,7 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -114,12 +115,12 @@ fn t_f002_snapshot_monotonic_rejects_stale_producer_and_preserves_newer_epoch() 
         matches!(stale_err, unleash_store::StoreError::StaleFence { .. }),
         "expected StaleFence, got {stale_err:?}"
     );
-    // Republier exactement (2, 4) sans progression -> également refusé (monotonie stricte <=).
+    // Republier exactement (2, 4) sans progression -> refusé comme inchangé, distinct d'un recul.
     let equal_err = unleash_store::backup::publish_snapshot(root_b.path(), pvc.path())
         .expect_err("equal (2, 4) must not overwrite existing (2, 4)");
     assert!(matches!(
         equal_err,
-        unleash_store::StoreError::StaleFence { .. }
+        unleash_store::StoreError::SnapshotUnchanged
     ));
 
     // Restauration finale C -> retrouve intact (epoch=2, seq=4).
@@ -210,6 +211,75 @@ fn t_f002_snapshot_survives_kill_and_refuses_incomplete_storage() {
     fs::remove_file(published).unwrap();
     assert!(!run_restore_bounded(blank.path(), pvc.path(), timeout).unwrap());
     assert!(!blank.path().join("unleash-authority.db").exists());
+}
+
+// OPUS-106 : seul un instantané inchangé est ignoré ; tout autre refus (ici une lignée
+// divergente) fait échouer l'arrêt au lieu d'être avalé, et le volume publié reste intact.
+#[test]
+fn t_opus_106_snapshot_dir_refused_publication_fails_shutdown() {
+    let foreign = local_test_dir("o106-f").unwrap();
+    let local = local_test_dir("o106-d").unwrap();
+    let pvc = local_test_dir("o106-p").unwrap();
+    let rdv = local_test_dir("o106-r").unwrap();
+    unleash_store::fs_sync::set_dir_permissions_0700(rdv.path()).unwrap();
+    unleash_store::UnleashStore::open(unleash_store::StoreConfig::new(foreign.path()))
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    unleash_store::backup::publish_snapshot(foreign.path(), pvc.path()).unwrap();
+    let published = pvc.path().join("data/db.sqlite");
+    let original = fs::read(&published).unwrap();
+
+    let mut child = OwnedChild::new(
+        Command::new(env!("CARGO_BIN_EXE_unleashd"))
+            .arg("--data-root")
+            .arg(local.path())
+            .arg("--rendezvous-dir")
+            .arg(rdv.path())
+            .arg("--snapshot-dir")
+            .arg(pvc.path())
+            .args(["--foreground", "--ready-json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).unwrap();
+    assert!(
+        ready.contains("\"ready\""),
+        "ligne prête attendue : {ready:?}"
+    );
+    // Le gestionnaire SIGTERM s'arme au premier poll de l'arrêt, parfois après le premier tick.
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "unleashd arrêté avant SIGTERM"
+    );
+    let signal = Command::new("/bin/kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unleashd non arrêté après SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "publication refusée (lignée divergente) masquée à l'arrêt : {status}"
+    );
+    assert_eq!(fs::read(&published).unwrap(), original);
 }
 
 // Darwin reports the child process's peak RSS in bytes with /usr/bin/time -l.
