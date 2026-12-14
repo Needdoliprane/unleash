@@ -17,10 +17,20 @@ class TestExtensionsRunner(unittest.TestCase):
     def test_catalog_has_unique_slugs_and_locked_cargo_args(self) -> None:
         slugs = [s.slug for s in runner.EXTENSION_SUITES]
         self.assertEqual(len(slugs), len(set(slugs)))
-        self.assertGreaterEqual(len(slugs), 14)
+        self.assertGreaterEqual(len(slugs), 20)
         for suite in runner.EXTENSION_SUITES:
-            self.assertEqual(suite.cargo_args[0], "test")
-            self.assertIn("--locked", suite.cargo_args)
+            if suite.runner == "cargo":
+                self.assertEqual(suite.cargo_args[0], "test")
+                self.assertIn("--locked", suite.cargo_args)
+            else:
+                self.assertIn(suite.runner, ("vitest", "python"))
+                self.assertTrue(suite.custom_cmd)
+
+    def test_parse_vitest_and_python_unittest_totals(self) -> None:
+        vitest_out = "\x1b[32m Test Files  73 passed (73)\n      Tests  569 passed (569)\x1b[0m\n"
+        self.assertEqual(runner.parse_vitest_totals(vitest_out), (569, 0, 0))
+        py_out = "..........\n----------------------------------------------------------------------\nRan 29 tests in 2.110s\n\nOK\n"
+        self.assertEqual(runner.parse_python_unittest_totals(py_out), (29, 0, 0))
 
     def test_parse_cargo_test_totals_aggregates_multiple_binaries(self) -> None:
         sample = """

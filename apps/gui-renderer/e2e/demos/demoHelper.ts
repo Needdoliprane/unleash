@@ -582,12 +582,67 @@ export class DemoSession {
     });
   }
 
+  async announceChapter(stepNumber: number, label: string, durationMs = 1500): Promise<void> {
+    await this.page
+      .evaluate(
+        ({ num, text }) => {
+          const ID = "unleash-demo-chapter-pill";
+          document.getElementById(ID)?.remove();
+          const pill = document.createElement("div");
+          pill.id = ID;
+          pill.setAttribute("aria-hidden", "true");
+          pill.style.cssText = [
+            "position:fixed",
+            "left:28px",
+            "bottom:24px",
+            "z-index:2147483645",
+            "pointer-events:none",
+            "display:flex",
+            "align-items:center",
+            "gap:10px",
+            "padding:10px 16px",
+            "border-radius:12px",
+            "background:rgba(15,23,42,0.88)",
+            "backdrop-filter:blur(10px)",
+            "border:1px solid rgba(148,163,184,0.28)",
+            "box-shadow:0 12px 32px rgba(2,6,23,0.45)",
+            "color:#f8fafc",
+            "font-family:system-ui,-apple-system,Segoe UI,sans-serif",
+            "font-size:13px",
+            "font-weight:600",
+            "letter-spacing:0.01em",
+          ].join(";");
+          const badge = document.createElement("span");
+          badge.textContent = String(num).padStart(2, "0");
+          badge.style.cssText =
+            "padding:2px 7px;border-radius:6px;background:rgba(56,189,248,0.22);color:#7dd3fc;font-variant-numeric:tabular-nums;font-size:12px;";
+          const titleSpan = document.createElement("span");
+          titleSpan.textContent = text;
+          pill.append(badge, titleSpan);
+          document.body.appendChild(pill);
+        },
+        { num: stepNumber, text: label },
+      )
+      .catch(() => undefined);
+    await this.page.waitForTimeout(durationMs);
+    await this.page
+      .evaluate(() => {
+        document.getElementById("unleash-demo-chapter-pill")?.remove();
+      })
+      .catch(() => undefined);
+  }
+
   async captureStep(
     index: number,
     shortName: string,
     title?: string,
     opts?: { readonly isThumbnail?: boolean },
   ): Promise<string> {
+    await this.page
+      .evaluate(() => {
+        document.getElementById("unleash-demo-chapter-pill")?.remove();
+      })
+      .catch(() => undefined);
     await assertZeroHorizontalOverflow(this.page);
     await this.assertNoSecretLeakInDom();
     const padded = String(index).padStart(2, "0");

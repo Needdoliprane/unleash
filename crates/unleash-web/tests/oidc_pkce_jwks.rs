@@ -2594,5 +2594,59 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         "unauthorized X-Unleash-Workspace MUST return HTTP 403 Forbidden"
     );
 
+    // 4. M56 adversarial checks: SSE stream targeting unauthorized workspace -> 403 before stream open,
+    //    command mutation targeting unauthorized or traversal workspace -> 403 with 0 commands sent to daemon!
+    let forbidden_sse = client
+        .get(format!("{web_base}/api/v1/events"))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+        )
+        .header("x-unleash-workspace", "ws-rd")
+        .send()
+        .await
+        .expect("forbidden ws sse");
+    assert_eq!(
+        forbidden_sse.status(),
+        403,
+        "SSE stream for unauthorized X-Unleash-Workspace MUST fail closed with 403"
+    );
+
+    for bad_ws in ["ws-rd", "../ws-rh", "ws-finance;ws-rd", ""] {
+        let mut req = client
+            .post(format!("{web_base}/api/v1/command/CreateProject"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf);
+        if !bad_ws.is_empty() {
+            req = req.header("x-unleash-workspace", bad_ws);
+            let resp = with_json(
+                req,
+                &json!({ "project_id": null, "payload": { "name": "Forbid" } }),
+            )
+            .send()
+            .await
+            .expect("bad ws command");
+            assert_eq!(
+                resp.status(),
+                403,
+                "mutation with bad X-Unleash-Workspace={bad_ws:?} MUST return 403"
+            );
+        }
+    }
+    assert!(
+        daemon
+            .state
+            .lock()
+            .expect("lock")
+            .received_commands
+            .is_empty(),
+        "0 command must reach daemon when X-Unleash-Workspace is unauthorized or malformed"
+    );
+
     server.shutdown().await;
 }

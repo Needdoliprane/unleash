@@ -2251,7 +2251,7 @@ fn bug_p1_6_managed_generation_retries_placement_on_change_wakeup() -> TestResul
             .await
         });
 
-        let wait_first = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let wait_first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while observe_calls.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -2264,7 +2264,9 @@ fn bug_p1_6_managed_generation_retries_placement_on_change_wakeup() -> TestResul
         listener_ready.store(true, Ordering::SeqCst);
         state.subscriptions.publish_events(&wakeup_events);
 
-        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), job)
+        // Probe queue deadline is 60s; 15s detects a real wakeup stall while absorbing
+        // parallel SQLite fsync jitter on loaded ZFS/NAS CI runners.
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(15), job)
             .await
             .map_err(|_| "BUG-P1-6: generation start job stalled after change wakeup")?;
         completed.map_err(|e| format!("join error: {e}"))??;

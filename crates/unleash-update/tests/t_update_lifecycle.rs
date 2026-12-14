@@ -625,7 +625,9 @@ fn t_q16_005_post_swap_rollback_and_critical_failure() {
 
 #[test]
 fn t_q16_006_static_no_daemon_or_sqlite_dependencies() {
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+    let manifest_path = Path::new(&manifest_dir).join("Cargo.toml");
     let cargo_toml = fs::read_to_string(&manifest_path).expect("read unleash-update Cargo.toml");
 
     let forbidden = [

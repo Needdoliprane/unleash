@@ -133,6 +133,9 @@ CATALOGUE_DEMOS = [
     ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "19 — HA 3 Pods (`session_revocation_file`) & UI Lecture Seule OIDC `viewer` (`HYP-UNL-043`)", "19-ha-3-pods-revocation-globale-et-viewer-readonly-ui.spec.ts", "3 réplicas `unleash-web` (`Pod A/B/C`) : trafic sur 3 Pods, arrêt brutal Pod A (`0x 5xx/401`), logout Pod B → révocation globale immédiate Pod C (`401`) + vraie session OIDC PKCE/JWKS `unleash-viewer` (`remote-readonly-banner`, actions désactivées & `403` sur mutation brute)"),
     ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", "20 — Kubernetes QA Live (`unleash.qa.k8s.home.arpa`), SSO Keycloak 26.8.2 & Isolation QA↔DEV", "20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts", "Vrai cluster Talos Kubernetes QA en live : SSO Keycloak 26.8.2 PKCE S256 TLS strict, SSE synchronisé, création projet persisté sur TrueNAS NFS (`F5`), digest immuable `@sha256:...` & rejet `401` du cookie QA rejoué contre DEV"),
     ("21-matrice-complete-b1-b5-boutons-et-branches", "21 — Matrice Complète B1..B5 (Unicode, Import JSON Dédié, 2 Onglets & Responsive)", "21-matrice-complete-b1-b5-boutons-et-branches.spec.ts", "Branches B1..B5 exhaustives sans `test.skip` : champs vides, Unicode lourd `Élodie 🚀`, cas dédié d'import JSON (rejet malformé + import valide), clonage, 2 onglets concurrents, Back/Forward, `F5` & responsive `390/768/1920px` Clair/Sombre"),
+    ("22-workspaces-metier-moindre-privilege-m55", "22 — Moindre Privilège Workspaces Métier (Mandat 55 : Proxy AI-Guard v2 & OIDC `affectation`)", "22-workspaces-metier-moindre-privilege-m55.spec.ts", "Confinement par workspace métier (`ovpt.workspaces.v1`) : badge humain `Direction Financière` (0 UUID), rejet `403` cross-workspace & `401` HMAC v2 altéré + OIDC PKCE/JWKS via `affectation` sans `groups` bloquant `403` mutation et SSE"),
+    ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "23 — Chaos Live : `SIGKILL` `unleashd`, Reprise SSE Automatique & Intégrité SQLite", "23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite.spec.ts", "Kill brutal `SIGKILL` d'`unleashd` en plein affichage Web (`/healthz` `200 → 503 → 200`), zéro crash React, redémarrage sur le même socket `0600`, `F5` intact & sonde SQLite `PRAGMA integrity_check == ok`"),
+    ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "24 — Souveraineté Locale (`local_only`), `model_policy=forbidden` & Sentinelle TCP `0` Hit Cloud", "24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts", "Garde-fou anti-fuite `?key=` Google Gemini (`INV-052`), profils `local_only` sans repli cloud, exécution déterministe `model_policy=forbidden` (`model_calls_delta = 0`) & sentinelle TCP prouvant `0` connexion cloud sortante"),
 ]
 
 
@@ -2045,6 +2048,28 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B5": ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", "Failover Pod A tué (0x 5xx/401) + rejet 401 cookie QA rejoué sur DEV"),
         },
     },
+    {
+        "feature_id": "F-DATA-WORKSPACES",
+        "feature": "Moindre Privilège Workspaces Métier (Mandat 55 · Proxy AI-Guard v2 & OIDC affectation)",
+        "branches": {
+            "B1": ("22-workspaces-metier-moindre-privilege-m55", "Badge humain Workspace : Direction Financière (0 UUID) sur bandeau, Workflows & GuardPort"),
+            "B2": ("22-workspaces-metier-moindre-privilege-m55", "OIDC claim affectation multi-workspaces (ws-finance + ws-juridique sans groups)"),
+            "B3": ("22-workspaces-metier-moindre-privilege-m55", "Altération en-tête X-AIGuard-Data-Workspace-Id -> 401 HMAC v2 rompu"),
+            "B4": ("22-workspaces-metier-moindre-privilege-m55", "Mutation & SSE cross-workspace (ws-rh) -> 403 Forbidden (0 mutation Store)"),
+            "B5": ("22-workspaces-metier-moindre-privilege-m55", "Persistance F5 Proxy confiné v2 & session OIDC confinée intacte"),
+        },
+    },
+    {
+        "feature_id": "F-CHAOS-SOVEREIGNTY",
+        "feature": "Chaos SIGKILL unleashd, Reprise SSE & Souveraineté Zéro-Nuage (ADR-28 / INV-052)",
+        "branches": {
+            "B1": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Profils local_only & replay model_policy=forbidden avec 0 appel IA"),
+            "B2": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Création projet durable -> SIGKILL unleashd -> redémarrage même socket 0600"),
+            "B3": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Garde-fou ?key= Google Gemini bloqué (en-tête x-goog-api-key uniquement)"),
+            "B4": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Sentinelle TCP piège cloud : 0 connexion sortante (0 octet vers le cloud)"),
+            "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Transition /healthz 200->503->200, F5 intact & PRAGMA integrity_check == ok"),
+        },
+    },
 ]
 
 
@@ -2156,6 +2181,8 @@ def generate_index_md() -> None:
         f"- **Date de génération** : `{now_iso}`",
         "- **Format vidéo YouTube** : **`1920×1080` Full HD**, H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié), rythme humain `slowMo=580ms`, halo curseur, kit complet (`demo.mp4`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`), zéro secret (`INV-052`).",
         "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5`) + Oracle 2 (Sondes Store SQLite/GuardPort/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Fluidité 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
+        "- **Galerie vidéo interactive 100 % offline (lecteur HTML5 + chapitres cliquables)** : [gallery.html](./gallery.html)",
+        "- **Playlist YouTube prête à publier (titres, durées `ffprobe`, chapitres)** : [YOUTUBE_PLAYLIST.md](./YOUTUBE_PLAYLIST.md)",
         "- **Matrice fonctionnelle exhaustive (`B1`..`B5`, `0` skip)** : [functional-matrix.md](./functional-matrix.md) · [functional-matrix.json](./functional-matrix.json)",
         "- **Matrice complète des conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
         "- **Couverture exhaustive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
@@ -2179,6 +2206,338 @@ def generate_index_md() -> None:
     ]
     (DEMO_OUTPUT_ROOT / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
     generate_functional_matrix()
+    generate_youtube_playlist_md()
+    generate_showcase_gallery_html()
+
+
+def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if not chapters_path.is_file():
+        return entries
+    for raw in chapters_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        m = re.match(r"^(\d{2}):(\d{2})\s+(.+)$", line)
+        if m:
+            sec = int(m.group(1)) * 60 + int(m.group(2))
+            entries.append({"tc": f"{m.group(1)}:{m.group(2)}", "seconds": sec, "label": m.group(3).strip()})
+    return entries
+
+
+def _demo_category(slug: str) -> str:
+    if slug.startswith("level-"):
+        return "paliers"
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-")):
+        return "securite"
+    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-")):
+        return "resilience"
+    return "socle"
+
+
+def generate_youtube_playlist_md() -> None:
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    all_demos = [*LEVEL_CATALOGUE_DEMOS, *CATALOGUE_DEMOS]
+    total_secs = 0.0
+    total_bytes = 0
+    rows: list[str] = []
+    for idx, (slug, title, _, promise) in enumerate(all_demos, start=1):
+        d = DEMO_OUTPUT_ROOT / slug
+        mp4 = d / "demo.mp4"
+        probes_path = d / "backend-probes.json"
+        dur = 0.0
+        res_str = "1920×1080"
+        size_mb = 0.0
+        if mp4.is_file():
+            sz = mp4.stat().st_size
+            total_bytes += sz
+            size_mb = sz / (1024 * 1024)
+        if probes_path.is_file():
+            try:
+                vp = (json.loads(probes_path.read_text(encoding="utf-8")).get("oracle1_ui") or {}).get("video_probe") or {}
+                dur = float(vp.get("duration_seconds") or 0.0)
+                if vp.get("width") and vp.get("height"):
+                    res_str = f"{vp['width']}×{vp['height']}"
+            except Exception:
+                pass
+        total_secs += dur
+        chapters = _parse_chapters_txt(d / "chapters.txt")
+        rows.append(
+            f"| `{idx:02d}` | **{title}** | `{res_str}` · `{dur:.1f}s` · `{size_mb:.2f} MiB` | `{len(chapters)}` chapitres | "
+            f"[MP4](./{slug}/demo.mp4) · [Thumb](./{slug}/thumbnail.png) · [Desc](./{slug}/youtube-description.md) · [Chapters](./{slug}/chapters.txt) |"
+        )
+    mins = int(total_secs // 60)
+    secs = int(total_secs % 60)
+    md = [
+        "# OVPT Unleash — Playlist YouTube Full HD 1080p (Prête à Publier)",
+        "",
+        f"- **Date** : `{now_iso}`",
+        f"- **Catalogue complet** : **`{len(all_demos)}` vidéos Full HD `1920×1080`** · Durée cumulée **`{mins} min {secs:02d} s`** · Volume total **`{total_bytes / (1024 * 1024):.1f} MiB`**",
+        "- **Encodage** : H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié) · Zéro secret (`INV-052`).",
+        "- **Lecteur interactif local offline** : [gallery.html](./gallery.html)",
+        "",
+        "| # | Titre YouTube | Spécification 1080p | Chapitres | Kit YouTube |",
+        "| :---: | :--- | :--- | :---: | :--- |",
+        *rows,
+        "",
+    ]
+    (DEMO_OUTPUT_ROOT / "YOUTUBE_PLAYLIST.md").write_text("\n".join(md), encoding="utf-8")
+
+
+def generate_showcase_gallery_html() -> None:
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    all_demos = [*LEVEL_CATALOGUE_DEMOS, *CATALOGUE_DEMOS]
+    cards: list[dict[str, Any]] = []
+    for idx, (slug, title, spec_file, promise) in enumerate(all_demos, start=1):
+        d = DEMO_OUTPUT_ROOT / slug
+        mp4 = d / "demo.mp4"
+        thumb = d / "thumbnail.png"
+        probes_path = d / "backend-probes.json"
+        probe_count = 0
+        oracle2_ok = False
+        dur = 0.0
+        res_str = "1920×1080"
+        if probes_path.is_file():
+            try:
+                pdoc = json.loads(probes_path.read_text(encoding="utf-8"))
+                oracle2_ok = bool(pdoc.get("oracle2_pass"))
+                probe_count = len(pdoc.get("oracle2_probes") or [])
+                vp = (pdoc.get("oracle1_ui") or {}).get("video_probe") or {}
+                dur = float(vp.get("duration_seconds") or 0.0)
+                if vp.get("width") and vp.get("height"):
+                    res_str = f"{vp['width']}×{vp['height']}"
+            except Exception:
+                pass
+        cards.append(
+            {
+                "idx": idx,
+                "slug": slug,
+                "title": title,
+                "promise": promise,
+                "category": _demo_category(slug),
+                "spec": spec_file,
+                "hasVideo": mp4.is_file(),
+                "hasThumb": thumb.is_file(),
+                "duration": round(dur, 1),
+                "resolution": res_str,
+                "oracle2Pass": oracle2_ok,
+                "probeCount": probe_count,
+                "chapters": _parse_chapters_txt(d / "chapters.txt"),
+            }
+        )
+
+    ext_summary = {"suites": 0, "passed": 0, "overall": "N/A"}
+    ext_json = DEMO_OUTPUT_ROOT / "extensions-tests-report.json"
+    if ext_json.is_file():
+        try:
+            edoc = json.loads(ext_json.read_text(encoding="utf-8"))
+            ext_summary = {
+                "suites": len(edoc.get("suites") or []),
+                "passed": int(edoc.get("total_passed") or 0),
+                "overall": str(edoc.get("overall") or "N/A"),
+            }
+        except Exception:
+            pass
+
+    matrix_summary = {"passed": 0, "total": 0}
+    mat_json = DEMO_OUTPUT_ROOT / "functional-matrix.json"
+    if mat_json.is_file():
+        try:
+            mdoc = json.loads(mat_json.read_text(encoding="utf-8")).get("summary") or {}
+            matrix_summary = {
+                "passed": int(mdoc.get("branches_passed") or 0),
+                "total": int(mdoc.get("branches_total") or 0),
+            }
+        except Exception:
+            pass
+
+    data_json = json.dumps(cards, ensure_ascii=False).replace("</", "<\\/")
+    html_doc = f"""<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>OVPT Unleash — Galerie Vidéo 1080p &amp; Preuves Quadruple-Oracle</title>
+<style>
+:root {{
+  --bg:#0b1120; --panel:#111827; --card:#162033; --border:rgba(148,163,184,.18);
+  --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b;
+}}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }}
+header {{ padding:28px 32px 20px; border-bottom:1px solid var(--border); background:linear-gradient(180deg,#0f172a,#0b1120); }}
+h1 {{ margin:0 0 8px; font-size:24px; letter-spacing:-.02em; }}
+.meta {{ display:flex; flex-wrap:wrap; gap:10px; font-size:13px; color:var(--muted); }}
+.pill {{ display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,.12); color:#7dd3fc; border:1px solid rgba(56,189,248,.25); font-weight:600; font-size:12px; }}
+.pill.ok {{ background:rgba(34,197,94,.14); color:#86efac; border-color:rgba(34,197,94,.28); }}
+.toolbar {{ display:flex; flex-wrap:wrap; gap:10px; padding:16px 32px; align-items:center; position:sticky; top:0; z-index:10; background:rgba(11,17,32,.92); backdrop-filter:blur(10px); border-bottom:1px solid var(--border); }}
+.toolbar button {{ background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 14px; cursor:pointer; font-size:13px; font-weight:600; }}
+.toolbar button.active {{ background:var(--accent); color:#0b1120; border-color:var(--accent); }}
+.toolbar input {{ margin-left:auto; min-width:260px; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:18px; padding:24px 32px 48px; }}
+.card {{ background:var(--card); border:1px solid var(--border); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; transition:transform .15s ease,border-color .15s ease; }}
+.card:hover {{ transform:translateY(-2px); border-color:rgba(56,189,248,.45); }}
+.thumb {{ position:relative; aspect-ratio:16/9; background:#020617; cursor:pointer; overflow:hidden; }}
+.thumb img {{ width:100%; height:100%; object-fit:cover; display:block; }}
+.thumb .dur {{ position:absolute; right:10px; bottom:10px; background:rgba(2,6,23,.85); color:#fff; padding:2px 8px; border-radius:6px; font-size:12px; font-variant-numeric:tabular-nums; font-weight:600; }}
+.thumb .play {{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,6,23,.25); font-size:38px; opacity:0; transition:opacity .15s; }}
+.thumb:hover .play {{ opacity:1; }}
+.body {{ padding:14px 16px 16px; display:flex; flex-direction:column; gap:8px; flex:1; }}
+.body h2 {{ margin:0; font-size:15px; line-height:1.35; }}
+.body p {{ margin:0; font-size:13px; color:var(--muted); flex:1; }}
+.badges {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.b {{ font-size:11px; padding:2px 8px; border-radius:6px; background:rgba(148,163,184,.12); color:#cbd5e1; }}
+.b.ok {{ background:rgba(34,197,94,.16); color:#86efac; }}
+.links {{ display:flex; gap:10px; font-size:12px; padding-top:6px; border-top:1px solid var(--border); }}
+.links a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
+dialog {{ width:min(1180px,95vw); max-height:92vh; background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:16px; padding:0; overflow:hidden; }}
+dialog::backdrop {{ background:rgba(2,6,23,.82); backdrop-filter:blur(4px); }}
+.modal-head {{ display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--border); gap:12px; }}
+.modal-head h3 {{ margin:0; font-size:16px; }}
+.modal-head button {{ background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:8px; padding:6px 12px; cursor:pointer; font-weight:600; }}
+.modal-body {{ display:grid; grid-template-columns:minmax(0,1fr) 310px; gap:0; max-height:calc(92vh - 58px); }}
+.modal-body video {{ width:100%; height:auto; max-height:76vh; background:#000; display:block; }}
+.chapters {{ border-left:1px solid var(--border); padding:14px; overflow:auto; display:flex; flex-direction:column; gap:8px; }}
+.chapters h4 {{ margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }}
+.chap-btn {{ text-align:left; background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; cursor:pointer; font-size:12px; line-height:1.35; }}
+.chap-btn:hover {{ border-color:var(--accent); }}
+.chap-tc {{ color:var(--accent); font-variant-numeric:tabular-nums; font-weight:700; margin-right:6px; }}
+@media (max-width:900px) {{ .modal-body {{ grid-template-columns:1fr; }} .chapters {{ border-left:none; border-top:1px solid var(--border); max-height:240px; }} }}
+</style>
+</head>
+<body>
+<header>
+  <h1>OVPT Unleash — Galerie Vidéo Full HD 1080p &amp; Preuves Quadruple-Oracle</h1>
+  <div class="meta">
+    <span class="pill ok">{len(cards)} vidéos Full HD 1080p</span>
+    <span class="pill ok">Matrice B1..B5 : {matrix_summary['passed']}/{matrix_summary['total']} PASS (0 skip)</span>
+    <span class="pill ok">Extensions : {ext_summary['suites']} suites · {ext_summary['passed']} tests ({html.escape(ext_summary['overall'])})</span>
+    <span class="pill">Zéro mock · Zéro secret (INV-052)</span>
+    <span>Généré le {html.escape(now_iso)}</span>
+  </div>
+</header>
+<div class="toolbar">
+  <button class="active" data-cat="all">Toutes ({len(cards)})</button>
+  <button data-cat="paliers">Paliers (L01–L04)</button>
+  <button data-cat="socle">Socle &amp; Workflows</button>
+  <button data-cat="securite">Sécurité, Workspaces &amp; Souveraineté</button>
+  <button data-cat="resilience">HA, Chaos &amp; Kubernetes</button>
+  <input id="q" type="search" placeholder="Filtrer par titre, Mandat 55, SIGKILL, K8s, Gemini…" aria-label="Filtrer les démonstrations" />
+</div>
+<main class="grid" id="grid"></main>
+<dialog id="playerDialog">
+  <div class="modal-head">
+    <h3 id="modalTitle"></h3>
+    <button id="closeModal" type="button">Fermer (Esc)</button>
+  </div>
+  <div class="modal-body">
+    <div><video id="modalVideo" controls preload="metadata"></video></div>
+    <aside class="chapters">
+      <h4>Chapitres cliquables</h4>
+      <div id="modalChapters"></div>
+    </aside>
+  </div>
+</dialog>
+<script>
+const DEMOS = {data_json};
+const grid = document.getElementById('grid');
+const qInput = document.getElementById('q');
+const dlg = document.getElementById('playerDialog');
+const vid = document.getElementById('modalVideo');
+const mTitle = document.getElementById('modalTitle');
+const mChaps = document.getElementById('modalChapters');
+let currentCat = 'all';
+
+function openDemo(d) {{
+  mTitle.textContent = d.title;
+  vid.src = './' + d.slug + '/demo.mp4';
+  vid.poster = './' + d.slug + '/thumbnail.png';
+  mChaps.innerHTML = '';
+  (d.chapters || []).forEach((c) => {{
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chap-btn';
+    const tc = document.createElement('span');
+    tc.className = 'chap-tc';
+    tc.textContent = c.tc;
+    btn.append(tc, document.createTextNode(c.label));
+    btn.onclick = () => {{ vid.currentTime = c.seconds; vid.play().catch(() => {{}}); }};
+    mChaps.appendChild(btn);
+  }});
+  dlg.showModal();
+  vid.play().catch(() => {{}});
+}}
+
+document.getElementById('closeModal').onclick = () => {{ vid.pause(); dlg.close(); }};
+dlg.addEventListener('close', () => {{ vid.pause(); }});
+
+function render() {{
+  const term = (qInput.value || '').trim().toLowerCase();
+  grid.innerHTML = '';
+  DEMOS.filter((d) => (currentCat === 'all' || d.category === currentCat) && (!term || (d.title + ' ' + d.promise + ' ' + d.slug).toLowerCase().includes(term)))
+    .forEach((d) => {{
+      const card = document.createElement('article');
+      card.className = 'card';
+      const thumb = document.createElement('div');
+      thumb.className = 'thumb';
+      thumb.onclick = () => openDemo(d);
+      if (d.hasThumb) {{
+        const img = document.createElement('img');
+        img.src = './' + d.slug + '/thumbnail.png';
+        img.alt = d.title;
+        img.loading = 'lazy';
+        thumb.appendChild(img);
+      }}
+      const dur = document.createElement('span');
+      dur.className = 'dur';
+      dur.textContent = d.resolution + ' · ' + d.duration + 's';
+      const play = document.createElement('div');
+      play.className = 'play';
+      play.textContent = '▶';
+      thumb.append(dur, play);
+
+      const body = document.createElement('div');
+      body.className = 'body';
+      const h2 = document.createElement('h2');
+      h2.textContent = d.title;
+      const p = document.createElement('p');
+      p.textContent = d.promise;
+      const badges = document.createElement('div');
+      badges.className = 'badges';
+      const b1 = document.createElement('span');
+      b1.className = 'b' + (d.oracle2Pass ? ' ok' : '');
+      b1.textContent = d.oracle2Pass ? 'Quadruple-Oracle PASS (' + d.probeCount + ' sondes)' : 'Oracle partiel';
+      const b2 = document.createElement('span');
+      b2.className = 'b';
+      b2.textContent = (d.chapters || []).length + ' chapitres';
+      badges.append(b1, b2);
+
+      const links = document.createElement('div');
+      links.className = 'links';
+      const a1 = document.createElement('a'); a1.href = './' + d.slug + '/demo.mp4'; a1.textContent = 'MP4 1080p';
+      const a2 = document.createElement('a'); a2.href = './' + d.slug + '/summary.md'; a2.textContent = 'Résumé';
+      const a3 = document.createElement('a'); a3.href = './' + d.slug + '/backend-probes.json'; a3.textContent = 'Sondes';
+      links.append(a1, a2, a3);
+
+      body.append(h2, p, badges, links);
+      card.append(thumb, body);
+      grid.appendChild(card);
+    }});
+}}
+
+document.querySelectorAll('.toolbar button').forEach((btn) => {{
+  btn.onclick = () => {{
+    document.querySelectorAll('.toolbar button').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentCat = btn.dataset.cat || 'all';
+    render();
+  }};
+}});
+qInput.addEventListener('input', render);
+render();
+</script>
+</body>
+</html>
+"""
+    (DEMO_OUTPUT_ROOT / "gallery.html").write_text(html_doc, encoding="utf-8")
 
 
 def main() -> int:
