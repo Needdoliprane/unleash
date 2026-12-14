@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Assemble une bande-annonce Full HD 1080p (`HIGHLIGHT_REEL_1080p.mp4`) à partir des démos phares.
+
+Zéro triche : extrait de vrais segments vidéo `1920×1080` de nos enregistrements Playwright réels
+(`demo.mp4`), les normalise en `1920×1080 @ 30fps yuv420p`, les assemble en un seul MP4 H.264 High
+CRF 18 `+faststart`, puis vérifie le fichier final avec `ffprobe`.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEMO_ROOT = Path("/Volumes/Home/MacStudioData/demo/unleash")
+OUTPUT_MP4 = DEMO_ROOT / "HIGHLIGHT_REEL_1080p.mp4"
+
+# (slug, start_sec, duration_sec) — extraits représentatifs des démos phares 1080p
+REEL_CLIPS: list[tuple[str, float, float]] = [
+    ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", 2.0, 7.0),
+    ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", 6.0, 9.0),
+    ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", 8.0, 9.0),
+    ("08-guardport-securite-et-approbation", 5.0, 8.0),
+    ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", 4.0, 8.0),
+    ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", 2.0, 7.0),
+    ("22-workspaces-metier-moindre-privilege-m55", 4.0, 8.0),
+    ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 8.0),
+]
+
+
+def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Commande échouée ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr}")
+    return proc
+
+
+def probe_duration(mp4: Path) -> float:
+    proc = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(mp4),
+        ]
+    )
+    return float(proc.stdout.strip() or "0")
+
+
+def build_reel() -> Path:
+    selected: list[tuple[Path, float, float]] = []
+    for slug, start, dur in REEL_CLIPS:
+        mp4 = DEMO_ROOT / slug / "demo.mp4"
+        if not mp4.is_file():
+            continue
+        total = probe_duration(mp4)
+        if total < 2.0:
+            continue
+        eff_start = min(start, max(0.0, total - 3.0))
+        eff_dur = min(dur, max(2.0, total - eff_start))
+        selected.append((mp4, eff_start, eff_dur))
+
+    if len(selected) < 4:
+        raise RuntimeError(f"Pas assez de démos disponibles pour le montage ({len(selected)} trouvées)")
+
+    with tempfile.TemporaryDirectory(prefix="unleash-reel-") as td:
+        tmp = Path(td)
+        seg_paths: list[Path] = []
+        for idx, (mp4, start, dur) in enumerate(selected, start=1):
+            seg = tmp / f"seg-{idx:02d}.mp4"
+            fade_out_start = max(0.0, dur - 0.5)
+            vf = (
+                "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=#0b1020,"
+                "fps=30,format=yuv420p,"
+                f"fade=t=in:st=0:d=0.4,fade=t=out:st={fade_out_start:.2f}:d=0.5"
+            )
+            run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    f"{start:.2f}",
+                    "-t",
+                    f"{dur:.2f}",
+                    "-i",
+                    str(mp4),
+                    "-an",
+                    "-vf",
+                    vf,
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high",
+                    "-level",
+                    "4.1",
+                    "-crf",
+                    "18",
+                    "-preset",
+                    "medium",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(seg),
+                ]
+            )
+            seg_paths.append(seg)
+
+        concat_txt = tmp / "concat.txt"
+        concat_txt.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in seg_paths) + "\n",
+            encoding="utf-8",
+        )
+        tmp_out = tmp / "HIGHLIGHT_REEL_1080p.mp4"
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_txt),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ]
+        )
+
+        # Vérification ffprobe stricte (1920x1080, h264, yuv420p)
+        probe = run_cmd(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,pix_fmt:format=duration",
+                "-of",
+                "json",
+                str(tmp_out),
+            ]
+        )
+        info = json.loads(probe.stdout)
+        stream = info["streams"][0]
+        assert stream["codec_name"] == "h264", stream
+        assert int(stream["width"]) == 1920 and int(stream["height"]) == 1080, stream
+        assert stream["pix_fmt"] == "yuv420p", stream
+        dur_total = float(info["format"]["duration"])
+        OUTPUT_MP4.write_bytes(tmp_out.read_bytes())
+        print(
+            f"[PASS] Highlight Reel généré : {OUTPUT_MP4} "
+            f"({len(selected)} clips, {dur_total:.1f}s, 1920x1080 h264 yuv420p +faststart)"
+        )
+    return OUTPUT_MP4
+
+
+if __name__ == "__main__":
+    try:
+        build_reel()
+    except Exception as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc

@@ -141,6 +141,11 @@ CATALOGUE_DEMOS = [
     ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "26 — Stress Multi-Onglets SSE : Sync Temps Réel, Plafond `429` & Libération", "26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre.spec.ts", "2 vrais onglets Chromium synchronisés temps réel via SSE sans `F5`, rejet propre `HTTP 429` au 3e flux (`max_concurrent_sse=2`), puis libération immédiate du slot (`200 OK`) à la fermeture"),
     ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "27 — Cycle Ingénieur Workflow : Création Manuelle, Duplication & Édition à Chaud", "27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation.spec.ts", "Création manuelle d'un brouillon *Astérive* dans l'éditeur visuel (zéro import JSON), ajout/duplication d'étape à chaud, sauvegarde & persistance `F5` SQLite"),
     ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "28 — Vitrine Produit 2026 : WCAG 2.2 AA, Responsive `390/768/1920px` & Sombre", "28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre.spec.ts", "Audit multi-formats (`1920×1080` Sombre, Tablette `768×1024`, Mobile `390×844`, Zoom `125 %`) : `0 px` overflow, landmarks ARIA `<main>`/`<nav>`/`tablist`, focus clavier & `0` UUID brut"),
+    ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", "29 — Chat Multi-Fournisseurs Live : OpenAI → Anthropic, Provenance & `F5`", "29-chat-bascule-fournisseur-openai-anthropic-et-export-propre.spec.ts", "Enchaînement live OpenAI `gpt-4o-mini` puis bascule 2 clics vers Anthropic `claude-haiku-4-5-20251001`, provenance complète dépliée, sonde SQLite `>= +2` appels & `F5`"),
+    ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "30 — Torture UX : Validation Vide, Unicode Lourd 🚀 & Balayage 10 Espaces", "30-torture-utilisateur-double-clic-unicode-et-historique-browser.spec.ts", "Contrôle formulaire vide, création projet Unicode lourd (`Élodie 🚀 — « Audit Q4 »`), balayage rapide des 10 espaces (`0` erreur JS, `0` 5xx) & persistance `F5` SQLite"),
+    ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "31 — Red-Team HTTP Live : CSP, `403` Origin/CSRF, `413` & Continuité", "31-redteam-web-live-413-csrf-origin-et-en-tetes-csp.spec.ts", "Vraies requêtes adversaires contre `unleash-web` : CSP/XFO/nosniff, `401` anonyme, `403` Origin forgé & CSRF manquant, `413` sans TCP RST et panneau Santé/Sécurité intact"),
+    ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "32 — Orchestration Complète : Objectifs, Missions, Hiérarchie `N+2/N+1/N` & Jauge `5/50`", "32-orchestration-objectifs-missions-hierarchie-agents-et-jauge.spec.ts", "Parcours complet Vue d'ensemble Recharts, jauge d'admission `5/50`, Missions & Échanges, arbre hiérarchique `N+2/N+1/N` et persistance `F5` SQLite"),
+    ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "33 — Sauvegarde Durable SHA-256, Maintenance & Rapports d'Audit", "33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports.spec.ts", "Opérations Jour-2 live : déclenchement sauvegarde durable SHA-256, instantané d'audit Rapports structuré, persistance `F5` et contrôle intégrité SQLite WAL"),
 ]
 
 
@@ -2171,6 +2176,61 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B5": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Persistance préférences d'accessibilité & thème après F5"),
         },
     },
+    {
+        "feature_id": "F-MULTI-LLM-SWITCH",
+        "feature": "Chat Multi-Fournisseurs Live (OpenAI → Anthropic), Provenance & F5",
+        "branches": {
+            "B1": ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", "Vrai appel streaming OpenAI gpt-4o-mini avec latence et jetons réels"),
+            "B2": ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", "Bascule 2 clics vers Anthropic claude-haiku-4-5-20251001 & réponse réelle"),
+            "B3": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Charges XSS neutralisées dans le fil multi-fournisseurs (0 exécution)"),
+            "B4": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Mode local_only & model_policy=forbidden bloquant tout appel cloud"),
+            "B5": ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", "Persistance F5 & sonde SQLite model_calls_delta >= +2 (0 worker bloqué)"),
+        },
+    },
+    {
+        "feature_id": "F-UX-TORTURE-UNICODE",
+        "feature": "Torture UX : Validation Vide, Unicode Lourd 🚀 & Balayage 10 Espaces",
+        "branches": {
+            "B1": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Création projet Unicode lourd (Élodie 🚀 — « Audit Q4 ») en direct"),
+            "B2": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Balayage rapide des 10 espaces UI (0 erreur console, 0 HTTP 5xx)"),
+            "B3": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Soumission formulaire vide rejetée proprement sans écriture parasite"),
+            "B4": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Audit DOM WCAG 0 bouton sans nom accessible sur l'ensemble des vues"),
+            "B5": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Rechargement F5 & relecture Unicode exacte depuis SQLite (+1 exact)"),
+        },
+    },
+    {
+        "feature_id": "F-REDTEAM-HTTP-LIVE",
+        "feature": "Red-Team HTTP Live unleash-web (CSP, 401, 403 Origin/CSRF & 413 sans RST)",
+        "branches": {
+            "B1": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "En-têtes stricts CSP, X-Frame-Options DENY, nosniff & Referrer-Policy vérifiés"),
+            "B2": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Continuité immédiate de l'interface Santé & Sécurité après rafale adversaire"),
+            "B3": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Payload surdimensionné 64 KiB -> HTTP 413 Payload Too Large sans TCP RST"),
+            "B4": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Refus fail-closed 401 anonyme, 403 Origin forgé & 403 X-Unleash-CSRF absent"),
+            "B5": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Persistance session opérateur légitime intacte après F5 & 0 worker bloqué"),
+        },
+    },
+    {
+        "feature_id": "F-ORCH-HIERARCHY",
+        "feature": "Orchestration Complète : Objectifs, Missions, Hiérarchie N+2/N+1/N & Jauge 5/50",
+        "branches": {
+            "B1": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Vue d'ensemble Recharts + jauge d'admission 5/50 (INV-035)"),
+            "B2": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Inspection Missions & Échanges + délégations actives tracées"),
+            "B3": ("05-agents-hierarchie-et-scheduler", "Respect strict des bornes d'admission globale et budgets agents"),
+            "B4": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Arbre hiérarchique N+2 / N+1 / N sans UUID brut en façade"),
+            "B5": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Rechargement F5 & cohérence SQLite (0 worker bloqué)"),
+        },
+    },
+    {
+        "feature_id": "F-BACKUP-OPS-AUDIT",
+        "feature": "Opérations Jour-2 : Sauvegarde Durable SHA-256, Maintenance & Rapports",
+        "branches": {
+            "B1": ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "Déclenchement sauvegarde durable SHA-256 depuis Paramètres Maintenance"),
+            "B2": ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "Génération & consultation d'un instantané d'audit structuré dans Rapports"),
+            "B3": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Garde-fous d'intégrité SHA-256 et validation avant restauration"),
+            "B4": ("10-ledger-audit-et-isolation-web", "Zéro secret exposé dans les instantanés d'audit & isolation viewer 403"),
+            "B5": ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "Rechargement F5 & contrôle intégrité SQLite WAL (events_total > 0)"),
+        },
+    },
 ]
 
 
@@ -2327,9 +2387,9 @@ def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
 def _demo_category(slug: str) -> str:
     if slug.startswith("level-"):
         return "paliers"
-    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-")):
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-")):
         return "securite"
-    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-")):
+    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-")):
         return "resilience"
     return "socle"
 
@@ -2451,6 +2511,30 @@ def generate_showcase_gallery_html() -> None:
             pass
 
     data_json = json.dumps(cards, ensure_ascii=False).replace("</", "<\\/")
+    reel_file = DEMO_OUTPUT_ROOT / "HIGHLIGHT_REEL_1080p.mp4"
+    reel_banner = ""
+    if reel_file.is_file():
+        reel_mb = reel_file.stat().st_size / (1024 * 1024)
+        reel_banner = (
+            '<section style="margin:18px 28px 6px;padding:18px 20px;background:linear-gradient(135deg,#131b2e,#0f172a);'
+            'border:1px solid #334155;border-radius:14px;display:grid;grid-template-columns:minmax(300px,460px) 1fr;gap:20px;align-items:center">'
+            '<video controls preload="metadata" poster="./28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre/thumbnail.png" '
+            'style="width:100%;border-radius:10px;background:#000;aspect-ratio:16/9">'
+            '<source src="./HIGHLIGHT_REEL_1080p.mp4" type="video/mp4" /></video>'
+            '<div><span class="pill ok">Bande-Annonce Officielle 1080p</span>'
+            '<h2 style="margin:10px 0 8px;font-size:20px">OVPT Unleash V1 — Best-Of Full HD 1080p (Zéro Mock)</h2>'
+            '<p style="margin:0 0 12px;color:#94a3b8;font-size:13.5px;line-height:1.5">'
+            'Montage automatique <code>ffmpeg</code> H.264 High CRF 18 30 fps assemblant nos démonstrations phares : '
+            'Chat multi-LLM (OpenAI &amp; Anthropic), Workflows 25 étapes fluides, AI-Guard GuardPort v1.1, '
+            'Chaos <code>SIGKILL</code>, Red-Team HTTP, K8s QA HA et vitrine UI 2026 Sombre/Mobile.'
+            '</p>'
+            f'<div style="font-size:12px;color:#cbd5e1">Fichier : <code>HIGHLIGHT_REEL_1080p.mp4</code> ({reel_mb:.1f} MiB) · '
+            '<a href="./YOUTUBE_PLAYLIST.md" style="color:#38bdf8">Playlist YouTube</a> · '
+            '<a href="./extensions-tests-report.md" style="color:#38bdf8">Rapport Extensions</a> · '
+            '<a href="./functional-matrix.md" style="color:#38bdf8">Matrice B1..B5</a></div>'
+            '</div></section>'
+        )
+
     html_doc = f"""<!doctype html>
 <html lang="fr">
 <head>
@@ -2515,6 +2599,7 @@ dialog::backdrop {{ background:rgba(2,6,23,.82); backdrop-filter:blur(4px); }}
     <span>Généré le {html.escape(now_iso)}</span>
   </div>
 </header>
+{reel_banner}
 <div class="toolbar">
   <button class="active" data-cat="all">Toutes ({len(cards)})</button>
   <button data-cat="paliers">Paliers (L01–L04)</button>
