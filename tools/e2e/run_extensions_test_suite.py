@@ -30,6 +30,12 @@ TEST_RESULT_RE = re.compile(
     r"(?P<measured>\d+)\s+measured;\s+"
     r"(?P<filtered>\d+)\s+filtered out"
 )
+VITEST_TESTS_RE = re.compile(
+    r"Tests\s+(?:(?P<failed>\d+)\s+failed\s*\|\s*)?(?P<passed>\d+)\s+passed"
+    r"(?:\s*\|\s*(?P<skipped>\d+)\s+skipped)?"
+)
+PYTHON_UNITTEST_RE = re.compile(r"Ran\s+(?P<ran>\d+)\s+tests?\s+in\s+")
+PYTHON_FAIL_RE = re.compile(r"failures=(?P<failures>\d+)|errors=(?P<errors>\d+)")
 
 
 @dataclass(frozen=True)
@@ -41,6 +47,8 @@ class ExtensionSuite:
     category: str
     scope: str
     cargo_args: tuple[str, ...]
+    runner: str = "cargo"
+    custom_cmd: tuple[str, ...] = ()
 
 
 EXTENSION_SUITES: tuple[ExtensionSuite, ...] = (
@@ -182,6 +190,122 @@ EXTENSION_SUITES: tuple[ExtensionSuite, ...] = (
         scope="crates/unleash-cli",
         cargo_args=("test", "--locked", "-p", "unleash-cli", "--all-features"),
     ),
+    ExtensionSuite(
+        slug="ext-data-workspaces-m55",
+        title="Mandat 55/56 — Moindre Privilège Workspace Métier (Worker C12, Relais C14, GuardPort, Store v35, Proxy v2 & OIDC SSE 403)",
+        category="Étanchéité Workspaces Métier (Mandat 55 / M56)",
+        scope="crates/unleash-aifm-bootstrap, unleash-model-router, unleash-guard-adapter, unleash-store, unleash-web",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-aifm-bootstrap",
+            "--test",
+            "worker_missions_v2",
+            "-p",
+            "unleash-model-router",
+            "--test",
+            "t_adr25_aifm_relay",
+            "-p",
+            "unleash-guard-adapter",
+            "--test",
+            "t_adr25_guard_v1_1",
+            "-p",
+            "unleash-store",
+            "--test",
+            "m56_ext_schema_v35_isolation_and_checkpoint_fencing",
+            "-p",
+            "unleash-web",
+            "--test",
+            "m56_ext_data_workspace_and_sse_isolation",
+            "--test",
+            "persistent_confined_ui",
+            "--all-features",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-scheduler-admission",
+        title="unleash-scheduler & unleash-agent-worker — Pool Global 5/50 (INV-035), Réserve Contrôle Dure, Équité & Workers Éphémères",
+        category="Admission & Ordonnancement (INV-035 / F003)",
+        scope="crates/unleash-scheduler, crates/unleash-agent-worker",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-scheduler",
+            "-p",
+            "unleash-agent-worker",
+            "--all-features",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-domain-platform-security",
+        title="unleash-domain, unleash-platform & unleash-client — Invariants Domaine, Zero-Secret NDJSON (INV-052), JournalLock & UDS 0600 (INV-032)",
+        category="Sécurité Socle & Télémétrie (INV-032 / INV-052)",
+        scope="crates/unleash-domain, crates/unleash-platform, crates/unleash-client",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-domain",
+            "-p",
+            "unleash-platform",
+            "-p",
+            "unleash-client",
+            "--all-features",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-store-schema-and-ledger",
+        title="unleash-store — Schéma v35 (137 Tables), ADR-23 Fail-Closed, Budgets/Capacité, Checkpoints & F019",
+        category="Intégrité Catalogue & Ledger (ADR-23 / F002 / M55)",
+        scope="crates/unleash-store",
+        cargo_args=(
+            "test",
+            "--locked",
+            "-p",
+            "unleash-store",
+            "--all-features",
+            "--test",
+            "t_v1_schema_complete",
+            "--test",
+            "t_f002_005_schema_open",
+            "--test",
+            "t_f002_008_budgets_capacity",
+            "--test",
+            "t_v1_store_2f",
+            "--test",
+            "m56_ext_schema_v35_isolation_and_checkpoint_fencing",
+        ),
+    ),
+    ExtensionSuite(
+        slug="ext-gui-renderer-vitest",
+        title="apps/gui-renderer — Vitest Complet (UI 2026, Fluidité Workflow SSE, DataWorkspaceScope M55 & Parité Web)",
+        category="Frontend Web & Accessibilité (ADR-15 / ADR-27)",
+        scope="apps/gui-renderer",
+        cargo_args=(),
+        runner="vitest",
+        custom_cmd=("pnpm", "run", "test"),
+    ),
+    ExtensionSuite(
+        slug="ext-packaging-k8s-supplychain",
+        title="Packaging, K8s Hardening, SBOM SPDX & Dossier de Conception (`validate.py` + `unittest`)",
+        category="Supply Chain, K8s & Gouvernance Dossier",
+        scope="tools/, deploy/k8s/, .claude/",
+        cargo_args=(),
+        runner="python",
+        custom_cmd=(
+            "python3",
+            "-B",
+            "-m",
+            "unittest",
+            "tools/test_container_hardening.py",
+            "tools/test_k8s_persistence.py",
+            "tools/test_sbom.py",
+            "tools/test_demo_suite_safety.py",
+            "tools/test_extensions_runner.py",
+        ),
+    ),
 )
 
 
@@ -250,6 +374,29 @@ def build_cargo_env(repo_root: Path) -> dict[str, str]:
     return env
 
 
+def parse_vitest_totals(output: str) -> tuple[int, int, int]:
+    """Extrait `(passed, failed, skipped)` depuis la sortie Vitest (ANSI nettoyés)."""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    matches = list(VITEST_TESTS_RE.finditer(clean))
+    if not matches:
+        return 0, 0, 0
+    last = matches[-1]
+    passed = int(last.group("passed") or 0)
+    failed = int(last.group("failed") or 0)
+    skipped = int(last.group("skipped") or 0)
+    return passed, failed, skipped
+
+
+def parse_python_unittest_totals(output: str) -> tuple[int, int, int]:
+    """Extrait `(passed, failed, ignored)` depuis la sortie `python -m unittest`."""
+    ran = sum(int(m.group("ran")) for m in PYTHON_UNITTEST_RE.finditer(output))
+    failed = 0
+    for m in PYTHON_FAIL_RE.finditer(output):
+        failed += int(m.group("failures") or 0) + int(m.group("errors") or 0)
+    passed = max(0, ran - failed)
+    return passed, failed, 0
+
+
 def run_extension_suite(
     suite: ExtensionSuite,
     *,
@@ -258,8 +405,43 @@ def run_extension_suite(
     test_threads: int,
     dry_run: bool = False,
 ) -> SuiteRunResult:
-    """Exécute réellement une suite d'extension via Cargo."""
-    cmd = ["cargo", *suite.cargo_args, "--", f"--test-threads={test_threads}"]
+    """Exécute réellement une suite d'extension via Cargo, Vitest ou Python."""
+    cwd = repo_root
+    run_env = env.copy()
+    if suite.runner == "cargo":
+        cmd = ["cargo", *suite.cargo_args, "--", f"--test-threads={test_threads}"]
+    elif suite.runner == "vitest":
+        gui_cache = Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer")
+        if gui_cache.is_dir():
+            # Synchronise les sources du repo vers le cache APFS unique sans toucher node_modules.
+            subprocess.run(
+                [
+                    "rsync",
+                    "-a",
+                    "--delete",
+                    "--exclude",
+                    "node_modules",
+                    "--exclude",
+                    "dist",
+                    f"{repo_root / 'apps' / 'gui-renderer'}/",
+                    f"{gui_cache}/",
+                ],
+                check=False,
+                capture_output=True,
+            )
+            cwd = gui_cache
+        else:
+            cwd = repo_root / "apps" / "gui-renderer"
+        cmd = list(suite.custom_cmd)
+    elif suite.runner == "python":
+        schema_py = repo_root / ".claude" / "cache" / "design-package" / "schema-python"
+        if schema_py.is_dir():
+            prev = run_env.get("PYTHONPATH", "")
+            run_env["PYTHONPATH"] = f"{schema_py}:{prev}" if prev else str(schema_py)
+        cmd = list(suite.custom_cmd)
+    else:
+        raise ValueError(f"Runner d'extension inconnu : {suite.runner}")
+
     cmd_str = " ".join(cmd)
     if dry_run:
         return SuiteRunResult(
@@ -279,15 +461,35 @@ def run_extension_suite(
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
-        cwd=str(repo_root),
-        env=env,
+        cwd=str(cwd),
+        env=run_env,
         capture_output=True,
         text=True,
         check=False,
     )
     elapsed = round(time.monotonic() - t0, 2)
     combined = f"{proc.stdout}\n{proc.stderr}"
-    passed, failed, ignored = parse_cargo_test_totals(combined)
+    if suite.runner == "cargo":
+        passed, failed, ignored = parse_cargo_test_totals(combined)
+    elif suite.runner == "vitest":
+        passed, failed, ignored = parse_vitest_totals(combined)
+    else:
+        passed, failed, ignored = parse_python_unittest_totals(combined)
+        # Pour ext-packaging-k8s-supplychain, vérifie aussi SBOM SPDX + validate.py .
+        if proc.returncode == 0 and suite.slug == "ext-packaging-k8s-supplychain":
+            extra_cmds = [
+                ["python3", "-B", "tools/generate_sbom.py", "--root", ".", "--check-spdx", "--check"],
+                ["python3", "-B", "tools/design-package/validate.py", "."],
+            ]
+            for extra in extra_cmds:
+                ep = subprocess.run(extra, cwd=str(repo_root), env=run_env, capture_output=True, text=True, check=False)
+                if ep.returncode == 0:
+                    passed += 1
+                else:
+                    failed += 1
+                    combined += f"\n[EXTRA FAIL {' '.join(extra)}]\n{ep.stdout}\n{ep.stderr}"
+            elapsed = round(time.monotonic() - t0, 2)
+
     ok = proc.returncode == 0 and failed == 0 and passed > 0
     if not ok:
         tail = "\n".join(combined.splitlines()[-40:])
@@ -299,7 +501,7 @@ def run_extension_suite(
         scope=suite.scope,
         command=cmd_str,
         status="PASS" if ok else "FAIL",
-        exit_code=proc.returncode,
+        exit_code=proc.returncode if ok else (proc.returncode or 1),
         passed=passed,
         failed=failed,
         ignored=ignored,
