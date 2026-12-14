@@ -20,7 +20,7 @@ make demo        # 3. Crée un projet + une mission, valide/publie un workflow v
 ```
 
 Une fois `make quickstart` terminé :
-- Interface Web : `http://127.0.0.1:7432`
+- Interface Web : ouvrez le lien `http://127.0.0.1:7432/#unleash_launch=…` affiché par `make quickstart` (jeton `0600` dans `$(DATA_ROOT)/runtime/unleash-web.launch-token`)
 - TUI terminal complète : `make up-tui`
 - Smoke test complet (< 30 s) : `make test-quick`
 - Arrêt propre sans orphelin : `make down`
@@ -97,7 +97,7 @@ cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/
 
 | Mode souhaité | Commande `make` | Cas d'usage & frontière technique V1 |
 | --- | --- | --- |
-| **Développement local Web + Daemon** | `make up` | `unleashd` + `unleash web serve` sur `127.0.0.1:7432` (`auth_mode = none`) avec données sous `$(HOME)/.unleash-dev` |
+| **Développement local Web + Daemon** | `make up` | `unleashd` + `unleash web serve` sur `127.0.0.1:7432` (`auth_mode = none` + jeton de lancement `0600`) avec données sous `$(HOME)/.unleash-dev` |
 | **Terminal TUI interactif** | `make up-tui` | Ouvre `unleash-tui` en parité fonctionnelle complète avec la GUI |
 | **Docker Compose autonome (SQLite)** | `make up-web-docker` | Pile conteneurisée [`deploy/web/compose.local.yaml`](deploy/web/compose.local.yaml) (`unleashd` `network_mode: none`, Web sur `127.0.0.1:17433`) |
 | **Docker + SSO OIDC Keycloak** | `make up-oidc` | Pile [`deploy/web/compose.ovtp-ops.yaml`](deploy/web/compose.ovtp-ops.yaml) raccordée au réseau `ovtp-identity` (`https://unleash.ovpt.localhost:17432`) |

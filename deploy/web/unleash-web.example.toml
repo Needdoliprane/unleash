@@ -33,8 +33,9 @@ public_origin = "https://unleash.example.com"
 dist_dir = "/usr/share/unleash-web/dist"
 
 # Profil d'authentification actif :
-# - "none"          : local loopback sans login, ou distant UNIQUEMENT si
-#                     `allow_unauthenticated_remote = true` (VPN/Tailscale/SSH)
+# - "none"          : local loopback (exige le jeton de lancement 256 bits remis via
+#                     --launch-token-file ou #unleash_launch=, même UID), ou distant
+#                     UNIQUEMENT si `allow_unauthenticated_remote = true` (VPN/Tailscale/SSH)
 # - "one_time_code" : code unique à haute entropie (>= 128 bits), TTL court
 # - "password"      : login + hash Argon2id (fichier 0600/0400)
 # - "oidc"          : SSO OIDC Authorization Code + PKCE S256 (ex. Keycloak)

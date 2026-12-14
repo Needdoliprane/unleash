@@ -223,7 +223,7 @@ async fn t_m48_ext_sse_per_session_cap_429_and_clean_release_on_disconnect() {
     let server =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))

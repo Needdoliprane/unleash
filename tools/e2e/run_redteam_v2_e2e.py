@@ -580,13 +580,14 @@ def start_pair(tag, port):
     ready = json.loads(d.stdout.readline())
     sock = ready["socket_path"]
     cfg_path = f"/tmp/rt03-web-{tag}.toml"
+    tok_path = f"/tmp/rt03-launch-{tag}.tok"
     open(cfg_path, "w").write(f'''[web]
 listen_addr = "127.0.0.1:{port}"
 dist_dir = "/usr/share/unleash-web/dist"
 auth_mode = "none"
 ''')
     w = subprocess.Popen(
-        ["/usr/local/bin/unleash", "--socket", sock, "web", "serve", "--config", cfg_path],
+        ["/usr/local/bin/unleash", "--socket", sock, "web", "serve", "--config", cfg_path, "--launch-token-file", tok_path],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     base_url = f"http://127.0.0.1:{port}"
@@ -594,7 +595,12 @@ auth_mode = "none"
     cookie = None
     for _ in range(40):
         try:
-            with urllib.request.urlopen(f"{base_url}/api/v1/auth/status", timeout=2) as r:
+            if not os.path.isfile(tok_path):
+                time.sleep(0.15)
+                continue
+            tok = open(tok_path).read().strip()
+            req_st = urllib.request.Request(f"{base_url}/api/v1/auth/status", headers={"Authorization": f"Bearer {tok}"})
+            with urllib.request.urlopen(req_st, timeout=2) as r:
                 sc = r.headers.get("Set-Cookie", "")
                 cookie = sc.split(";", 1)[0]
                 csrf = json.loads(r.read())["csrf_token"]
@@ -832,15 +838,21 @@ listen_addr = "127.0.0.1:17592"
 dist_dir = "/usr/share/unleash-web/dist"
 auth_mode = "none"
 ''')
+rt05_tok = "/tmp/rt05-launch.tok"
 web = subprocess.Popen(
-    ["/usr/local/bin/unleash", "--socket", sock, "web", "serve", "--config", "/tmp/rt05-web.toml"],
+    ["/usr/local/bin/unleash", "--socket", sock, "web", "serve", "--config", "/tmp/rt05-web.toml", "--launch-token-file", rt05_tok],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 )
 base = "http://127.0.0.1:17592"
 csrf = cookie = None
 for _ in range(40):
     try:
-        with urllib.request.urlopen(f"{base}/api/v1/auth/status", timeout=2) as r:
+        if not os.path.isfile(rt05_tok):
+            time.sleep(0.15)
+            continue
+        tok = open(rt05_tok).read().strip()
+        req_st = urllib.request.Request(f"{base}/api/v1/auth/status", headers={"Authorization": f"Bearer {tok}"})
+        with urllib.request.urlopen(req_st, timeout=2) as r:
             cookie = r.headers.get("Set-Cookie", "").split(";", 1)[0]
             csrf = json.loads(r.read())["csrf_token"]
             break

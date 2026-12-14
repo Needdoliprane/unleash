@@ -6,7 +6,7 @@
 
 | Mode (`auth_mode`) | Usage | Garde-fous fail-closed |
 | --- | --- | --- |
-| **`none`** | Poste local (`127.0.0.1` uniquement) | Refusé hors loopback sauf opt-in `--allow-unauthenticated-remote` (VPN/tunnel privé) |
+| **`none`** | Poste local (`127.0.0.1` uniquement, jeton de lancement 256 bits exigé) | Refusé hors loopback sauf opt-in `--allow-unauthenticated-remote` (VPN/tunnel privé) ; en loopback, frontière = même UID (`--launch-token-file` `0600` ou fragment `#unleash_launch=`) |
 | **`one_time_code`** | Accès ponctuel sans annuaire | Code haute entropie (>= 128 bits), TTL court, usage unique |
 | **`password`** | Équipe légère | Identifiant + hash PHC Argon2id dans fichier `0600`/`0400`, anti brute-force |
 | **`oidc`** | SSO entreprise (Keycloak, IdP OIDC) | Authorization Code + PKCE `S256` côté serveur (BFF) : zéro jeton OIDC exposé au navigateur ; `allowed_roles` obligatoire (liste vide refusée au démarrage) |

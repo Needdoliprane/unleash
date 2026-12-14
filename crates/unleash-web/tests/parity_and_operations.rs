@@ -30,10 +30,7 @@ use unleash_web::{
 };
 use uuid::Uuid;
 
-use common::{
-    FixtureDaemon, RunningWebServer, extract_set_cookie_pair, plain_http_client, recv_json,
-    with_json,
-};
+use common::{FixtureDaemon, RunningWebServer, extract_set_cookie_pair, recv_json, with_json};
 
 // T-ADR27-PARITY-001 / REQ-UI-012 / REQ-UI-014
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -47,7 +44,7 @@ async fn t_adr27_200_operations_58_parity_groups_forbidden_unknown_limits_and_ma
     let server =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
 
     // 1. Authentification locale automatique en mode `none` loopback
     let status_resp = client

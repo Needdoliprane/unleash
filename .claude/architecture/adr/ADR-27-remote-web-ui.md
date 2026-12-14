@@ -21,7 +21,7 @@ L’hôte `unleash-web` embarque nativement son module d’authentification (afi
 
 | Profil | Comportement et usages | Garde-fou fail-closed |
 | --- | --- | --- |
-| **`local` → `none`** | Défaut en local : bind strict `127.0.0.1` uniquement, aucune authentification requise. | Refus absolu de démarrer si l’adresse d’écoute n’est pas loopback. |
+| **`local` → `none`** | Défaut en local : bind strict `127.0.0.1` uniquement **et jeton de lancement 256 bits** (fichier `0600` `--launch-token-file` ou fragment `#unleash_launch=`), frontière = même UID que `unleashd` (`OPUS-024`). | Refus absolu de démarrer si l’adresse d’écoute n’est pas loopback ; aucune session émise sans présentation du jeton (`Authorization: Bearer`). |
 | **`none` (distant opt-in)** | Aucune authentification applicative dans `unleash-web` (réservé aux déploiements derrière tunnel VPN/Tailscale/SSH ou reverse proxy authentifiant). | Exige un drapeau explicite de l’opérateur (`allow_unauthenticated_remote = true`) et affiche un bandeau d’avertissement permanent dans l’UI. |
 | **`one_time_code`** | Code unique à haute entropie généré par la CLI / au démarrage (stocké haché en mémoire, TTL court, usage unique ou échange contre session bornée, révocation immédiate). | Verrouillage anti brute-force + expiration automatique ; jamais écrit dans les logs persistants en clair hors sortie opérateur initiale. |
 | **`password`** | Authentification `login / mot de passe` (hachage **Argon2id**, identifiant et hash provisionnés hors dépôt par fichier `0600` ou variable/secret de sandbox). | Anti brute-force / rate-limiting par IP et compte ; comparaison en temps constant ; session cookie signée `HttpOnly; Secure; SameSite=Strict`. |

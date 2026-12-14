@@ -61,6 +61,8 @@ DAEMON_PID_FILE="$RUNTIME_DIR/unleashd.pid"
 WEB_PID_FILE="$RUNTIME_DIR/unleash-web.pid"
 DAEMON_LOG="$RUNTIME_DIR/unleashd.log"
 WEB_LOG="$RUNTIME_DIR/unleash-web.log"
+# OPUS-024 : jeton de lancement du mode none loopback (0600 dans RUNTIME_DIR 0700).
+WEB_LAUNCH_TOKEN_FILE="$RUNTIME_DIR/unleash-web.launch-token"
 
 EFFECTIVE_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BIN_DIR="$EFFECTIVE_TARGET_DIR/$PROFILE"
@@ -68,7 +70,7 @@ DIST_DIR="$REPO_ROOT/apps/gui-renderer/dist"
 
 export PROFILE WEB_PORT DOCKER_WEB_PORT OVTP_OPS_DIR AI_GUARD_DIR
 export RUNTIME_DIR RDV_DIR SEED_RDV_DIR SOCKET_PATH
-export DAEMON_PID_FILE WEB_PID_FILE DAEMON_LOG WEB_LOG
+export DAEMON_PID_FILE WEB_PID_FILE DAEMON_LOG WEB_LOG WEB_LAUNCH_TOKEN_FILE
 export EFFECTIVE_TARGET_DIR BIN_DIR DIST_DIR
 
 ensure_runtime_dirs() {
@@ -173,6 +175,14 @@ try:
 except Exception:
     sys.exit(1)
 PY
+}
+
+web_launch_url() {
+    if [ -s "$WEB_LAUNCH_TOKEN_FILE" ]; then
+        printf 'http://127.0.0.1:%s/#unleash_launch=%s\n' "$WEB_PORT" "$(cat "$WEB_LAUNCH_TOKEN_FILE")"
+    else
+        printf 'http://127.0.0.1:%s\n' "$WEB_PORT"
+    fi
 }
 
 wait_for_web_ok() {

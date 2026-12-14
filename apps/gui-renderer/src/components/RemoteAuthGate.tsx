@@ -68,8 +68,9 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
       };
     case "none":
       return {
-        title: "Vérification de la session",
-        subtitle: "L’hôte Web distant demande une actualisation de l’état de session.",
+        title: "Lien de lancement requis",
+        subtitle:
+          "Ouvrez le lien affiché par `unleash web serve` ou `make up`. Le jeton est aussi dans le fichier 0600 de `--launch-token-file`. Un autre compte local ne peut pas ouvrir de session.",
       };
   }
 }

@@ -135,7 +135,7 @@ async fn m58_02_unauthenticated_query_command_and_sse_return_401() {
 #[tokio::test]
 async fn m58_03_forged_origin_header_rejected_403_on_authenticated_post() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = login_local_session(&client, &base).await;
 
     let resp = with_json(
@@ -157,7 +157,7 @@ async fn m58_03_forged_origin_header_rejected_403_on_authenticated_post() {
 #[tokio::test]
 async fn m58_04_missing_origin_header_rejected_403_on_post() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = login_local_session(&client, &base).await;
 
     let resp = with_json(
@@ -178,7 +178,7 @@ async fn m58_04_missing_origin_header_rejected_403_on_post() {
 #[tokio::test]
 async fn m58_05_sec_fetch_site_cross_site_rejected_403() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = login_local_session(&client, &base).await;
 
     let resp = with_json(
@@ -201,7 +201,7 @@ async fn m58_05_sec_fetch_site_cross_site_rejected_403() {
 #[tokio::test]
 async fn m58_06_missing_or_wrong_csrf_token_rejected_403_on_post_and_sse() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, _csrf) = login_local_session(&client, &base).await;
 
     let post_no_csrf = with_json(
@@ -344,7 +344,7 @@ async fn m58_09_forged_host_header_rejected_fail_closed() {
 #[tokio::test]
 async fn m58_10_markdown_endpoint_sanitizes_javascript_links_over_http() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = login_local_session(&client, &base).await;
 
     let resp = with_json(
@@ -368,7 +368,7 @@ async fn m58_10_markdown_endpoint_sanitizes_javascript_links_over_http() {
 #[tokio::test]
 async fn m58_11_logout_immediately_revokes_session_cookie() {
     let (_dist, _daemon, server, base) = boot_local_web().await;
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = login_local_session(&client, &base).await;
 
     let out = client

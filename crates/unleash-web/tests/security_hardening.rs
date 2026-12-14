@@ -305,7 +305,7 @@ async fn t_adr27_csrf_origin_fetch_site_host_rebinding_headers_and_static_traver
     let server =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))
@@ -1144,7 +1144,7 @@ async fn t_adr27_b3_slow_post_timeout_and_concurrent_connection_cap() {
     )
     .await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))
@@ -1214,7 +1214,7 @@ async fn t_adr27_b3_slow_post_timeout_and_concurrent_connection_cap() {
     drop(c2);
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let fresh_client = plain_http_client();
+    let fresh_client = srv.http_client();
     let ok_resp = fresh_client
         .get(format!("{base}/api/v1/auth/status"))
         .send()
@@ -1247,7 +1247,7 @@ async fn t_adr27_m8_session_eviction_cancels_sse_auto_session_rate_limit_and_pre
     )
     .await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     // Créer session 1 et ouvrir un flux SSE rattaché à session 1
     let s1_resp = client
@@ -1382,9 +1382,9 @@ async fn t_adr27_sec02_local_none_rejects_off_loopback_proxy_headers_fail_closed
     let srv =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
-    // 1. Requête loopback directe légitime -> 200 + session local:none.
+    // 1. Requête loopback directe légitime porteuse du jeton de lancement -> 200 + session local:none.
     let direct = client
         .get(format!("{base}/api/v1/auth/status"))
         .send()
@@ -1448,7 +1448,7 @@ async fn t_adr27_sec05_413_payload_too_large_sets_connection_close() {
     let srv =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))

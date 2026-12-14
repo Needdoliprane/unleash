@@ -240,6 +240,8 @@ pub enum AuthRuntime {
     None {
         /// `true` si exposé hors loopback avec `allow_unauthenticated_remote = true`.
         unauthenticated_remote: bool,
+        /// OPUS-024 : empreinte SHA-256 du jeton de lancement exigé en loopback (`None` en distant opt-in).
+        launch_token_sha256: Option<[u8; 32]>,
     },
     /// Mode `one_time_code`.
     OneTimeCode(OtpAuthenticator),
@@ -265,13 +267,27 @@ impl AuthRuntime {
         validated: &ValidatedConfig,
     ) -> Result<(Self, Option<Zeroizing<String>>), WebError> {
         match validated.config.auth_mode {
-            AuthMode::None => Ok((
-                Self::None {
-                    unauthenticated_remote: validated.remote_mode
-                        && validated.config.allow_unauthenticated_remote,
-                },
-                None,
-            )),
+            AuthMode::None => {
+                let unauthenticated_remote =
+                    validated.remote_mode && validated.config.allow_unauthenticated_remote;
+                // OPUS-024 : le daemon n'admet que le même UID ; en loopback, seul le porteur du
+                // jeton de lancement (fichier 0600 ou fragment d'URL) obtient une auto-session.
+                let launch_token = if unauthenticated_remote {
+                    None
+                } else {
+                    Some(crate::session::generate_random_token_256()?)
+                };
+                let launch_token_sha256 = launch_token
+                    .as_ref()
+                    .map(|t| crate::session::sha256_digest(t.as_bytes()));
+                Ok((
+                    Self::None {
+                        unauthenticated_remote,
+                        launch_token_sha256,
+                    },
+                    launch_token,
+                ))
+            }
             AuthMode::OneTimeCode => {
                 let otp_cfg = validated
                     .config
@@ -359,7 +375,8 @@ impl AuthRuntime {
         matches!(
             self,
             Self::None {
-                unauthenticated_remote: true
+                unauthenticated_remote: true,
+                ..
             }
         )
     }

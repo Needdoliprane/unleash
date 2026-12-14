@@ -109,6 +109,13 @@ export default defineConfig({
   use: {
     baseURL,
     ...(storageState ? { storageState } : {}),
+    ...(process.env.UNLEASH_DEMO_LAUNCH_TOKEN
+      ? {
+          extraHTTPHeaders: {
+            Authorization: `Bearer ${process.env.UNLEASH_DEMO_LAUNCH_TOKEN}`,
+          },
+        }
+      : {}),
     ignoreHTTPSErrors: true,
     locale: "fr-FR",
     timezoneId: "Europe/Paris",

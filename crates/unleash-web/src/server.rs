@@ -376,7 +376,21 @@ impl WebServer {
     /// Retourne l'unique exposition initiale du code OTP en mode `one_time_code` (jamais journalisée).
     #[must_use]
     pub fn initial_one_time_code(&self) -> Option<&Zeroizing<String>> {
-        self.initial_one_time_code.as_ref()
+        if self.state.auth.mode() == AuthMode::OneTimeCode {
+            self.initial_one_time_code.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// OPUS-024 : jeton de lancement du mode `none` loopback, à remettre une seule fois à l'opérateur.
+    #[must_use]
+    pub fn initial_launch_token(&self) -> Option<&Zeroizing<String>> {
+        if self.state.auth.mode() == AuthMode::None {
+            self.initial_one_time_code.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Révoque immédiatement le code unique actif en mode `one_time_code`.
@@ -999,7 +1013,8 @@ fn is_local_none_off_loopback(
     if !matches!(
         state.auth,
         AuthRuntime::None {
-            unauthenticated_remote: false
+            unauthenticated_remote: false,
+            ..
         }
     ) {
         return false;
@@ -1013,6 +1028,18 @@ fn is_local_none_off_loopback(
         || headers.contains_key("forwarded")
         || headers.contains_key("x-real-ip")
         || headers.contains_key("x-forwarded-host")
+}
+
+/// OPUS-024 : compare en temps constant l'empreinte du jeton `Authorization: Bearer` présenté.
+fn presented_launch_token_matches(headers: &HeaderMap, expected_sha256: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|presented| {
+            bool::from(sha256_digest(presented.trim().as_bytes()).ct_eq(expected_sha256))
+        })
 }
 
 fn sanitize_human_display_name(raw: &str) -> Option<String> {
@@ -1367,7 +1394,14 @@ fn handle_auth_status(
     match &state.auth {
         AuthRuntime::None {
             unauthenticated_remote,
+            launch_token_sha256,
         } => {
+            if let Some(expected) = launch_token_sha256
+                && !presented_launch_token_matches(headers, expected)
+            {
+                let status = build_auth_status(state, false, None, None, None);
+                return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+            }
             let actor = if *unauthenticated_remote {
                 "remote:none"
             } else {

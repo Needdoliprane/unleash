@@ -101,7 +101,42 @@ export type WebTransportOptions = {
   readonly reconnectDelaysMs?: readonly number[];
   readonly scheduleReconnect?: (fn: () => void, delayMs: number) => ReconnectTimerHandle;
   readonly cancelReconnect?: (handle: ReconnectTimerHandle) => void;
+  /** OPUS-024 : jeton explicite (tests) ; sinon lu une fois dans `#unleash_launch=`. */
+  readonly launchToken?: string | null;
 };
+
+const LAUNCH_FRAGMENT_KEY = "unleash_launch";
+const LAUNCH_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+
+/** OPUS-024 : extrait puis efface de l'URL le jeton de lancement du mode none loopback. */
+export function consumeLaunchTokenFromLocation(
+  loc: Pick<Location, "hash" | "pathname" | "search"> | null = typeof window === "undefined"
+    ? null
+    : window.location,
+  hist: Pick<History, "replaceState"> | null = typeof window === "undefined"
+    ? null
+    : window.history,
+): string | null {
+  if (!loc?.hash.startsWith("#")) {
+    return null;
+  }
+  const params = new URLSearchParams(loc.hash.slice(1));
+  const token = params.get(LAUNCH_FRAGMENT_KEY);
+  if (token === null) {
+    return null;
+  }
+  params.delete(LAUNCH_FRAGMENT_KEY);
+  const rest = params.toString();
+  hist?.replaceState(null, "", `${loc.pathname}${loc.search}${rest ? `#${rest}` : ""}`);
+  return LAUNCH_TOKEN_RE.test(token) ? token : null;
+}
+
+// Lu une seule fois par chargement de page : StrictMode (main.tsx) recrée l'adaptateur en dev.
+let pageLaunchToken: string | null | undefined;
+function pageLaunchTokenOnce(): string | null {
+  pageLaunchToken ??= consumeLaunchTokenFromLocation();
+  return pageLaunchToken;
+}
 
 export interface WebTransportAdapter extends TransportAdapter {
   setCsrfToken(token: string | null): void;
@@ -741,6 +776,8 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
 
   let storedCsrfToken: string | null = null;
   let readOnlySession = false;
+  const launchToken =
+    options?.launchToken !== undefined ? options.launchToken : pageLaunchTokenOnce();
   const resolveCsrfToken = (): string | null =>
     options?.getCsrfToken ? options.getCsrfToken() : storedCsrfToken;
   const pendingNonAuthControllers = new Set<AbortController>();
@@ -839,10 +876,14 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       }
       let response: Response;
       try {
+        const statusHeaders: Record<string, string> = { Accept: "application/json" };
+        if (launchToken !== null) {
+          statusHeaders.Authorization = `Bearer ${launchToken}`;
+        }
         response = await fetchFn(`${baseUrl}/api/v1/auth/status`, {
           method: "GET",
           credentials: "same-origin",
-          headers: buildHeaders({ Accept: "application/json" }, false),
+          headers: buildHeaders(statusHeaders, false),
         });
       } catch {
         return null;

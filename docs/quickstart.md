@@ -24,7 +24,7 @@ make quickstart
 En une commande :
 1. Compile `unleashd`, `unleash`, `unleash-process-host`, `unleash-agent-worker` et `apps/gui-renderer/dist` si absents (`REBUILD=1` pour forcer).
 2. Amorce de manière idempotente une base SQLite de démonstration dans `$(DATA_ROOT)` (défaut : `$HOME/.unleash-dev`, jamais dans le dépôt ; `--rendezvous-dir` créé en mode `0700` portable macOS & Linux).
-3. Démarre `unleashd` + `unleash web serve` en arrière-plan (`127.0.0.1:7432`, `auth_mode = none`).
+3. Démarre `unleashd` + `unleash web serve` en arrière-plan (`127.0.0.1:7432`, `auth_mode = none` avec jeton de lancement `0600` dans `$(DATA_ROOT)/runtime/unleash-web.launch-token`).
 4. Attend `GET /api/v1/auth/status` HTTP `200`, exécute un smoke check CLI (`status`, `project list`) et affiche l'encadré de connexion.
 
 > [!TIP]
@@ -48,7 +48,7 @@ Si `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `GOOGLE_API_KEY` est exportée dans 
 
 ## 4. Ouvrir la TUI ou la Web UI
 
-- **Navigateur** : ouvrez `http://127.0.0.1:7432` (ou votre `WEB_PORT`).
+- **Navigateur** : ouvrez le lien `http://127.0.0.1:7432/#unleash_launch=…` affiché par `make quickstart` (ou votre `WEB_PORT` ; le jeton `0600` est aussi dans `$(DATA_ROOT)/runtime/unleash-web.launch-token`).
   ![Dialogue multi-LLM dans l'interface Web](assets/chat-multi-llm.png)
 - **TUI Ratatui (parité complète)** :
   ```sh

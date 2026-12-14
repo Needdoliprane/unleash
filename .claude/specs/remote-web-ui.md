@@ -73,7 +73,7 @@ required_group = "unleash-operator"
 ```
 
 ### Matrice des 5 modes demandés
-1. **`local → none`** : `listen_addr` en loopback (`127.0.0.1` ou `::1`) + `auth_mode = "none"`. Fonctionne immédiatement sans login.
+1. **`local → none`** : `listen_addr` en loopback (`127.0.0.1` ou `::1`) + `auth_mode = "none"`. Exige un **jeton de lancement 256 bits** (`--launch-token-file` en `0600` ou fragment `#unleash_launch=` effacé par le renderer, présenté en `Authorization: Bearer` sur `GET /api/v1/auth/status`) afin d’aligner la frontière sur le même UID que `unleashd` (autre UID local ou conteneur en réseau hôte → refusé sans jeton, `OPUS-024`).
 2. **`none` distant** : `listen_addr` non-loopback + `auth_mode = "none"` → **refusé au démarrage** tant que `allow_unauthenticated_remote = true` n’est pas positionné explicitement (cas VPN / Tailscale / tunnel privé). Bandeau d’avertissement permanent dans l’UI.
 3. **`one_time_code`** : génère un code cryptographique aléatoire (`getrandom`, entropie ≥ 128 bits, format lisible borné), affiché une seule fois sur la sortie opérateur ou écrit dans un fichier `0600`, conservé uniquement sous forme hachée en mémoire, expirant après `code_ttl_secs` et invalidé après usage (`single_use = true`).
 4. **`password`** : vérification en temps constant d’un hash **Argon2id**, verrouillage temporaire et rate-limiting progressif sur échecs répétés (anti brute-force), aucune journalisation du mot de passe.

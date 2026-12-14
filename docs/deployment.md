@@ -6,7 +6,7 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 
 | Mode | Cible `make` | Persistance | Exposition réseau | Usage recommandé |
 | --- | --- | --- | --- | --- |
-| **Local natif** | `make up` / `make quickstart` | SQLite WAL dans `$(DATA_ROOT)` | `127.0.0.1:7432` (Web) + UDS `0600` | Poste développeur, 5 min |
+| **Local natif** | `make up` / `make quickstart` | SQLite WAL dans `$(DATA_ROOT)` | `127.0.0.1:7432` (Web, jeton de lancement `0600`) + UDS `0600` | Poste développeur, 5 min |
 | **Docker Compose local** | `make up-web-docker` | Volume Docker `unleash_local_data` | `127.0.0.1:17433` (`unleashd` `network_mode: none`) | Isolation conteneur sans Keycloak |
 | **Docker Compose OIDC** | `make up-oidc` | Volume dédié + réseau `ovtp-identity` | `https://unleash.ovpt.localhost:17432` | Recette SSO Keycloak multi-comptes |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | XFS local WAL + sync NFS (`PVC`) | Ingress TLS (`cert-manager` + Keycloak) | Environnement partagé DEV/QA |
