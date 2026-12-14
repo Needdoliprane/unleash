@@ -551,7 +551,7 @@ fn validate_endpoint_url(raw: &str, name: &str, allow_loopback_http: bool) -> Re
     Ok(())
 }
 
-fn sibling_daemon_bin() -> Result<PathBuf, CliError> {
+pub(crate) fn sibling_daemon_bin() -> Result<PathBuf, CliError> {
     let exe = std::env::current_exe().map_err(|err| {
         CliError::InvalidArgument(format!(
             "impossible de localiser le binaire courant : {err}"
@@ -561,7 +561,7 @@ fn sibling_daemon_bin() -> Result<PathBuf, CliError> {
     Ok(exe.with_file_name(name))
 }
 
-fn prepare_confined_state_dirs(state_dir: &Path) -> Result<PathBuf, CliError> {
+pub(crate) fn prepare_confined_state_dirs(state_dir: &Path) -> Result<PathBuf, CliError> {
     let data_dir = state_dir.join("data");
     for dir in [
         state_dir.to_path_buf(),
@@ -592,7 +592,7 @@ fn prepare_confined_state_dirs(state_dir: &Path) -> Result<PathBuf, CliError> {
     Ok(data_dir)
 }
 
-fn create_ephemeral_rdv_dir() -> Result<PathBuf, CliError> {
+pub(crate) fn create_ephemeral_rdv_dir() -> Result<PathBuf, CliError> {
     let base_tmp = read_env_trimmed("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let suffix = Uuid::new_v4().simple().to_string();
     let rdv = base_tmp.join(format!(
@@ -650,7 +650,10 @@ fn spawn_confined_daemon(
     })
 }
 
-async fn wait_daemon_ready(child: &mut Child, timeout: Duration) -> Result<PathBuf, CliError> {
+pub(crate) async fn wait_daemon_ready(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<PathBuf, CliError> {
     let stdout = child.stdout.take().ok_or_else(|| {
         CliError::InvalidArgument(String::from("stdout du daemon unleashd indisponible"))
     })?;
@@ -893,7 +896,7 @@ async fn ensure_c14_relay_profile(
     Ok(())
 }
 
-async fn stop_daemon_gracefully(socket_path: &Path, child: &mut Child) {
+pub(crate) async fn stop_daemon_gracefully(socket_path: &Path, child: &mut Child) {
     let stop_timeout = Duration::from_millis(1_500);
     let client_cfg = ClientConfig::new(
         socket_path.to_path_buf(),

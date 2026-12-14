@@ -102,6 +102,13 @@ Lors d’une révocation `GuardPort v1` (`POST /v1/revocations` ou `GET /v1/revo
 
 Pour reprendre une simulation de shard avec ses compteurs, passez l’état conservé à `execute_batch_shard_with_state`. La variante `execute_batch_shard` repart avec des compteurs nuls. Le test `adr26_m16_reopened_breaker_matches_uninterrupted_shard` compare le suffixe et l’état final après dix points de reprise locale.
 
+### Pod `worker-v2*` lancé par AI-Guard (`unleash worker mission`, `OPUS-027`)
+
+Lorsque le contrôleur Kubernetes `ai-guard` instancie un Job éphémère `worker-v2*` avec `args: ["worker", "mission"]` (sans passer par `auto-entrypoint`, qui reste fail-closed code `2` dès que `AIGUARD_EXECUTION_MODE` est défini) :
+- `unleash worker mission` valide l'ensemble du contrat d'environnement `AIGUARD_*` (15 variables en `initial`, 16 avec `AIGUARD_CHECKPOINT_SHA256` en `resume`) avant de créer `/workspace/.unleash-mission` ou de démarrer `unleashd` ;
+- le superviseur démarre un `unleashd` éphémère (`--verify-integrity-on-boot`, UDS privé `0700`) puis exécute `run_worker_v2_with_options` (mode `initial`, clôture autonome `Complete` une fois l'état local terminal réussi observé, posture `guard_mode=broker_only` journalisée dans `/events`) ou `run_worker_resume_with_options` (mode `resume`, appel Tool Proxy `C15` au plus une fois) avant arrêt gracieux du daemon ;
+- **limite documentée (`OPUS-027` U-5 / `RC4(b)`)** : le pont automatique entre une approbation `ActionBroker` en attente dans un daemon `GuardRequired` et le dépôt `POST /checkpoint` (`waiting_human_approval`) relève d'un lot dédié (requête IPC dédiée + couture GuardPort `c12-only`).
+
 ## 5. Moindre privilège par Workspace Métier (`ovpt.workspaces.v1`, Mandat 55)
 
 Un worker éphémère (`worker-v2` / C12 / Relais C14) ou un Atelier persistant (`persistent_confined_ui`) démarré pour un workspace métier `B` ne peut jamais consulter, modifier ou exfiltrer des données d'un autre workspace `D` ou `C` (même si l'utilisateur humain possède des droits sur `B` et `D`).

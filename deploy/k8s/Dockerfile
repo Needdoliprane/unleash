@@ -30,8 +30,12 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .claude/schemas/skill.schema.json .claude/schemas/skill.schema.json
 COPY crates crates
 COPY --from=gui-builder /src/apps/gui-renderer/dist apps/gui-renderer/dist
+ARG VCS_REF=""
 RUN set -eu; \
     install -d /out; \
+    if printf '%s' "${VCS_REF:-}" | grep -Eq '^[0-9a-f]{40}$'; then \
+      export UNLEASH_GIT_REVISION="${VCS_REF}"; \
+    fi; \
     if [ "${BUILDARCH:-}" = "${TARGETARCH:-}" ]; then \
       cargo build --release --locked \
         --bin unleash \
