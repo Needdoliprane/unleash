@@ -91,7 +91,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 /// Plafond par défaut de démarrages OIDC (`GET /api/v1/auth/oidc/login`) par minute et par IP.
 const DEFAULT_OIDC_LOGIN_PER_MIN_PER_IP: u32 = 30;
 
-/// Plafond par défaut de créations d'auto-sessions sans cookie (mode `none`) par minute et par IP.
+/// Plafond par défaut de créations d'auto-sessions sans cookie (modes `none` et `trusted_proxy`) par minute et par IP client.
 const DEFAULT_AUTO_SESSION_PER_MIN_PER_IP: u32 = 60;
 
 /// Options d'exécution injectables de [`WebServer`] (notamment pour les tests déterministes).
@@ -111,7 +111,8 @@ pub struct WebServerOptions {
     pub max_active_sessions: usize,
     /// Plafond de requêtes `GET /api/v1/auth/oidc/login` par minute et par IP (défaut : `30`).
     pub oidc_login_max_per_min_per_ip: u32,
-    /// Plafond de créations d'auto-sessions sans cookie par minute et par IP (défaut : `60`).
+    /// Plafond de créations d'auto-sessions sans cookie par minute et par IP client
+    /// (modes `none` et `trusted_proxy`, défaut : `60`).
     pub auto_session_max_per_min_per_ip: u32,
     /// Backend de coffre de secrets optionnel (par défaut : `OsNativeKeyring::detect_default()`).
     pub keyring: Option<Arc<dyn KeyringPort>>,
@@ -1380,13 +1381,16 @@ fn handle_auth_status(
                     .trusted_proxy_user
                     .as_deref()
                     .and_then(sanitize_human_display_name);
-                tracing::info!(
-                    actor = %actor,
-                    auth_mode = "trusted_proxy",
-                    client_ip = %peer.client_ip,
-                    "Session web créée via trusted_proxy"
-                );
-                issue_auto_session_status(state, peer, &actor, display_name)
+                let response = issue_auto_session_status(state, peer, &actor, display_name);
+                if response.status() == StatusCode::OK {
+                    tracing::info!(
+                        actor = %actor,
+                        auth_mode = "trusted_proxy",
+                        client_ip = %peer.client_ip,
+                        "Session web créée via trusted_proxy"
+                    );
+                }
+                response
             }
             Err(reason) => {
                 tracing::warn!(
@@ -1414,9 +1418,7 @@ fn issue_auto_session_status(
     actor: &str,
     display_name: Option<String>,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if matches!(state.auth, AuthRuntime::None { .. })
-        && let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip)
-    {
+    if let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip) {
         tracing::warn!(
             client_ip = %peer.client_ip,
             retry_after_secs = retry_after,
@@ -1424,7 +1426,7 @@ fn issue_auto_session_status(
         );
         return build_error_response(
             &HttpApiError::too_many_requests(
-                "Trop de créations de sessions anonymes depuis cette adresse IP.",
+                "Trop de créations de sessions sans cookie depuis cette adresse IP.",
                 retry_after,
             ),
             peer.is_secure,

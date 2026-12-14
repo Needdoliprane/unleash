@@ -1492,3 +1492,96 @@ async fn t_adr27_sec05_413_payload_too_large_sets_connection_close() {
 
     srv.shutdown().await;
 }
+
+// OPUS-103 : trusted_proxy -> création d'auto-sessions sans cookie plafonnée par IP client,
+// sans éviction LRU de la session d'un autre opérateur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opus_103_trusted_proxy_auto_session_rate_limit_preserves_other_operator_session() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2103));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        public_origin: Some(String::from("https://unleash.example.com")),
+        auth_mode: AuthMode::TrustedProxy,
+        trusted_proxies: vec!["127.0.0.1/32".parse::<IpNet>().expect("cidr")],
+        auth: WebAuthConfig {
+            trusted_proxy: Some(TrustedProxyConfig::default()),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let srv = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            max_active_sessions: 3,
+            auto_session_max_per_min_per_ip: 2,
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let client = plain_http_client();
+    let status_url = format!("http://{}/api/v1/auth/status", srv.addr);
+    let proxied = |user: &str, client_ip: &str| {
+        client
+            .get(&status_url)
+            .header("host", "unleash.example.com")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", client_ip)
+            .header("x-forwarded-user", user)
+    };
+
+    // Session légitime d'alice (1/3).
+    let alice = proxied("alice", "203.0.113.10")
+        .send()
+        .await
+        .expect("alice");
+    assert_eq!(alice.status(), 200);
+    let (alice_tok, _) =
+        extract_set_cookie_pair(&alice, SECURE_SESSION_COOKIE_NAME).expect("alice cookie");
+    let alice_csrf = recv_json::<WebAuthStatus>(alice)
+        .await
+        .csrf_token
+        .expect("alice csrf");
+
+    // Mallory boucle sur /auth/status sans cookie : 2 créations admises (3/3), la 3e est plafonnée.
+    for attempt in 1..=2 {
+        let resp = proxied("mallory", "198.51.100.66")
+            .send()
+            .await
+            .expect("mallory");
+        assert_eq!(resp.status(), 200, "auto-session {attempt} sous le plafond");
+    }
+    let limited = proxied("mallory", "198.51.100.66")
+        .send()
+        .await
+        .expect("mallory limited");
+    assert_eq!(
+        limited.status(),
+        429,
+        "trusted_proxy : la 3e auto-session sans cookie depuis la même IP client doit être refusée"
+    );
+    assert!(limited.headers().get("retry-after").is_some());
+    assert!(limited.headers().get("set-cookie").is_none());
+
+    // La session d'alice n'a pas été évincée : cookie réutilisé, même CSRF, aucun nouveau cookie.
+    let alice_again = proxied("alice", "203.0.113.10")
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={alice_tok}"),
+        )
+        .send()
+        .await
+        .expect("alice again");
+    assert_eq!(alice_again.status(), 200);
+    assert!(
+        alice_again.headers().get("set-cookie").is_none(),
+        "la session d'alice doit être conservée, pas recréée après éviction"
+    );
+    let alice_status: WebAuthStatus = recv_json(alice_again).await;
+    assert_eq!(
+        alice_status.csrf_token.as_deref(),
+        Some(alice_csrf.as_str())
+    );
+
+    srv.shutdown().await;
+}

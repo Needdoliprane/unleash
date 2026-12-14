@@ -127,7 +127,7 @@ Exigences opérationnelles à livrer sous forme de modèles de configuration vé
 ## 5. Modèle de menace, audit et critères de qualification
 
 1. **Anti-CSRF & DNS Rebinding** : toute requête mutante (`POST`) et ouverture SSE vérifie `Host` (contre `public_origin` ou loopback), `Origin`, `Sec-Fetch-Site` et un en-tête `X-Unleash-CSRF` lié à la session.
-2. **Brute-force & DoS** : rate-limiting borné sur `/api/v1/auth/login`, plafond de taille de corps (`1 MiB`), plafond de connexions SSE par session (`8`) et global (`64`), timeouts de lecture/écriture stricts.
+2. **Brute-force & DoS** : rate-limiting borné sur `/api/v1/auth/login` et sur la création de sessions sans cookie via `GET /api/v1/auth/status` (`none`, `trusted_proxy` : 60/min par IP client), plafond de taille de corps (`1 MiB`), plafond de connexions SSE par session (`8`) et global (`64`), timeouts de lecture/écriture stricts.
 3. **Audit de l’acteur distant** : chaque connexion, échec d’auth, déconnexion et action mutante journalise l’identité authentifiée (`oidc:sub`, `password:username`, `otp:<hash_prefix>`, `proxy:<user>`, `local:none`), sans aucun secret ni cookie en clair.
 4. **Limites explicites documentées et affichées** :
    - `navigator.clipboard.writeText` requiert un contexte sécurisé (HTTPS ou `localhost`) ;
