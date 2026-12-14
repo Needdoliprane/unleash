@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Tests d'extension `unleash-web` (`M48`) :
-//! 1. Cluster HA 3 réplicas (`Pod A`, `Pod B`, `Pod C` — parité `deploy/k8s/overlays/prod-ha/`)
+//! 1. Trois façades `unleash-web` (`Pod A`, `Pod B`, `Pod C` — façades multiples sur un daemon
+//!    de test partagé ; ne modélise pas un daemon par Pod)
 //!    partageant `session_signing_key_file` + `session_revocation_file` (`0600`, `HYP-UNL-037`) :
 //!    - sessions signées `u1.*` préchauffées en RAM sur les 3 Pods (`200 OK`),
 //!    - arrêt brutal Pod A → continuité `0x 5xx` / `0x 401` sur Pod B & Pod C,

@@ -14,7 +14,7 @@ Conserver ce refus jusqu’à qualification de l’ensemble du chemin.
 | Critère | `HA-Warm-Recovery` (`overlays/dev`, `overlays/qa`) | `HA-Active` (`overlays/prod-ha`) |
 | :--- | :--- | :--- |
 | **Niveau HA OVPT** | Niveau 4 — Exemption explicite mono-écrivain (`EXEMPT` dans `verify-k8s-ha.py`) | Niveau 1 (`unleash-web`: `HA-Stateless`) + Niveau 2 (`unleash-daemon`: `HA-Coordinator`) |
-| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | `Deployment/unleash-web` (`replicas: 3`, `PDB minAvailable: 2`, `RollingUpdate maxUnavailable: 0`) + `Deployment/unleash-daemon` (`replicas: 2`, bail demandé) |
+| **Topologie Pods** | 1 Pod unique (`unleashd` + `unleash-web` via UDS `0600`, `replicas: 1`, `strategy: Recreate`) | 3 Pods `Deployment/unleash-web` (`replicas: 3`, `PDB minAvailable: 2`, `RollingUpdate maxUnavailable: 0`), chacun co-localisant `unleashd` et `unleash-web` (UDS `0600` sur `emptyDir` RAM `unleash-rdv`). Bail demandé ; `unleashd` le refuse tant que HYP-UNL-009 reste ouvert. |
 | **Sessions Web OIDC** | Magasin opaque serveur en RAM (`SessionStore`, cookie `__Host-unleash_session`) | Cookies signés **HMAC-SHA256** (`session_signing_key_file`, `0400`, `>= 32` octets) + registre partagé de révocations (`session_revocation_file`, atomique `0600`) |
 | **Anti-double exécution** | Verrou OS exclusif `AuthorityLock` + `strategy: Recreate` (`INV-032`) | Modèle de bail en mémoire seulement. Aucune exclusion inter-Pods établie. |
 | **Stockage** | SQLite WAL sur `emptyDir` local + instantanés atomiques monotones NFS (`--persist-sync-interval-secs 3`) | Répertoires locaux distincts. Backend partagé indisponible sur le chemin de démarrage. |
@@ -59,15 +59,22 @@ python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev
 
 ## 3. Profil `HA-Active` (Production HA — `deploy/k8s/overlays/prod-ha/`)
 
-L’[overlay](../deploy/k8s/overlays/prod-ha/kustomization.yaml) sépare les
-déploiements Web et daemon. Le socket Unix de chaque daemon est placé sur
-un volume local au Pod. Aucune liaison de la façade à une autorité unique
-n’est fournie entre ces Pods. Ne pas exposer le daemon sur TCP.
+Dans l’[overlay](../deploy/k8s/overlays/prod-ha/kustomization.yaml), chaque Pod
+de `Deployment/unleash-web` co-localise `unleashd` et sa façade `unleash-web`
+(`--socket /run/unleash-rdv/rdv/daemon.sock` sur l’`emptyDir` RAM partagé
+`unleash-rdv`), comme le Pod DEV/QA. Conformément à `INV-032`, le daemon
+n’expose aucun port TCP et une façade ne joint que le daemon de son propre Pod.
+L’overlay déclare également le PVC RWX du registre de révocation
+(`unleash-web-revocations-rwx`), la `NetworkPolicy` réservant TCP 7432 à
+Traefik, l’`IngressRoute` TLS (`unleash.prod.k8s.home.arpa`) et le `Certificate`
+associé. **Tant que `UNLEASH_HA_MODE=active_lease` reste refusé au démarrage
+(`HYP-UNL-009`), aucun Pod ne devient Ready : ce comportement fail-closed est
+voulu** pour interdire plusieurs écrivains SQLite locaux indépendants.
 
 1. **Façade Web**
    - Le manifeste demande **trois réplicas** (`replicas: 3`) répartis sur des nœuds distincts (`topologySpreadConstraints`, `DoNotSchedule`) et un `PodDisruptionBudget` à **`minAvailable: 2`** (`maxUnavailable: 1`), conforme au standard Production de `ovtp-ops/docs/ha-contract.md`. La dispersion et le drainage doivent être mesurés sous trafic.
    - **Sessions OIDC & révocation partagée entre réplicas**. Activer `session_signing_key_file` (clé hexadécimale `>= 32` octets montée en `0400` RAM) et `session_revocation_file` (registre atomique `0600` partagé entre réplicas contenant uniquement les `session_id` non secrets et leur date d'expiration) dans `[web]`. Une déconnexion sur le Pod A révoque immédiatement le cookie signé — y compris s'il était déjà en cache local sur le Pod B — et survit au redémarrage.
-   - La cible `cargo test --locked -p unleash-web --test ha_multi_pod` vérifie deux réplicas réels (bascule `0x 5xx`, rejet clé/altération `401`, et révocation croisée Pod A → Pod B `401`). Qualifier séparément la bascule sur un cluster 3 nœuds sous trafic réel.
+   - `ha_multi_pod` et `m48_ha_3pods_revocation_and_sse_isolation` branchent plusieurs façades sur **un seul** daemon de test partagé. Ils prouvent la portabilité des cookies signés (`0x 5xx`, rejet clé/altération `401`) et la révocation croisée entre processus Web, pas la bascule entre Pods portant chacun leur daemon. Qualifier séparément la bascule sur un cluster 3 nœuds sous trafic réel.
 
 2. **Coordination**
    - Les variables du déploiement, le RBAC et les durées 15/10/2 s décrivent une élection souhaitée. Le test `t_ha_leader_election` utilise une horloge et un magasin en mémoire. Il reste à lier l’acquisition, le renouvellement, le contrôle du jeton avant chaque effet et la libération au véritable bail partagé.
@@ -76,8 +83,11 @@ n’est fournie entre ces Pods. Ne pas exposer le daemon sur TCP.
 
 ### Contrôle de rendu Kustomize (`prod-ha`)
 
+Prérequis cluster avant tout déploiement `prod-ha` : Secrets `ovtp-identity-oidc-secret` et `unleash-web-session-signing-key`, ConfigMap `ovtp-identity-config`, `ClusterIssuer`, StorageClass RWX confirmée par `ovtp-ops` et redirect URI Keycloak `https://unleash.prod.k8s.home.arpa/*`.
+
 ```sh
 kubectl kustomize deploy/k8s/overlays/prod-ha >/dev/null
+python3 -B -m unittest -v tools.test_k8s_persistence.ProdHaOverlayTopologyTests
 ```
 
 Voir aussi :

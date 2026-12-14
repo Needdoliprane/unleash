@@ -1,6 +1,6 @@
 # OVPT Unleash — Guide opérateur Kubernetes (DEV & QA)
 
-Déploiement Kustomize d'OVPT Unleash (`unleashd` + `unleash-web` BFF OIDC) sur les clusters homelab Kubernetes **DEV** (`unleash.dev.k8s.home.arpa`) et **QA** (`unleash.qa.k8s.home.arpa`), adossé au Keycloak 26.8.2 mutualisé `ovtp-ops` (`realm unleash`). Pour le comparatif complet **`HA-Warm-Recovery`** (homelab DEV/QA) vs **`HA-Active`** (`overlays/prod-ha`, `replicas: 2` + `PDB` + `Lease` K8s), voir [`docs/deployment-ha.md`](../../docs/deployment-ha.md).
+Déploiement Kustomize d'OVPT Unleash (`unleashd` + `unleash-web` BFF OIDC) sur les clusters homelab Kubernetes **DEV** (`unleash.dev.k8s.home.arpa`) et **QA** (`unleash.qa.k8s.home.arpa`), adossé au Keycloak 26.8.2 mutualisé `ovtp-ops` (`realm unleash`). Pour le comparatif complet **`HA-Warm-Recovery`** (homelab DEV/QA) vs **`HA-Active`** (`overlays/prod-ha`, cible non qualifiée : 3 Pods `unleashd` + `unleash-web` co-localisés, `PDB`, `Lease` demandé et refusé au démarrage), voir [`docs/deployment-ha.md`](../../docs/deployment-ha.md).
 
 ## 1. Architecture et invariants de sécurité
 
