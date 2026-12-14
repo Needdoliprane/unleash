@@ -2835,10 +2835,23 @@ details.local-disclosure:not(.panel-card):not([open]) {
 
 .ui-remote-checklist {
   margin: 0;
-  padding-left: 18px;
+  padding: 0;
+  list-style: none;
   display: grid;
-  gap: 6px;
+  gap: 8px;
   font-size: 0.84rem;
+}
+
+.ui-remote-checklist li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ui-remote-checklist li svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--color-text-secondary);
 }
 
 .ui-remote-cmd-box {

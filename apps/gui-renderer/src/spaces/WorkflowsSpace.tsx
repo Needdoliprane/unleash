@@ -186,9 +186,13 @@ export function WorkflowsSpace({
           daemonReady={daemonReady}
           onMutation={onMutation}
           onPublishWorkflow={describe}
-          onCreateWorkflow={() => {
-            setWizardOpen(true);
-          }}
+          {...(!readOnlySession
+            ? {
+                onCreateWorkflow: () => {
+                  setWizardOpen(true);
+                },
+              }
+            : {})}
           {...(onOpenMissions ? { onOpenMissions } : {})}
         />
       ) : null}

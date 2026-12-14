@@ -146,6 +146,11 @@ CATALOGUE_DEMOS = [
     ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "31 — Red-Team HTTP Live : CSP, `403` Origin/CSRF, `413` & Continuité", "31-redteam-web-live-413-csrf-origin-et-en-tetes-csp.spec.ts", "Vraies requêtes adversaires contre `unleash-web` : CSP/XFO/nosniff, `401` anonyme, `403` Origin forgé & CSRF manquant, `413` sans TCP RST et panneau Santé/Sécurité intact"),
     ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "32 — Orchestration Complète : Objectifs, Missions, Hiérarchie `N+2/N+1/N` & Jauge `5/50`", "32-orchestration-objectifs-missions-hierarchie-agents-et-jauge.spec.ts", "Parcours complet Vue d'ensemble Recharts, jauge d'admission `5/50`, Missions & Échanges, arbre hiérarchique `N+2/N+1/N` et persistance `F5` SQLite"),
     ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "33 — Sauvegarde Durable SHA-256, Maintenance & Rapports d'Audit", "33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports.spec.ts", "Opérations Jour-2 live : déclenchement sauvegarde durable SHA-256, instantané d'audit Rapports structuré, persistance `F5` et contrôle intégrité SQLite WAL"),
+    ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "34 — Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 Scopé (M58)", "34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14.spec.ts", "2 Ateliers persistants parallèles (ws-rh B vs ws-rd D, même utilisateur W), étanchéité SQLite v35 + `F5`, Kill-Switch chirurgical coupant B (SSE+403) tout en laissant D vivant (+1 projet `F5`) & sonde réelle `unleash worker llm-relay` mTLS C14 (`X-OVPT-Workspace-Id` + 0 hit TCP sur override D)"),
+    ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "35 — OIDC Multi-Entreprises (`groups` vs `affectation`), Viewer & Révocation Live Deny-Wins (M58)", "35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts", "3 contextes OIDC PKCE/JWKS parallèles : Entreprise A (`groups` + filtre anti-bruit `VPN_*`), Entreprise B (`affectation`, 0 `groups`), Auditrice `unleash-viewer` (retour front Session 1 + `403`, 0 mutation) & révocation immédiate Deny-Wins (`session_revocation_file` -> `401` instantané)"),
+    ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) & Approbation GuardPort v1.1 Scopée `ws-rh` (M58)", "36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson.spec.ts", "Cycle complet `unleash worker {pair,run,resume}` mTLS C12/C15 (Pod 1 `ws-rh` B, double refus fail-closed Pod 2 `ws-rd` D, Pod 2 B `Allow`/`exit 7`/`Deny`) + Atelier confiné `ws-rh` affichant le badge Workspace sur carte & panneau d'examen GuardPort v1.1 (`UX-M58-06`)"),
+    ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle Missions & Publication Studio (M58)", "37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts", "Preuve de l'autorité unique : `unleash` CLI -> GUI SSE live sans `F5`, adoption vrai dépôt Git (`WorkspaceAddForm`) + diff CodeMirror dynamique, cycle Missions (`Assign`/`Pause`/`Resume` + échange UTF-8) & chaîne complète Découverte -> `PublishSkillVersion`"),
+    ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "38 — Stress 3 Runs Concurrents (`INV-035` 5/50), Annulation à Chaud, `ValidateBackup` & `CompareReports` (M58)", "38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports.spec.ts", "3 workflows 450 lots lancés simultanément sous `INV-035` (Run B annulé à chaud en vol, Runs A & C `100 %`, `0` slot/worker bloqué), validation cryptographique SHA-256 `ValidateBackup` & comparaison structurée `CompareReports` Avant/Après"),
 ]
 
 
@@ -1704,7 +1709,7 @@ def verify_live_chat_message(client: WebClient, csrf: str, *, project_id: str, p
 def export_oidc_storage_state(tmp_root: Path) -> tuple[Path | None, Path | None, Path | None, str | None, Any]:
     handoff_path = OVPT_OPS_ROOT / ".state" / "clients" / "unleash" / "handoff.json"
     ca_path = OVPT_OPS_ROOT / ".state" / "public" / "ca.crt"
-    if not handoff_path.is_file() or not ca_path.is_file():
+    if not handoff_path.is_file() or not ca_path.is_file() or not DEFAULT_CERT_EXPORT.is_file():
         return None, None, None, None, None
 
     users = {
@@ -2009,6 +2014,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("06-providers-multi-modeles-et-probes", "Refus local_only sans repli cloud & validation erreurs"),
             "B4": ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "Session viewer lecture seule : envoi/mutation bloqués 403"),
             "B5": ("01-chat-workspace-real-llm", "Rechargement F5 & cohérence SQLite events_total/model_calls_total"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Relais LLM C14 scopé X-OVPT-Workspace-Id=B (+ Commun) et rejet pré-réseau D/absent (0 hit TCP)"),
         },
     },
     {
@@ -2020,6 +2026,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("21-matrice-complete-b1-b5-boutons-et-branches", "Import JSON dédié (rejet malformé + import valide), validation erreurs & Dry-Run"),
             "B4": ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "Bouton création workflow désactivé pour viewer + 403 serveur (0 mutation)"),
             "B5": ("level-4-stress-25-steps-config-enfer", "25->26 étapes construites en direct, pause checkpoint, reprise 100 %, F5 & 0 worker bloqué"),
+            "B6": ("22-workspaces-metier-moindre-privilege-m55", "Propagation du confinement workspace métier dans Workflows (badge Direction Financière, 0 UUID brut)"),
         },
     },
     {
@@ -2031,6 +2038,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("14-resilience-moteur-concurrence-stale-et-f5", "CSV vide (0 ligne), CSV mal formé & Unicode lourd"),
             "B4": ("10-ledger-audit-et-isolation-web", "Isolation multi-orgs Entreprise A ↔ B & refus 403 viewer"),
             "B5": ("14-resilience-moteur-concurrence-stale-et-f5", "STALE_EVIDENCE serveur réel, rafale double-clics Démarrer/Annuler & F5 en plein run"),
+            "B6": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Refus fail-closed aifm_workflow sans data_workspace_id ou divergence AIGUARD/AIFM"),
         },
     },
     {
@@ -2042,6 +2050,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("05-agents-hierarchie-et-scheduler", "Bornes budget & plafonds scheduler"),
             "B4": ("level-3-complet-entreprise-e2e", "Gouvernance & isolation par projet/organisation"),
             "B5": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Persistance F5 Missions & libération 100 % réservations"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Worker éphémère & Ateliers persistants verrouillés à B ≠ D avec 0 worker/réservation orphelin"),
         },
     },
     {
@@ -2053,6 +2062,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("16-extensions-adr28-providers-connecteurs-et-studio", "Refus fail-closed secret ?key= (en-tête x-goog-api-key uniquement)"),
             "B4": ("16-extensions-adr28-providers-connecteurs-et-studio", "Coffre Zero-Secret Web sans exposition de clé"),
             "B5": ("06-providers-multi-modeles-et-probes", "Persistance profils & comparaison coûts après F5"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Relais Zero-Secret C14 mTLS attachant X-OVPT-Workspace-Id et 0 clé LLM dans le worker"),
         },
     },
     {
@@ -2064,6 +2074,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("08-guardport-securite-et-approbation", "Kill-switch GuardPort offline fail-closed (0 effet SQLite)"),
             "B4": ("12-worker-persistant-ui-confine-proxy-aiguard", "Proxy confiné /ui-proxy/workspaces/<id> HMAC x-aiguard-* + UTF-8 Élodie + 403 intrus"),
             "B5": ("12-worker-persistant-ui-confine-proxy-aiguard", "Pause SIGTERM / reprise SQLite intacte + coupure SSE/WS immédiate sur révocation"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Kill-Switch chirurgical sur B coupe SSE/UI B en 403 tout en laissant Atelier D 100 % vivant"),
         },
     },
     {
@@ -2075,6 +2086,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("09-browser-automation-et-egress", "Contrôle egress fail-closed (domaine local autorisé vs SSRF/externe bloqué)"),
             "B4": ("10-ledger-audit-et-isolation-web", "Isolation workspaces entre instances Entreprise A & B"),
             "B5": ("07-code-diff-et-terminaux", "Persistance PTY après F5 & libération propre"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Zéro collision terminologique AIGUARD_WORKSPACE_ID (Atelier) vs AIGUARD_DATA_WORKSPACE_ID (Métier B ≠ D)"),
         },
     },
     {
@@ -2086,6 +2098,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("11-knowledge-studio-et-connecteurs", "Validation URLs connecteurs anti-SSRF & lien Scribe #doc/<id>"),
             "B4": ("13-catalogue-7-workflows-aifm-cdr-et-connaissance-partagee", "Vérification croisée partenaires AIFM (:8443) + AI-Guard (:18787)"),
             "B5": ("17-sauvegardes-maintenance-missions-et-accessibilite", "RequestBackup + ValidateBackup SHA-256 + RebuildIndex + Zoom 125 %"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Politique allow_public_workspace_read (+ Commun en lecture) et blocage cross-workspace D/C"),
         },
     },
     {
@@ -2097,17 +2110,19 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("21-matrice-complete-b1-b5-boutons-et-branches", "Champs vides, Unicode lourd, 2 onglets concurrents, Back/Forward & 390/768/1920px"),
             "B4": ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "HA 3 Pods : logout Pod B -> 401 immédiat Pod C + OIDC viewer 403"),
             "B5": ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", "Failover Pod A tué (0x 5xx/401) + rejet 401 cookie QA rejoué sur DEV"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "OIDC multi-entreprises groups vs affectation (+ filtre VPN_*) & révocation immédiate Deny-Wins 401"),
         },
     },
     {
         "feature_id": "F-DATA-WORKSPACES",
-        "feature": "Moindre Privilège Workspaces Métier (Mandat 55 · Proxy AI-Guard v2 & OIDC affectation)",
+        "feature": "Moindre Privilège Workspaces Métier (Mandats 55/58 · Proxy AI-Guard v2 & OIDC)",
         "branches": {
             "B1": ("22-workspaces-metier-moindre-privilege-m55", "Badge humain Workspace : Direction Financière (0 UUID) sur bandeau, Workflows & GuardPort"),
             "B2": ("22-workspaces-metier-moindre-privilege-m55", "OIDC claim affectation multi-workspaces (ws-finance + ws-juridique sans groups)"),
             "B3": ("22-workspaces-metier-moindre-privilege-m55", "Altération en-tête X-AIGuard-Data-Workspace-Id -> 401 HMAC v2 rompu"),
             "B4": ("22-workspaces-metier-moindre-privilege-m55", "Mutation & SSE cross-workspace (ws-rh) -> 403 Forbidden (0 mutation Store)"),
             "B5": ("22-workspaces-metier-moindre-privilege-m55", "Persistance F5 Proxy confiné v2 & session OIDC confinée intacte"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Boucle complète 2 Ateliers B ≠ D parallèles (même utilisateur W), Kill-Switch B & sonde C14 mTLS"),
         },
     },
     {
@@ -2119,6 +2134,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Garde-fou ?key= Google Gemini bloqué (en-tête x-goog-api-key uniquement)"),
             "B4": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Sentinelle TCP piège cloud : 0 connexion sortante (0 octet vers le cloud)"),
             "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Transition /healthz 200->503->200, F5 intact & PRAGMA integrity_check == ok"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Défense en profondeur pré-réseau C14 : 0 hit TCP sur divergence workspace B vs D"),
         },
     },
     {
@@ -2130,6 +2146,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Refus fail-closed CLI binaires M55 (aifm_workflow sans WS + divergence AIGUARD/AIFM)"),
             "B4": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Audit DOM WCAG réel (0 bouton sans nom accessible) + Mode Sombre & Zoom 125 % 0 px overflow"),
             "B5": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "CreateReportSnapshot + CompareReports structuré & intégrité SQLite v35 (0 worker bloqué)"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Audit multi-sessions OIDC (opérateur A/B + auditrice viewer lecture seule) avec 0 secret loggé"),
         },
     },
     {
@@ -2141,6 +2158,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Charges <script>, img[onerror] & javascript: neutralisées (0 exécution DOM)"),
             "B4": ("19-ha-3-pods-revocation-globale-et-viewer-readonly-ui", "Palette ⌘K filtrée en lecture seule pour session viewer"),
             "B5": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Persistance fil sécurisé après F5 & 0 worker bloqué SQLite"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Badge Workspace CSP stricte sans UUID brut ni injection HTML sur libellés UTF-8"),
         },
     },
     {
@@ -2152,6 +2170,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "Dépassement max_concurrent_sse_per_session=2 -> rejet propre HTTP 429"),
             "B4": ("22-workspaces-metier-moindre-privilege-m55", "Flux SSE /api/v1/events cross-workspace rejeté en HTTP 403 avant ouverture"),
             "B5": ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "Reconnexion SSE automatique après SIGKILL unleashd & F5"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Coupure serveur immédiate du flux SSE sur Kill-Switch B (403) tandis que SSE D reste actif"),
         },
     },
     {
@@ -2163,6 +2182,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("03-workflow-complexe-multi-etapes-et-reprise", "Détection & correction IA OpenAI d'incohérence DSL avec diff visuel"),
             "B4": ("22-workspaces-metier-moindre-privilege-m55", "Badge confinement Direction Financière affiché sur brouillons workflows"),
             "B5": ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "Sauvegarde & persistance F5 vérifiée dans SQLite (0 worker bloqué)"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Isolation OIDC des mutations workflow par workspace autorisé (403 hors périmètre)"),
         },
     },
     {
@@ -2174,6 +2194,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre", "Zoom accessibilité 125 % & landmarks ARIA (<main>/<nav>/tablist)"),
             "B4": ("21-matrice-complete-b1-b5-boutons-et-branches", "Unicode lourd & 0 UUID/JSON brut sur tous les formats"),
             "B5": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Persistance préférences d'accessibilité & thème après F5"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Badge Workspace lisible 0 UUID & 0 px overflow sur Session 1 (B) et Session 2 (D)"),
         },
     },
     {
@@ -2185,6 +2206,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "Charges XSS neutralisées dans le fil multi-fournisseurs (0 exécution)"),
             "B4": ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "Mode local_only & model_policy=forbidden bloquant tout appel cloud"),
             "B5": ("29-chat-bascule-fournisseur-openai-anthropic-et-export-propre", "Persistance F5 & sonde SQLite model_calls_delta >= +2 (0 worker bloqué)"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Relais LLM C14 Zero-Secret verrouillé au workspace B (en-tête + corps JSON)"),
         },
     },
     {
@@ -2196,6 +2218,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Soumission formulaire vide rejetée proprement sans écriture parasite"),
             "B4": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Audit DOM WCAG 0 bouton sans nom accessible sur l'ensemble des vues"),
             "B5": ("30-torture-utilisateur-double-clic-unicode-et-historique-browser", "Rechargement F5 & relecture Unicode exacte depuis SQLite (+1 exact)"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Projets UTF-8 lourds (Élodie 🚀 « Audit Paie RH » / « Prototype R&D ») cloisonnés B ≠ D"),
         },
     },
     {
@@ -2207,6 +2230,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Payload surdimensionné 64 KiB -> HTTP 413 Payload Too Large sans TCP RST"),
             "B4": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Refus fail-closed 401 anonyme, 403 Origin forgé & 403 X-Unleash-CSRF absent"),
             "B5": ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "Persistance session opérateur légitime intacte après F5 & 0 worker bloqué"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Rejeu ticket signé D sur B -> 403 & altération HMAC C -> 401 avec 0 mutation SQLite"),
         },
     },
     {
@@ -2218,6 +2242,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("05-agents-hierarchie-et-scheduler", "Respect strict des bornes d'admission globale et budgets agents"),
             "B4": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Arbre hiérarchique N+2 / N+1 / N sans UUID brut en façade"),
             "B5": ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "Rechargement F5 & cohérence SQLite (0 worker bloqué)"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Retour front multi-sessions (Session 3 viewer observe le projet Session 1 sans droit d'écriture)"),
         },
     },
     {
@@ -2229,6 +2254,67 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Garde-fous d'intégrité SHA-256 et validation avant restauration"),
             "B4": ("10-ledger-audit-et-isolation-web", "Zéro secret exposé dans les instantanés d'audit & isolation viewer 403"),
             "B5": ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "Rechargement F5 & contrôle intégrité SQLite WAL (events_total > 0)"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Sondes SQLite v35 indépendantes par Atelier (B vs D) + 0 secret dans les journaux"),
+        },
+    },
+    {
+        "feature_id": "F-M58-KILLSWITCH-C14",
+        "feature": "Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 mTLS (M58)",
+        "branches": {
+            "B1": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "2 Ateliers parallèles (ws-rh B & ws-rd D, même utilisateur W) + projets UTF-8 + F5 SQLite v35"),
+            "B2": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Poursuite des mutations sur Atelier D après coupure chirurgicale de B (+1 projet persisté F5)"),
+            "B3": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Rejet pré-réseau unleash worker llm-relay sur divergence D ou mode aifm_workflow sans WS (0 hit TCP)"),
+            "B4": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Rejeu ticket signé D sur B -> 403 & HMAC altéré C -> 401 (0 mutation SQLite B)"),
+            "B5": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Coupure SSE live immédiate sur Kill-Switch B (403) sans aucun impact sur Session 2 (D)"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Étanchéité complète B ≠ D (+ Commun lecture seule) & X-OVPT-Workspace-Id vérifié sur vrai mTLS C14"),
+        },
+    },
+    {
+        "feature_id": "F-M58-OIDC-DENY-WINS",
+        "feature": "OIDC Multi-Entreprises (groups vs affectation), Viewer & Révocation Deny-Wins (M58)",
+        "branches": {
+            "B1": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 1 Entreprise A via groups + filtre VPN_* -> création projet UTF-8 + F5 SQLite v35"),
+            "B2": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 2 Entreprise B via affectation (0 groups) -> bascule ws-ops-beryl 200 OK"),
+            "B3": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Filtres anti-bruit workspace_deny_patterns (VPN_*, offline_access) vérifiés sur claims OIDC réels"),
+            "B4": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 3 viewer lecture seule (retour front Session 1 + bandeau + 403 mutation, 0 écriture)"),
+            "B5": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Révocation immédiate Deny-Wins (session_revocation_file) coupe Session 1 en 401 tout en préservant Session 2"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Isolation complète Entreprise A (groups) vs B (affectation), 403 cross-workspace API & SSE, 0 worker orphelin"),
+        },
+    },
+    {
+        "feature_id": "F-M58-WORKER-V2-CHECKPOINT",
+        "feature": "Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) & Approbation GuardPort Scopée (M58)",
+        "branches": {
+            "B1": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Appairage Hector Local Pro 0600 + Pod 1 ws-rh checkpoint WAITING_HUMAN_APPROVAL + Atelier ws-rh GuardPort Phase 2"),
+            "B2": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Reprise Pod 2 légitime sur ws-rh (1 seul effet) & variante refusée HTTP 403 (0 effet externe)"),
+            "B3": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Validation RFC 8785 X-Request-Digest mTLS C12/C15, 0 secret dans stdout & Effet externe traduit en français"),
+            "B4": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Double refus fail-closed reprise cross-workspace Pod 2 ws-rd D (avec & sans journal local, 0 hit Tool Proxy)"),
+            "B5": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Rejeu dupliqué Pod 2 bloqué exit 7 (0 deuxième effet) & sauvegarde approuvée persistée après F5 SQLite v35"),
+            "B6": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Badge Workspace : Ressources Humaines vérifié sur carte & panneau d'examen GuardPort v1.1 (UX-M58-06, 0 UUID brut)"),
+        },
+    },
+    {
+        "feature_id": "F-M58-CLI-GUI-PARITY-GIT-STUDIO",
+        "feature": "Parité CLI↔GUI SSE Live, Adoption Git, Cycle Missions & Publication Studio (M58)",
+        "branches": {
+            "B1": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Projet & Mission créés en CLI poussés temps réel dans la GUI via SSE sans F5 + adoption vrai dépôt Git"),
+            "B2": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Cycle complet Missions CLI Pause/Resume + échange humain UTF-8 + chaîne Découverte -> PublishSkillVersion"),
+            "B3": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Validation brouillon compétence & reçu de découverte obligatoire avant publication (0 contournement)"),
+            "B4": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Autorité unique socket Unix 0600 partagée par CLI + unleash-web & STRICT_CSP sur CodeMirror MergeView"),
+            "B5": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Diff CodeMirror rafraîchi à chaud après modification disque & persistance complète F5 + CLI status/recovery"),
+            "B6": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Garde workspace_guard.rs ws-rh/ALLOW_PUBLIC_READ auditée en diff live & 0 worker/réservation orphelin SQLite v35"),
+        },
+    },
+    {
+        "feature_id": "F-M58-STRESS-CONCURRENT-COMPARE",
+        "feature": "Stress 3 Runs Concurrents (INV-035), Annulation à Chaud, Backup SHA-256 & CompareReports (M58)",
+        "branches": {
+            "B1": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Snapshot #1 -> 3 runs 450 lots simultanés -> ValidateBackup SHA-256 -> Snapshot #2 & CompareReports"),
+            "B2": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Annulation à chaud du Run B en vol pendant que Runs A & C complètent 100 % sans erreur"),
+            "B3": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Validation cryptographique SHA-256 du manifeste de sauvegarde & delta CompareReports sans UUID/JSON brut"),
+            "B4": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Respect strict des bornes d'admission globale INV-035 (5/50) sans sixième place cachée"),
+            "B5": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "0 worker actif et 0 réservation d'admission bloquée dans SQLite v35 après stress 3 runs + hot-cancel + F5"),
+            "B6": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Comparaison structurée Avant/Après auditable sur les exécutions et sauvegardes du ledger d'autorité"),
         },
     },
 ]
@@ -2265,7 +2351,7 @@ def generate_functional_matrix() -> None:
     passed_cells = 0
     for item in FUNCTIONAL_MATRIX_SPEC:
         row_branches: dict[str, Any] = {}
-        for branch_key in ("B1", "B2", "B3", "B4", "B5"):
+        for branch_key in ("B1", "B2", "B3", "B4", "B5", "B6"):
             slug, evidence = item["branches"][branch_key]
             st = slug_status.get(slug, {"passed": False, "spec_file": "", "resolution": "0x0"})
             total_cells += 1
@@ -2288,7 +2374,7 @@ def generate_functional_matrix() -> None:
         )
 
     matrix_json = {
-        "schema_version": "ovpt.functional-matrix.v2",
+        "schema_version": "ovpt.functional-matrix.v3",
         "project": "unleash",
         "generated_at": now_iso,
         "zero_mock": True,
@@ -2310,19 +2396,19 @@ def generate_functional_matrix() -> None:
     )
 
     md_lines = [
-        "# OVPT Unleash — Matrice Fonctionnelle Exhaustive 100 % Cas / Branches (`B1`..`B5`)",
+        "# OVPT Unleash — Matrice Fonctionnelle Exhaustive 100 % Cas / Branches (`B1`..`B6`, Standard v3)",
         "",
         f"- **Date de génération** : `{now_iso}`",
         f"- **Couverture prouvée** : **`{passed_cells}/{total_cells}` branches PASS ({matrix_json['summary']['coverage_pct']} %)** · **`0` `test.skip`** · **`0` mock métier**",
         "- **Version machine CI** : [functional-matrix.json](./functional-matrix.json)",
-        "- **Standard vidéo & oracles** : Full HD `1920×1080` YouTube-ready (`ffprobe` vérifié) + Quadruple-Oracle (`UI + Backend/Store + Partenaires + Photos 1080p`).",
+        "- **Standard vidéo & oracles** : Full HD `1920×1080` YouTube-ready (`ffprobe` vérifié) + Quadruple-Oracle (`UI + Backend/Store + Partenaires + Photos 1080p`) + Boucle Complète Multi-Sessions (`ovpt.workspaces.v1`).",
         "",
-        "| ID | Fonctionnalité | B1 (Nominal + F5) | B2 (Édition / Modif / Annul.) | B3 (Validation / Erreurs / Unicode) | B4 (Droits / Rôles / Isolation) | B5 (Concurrence / Résilience / Panne) |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| ID | Fonctionnalité | B1 (Nominal + F5) | B2 (Édition / Modif / Annul.) | B3 (Validation / Erreurs / Unicode) | B4 (Droits / Rôles / Isolation) | B5 (Concurrence / Résilience / Panne) | B6 (Workspaces Hybrides `ovpt.workspaces.v1`) |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for rec in records:
         cells = []
-        for bkey in ("B1", "B2", "B3", "B4", "B5"):
+        for bkey in ("B1", "B2", "B3", "B4", "B5", "B6"):
             b = rec["branches"][bkey]
             badge = "**PASS**" if b["status"] == "PASS" else "**FAIL**"
             cells.append(f"{badge} · [{b['slug']}](./{b['slug']}/summary.md) — {b['evidence']}")
@@ -2337,14 +2423,15 @@ def generate_index_md() -> None:
     promise_rows = _render_demo_rows(CATALOGUE_DEMOS, numbered_prefix="")
 
     lines = [
-        "# OVPT Unleash — Catalogue YouTube Full HD 1080p & Matrice Quadruple-Oracle E2E Playwright",
+        "# OVPT Unleash — Catalogue YouTube Full HD 1080p & Matrice Quadruple-Oracle E2E Playwright (Standard v3)",
         "",
         f"- **Date de génération** : `{now_iso}`",
         "- **Format vidéo YouTube** : **`1920×1080` Full HD**, H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié), rythme humain `slowMo=580ms`, halo curseur, kit complet (`demo.mp4`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`), zéro secret (`INV-052`).",
-        "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5`) + Oracle 2 (Sondes Store SQLite/GuardPort/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Fluidité 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
+        "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5` + Multi-Sessions) + Oracle 2 (Sondes Store SQLite v35/GuardPort/C14/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Chasse aux Frictions UX 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
         "- **Galerie vidéo interactive 100 % offline (lecteur HTML5 + chapitres cliquables)** : [gallery.html](./gallery.html)",
         "- **Playlist YouTube prête à publier (titres, durées `ffprobe`, chapitres)** : [YOUTUBE_PLAYLIST.md](./YOUTUBE_PLAYLIST.md)",
-        "- **Matrice fonctionnelle exhaustive (`B1`..`B5`, `0` skip)** : [functional-matrix.md](./functional-matrix.md) · [functional-matrix.json](./functional-matrix.json)",
+        "- **Matrice fonctionnelle exhaustive (`B1`..`B6`, `0` skip)** : [functional-matrix.md](./functional-matrix.md) · [functional-matrix.json](./functional-matrix.json)",
+        "- **Journal de chasse aux frictions UI/UX (`Avant → Après`, `RED → GREEN`)** : [ux-friction-log.md](./ux-friction-log.md)",
         "- **Matrice complète des conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
         "- **Couverture exhaustive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
         "- **Audit photo visuel & UX 2026 (1080p)** : [visual-ux-audit.md](./visual-ux-audit.md)",
@@ -2358,7 +2445,7 @@ def generate_index_md() -> None:
         "| :---: | :--- | :--- | :--- | :---: |",
         *level_rows,
         "",
-        f"## 2. Catalogue Complet des {len(CATALOGUE_DEMOS)} Promesses Clientes, Extensions, Matrice B1..B5 & Résilience V1 (`01` → `{len(CATALOGUE_DEMOS):02d}`)",
+        f"## 2. Catalogue Complet des {len(CATALOGUE_DEMOS)} Promesses Clientes, Extensions, Matrice B1..B6 & Résilience V1 (`01` → `{len(CATALOGUE_DEMOS):02d}`)",
         "",
         "| # | Démonstration & Dossier | Promesse cliente couverte | Médias 1080p, Kit YouTube & Sondes | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
@@ -2387,7 +2474,7 @@ def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
 def _demo_category(slug: str) -> str:
     if slug.startswith("level-"):
         return "paliers"
-    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-")):
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-", "34-", "35-")):
         return "securite"
     if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-")):
         return "resilience"
@@ -2531,7 +2618,8 @@ def generate_showcase_gallery_html() -> None:
             f'<div style="font-size:12px;color:#cbd5e1">Fichier : <code>HIGHLIGHT_REEL_1080p.mp4</code> ({reel_mb:.1f} MiB) · '
             '<a href="./YOUTUBE_PLAYLIST.md" style="color:#38bdf8">Playlist YouTube</a> · '
             '<a href="./extensions-tests-report.md" style="color:#38bdf8">Rapport Extensions</a> · '
-            '<a href="./functional-matrix.md" style="color:#38bdf8">Matrice B1..B5</a></div>'
+            '<a href="./functional-matrix.md" style="color:#38bdf8">Matrice B1..B6</a> · '
+            '<a href="./ux-friction-log.md" style="color:#38bdf8">Chasse Frictions UX</a></div>'
             '</div></section>'
         )
 
@@ -2593,7 +2681,7 @@ dialog::backdrop {{ background:rgba(2,6,23,.82); backdrop-filter:blur(4px); }}
   <h1>OVPT Unleash — Galerie Vidéo Full HD 1080p &amp; Preuves Quadruple-Oracle</h1>
   <div class="meta">
     <span class="pill ok">{len(cards)} vidéos Full HD 1080p</span>
-    <span class="pill ok">Matrice B1..B5 : {matrix_summary['passed']}/{matrix_summary['total']} PASS (0 skip)</span>
+    <span class="pill ok">Matrice B1..B6 : {matrix_summary['passed']}/{matrix_summary['total']} PASS (0 skip)</span>
     <span class="pill ok">Extensions : {ext_summary['suites']} suites · {ext_summary['passed']} tests ({html.escape(ext_summary['overall'])})</span>
     <span class="pill">Zéro mock · Zéro secret (INV-052)</span>
     <span>Généré le {html.escape(now_iso)}</span>

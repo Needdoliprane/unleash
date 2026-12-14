@@ -158,6 +158,9 @@ async fn main() -> ExitCode {
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
+        allow_loopback_http_guard: parse_allow_loopback_http_guard(
+            std::env::var_os("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD").as_deref(),
+        ),
         store_overrides,
         ..DaemonConfig::default()
     };
@@ -529,5 +532,27 @@ async fn wait_and_snapshot(
         if let Some(status) = shutdown {
             return status;
         }
+    }
+}
+
+fn parse_allow_loopback_http_guard(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::parse_allow_loopback_http_guard;
+
+    #[test]
+    fn allow_loopback_http_guard_is_strictly_opt_in() {
+        assert!(parse_allow_loopback_http_guard(Some(OsStr::new("1"))));
+        assert!(parse_allow_loopback_http_guard(Some(OsStr::new(" 1 "))));
+        assert!(!parse_allow_loopback_http_guard(None));
+        assert!(!parse_allow_loopback_http_guard(Some(OsStr::new(""))));
+        assert!(!parse_allow_loopback_http_guard(Some(OsStr::new("0"))));
+        assert!(!parse_allow_loopback_http_guard(Some(OsStr::new("true"))));
     }
 }

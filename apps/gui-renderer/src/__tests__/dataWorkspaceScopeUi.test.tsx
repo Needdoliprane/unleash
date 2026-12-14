@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { PersistentWorkspaceBanner } from "../components/PersistentWorkspaceBanner";
 import { TopBar } from "../components/TopBar";
@@ -231,6 +231,18 @@ describe("Mandat 55 — Périmètre Workspace métier (UI Web confinée & OIDC)"
       const badge = screen.getByTestId("guard-approval-workspace-badge");
       expect(badge.textContent).toContain("Workspace : Ressources Humaines");
       expect(badge.textContent).not.toContain(WS_B_UUID);
+      expect(screen.getByText(/Effet externe/)).toBeTruthy();
+    });
+
+    // UX-M58-06 : dans le panneau d'examen de décision, le workspace concerné doit aussi être rappelé lisiblement
+    fireEvent.click(screen.getByRole("button", { name: "Examiner" }));
+    await waitFor(() => {
+      const examineWorkspace = screen.getByTestId("approval-examine-workspace");
+      expect(examineWorkspace.textContent).toContain("Ressources Humaines");
+      expect(examineWorkspace.textContent).not.toContain(WS_B_UUID);
+      expect(examineWorkspace.getAttribute("title")).toBe(
+        "Confiné à ce workspace (+ Commun en lecture)",
+      );
     });
   });
 });

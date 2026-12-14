@@ -58,6 +58,16 @@ const RUN_PURPOSES = new Map([
   ["operational", "Opérationnel"],
   ["evaluation", "Évaluation"],
 ]);
+const AUTOMATION_MODES = new Map([
+  ["replay", "Rejeu déterministe"],
+  ["supervised", "Supervisé par blocs"],
+  ["review", "Revue contrôlée"],
+]);
+const OPAQUE_SEAL_ID_PATTERN = /^(?:av|dr)-[0-9a-f]{24,}$/i;
+
+function formatAutomationMode(raw: string): string {
+  return AUTOMATION_MODES.get(raw.toLowerCase()) ?? formatEnumLabel(raw);
+}
 
 type ForEachCursorView = {
   readonly stepId: string;
@@ -646,23 +656,56 @@ function RunDetail({
       {detail &&
       typeof detail.snapshot.automation === "object" &&
       detail.snapshot.automation !== null &&
-      !Array.isArray(detail.snapshot.automation) ? (
-        <section aria-label="Données engagées du run">
-          <h4>Données engagées du run</h4>
-          <dl>
-            <dt>Version de la procédure</dt>
-            <dd>
-              <code>{text(record(detail.snapshot.automation).automation_version_id)}</code>
-            </dd>
-            <dt>Révision des données</dt>
-            <dd>
-              <code>{text(record(detail.snapshot.automation).data_revision_id)}</code>
-            </dd>
-            <dt>Mode engagé</dt>
-            <dd>{text(record(detail.snapshot.automation).automation_mode)}</dd>
-          </dl>
-        </section>
-      ) : null}
+      !Array.isArray(detail.snapshot.automation)
+        ? (() => {
+            const automation = record(detail.snapshot.automation);
+            const versionId = text(automation.automation_version_id);
+            const revisionId = text(automation.data_revision_id);
+            const modeLabel = formatAutomationMode(text(automation.automation_mode));
+            const versionOpaque = OPAQUE_SEAL_ID_PATTERN.test(versionId);
+            const revisionOpaque = OPAQUE_SEAL_ID_PATTERN.test(revisionId);
+            return (
+              <section aria-label="Données engagées du run">
+                <h4>Données engagées du run</h4>
+                <dl>
+                  <dt>Version de la procédure</dt>
+                  <dd>
+                    {versionOpaque ? "Procédure scellée (vérifiée)" : <code>{versionId}</code>}
+                  </dd>
+                  <dt>Révision des données</dt>
+                  <dd>
+                    {revisionOpaque ? "Révision validée (scellée)" : <code>{revisionId}</code>}
+                  </dd>
+                  <dt>Mode engagé</dt>
+                  <dd>{modeLabel}</dd>
+                </dl>
+                {versionOpaque || revisionOpaque ? (
+                  <details className="workflow-run-expert">
+                    <summary>Empreintes techniques de scellement</summary>
+                    <dl>
+                      {versionOpaque ? (
+                        <>
+                          <dt>Empreinte procédure</dt>
+                          <dd>
+                            <code>{versionId}</code>
+                          </dd>
+                        </>
+                      ) : null}
+                      {revisionOpaque ? (
+                        <>
+                          <dt>Empreinte révision</dt>
+                          <dd>
+                            <code>{revisionId}</code>
+                          </dd>
+                        </>
+                      ) : null}
+                    </dl>
+                  </details>
+                ) : null}
+              </section>
+            );
+          })()
+        : null}
       {detail ? <ObservedCsvReports snapshot={detail.snapshot} /> : null}
       {detail &&
       typeof detail.snapshot.plan === "object" &&
