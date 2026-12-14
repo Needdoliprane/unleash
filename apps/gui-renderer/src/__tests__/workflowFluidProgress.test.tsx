@@ -7,6 +7,7 @@ import {
   type LiveWorkflowStepProgress,
 } from "../components/charts/WorkflowRunFlowChart";
 import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import { estimateStaticStepActivations } from "../components/workflows/visualWorkflowEditorModel";
 import type { WorkflowGraphData } from "../components/workflows/workflowGraphModel";
 import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
 import type { TransportAdapter } from "../ipc/types";
@@ -239,7 +240,17 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
                   : [],
               replay_actions: [],
               replay_workers: [],
-              for_each_cursors: [],
+              for_each_cursors:
+                runState === "running"
+                  ? [
+                      {
+                        step_id: "00000141-c65f-4aad-8000-000000000001",
+                        next_index: 10,
+                        item_count: 50,
+                        phase: "running",
+                      },
+                    ]
+                  : [],
             },
           });
         }
@@ -278,8 +289,40 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
         expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
           /Collecte factures/i,
         );
+        expect(screen.getByTestId("workflow-live-steps-strip")).toHaveTextContent(
+          /Traitement par lot/i,
+        );
+        expect(screen.getByTestId("workflow-live-steps-strip")).not.toHaveTextContent(/00000141/i);
       },
       { timeout: 1000 },
     );
+  });
+
+  it("affiche 100 % sur un run succeeded même si un curseur for_each est présent et calcule la borne statique for_each/repeat", () => {
+    render(
+      <WorkflowRunFlowChart
+        state="succeeded"
+        stepCount={4}
+        liveSteps={[
+          { id: "s1", label: "Étape 1", state: "succeeded" },
+          { id: "s2", label: "Étape 2", state: "succeeded" },
+          { id: "s3", label: "Étape 3", state: "succeeded" },
+          { id: "loop", label: "Boucle", state: "pending" },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("workflow-run-progress-bar").getAttribute("aria-valuenow")).toBe(
+      "100",
+    );
+
+    const bound = estimateStaticStepActivations({
+      id: "seq",
+      kind: "sequence",
+      steps: [
+        { id: "a1", kind: "action" },
+        { id: "loop", kind: "for_each", max_items: 100, body: { id: "item", kind: "fail" } },
+      ],
+    });
+    expect(bound).toBeGreaterThanOrEqual(103);
   });
 });

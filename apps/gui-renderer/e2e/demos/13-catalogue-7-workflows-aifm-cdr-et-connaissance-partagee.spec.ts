@@ -24,10 +24,10 @@ test.describe("Demo 13 â€” Catalogue 7 Workflows AIFM CDR & Connaissance PartagÃ
     const manifest = readDemoManifest();
     const marker = liveMarker("AIFM-CDR");
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-13`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",

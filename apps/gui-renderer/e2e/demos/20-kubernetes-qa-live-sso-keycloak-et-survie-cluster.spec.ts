@@ -42,10 +42,10 @@ test.describe("Demo 20 — Kubernetes QA Live, SSO Keycloak 26.8.2 & Isolation Q
     const qaProjectName = `Recette K8s QA ${marker}`;
 
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-20`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",

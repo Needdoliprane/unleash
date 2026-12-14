@@ -78,7 +78,7 @@ function resolveLocalChromiumExecutable(): string | undefined {
 
 const baseURL = process.env.UNLEASH_DEMO_BASE_URL?.trim() || "http://127.0.0.1:27450";
 const storageState = process.env.UNLEASH_DEMO_STORAGE_STATE?.trim() || undefined;
-const slowMo = Number.parseInt(process.env.UNLEASH_DEMO_SLOW_MO?.trim() || "550", 10);
+const slowMo = Number.parseInt(process.env.UNLEASH_DEMO_SLOW_MO?.trim() || "580", 10);
 const executablePath = resolveLocalChromiumExecutable();
 const hostResolverRulesArg =
   "--host-resolver-rules=" +
@@ -114,16 +114,16 @@ export default defineConfig({
     timezoneId: "Europe/Paris",
     trace: "off",
     screenshot: "off",
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1920, height: 1080 },
     video: {
       mode: "on",
-      size: { width: 1440, height: 900 },
+      size: { width: 1920, height: 1080 },
     },
     actionTimeout: 20_000,
     navigationTimeout: 30_000,
     launchOptions: {
       ...(executablePath ? { executablePath } : {}),
-      slowMo: Number.isFinite(slowMo) ? slowMo : 550,
+      slowMo: Number.isFinite(slowMo) ? slowMo : 580,
       args: [hostResolverRulesArg, "--disable-background-networking", "--no-first-run"],
     },
   },
@@ -132,15 +132,15 @@ export default defineConfig({
       name: "chromium-demo",
       use: {
         ...devices["Desktop Chrome"],
-        viewport: { width: 1440, height: 900 },
+        viewport: { width: 1920, height: 1080 },
         ignoreHTTPSErrors: true,
         video: {
           mode: "on",
-          size: { width: 1440, height: 900 },
+          size: { width: 1920, height: 1080 },
         },
         launchOptions: {
           ...(executablePath ? { executablePath } : {}),
-          slowMo: Number.isFinite(slowMo) ? slowMo : 550,
+          slowMo: Number.isFinite(slowMo) ? slowMo : 580,
           args: [hostResolverRulesArg, "--disable-background-networking", "--no-first-run"],
         },
       },

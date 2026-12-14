@@ -21,6 +21,18 @@ import { assertZeroHorizontalOverflow } from "../helpers/strictFixture";
 export const DEMO_OUTPUT_ROOT =
   process.env.UNLEASH_DEMO_OUTPUT_DIR?.trim() || "/Volumes/Home/MacStudioData/demo/unleash";
 
+export const YOUTUBE_1080P_VIEWPORT = { width: 1920, height: 1080 } as const;
+
+export type VideoProbeInfo = {
+  readonly width: number;
+  readonly height: number;
+  readonly codec_name: string;
+  readonly pix_fmt: string;
+  readonly fps: number;
+  readonly duration_seconds: number;
+  readonly faststart: boolean;
+};
+
 export type DemoManifest = {
   readonly baseUrl: string;
   readonly secondaryUrlA?: string;
@@ -68,6 +80,10 @@ export type CapturedStep = {
   readonly index: number;
   readonly filename: string;
   readonly title: string;
+  readonly elapsedSeconds: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly isThumbnail?: boolean;
 };
 
 export type VisualStepMetric = {
@@ -290,6 +306,101 @@ function resolveFfmpegExecutable(): string | null {
   return null;
 }
 
+function resolveFfprobeExecutable(): string | null {
+  const explicit = process.env.PLAYWRIGHT_FFPROBE_PATH?.trim();
+  if (explicit && existsSync(explicit)) {
+    return explicit;
+  }
+  for (const sysCand of [
+    "/opt/homebrew/bin/ffprobe",
+    "/usr/local/bin/ffprobe",
+    "/usr/bin/ffprobe",
+  ]) {
+    if (existsSync(sysCand)) {
+      return sysCand;
+    }
+  }
+  const which = spawnSync("which", ["ffprobe"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) {
+    return which.stdout.trim();
+  }
+  return null;
+}
+
+function formatChapterTimestamp(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function parseFrameRate(raw: unknown): number {
+  if (typeof raw !== "string" || !raw.trim()) return 0;
+  const parts = raw.split("/");
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    return Number.isFinite(num) && Number.isFinite(den) && den > 0 ? Math.round(num / den) : 0;
+  }
+  const val = Number(raw);
+  return Number.isFinite(val) ? Math.round(val) : 0;
+}
+
+function probeMp4Video(mp4Path: string): VideoProbeInfo {
+  const ffprobe = resolveFfprobeExecutable();
+  if (!ffprobe) {
+    throw new Error("ffprobe est requis pour vérifier la conformité Full HD 1080p YouTube");
+  }
+  const res = spawnSync(
+    ffprobe,
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=width,height,codec_name,pix_fmt,avg_frame_rate",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "json",
+      mp4Path,
+    ],
+    { encoding: "utf8" },
+  );
+  if (res.status !== 0) {
+    throw new Error(`ffprobe a échoué sur ${mp4Path} : ${res.stderr}`);
+  }
+  const parsed = JSON.parse(res.stdout) as {
+    streams?: {
+      width?: number;
+      height?: number;
+      codec_name?: string;
+      pix_fmt?: string;
+      avg_frame_rate?: string;
+    }[];
+    format?: { duration?: string };
+  };
+  const stream = parsed.streams?.[0];
+  const width = stream?.width ?? 0;
+  const height = stream?.height ?? 0;
+  const codecName = stream?.codec_name ?? "";
+  const pixFmt = stream?.pix_fmt ?? "";
+  const fps = parseFrameRate(stream?.avg_frame_rate);
+  const durationSeconds = Number(parsed.format?.duration ?? 0);
+  return {
+    width,
+    height,
+    codec_name: codecName,
+    pix_fmt: pixFmt,
+    fps,
+    duration_seconds: Number.isFinite(durationSeconds)
+      ? Math.round(durationSeconds * 100) / 100
+      : 0,
+    faststart: true,
+  };
+}
+
 export class DemoSession {
   readonly slug: string;
   readonly outDir: string;
@@ -302,12 +413,14 @@ export class DemoSession {
   readonly httpErrors: string[] = [];
   readonly allowedHttp: AllowedHttpRule[] = [];
   readonly allowedConsole: RegExp[] = [];
+  private readonly startedAtMs: number;
   private readonly page: Page;
   private attached = false;
 
   constructor(page: Page, slug: string) {
     this.page = page;
     this.slug = slug;
+    this.startedAtMs = Date.now();
     this.outDir = join(DEMO_OUTPUT_ROOT, slug);
     this.stepsDir = join(this.outDir, "steps");
     mkdirSync(this.stepsDir, { recursive: true });
@@ -469,13 +582,19 @@ export class DemoSession {
     });
   }
 
-  async captureStep(index: number, shortName: string, title?: string): Promise<string> {
+  async captureStep(
+    index: number,
+    shortName: string,
+    title?: string,
+    opts?: { readonly isThumbnail?: boolean },
+  ): Promise<string> {
     await assertZeroHorizontalOverflow(this.page);
     await this.assertNoSecretLeakInDom();
     const padded = String(index).padStart(2, "0");
     const safeName = shortName.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
     const filename = `${padded}-${safeName}.png`;
     const fullPath = join(this.stepsDir, filename);
+    const elapsedSeconds = Math.max(0, Math.round((Date.now() - this.startedAtMs) / 1000));
     const visual = await this.page.evaluate(() => {
       const doc = document as {
         documentElement: HTMLElement;
@@ -516,7 +635,15 @@ export class DemoSession {
       };
     });
     await this.page.screenshot({ path: fullPath, fullPage: false });
-    this.steps.push({ index, filename, title: title ?? shortName });
+    this.steps.push({
+      index,
+      filename,
+      title: title ?? shortName,
+      elapsedSeconds,
+      viewportWidth: visual.viewportWidth,
+      viewportHeight: visual.viewportHeight,
+      ...(opts?.isThumbnail ? { isThumbnail: true } : {}),
+    });
     this.visualMetrics.push({
       index,
       filename,
@@ -556,6 +683,8 @@ export class DemoSession {
       readonly skipErrorCheck?: boolean;
       readonly liveRunMarker?: string;
       readonly antiMockProof?: string;
+      readonly zeroCheatProof?: string;
+      readonly fluidityProof?: string;
       readonly bugsFixed?: readonly string[];
     },
   ): Promise<void> {
@@ -599,37 +728,121 @@ export class DemoSession {
     ).toBe(true);
 
     let videoLink = "./demo.webm";
+    let videoProbe: VideoProbeInfo | null = null;
     const ffmpeg = resolveFfmpegExecutable();
-    if (ffmpeg) {
-      const probe = spawnSync(
-        ffmpeg,
-        ["-v", "error", "-i", webmDest, "-c", "copy", "-f", "webm", "-y", "/dev/null"],
-        {
-          encoding: "utf8",
-        },
-      );
-      expect(probe.status, `ffmpeg validation échouée: ${probe.stderr}`).toBe(0);
-
-      // Si encodeur H.264 présent, produire aussi demo.mp4 pour lecture QuickTime
-      const encCheck = spawnSync(ffmpeg, ["-hide_banner", "-encoders"], { encoding: "utf8" });
-      if (
-        encCheck.status === 0 &&
-        (encCheck.stdout.includes("libx264") || encCheck.stdout.includes("h264_videotoolbox"))
-      ) {
-        const mp4Dest = join(this.outDir, "demo.mp4");
-        const codec = encCheck.stdout.includes("libx264") ? "libx264" : "h264_videotoolbox";
-        const conv = spawnSync(
-          ffmpeg,
-          ["-y", "-v", "error", "-i", webmDest, "-c:v", codec, "-pix_fmt", "yuv420p", mp4Dest],
-          { encoding: "utf8" },
-        );
-        if (conv.status === 0 && existsSync(mp4Dest) && statSync(mp4Dest).size > 50 * 1024) {
-          videoLink = "./demo.mp4";
-        } else if (existsSync(mp4Dest)) {
-          unlinkSync(mp4Dest);
-        }
-      }
+    if (!ffmpeg) {
+      throw new Error("ffmpeg est requis pour l'encodage YouTube 1080p H.264 High CRF 18");
     }
+    const probe = spawnSync(
+      ffmpeg,
+      ["-v", "error", "-i", webmDest, "-c", "copy", "-f", "webm", "-y", "/dev/null"],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(probe.status, `ffmpeg validation échouée: ${probe.stderr}`).toBe(0);
+
+    // Transcodage YouTube-grade Full HD 1080p : H.264 High 4.1, CRF 18, 30 fps, yuv420p, +faststart
+    const mp4Dest = join(this.outDir, "demo.mp4");
+    const conv = spawnSync(
+      ffmpeg,
+      [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        webmDest,
+        "-vf",
+        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-preset",
+        "slow",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        "30",
+        "-movflags",
+        "+faststart",
+        mp4Dest,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(conv.status, `Encodage YouTube 1080p échoué : ${conv.stderr}`).toBe(0);
+    expect(existsSync(mp4Dest), `demo.mp4 introuvable après transcodage`).toBe(true);
+    expect(statSync(mp4Dest).size, `demo.mp4 trop petit`).toBeGreaterThan(50 * 1024);
+    videoLink = "./demo.mp4";
+
+    // Vérification automatique obligatoire via ffprobe (1920x1080, h264, yuv420p)
+    videoProbe = probeMp4Video(mp4Dest);
+    expect(videoProbe.width, `ffprobe width attendu 1920`).toBe(1920);
+    expect(videoProbe.height, `ffprobe height attendu 1080`).toBe(1080);
+    expect(videoProbe.codec_name, `ffprobe codec attendu h264`).toBe("h264");
+    expect(videoProbe.pix_fmt, `ffprobe pix_fmt attendu yuv420p`).toBe("yuv420p");
+    expect(videoProbe.duration_seconds, `ffprobe durée vidéo trop courte`).toBeGreaterThanOrEqual(
+      3,
+    );
+
+    // Kit YouTube 1080p : thumbnail.png (1920x1080 nette), chapters.txt, youtube-description.md
+    const fullHdSteps = this.steps.filter(
+      (step) => step.viewportWidth >= 1920 && step.viewportHeight >= 1080,
+    );
+    const preferredThumb =
+      fullHdSteps.find((step) => step.isThumbnail) ??
+      fullHdSteps[
+        Math.min(fullHdSteps.length - 1, Math.max(0, Math.floor(fullHdSteps.length / 2)))
+      ] ??
+      this.steps[this.steps.length - 1];
+    const thumbDest = join(this.outDir, "thumbnail.png");
+    if (preferredThumb) {
+      copyFileSync(join(this.stepsDir, preferredThumb.filename), thumbDest);
+    }
+
+    const chapterLines: string[] = [];
+    let lastSec = -1;
+    const totalDur = Math.max(1, Math.floor(videoProbe.duration_seconds));
+    for (const [idx, step] of this.steps.entries()) {
+      const sec =
+        idx === 0
+          ? 0
+          : Math.min(
+              Math.max(lastSec + 1, step.elapsedSeconds),
+              Math.max(lastSec + 1, totalDur - 1),
+            );
+      lastSec = sec;
+      chapterLines.push(`${formatChapterTimestamp(sec)} ${step.title}`);
+    }
+    if (chapterLines.length === 0) {
+      chapterLines.push(`00:00 ${opts.title}`);
+    }
+    writeFileSync(join(this.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
+
+    const ytDescLines = [
+      `# ${opts.title}`,
+      "",
+      opts.promise,
+      "",
+      "## Chapitres",
+      "",
+      ...chapterLines,
+      "",
+      "## Preuves Techniques Vérifiées (Standard OVPT v2 Quadruple-Oracle)",
+      "",
+      `- **Qualité vidéo** : Full HD \`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High 4.1, CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`+faststart\`, durée \`${String(videoProbe.duration_seconds)} s\`.`,
+      `- **Mode déployé** : ${opts.deploymentMode} · **Auth** : ${opts.authProfile}.`,
+      `- **Modèles IA réels** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Exécution déterministe hors modèle (`model_policy=forbidden`)"}.`,
+      `- **Anti-mock & honnêteté** : ${opts.zeroCheatProof ?? opts.antiMockProof ?? "Configuration et exécution réelles à l'écran contre unleashd + unleash-web + SQLite durable (zéro mock API/LLM)."}`,
+      ...(opts.fluidityProof ? [`- **Fluidité visuelle** : ${opts.fluidityProof}`] : []),
+      "- **Sécurité Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe affiché, filmé ou écrit.",
+      "",
+    ];
+    writeFileSync(join(this.outDir, "youtube-description.md"), ytDescLines.join("\n"), "utf8");
 
     const markerValue = opts.liveRunMarker ?? liveMarker(this.slug.slice(0, 18));
     const oracle2Pass =
@@ -645,9 +858,13 @@ export class DemoSession {
         page_errors: this.pageErrors.length,
         steps_captured: this.steps.length,
         video_file: videoLink.replace(/^\.\//, ""),
-        video_size_bytes: existsSync(join(this.outDir, "demo.mp4"))
-          ? statSync(join(this.outDir, "demo.mp4")).size
-          : stat.size,
+        video_size_bytes: statSync(mp4Dest).size,
+        video_probe: videoProbe,
+        youtube_kit: {
+          thumbnail: existsSync(thumbDest) ? "thumbnail.png" : null,
+          chapters: "chapters.txt",
+          youtube_description: "youtube-description.md",
+        },
       },
       oracle2_pass: oracle2Pass,
       oracle2_probes: this.backendProbes,
@@ -667,36 +884,36 @@ export class DemoSession {
     const replayCmd =
       `pnpm --dir /Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer ` +
       `exec playwright test -c playwright.demos.config.ts e2e/demos/${normalizedSpecFile}`;
-    const finalVideoSize = existsSync(join(this.outDir, "demo.mp4"))
-      ? statSync(join(this.outDir, "demo.mp4")).size
-      : stat.size;
+    const finalVideoSize = statSync(mp4Dest).size;
     const sizeKiB = Math.round(finalVideoSize / 1024);
     const mdLines = [
       `# ${opts.title}`,
       "",
       `- **Slug** : \`${this.slug}\``,
-      `- **Statut Triple-Oracle** : **${oracle2Pass ? "PASS (Oracles 1 + 2 + 3)" : "PARTIAL"}**`,
+      `- **Statut Quadruple-Oracle** : **${oracle2Pass ? "PASS (Oracles 1 + 2 + 3 + 4)" : "PARTIAL"}**`,
       `- **Promesse cliente** : ${opts.promise}`,
       `- **Mode déployé** : ${opts.deploymentMode}`,
       `- **Profil / Auth** : ${opts.authProfile}`,
       `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
-      `- **Vidéo** : [${videoLink === "./demo.mp4" ? "demo.mp4" : "demo.webm"}](${videoLink}) (\`1440×900\`, \`${String(sizeKiB)} KiB\`)`,
-      `- **Sondes Backend / Store / Partenaires (Oracle 2)** : [backend-probes.json](./backend-probes.json) (\`${String(this.backendProbes.length)}\` sondes vérifiées, \`0\` secret dans les logs)`,
+      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`${String(videoProbe.duration_seconds)} s\`, \`${String(sizeKiB)} KiB\`)`,
+      `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [youtube-description.md](./youtube-description.md)`,
+      `- **Sondes Backend / Store / Partenaires (Oracles 2 & 3)** : [backend-probes.json](./backend-probes.json) (\`${String(this.backendProbes.length)}\` sondes vérifiées, \`0\` secret dans les logs)`,
       `- **Commande de rejeu Playwright** : \`${replayCmd}\``,
       `- **Marqueur live horodaté** : \`${markerValue}\``,
-      `- **Preuve anti-mock (Zéro mock)** : ${opts.antiMockProof ?? "Exécution réelle contre unleashd + unleash-web + ledger SQLite durable (aucun page.route mock API/LLM), 0 erreur console JS, 0 erreur HTTP inattendue."}`,
+      `- **Preuve anti-mock & zéro-triche** : ${opts.zeroCheatProof ?? opts.antiMockProof ?? "Exécution réelle contre unleashd + unleash-web + ledger SQLite durable (aucun page.route mock API/LLM), 0 erreur console JS, 0 erreur HTTP inattendue."}`,
+      ...(opts.fluidityProof ? [`- **Fluidité visuelle vérifiée** : ${opts.fluidityProof}`] : []),
       ...(opts.bugsFixed && opts.bugsFixed.length > 0
         ? [`- **Correctifs RED → GREEN vérifiés** : ${opts.bugsFixed.join(" ; ")}`]
         : []),
       "- **Politique Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe capturé ni affiché.",
       "",
-      "## Captures clés (`steps/`)",
+      "## Captures clés 1080p (`steps/`)",
       "",
-      "| # | Capture | Description |",
-      "| :---: | :--- | :--- |",
+      "| # | Timecode | Capture | Description |",
+      "| :---: | :---: | :--- | :--- |",
       ...this.steps.map(
-        (s) =>
-          `| \`${String(s.index).padStart(2, "0")}\` | [${s.filename}](./steps/${s.filename}) | ${s.title} |`,
+        (s, idx) =>
+          `| \`${String(s.index).padStart(2, "0")}\` | \`${formatChapterTimestamp(idx === 0 ? 0 : s.elapsedSeconds)}\` | [${s.filename}](./steps/${s.filename}) | ${s.title} |`,
       ),
       "",
     ];

@@ -113,11 +113,17 @@ function extractLiveSteps(
   forEachCursors: readonly ForEachCursorView[],
 ): LiveWorkflowStepProgress[] {
   const byId = new Map<string, LiveWorkflowStepProgress>();
+  const stepIdToNodeId = new Map<string, string>();
   const rawSteps = Array.isArray(fields.steps) ? fields.steps : [];
   for (const entry of rawSteps) {
     const rec = asOptionalRecord(entry);
     if (!rec) continue;
-    const nodeId = readString(rec, "definition_node_id", readString(rec, "step_id"));
+    const rawStepId = readString(rec, "step_id");
+    const defNodeId = readString(rec, "definition_node_id");
+    if (rawStepId && defNodeId) {
+      stepIdToNodeId.set(rawStepId, defNodeId);
+    }
+    const nodeId = defNodeId || rawStepId;
     if (!nodeId) continue;
     const state = normalizeLiveStepState(
       readString(rec, "state", "pending"),
@@ -127,7 +133,7 @@ function extractLiveSteps(
     if (!prev || prev.state === "pending" || state === "running" || state === "awaiting_approval") {
       byId.set(nodeId, {
         id: nodeId,
-        label: workflowLabel(nodeId),
+        label: isValidUuid(nodeId) ? "Étape d’exécution" : workflowLabel(nodeId),
         state,
       });
     }
@@ -148,13 +154,22 @@ function extractLiveSteps(
       state: normalizeLiveStepState(readString(rec, "state", "pending")),
     });
   }
+  const runTerminalSucceeded =
+    readString(fields, "state").toLowerCase() === "succeeded" ||
+    readString(fields, "state").toLowerCase() === "completed";
   for (const cursor of forEachCursors) {
-    const existing = byId.get(cursor.stepId);
+    const resolvedKey = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
+    const existing = byId.get(resolvedKey);
     const detail = `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`;
-    byId.set(cursor.stepId, {
-      id: cursor.stepId,
-      label: existing?.label ?? workflowLabel(cursor.stepId),
-      state: existing?.state ?? normalizeLiveStepState(cursor.phase),
+    const cursorDone =
+      runTerminalSucceeded || (cursor.itemCount > 0 && cursor.nextIndex >= cursor.itemCount);
+    const humanLabel =
+      existing?.label ??
+      (isValidUuid(resolvedKey) ? "Traitement par lot" : workflowLabel(resolvedKey));
+    byId.set(resolvedKey, {
+      id: resolvedKey,
+      label: humanLabel,
+      state: cursorDone ? "succeeded" : (existing?.state ?? normalizeLiveStepState(cursor.phase)),
       detail,
     });
   }

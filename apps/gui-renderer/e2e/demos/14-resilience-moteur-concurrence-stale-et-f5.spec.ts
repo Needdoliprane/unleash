@@ -3,7 +3,7 @@
  * Demo 14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 en plein run & Libération Workers
  *
  * Triple-Oracle (Zéro Mock) :
- * - Oracle 1 (UI Playwright) : STALE_EVIDENCE réel serveur -> double-clic Démarrer -> bascule rapide & F5 en plein run -> double-clic Annuler -> Unicode/CSV mal formé -> Clair/Sombre + 1440/768/390px ;
+ * - Oracle 1 (UI Playwright) : STALE_EVIDENCE réel serveur -> double-clic Démarrer -> bascule rapide & F5 en plein run -> double-clic Annuler -> Unicode/CSV mal formé -> Clair/Sombre + 1920/768/390px ;
  * - Oracle 2 (Sondes Store SQLite) : 1 seul run modifié sur double-clic, 0 fuite de replay_worker ni capacity_reservation en fin de campagne, 0 secret dans les logs ;
  * - Oracle 3 (Photos + géométrie DOM) : 0 overflow horizontal, 0 UUID/JSON brut en façade.
  */
@@ -20,10 +20,10 @@ test.describe("Demo 14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 
     const runMarker = liveMarker("RESILIENCE");
 
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-14`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",
@@ -226,8 +226,8 @@ test.describe("Demo 14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 
       }
       await demo.captureStep(
         6,
-        "resilience-dark-1440",
-        "Mode Sombre 1440×900 — contraste et absence de bloc vide vérifiés",
+        "resilience-dark-1920",
+        "Mode Sombre 1920×1080 — contraste et absence de bloc vide vérifiés",
       );
 
       await page.setViewportSize({ width: 768, height: 1024 });
@@ -246,8 +246,8 @@ test.describe("Demo 14 — Résilience Moteur : Concurrence, STALE_EVIDENCE, F5 
         "Audit responsive Mobile 390×844 (0 overflow horizontal)",
       );
 
-      // Revenir en 1440×900 + mode Clair pour propreté finale
-      await page.setViewportSize({ width: 1440, height: 900 });
+      // Revenir en 1920×1080 + mode Clair pour propreté finale
+      await page.setViewportSize({ width: 1920, height: 1080 });
       if (await themeBtn.isVisible().catch(() => false)) {
         await themeBtn.click();
       }

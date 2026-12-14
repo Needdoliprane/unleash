@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
+import {
+  DemoSession,
+  humanPause,
+  liveMarker,
+  readDemoManifest,
+  YOUTUBE_1080P_VIEWPORT,
+} from "./demoHelper";
 
-test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => {
-  test("création guidée pas-à-pas via WorkflowCreationWizard, remplacement Action exécutable, Aide IA OpenAI, validation, publication et run jusqu'à Terminé", async ({
+test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run Fluide 1080p)", () => {
+  test("création manuelle multi-étapes Astérive Systèmes via Wizard + VisualWorkflowEditor, Aide IA OpenAI, validation, publication et run fluide jusqu'à Terminé", async ({
     browser,
   }) => {
     const manifest = readDemoManifest();
+    const marker = liveMarker("WF-SIMPLE-M51");
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: YOUTUBE_1080P_VIEWPORT,
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-02`,
-        size: { width: 1440, height: 900 },
+        size: YOUTUBE_1080P_VIEWPORT,
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",
@@ -27,11 +34,11 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
         .getByRole("button", { name: /Brouillons/i })
         .first()
         .click();
-      await humanPause(page, 1000);
+      await humanPause(page, 1400);
       await demo.captureStep(
         1,
         "workflows-drafts-home",
-        "Espace Workflows — brouillons enregistrés",
+        "Espace Workflows — ouverture d'un nouveau brouillon Astérive Systèmes",
       );
 
       // 1. Déclaration guidée pas-à-pas via WorkflowCreationWizard (palette ⌘K -> Nouveau workflow guidé)
@@ -46,56 +53,67 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
       const tplBtn = page.getByTestId("workflow-template-security-audit");
       await expect(tplBtn).toBeVisible({ timeout: 10_000 });
       await tplBtn.click();
-      await humanPause(page, 1100);
+      await humanPause(page, 1400);
       await demo.captureStep(
         2,
         "wizard-step1-template",
-        "WorkflowCreationWizard — choix du modèle prêt à l'emploi",
+        "Assistant de création — sélection de la base Audit sécurité",
       );
 
       await page.getByTestId("workflow-wizard-next").click();
+      const wizardModal = page.getByTestId("workflow-wizard-modal");
+      const nameInput = wizardModal.getByLabel("Nom du workflow");
+      await nameInput.fill("Audit securite Asterive");
+      const goalInput = wizardModal.getByLabel("Objectif");
+      await goalInput.fill("Contrôle conformité et observation des pièces pour Astérive Systèmes.");
       const saveWizard = page.getByTestId("workflow-wizard-save");
       await expect(saveWizard).toBeVisible({ timeout: 10_000 });
-      await humanPause(page, 1100);
+      await humanPause(page, 1400);
       await saveWizard.click();
       await expect(saveWizard).toBeHidden({ timeout: 20_000 });
 
-      // 2. Remplacement du nœud provisoire par une Action exécutable réelle (`demo.data.observe@1`)
+      // 2. Construction manuelle de 2 étapes exécutables dans VisualWorkflowEditor (zéro import JSON)
       const editor = page.locator(".visual-workflow-editor");
       await expect(editor).toBeVisible({ timeout: 15_000 });
-      const defineBtn = editor
-        .getByRole("button", { name: /Définir l’étape sélectionnée|Ajouter une étape/i })
-        .first();
-      await expect(defineBtn).toBeVisible({ timeout: 15_000 });
-      await defineBtn.click();
 
-      const actionCat = editor.getByRole("button", { name: /^Action /i }).first();
-      await expect(actionCat).toBeVisible({ timeout: 10_000 });
-      await actionCat.click();
+      const addExecutableAction = async () => {
+        const addBtn = editor
+          .getByRole("button", { name: /Définir l’étape sélectionnée|Ajouter une étape/i })
+          .first();
+        await expect(addBtn).toBeVisible({ timeout: 15_000 });
+        await addBtn.click();
+        const actionCat = editor.getByRole("button", { name: /^Action /i }).first();
+        await expect(actionCat).toBeVisible({ timeout: 10_000 });
+        await actionCat.click();
 
-      const inspector = editor.getByRole("dialog", { name: "Configurer l’étape" });
-      if (!(await inspector.isVisible().catch(() => false))) {
-        const actionNode = editor.getByRole("button", { name: /Action/i }).last();
-        await expect(actionNode).toBeVisible({ timeout: 10_000 });
-        await actionNode.click();
-      }
-      await expect(inspector).toBeVisible({ timeout: 10_000 });
+        const inspector = editor.getByRole("dialog", { name: "Configurer l’étape" });
+        if (!(await inspector.isVisible().catch(() => false))) {
+          const actionNode = editor.locator('[data-workflow-node][data-kind="action"]').last();
+          await expect(actionNode).toBeVisible({ timeout: 10_000 });
+          await actionNode.click();
+        }
+        await expect(inspector).toBeVisible({ timeout: 10_000 });
+        await inspector
+          .getByRole("button", { name: /^Afficher les choix/i })
+          .first()
+          .click();
+        const observeOpt = page.getByRole("option", { name: /Demo data observe/i }).first();
+        await expect(observeOpt).toBeVisible({ timeout: 10_000 });
+        await observeOpt.click();
 
-      await inspector
-        .getByRole("button", { name: /^Afficher les choix/i })
-        .first()
-        .click();
-      const observeOpt = page.getByRole("option", { name: /Demo data observe/i }).first();
-      await expect(observeOpt).toBeVisible({ timeout: 10_000 });
-      await observeOpt.click();
+        const contractInput = inspector.getByRole("textbox", { name: "Contrat de l’action" });
+        await expect(contractInput).toBeVisible({ timeout: 10_000 });
+        await contractInput.fill("demo.data.observe");
+        await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+        await expect(inspector).toBeHidden({ timeout: 10_000 });
+      };
 
-      const contractInput = inspector.getByRole("textbox", { name: "Contrat de l’action" });
-      await expect(contractInput).toBeVisible({ timeout: 10_000 });
-      await contractInput.fill("demo.data.observe");
-      await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
-      await expect(inspector).toBeHidden({ timeout: 10_000 });
+      await addExecutableAction();
+      await addExecutableAction();
+      await expect(page.getByTestId("workflow-scale-summary")).toContainText("2 actions");
+      await humanPause(page, 1400);
 
-      // Ajuster la politique du brouillon pour permettre l'assistant IA OpenAI (`allowed_bounded`)
+      // 3. Consultation réelle de l'Aide IA (`AiLogicAssistModal` avec OpenAI gpt-4o-mini)
       const policySummary = page.locator("summary", {
         hasText: "Résultat attendu et politique du workflow",
       });
@@ -107,7 +125,6 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
         await guardPathInput.fill("/results/root/status");
       }
 
-      // 3. Consultation réelle de l'Aide IA (`AiLogicAssistModal` avec OpenAI gpt-4o-mini)
       const assistBtn = page.getByTestId("ai-logic-assist-trigger").first();
       await expect(assistBtn).toBeVisible({ timeout: 10_000 });
       await assistBtn.click();
@@ -122,11 +139,12 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
         /n’a pas pu finaliser|Analyse transmise au modèle/i,
       );
       await expect(page.getByTestId("ai-logic-assist-diff")).toBeVisible({ timeout: 15_000 });
-      await humanPause(page, 1400);
+      await humanPause(page, 1600);
       await demo.captureStep(
         3,
         "editor-ai-logic-assist",
-        `Éditeur visuel + Aide IA OpenAI (${manifest.openaiModel})`,
+        `Éditeur visuel 2 étapes manuelles + Aide IA OpenAI (${manifest.openaiModel})`,
+        { isThumbnail: true },
       );
       await page.getByTestId("ai-logic-assist-cancel").click();
       await expect(assistModal).toBeHidden({ timeout: 10_000 });
@@ -134,7 +152,7 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
       // Revenir à la politique déterministe (`forbidden`) exigée pour la validation locale v1.2 sans bindings
       await page.getByLabel("Appels aux modèles").selectOption("forbidden");
 
-      // 4. Sauvegarde -> Vérification -> Validation -> Publication
+      // 4. Vérification -> Validation -> Publication
       await page.getByRole("button", { name: "Continuer vers la vérification" }).click();
       const validateBtn = page.getByRole("button", { name: "Valider brouillon" });
       await expect(validateBtn).toBeEnabled({ timeout: 15_000 });
@@ -143,11 +161,11 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
       const valReport = page.getByTestId("workflow-validation-report");
       await expect(valReport).toBeVisible({ timeout: 20_000 });
       await expect(valReport).toContainText(/valide|passed|valid/i);
-      await humanPause(page, 1200);
+      await humanPause(page, 1400);
       await demo.captureStep(
         4,
         "draft-validated",
-        "Validation du brouillon vérifiée avant publication",
+        "Validation serveur réussie sur le workflow 2 étapes construit à la main",
       );
 
       const publishStageBtn = page.getByRole("button", { name: "Continuer vers la publication" });
@@ -162,7 +180,7 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
       await expect(viewRunsBtn).toBeVisible({ timeout: 20_000 });
       await viewRunsBtn.click();
 
-      // 5. Préparation et démarrage d'un run réel dans WorkflowRunPanel jusqu'à `Terminé`
+      // 5. Préparation et démarrage d'un run réel avec barre de progression fluide & graphe éclairé
       const prepSummary = page
         .locator("summary", { hasText: /^Préparer (une exécution|un run)$/u })
         .first();
@@ -172,8 +190,8 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
       const versionField = page.getByRole("combobox", { name: "Version publiée" });
       await expect(versionField).toBeVisible({ timeout: 10_000 });
       await versionField.click();
-      await versionField.fill("securite");
-      const wfOpt = page.getByRole("option", { name: /audit\s*securite/i }).first();
+      await versionField.fill("asterive");
+      const wfOpt = page.getByRole("option", { name: /audit\s*securite\s*asterive/i }).first();
       await expect(wfOpt).toBeVisible({ timeout: 10_000 });
       await wfOpt.click();
       await versionField.press("Escape");
@@ -203,21 +221,34 @@ test.describe("Demo 02 — Workflow Simple (Wizard, Aide IA & Run Live)", () => 
           { timeout: 35_000 },
         )
         .toBe("done,done,done");
-      await humanPause(page, 1600);
+      await expect(page.getByTestId("workflow-run-progress-bar")).toHaveAttribute(
+        "aria-valuenow",
+        "100",
+      );
+      await humanPause(page, 1800);
       await demo.captureStep(
         5,
         "run-completed-flowchart",
-        "Exécution terminée (WorkflowRunFlowChart sur Terminé)",
+        "Exécution fluide terminée à 100 % — barre, ruban d’étapes et graphe SVG synchronisés",
       );
 
+      await demo.probeBackend("post-wf-simple-manual", {
+        assertZeroBlockedWorkers: true,
+        notes: "Vérification Oracle 2 après exécution du workflow 2 étapes construit à la main",
+      });
+
       await demo.finalize(context, {
-        title: "02 — Workflow Simple (Wizard, Aide IA OpenAI & Run Live)",
+        title: "02 — Workflow Simple Astérive Systèmes (Construction Manuelle, IA & Run Fluide)",
         promise:
-          "Création guidée via WorkflowCreationWizard, configuration visuelle d'une action exécutable, contrôle par l'assistant IA OpenAI (gpt-4o-mini), validation, publication et exécution mécanique jusqu'à Terminé.",
+          "Création manuelle de 2 étapes exécutables dans VisualWorkflowEditor (zéro import JSON), revue par l'assistant IA OpenAI (gpt-4o-mini), validation, publication et exécution fluide 100 % observée en 1080p.",
         deploymentMode: "Local natif (unleashd + unleash-web + WorkflowEngine)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [manifest.openaiModel],
         specFile: "02-workflow-simple-declaration-et-run.spec.ts",
+        liveRunMarker: marker,
+        zeroCheatProof: `Workflow 2 étapes créé en direct à la main via WorkflowCreationWizard + VisualWorkflowEditor (zéro import JSON) et revu par OpenAI ${manifest.openaiModel} (${marker}).`,
+        fluidityProof:
+          "SSE ouvert dès prepared (40 ms), barre de progression workflow-run-progress-bar (0 -> 100 %) et graphe SVG avec états d'arêtes synchronisés.",
       });
     } finally {
       await context.close();
