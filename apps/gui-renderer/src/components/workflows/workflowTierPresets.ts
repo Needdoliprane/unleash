@@ -7,7 +7,11 @@ import {
   readOptionalString,
   readString,
 } from "../../spaces/shared";
-import { moveWorkflowNode, type WorkflowDocument } from "./visualWorkflowEditorModel";
+import {
+  estimateStaticStepActivations,
+  moveWorkflowNode,
+  type WorkflowDocument,
+} from "./visualWorkflowEditorModel";
 
 export type WorkflowTierId = "tier-1-debutant" | "tier-2-pro" | "tier-3-avance" | "tier-4-enfer-26";
 
@@ -831,13 +835,14 @@ export function duplicateWorkflowStepAtPath(
 
   const budget = asOptionalRecord(updatedDoc.budget);
   const flatCount = flattenWorkflowSteps(updatedDoc).length;
+  const staticBound = estimateStaticStepActivations(updatedDoc.body);
   if (budget) {
     const prevActivations = readNumber(budget, "max_step_activations", 25);
     updatedDoc = {
       ...updatedDoc,
       budget: {
         ...budget,
-        max_step_activations: Math.max(prevActivations, flatCount * 4),
+        max_step_activations: Math.max(prevActivations, flatCount * 4, staticBound + 8),
       },
     };
   }

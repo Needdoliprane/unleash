@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
+import {
+  DemoSession,
+  humanPause,
+  liveMarker,
+  readDemoManifest,
+  YOUTUBE_1080P_VIEWPORT,
+} from "./demoHelper";
 
-test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigation, outils grande échelle, IA, pause & complétion 100 %)", () => {
-  test("pilote un workflow massif à 26 étapes (4 branches parallel, for_each, choice, outils) de bout en bout", async ({
-    page,
-    context,
+test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Conseil, IA OpenAI, Pause & Reprise 100 %)", () => {
+  test("construit honnêtement un workflow 25 actions (parallel, choice, for_each), le corrige via OpenAI et exécute pause/reprise fluide 100 %", async ({
+    browser,
   }) => {
     const manifest = readDemoManifest();
-    const runMarker = liveMarker("HELL26");
+    const runMarker = liveMarker("HELL25-HONEST");
+    const context = await browser.newContext({
+      viewport: YOUTUBE_1080P_VIEWPORT,
+      recordVideo: {
+        dir: `${process.cwd()}/test-results/level-4`,
+        size: YOUTUBE_1080P_VIEWPORT,
+      },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
+    });
+    const page = await context.newPage();
     const demo = new DemoSession(page, "level-4-stress-25-steps-config-enfer");
 
     try {
@@ -19,64 +34,115 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         .first()
         .click();
 
-      // 1. Charger la Config de l'Enfer (26 étapes) en 1 clic
-      const loadTier4Btn = page.getByTestId("tier-preset-load-tier-4-enfer-26");
-      await expect(loadTier4Btn).toBeEnabled({ timeout: 15_000 });
-      await loadTier4Btn.click();
+      // 1. Partir d'un brouillon neuf Béryl Conseil via Wizard (ZÉRO preset 26 étapes 1-clic, ZÉRO import JSON)
+      await page.getByTestId("workflow-wizard-open").first().click();
+      const wizardModal = page.getByTestId("workflow-wizard-modal");
+      await expect(wizardModal).toBeVisible({ timeout: 10_000 });
+      await page.getByTestId("workflow-template-recurring-automation").click();
+      await page.getByTestId("workflow-wizard-next").click();
+      await wizardModal.getByLabel("Nom du workflow").fill("Pipeline conformite Beryl 25");
+      await wizardModal
+        .getByLabel("Objectif")
+        .fill(
+          "Béryl Conseil — Stress multi-filiales 25 étapes construit en direct avec branches parallèles, condition et boucle.",
+        );
+      await page.getByTestId("workflow-wizard-save").click();
+      await expect(wizardModal).toBeHidden({ timeout: 20_000 });
 
+      // 2. Poser à la main Action exécutable + Parallèle + Condition + Boucle for_each
+      const editor = page.locator(".visual-workflow-editor");
+      await expect(editor).toBeVisible({ timeout: 15_000 });
+      await editor
+        .getByRole("button", { name: /Définir l’étape sélectionnée|Ajouter une étape/i })
+        .first()
+        .click();
+      await editor
+        .getByRole("button", { name: /^Action /i })
+        .first()
+        .click();
+      const inspector = editor.getByRole("dialog", { name: "Configurer l’étape" });
+      if (!(await inspector.isVisible().catch(() => false))) {
+        await editor.locator('[data-workflow-node][data-kind="action"]').first().click();
+      }
+      await expect(inspector).toBeVisible({ timeout: 10_000 });
+      await inspector
+        .getByRole("button", { name: /^Afficher les choix/i })
+        .first()
+        .click();
+      await page
+        .getByRole("option", { name: /Demo data observe/i })
+        .first()
+        .click();
+      await inspector
+        .getByRole("textbox", { name: "Contrat de l’action" })
+        .fill("demo.data.observe");
+      await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+      await expect(inspector).toBeHidden({ timeout: 10_000 });
+
+      const addBlock = async (pattern: RegExp) => {
+        await editor.getByRole("button", { name: "Ajouter une étape" }).first().click();
+        await editor.getByRole("button", { name: pattern }).first().click();
+      };
+      await addBlock(/^Branches parallèles /i);
+      await addBlock(/^Condition /i);
+      await addBlock(/^Pour chaque élément /i);
+
+      // 3. Construire les 25 actions dans l'explorateur grande échelle (duplication manuelle + réordonnancement)
       const summary = page.getByTestId("workflow-scale-summary");
-      await expect(summary).toBeVisible({ timeout: 15_000 });
-      await expect(summary).toContainText("26 actions");
-      await expect(summary).toContainText("4 (1 bloc)");
+      const dupRoot = page.getByTestId("step-duplicate-root");
+      await expect(dupRoot).toBeEnabled({ timeout: 10_000 });
+      for (let i = 0; i < 24; i += 1) {
+        await dupRoot.click();
+      }
+      await expect(summary).toContainText("25 actions");
+      await expect(summary).toContainText("2 (1 bloc)");
 
-      // Zoom / Ajustement graphe 26 nœuds sans freeze UI
-      const fitBtn = page.getByRole("button", { name: "Ajuster à la vue" });
+      const fitBtn = editor.getByRole("button", { name: "Ajuster à la vue" }).first();
       await expect(fitBtn).toBeVisible({ timeout: 10_000 });
       await fitBtn.click();
-      await humanPause(page, 1000);
+      await humanPause(page, 1500);
       await demo.captureStep(
         1,
-        "tier4-26-steps-graph-fit",
-        "Palier 4 — graphe 26 étapes ajusté à la vue sans gel d'interface",
+        "tier4-25-steps-built-live-fit",
+        "Palier 4 — graphe 25 actions construit en direct (Béryl Conseil) ajusté en 1080p",
+        { isThumbnail: true },
       );
 
-      // 2. Outils grande échelle : recherche, filtre par type, tout déplier/replier, duplication & réordonnancement
+      // 4. Outils grande échelle : recherche, filtre par type, déplier/replier, duplication +1 -> 26 & réordonnancement
       const searchInput = page.getByTestId("workflow-step-search");
-      await searchInput.fill("DORA");
-      await expect(
-        page.getByTestId("workbench-step-row-step_02_chargement_referentiel"),
-      ).toBeVisible();
+      await searchInput.fill("demo.data.observe");
+      await expect(page.getByTestId("workbench-step-row-root")).toBeVisible();
       await searchInput.fill("");
 
       await page.getByTestId("workflow-filter-loop").click();
-      await expect(page.getByTestId("workbench-step-row-boucle_lots_conformite")).toBeVisible();
+      await expect(page.locator('[data-testid^="workbench-step-row-"]').first()).toBeVisible();
       await page.getByTestId("workflow-filter-all").click();
 
       await page.getByTestId("workflow-expand-all").click();
       await page.getByTestId("workflow-collapse-all").click();
 
-      await page.getByTestId("step-duplicate-step_01_init_contexte_v2").click();
-      await expect(summary).toContainText("27 actions");
-      await page.getByTestId("step-move-down-step_01_init_contexte_v2").click();
-      await humanPause(page, 1000);
+      await dupRoot.click();
+      await expect(summary).toContainText("26 actions");
+      await page.getByTestId("step-move-down-root").click();
+      await humanPause(page, 1300);
       await demo.captureStep(
         2,
-        "tier4-scale-workbench-27-steps",
-        "Palier 4 — explorateur grande échelle (recherche, filtre, plier/déplier, duplication +1)",
+        "tier4-scale-workbench-26-steps",
+        "Palier 4 — explorateur grande échelle (recherche, filtre, plier/déplier, 25 -> 26 actions)",
       );
 
-      // 3. Dry-Run pré-exécution sur 27 étapes
+      // 5. Dry-Run pré-exécution sur 26 actions
       await page.getByTestId("workflow-dry-run-button").click();
       const dryRunCard = page.getByTestId("workflow-dry-run-card");
       await expect(dryRunCard).toContainText(/Prêt pour exécution/i, { timeout: 20_000 });
-      await humanPause(page, 1000);
+      await humanPause(page, 1400);
       await demo.captureStep(
         3,
-        "tier4-dry-run-27-steps",
-        "Palier 4 — simulation Dry-Run 27 actions validée avant lancement",
+        "tier4-dry-run-26-steps",
+        "Palier 4 — simulation Dry-Run 26 actions validée avant lancement",
       );
 
-      // 4. Erreur provoquée + explication/correction IA réelle (gpt-4o-mini)
+      // 6. Erreur provoquée + explication/correction IA réelle (gpt-4o-mini) avec validation humaine explicite
       const policySummary = page
         .locator("summary", { hasText: "Résultat attendu et politique du workflow" })
         .first();
@@ -92,11 +158,11 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
       await assistModal.getByRole("button", { name: "Analyser avec l’IA" }).click();
       await expect(assistModal.getByText("Proposition IA")).toBeVisible({ timeout: 60_000 });
       await expect(page.getByTestId("ai-logic-assist-diff")).toBeVisible({ timeout: 15_000 });
-      await humanPause(page, 1200);
+      await humanPause(page, 1500);
       await demo.captureStep(
         4,
-        "tier4-ai-repair-27-steps",
-        "Palier 4 — correction assistée par IA (gpt-4o-mini) sur Config de l'Enfer",
+        "tier4-ai-repair-26-steps",
+        "Palier 4 — correction assistée par IA (gpt-4o-mini) avec diff visuel sur les 26 étapes",
       );
       await page.getByTestId("ai-logic-assist-apply").click();
       await expect(assistModal).toBeHidden({ timeout: 10_000 });
@@ -110,14 +176,14 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         await policySummary.click();
       }
       await page.getByLabel("Appels aux modèles").selectOption("forbidden");
-      await guardPathInput.fill("/results/step_26_attestation_finale");
+      await guardPathInput.fill("/results/root/status");
       await page.getByRole("button", { name: "Continuer vers la vérification" }).click();
       await page.getByRole("button", { name: "Valider brouillon" }).click();
       await expect(page.getByTestId("workflow-validation-report")).toContainText(/Valide/i, {
         timeout: 20_000,
       });
 
-      // 5. Pause sur checkpoint à l'étape N puis reprise jusqu'à complétion 100 %
+      // 7. Pause sur checkpoint puis reprise fluide jusqu'à complétion 100 %
       await page
         .getByRole("button", { name: /Exécutions/i })
         .first()
@@ -151,11 +217,11 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
           { timeout: 25_000 },
         )
         .toBe("paused");
-      await humanPause(page, 1200);
+      await humanPause(page, 1500);
       await demo.captureStep(
         5,
         "tier4-checkpoint-paused",
-        "Palier 4 — exécution suspendue proprement au checkpoint intermédiaire",
+        "Palier 4 — exécution suspendue au checkpoint intermédiaire avec suivi visuel",
       );
 
       const resumeBtn = page.getByRole("button", { name: "Reprendre l’exécution" }).first();
@@ -173,36 +239,42 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
           { timeout: 150_000 },
         )
         .toBe("done,done,done");
-      await humanPause(page, 1400);
+      await expect(page.getByTestId("workflow-run-progress-bar")).toHaveAttribute(
+        "aria-valuenow",
+        "100",
+      );
+      await humanPause(page, 1600);
       await demo.captureStep(
         6,
         "tier4-resumed-completed-100pct",
-        "Palier 4 — reprise et complétion vérifiée à 100 %",
+        "Palier 4 — reprise et complétion fluide vérifiée à 100 %",
       );
 
-      await demo.probeBackend("post-tier4-hell26-release", {
+      await demo.probeBackend("post-tier4-hell25-manual-release", {
         assertZeroBlockedWorkers: true,
         notes:
-          "Vérification Oracle 2 Palier 4 : 0 replay_worker actif et 0 réservation non-terminale après Config de l'Enfer 26→27 étapes",
+          "Vérification Oracle 2 Palier 4 : workflow 25->26 actions construit en direct + 0 replay_worker actif et 0 réservation bloquée",
       });
 
-      // Rechargement complet F5 pour vérifier la survie de l'état 100 % complété depuis le ledger SQLite réel
+      // Rechargement complet F5 pour vérifier la survie depuis le ledger SQLite réel
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 20_000 });
-      await humanPause(page, 800);
+      await humanPause(page, 1200);
     } finally {
       await demo.finalize(context, {
-        title: "Palier 4 — Stress « Config de l’Enfer » 26 étapes & reprise sur checkpoint",
+        title: "Palier 4 — Stress 25→26 Étapes Construit en Direct (Béryl Conseil) & Reprise 100 %",
         promise:
-          "Manipuler fluidement un workflow massif 26+ étapes (4 branches parallel, for_each, choice, outils, sous-agents), simuler en Dry-Run, corriger via gpt-4o-mini, suspendre sur checkpoint et reprendre jusqu'à 100 %.",
+          "Construire honnêtement à la main un workflow massif 25→26 étapes (parallel, choice, for_each), simuler en Dry-Run, corriger via gpt-4o-mini avec diff visuel, suspendre sur checkpoint et reprendre fluidement jusqu'à 100 %.",
         deploymentMode: "Binaire hôte unifié (replay + IA assistée)",
         authProfile: "none",
         modelsUsed: [manifest.openaiModel],
         specFile: "level-4-stress-25-steps-config-enfer.spec.ts",
         liveRunMarker: runMarker,
-        antiMockProof:
-          "Zéro mock : 26→27 étapes éditées à chaud (duplication, réordonnancement), correction IA réelle gpt-4o-mini, pause/reprise checkpoint sur unleashd réel et rechargement F5.",
+        zeroCheatProof: `Construction 100 % manuelle en direct (zéro preset 26 étapes pré-cuit, zéro import JSON) : 25->26 actions + parallel + choice + for_each + correction IA réelle gpt-4o-mini (${runMarker}).`,
+        fluidityProof:
+          "Suivi fluide temps réel SSE 40 ms, barre workflow-run-progress-bar (0 -> 100 %) et ruban d’étapes sans téléportation.",
       });
+      await context.close();
     }
   });
 });

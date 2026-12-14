@@ -9,10 +9,10 @@ test.describe("Demo 05 — Hiérarchie d'Agents N+2/N+1/N, Délégation & Schedu
   }) => {
     const manifest = readDemoManifest();
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-05`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",

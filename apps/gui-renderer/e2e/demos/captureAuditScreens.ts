@@ -207,7 +207,7 @@ async function main(): Promise<void> {
     }
 
     const ctxD = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
       ignoreHTTPSErrors: true,

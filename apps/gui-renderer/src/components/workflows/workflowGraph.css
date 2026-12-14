@@ -358,6 +358,41 @@
   fill: var(--color-text-primary);
   stroke: none;
 }
+.workflow-graph-link[data-edge-state="done"] {
+  color: var(--color-success);
+}
+
+.workflow-graph-link[data-edge-state="done"] .workflow-graph-link-line {
+  stroke-width: 2.25;
+}
+
+.workflow-graph-link[data-edge-state="active"] {
+  color: var(--color-accent-border);
+}
+
+.workflow-graph-link[data-edge-state="active"] .workflow-graph-link-line {
+  stroke-width: 2.75;
+  stroke-dasharray: 8 5;
+}
+
+.workflow-graph-link[data-edge-state="failed"] {
+  color: var(--color-danger);
+}
+
+.workflow-graph-link[data-edge-state="failed"] .workflow-graph-link-line {
+  stroke-width: 2.5;
+}
+
+.workflow-graph-node:is(
+  [data-state="succeeded"],
+  [data-state="completed"],
+  [data-state="observed_success"]
+) {
+  border-inline-color: color-mix(in srgb, var(--color-success) 55%, var(--color-border));
+  border-block-end-color: color-mix(in srgb, var(--color-success) 55%, var(--color-border));
+  background: color-mix(in srgb, var(--color-success) 6%, var(--color-surface));
+}
+
 .workflow-graph-node:is(
   [data-state="running"],
   [data-state="dispatching"],
@@ -366,7 +401,42 @@
 ) {
   border-inline-color: var(--color-success);
   border-block-end-color: var(--color-success);
-  box-shadow: inset 3px 0 var(--color-success);
+  box-shadow:
+    inset 3px 0 var(--color-success),
+    0 0 0 2px color-mix(in srgb, var(--color-success) 24%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workflow-graph-link[data-edge-state="active"] .workflow-graph-link-line {
+    animation: workflow-edge-flow 1.1s linear infinite;
+  }
+
+  .workflow-graph-node[data-active="true"] {
+    animation: workflow-node-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes workflow-edge-flow {
+  from {
+    stroke-dashoffset: 26;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes workflow-node-pulse {
+  0%,
+  100% {
+    box-shadow:
+      inset 3px 0 var(--color-success),
+      0 0 0 2px color-mix(in srgb, var(--color-success) 24%, transparent);
+  }
+  50% {
+    box-shadow:
+      inset 3px 0 var(--color-success),
+      0 0 0 5px color-mix(in srgb, var(--color-success) 10%, transparent);
+  }
 }
 .workflow-graph-node:is(
   [data-state="failed"],

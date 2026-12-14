@@ -13,10 +13,10 @@ test.describe("Demo 16 — Extensions ADR-28 (Gemini / Self-Hosted), Coffre Secr
   }) => {
     const manifest = readDemoManifest();
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-16`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",

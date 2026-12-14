@@ -12,10 +12,10 @@ test.describe("Demo 04 — Automatisations Supervisées & Replay F019", () => {
     const runMarker = liveMarker("AUTO-F019");
 
     const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
+      viewport: { width: 1920, height: 1080 },
       recordVideo: {
         dir: `${process.cwd()}/test-results/demo-04`,
-        size: { width: 1440, height: 900 },
+        size: { width: 1920, height: 1080 },
       },
       ignoreHTTPSErrors: true,
       locale: "fr-FR",

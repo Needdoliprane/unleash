@@ -149,6 +149,65 @@ export function nextWorkflowNodeId(document: WorkflowDocument, prefix = "step"):
   return `${start}${String(index)}`;
 }
 
+export function estimateStaticStepActivations(value: unknown): number {
+  if (Array.isArray(value)) {
+    return value.reduce(
+      (sum: number, item: unknown) => sum + estimateStaticStepActivations(item),
+      0,
+    );
+  }
+  const rec = asOptionalRecord(value);
+  if (!rec) return 0;
+  const kind = readString(rec, "kind");
+  if (kind === "for_each") {
+    const maxItems = Math.max(1, readNumber(rec, "max_items", 1));
+    const bodyCost = Math.max(1, estimateStaticStepActivations(rec.body));
+    const afterBatchCost = rec.after_batch ? estimateStaticStepActivations(rec.after_batch) : 0;
+    return 1 + maxItems * bodyCost + afterBatchCost;
+  }
+  if (kind === "repeat") {
+    const maxIter = Math.max(1, readNumber(rec, "max_iterations", 1));
+    const bodyCost = Math.max(1, estimateStaticStepActivations(rec.body));
+    return 1 + maxIter * bodyCost;
+  }
+  let total = kind ? 1 : 0;
+  for (const [key, child] of Object.entries(rec)) {
+    if (
+      key === "steps" ||
+      key === "branches" ||
+      key === "cases" ||
+      key === "body" ||
+      key === "then" ||
+      key === "otherwise" ||
+      key === "after_batch"
+    ) {
+      total += estimateStaticStepActivations(child);
+    }
+  }
+  return total;
+}
+
+function ensureBudgetForAddedNode(updated: WorkflowDocument, addedKind: string): WorkflowDocument {
+  const budget = asOptionalRecord(updated.budget);
+  if (!budget) return updated;
+  const staticBound = Math.max(1, estimateStaticStepActivations(updated.body));
+  const prevActivations = readNumber(budget, "max_step_activations", 0);
+  const nextActivations = Math.max(prevActivations, staticBound + 8);
+  const prevConcurrent = readNumber(budget, "max_concurrent_action_executions", 0);
+  const nextConcurrent = addedKind === "parallel" ? Math.max(prevConcurrent, 4) : prevConcurrent;
+  if (nextActivations === prevActivations && nextConcurrent === prevConcurrent) {
+    return updated;
+  }
+  return {
+    ...updated,
+    budget: {
+      ...budget,
+      max_step_activations: nextActivations,
+      max_concurrent_action_executions: nextConcurrent,
+    },
+  };
+}
+
 export function appendWorkflowNode(
   document: WorkflowDocument,
   selectedPath: string | null,
@@ -157,36 +216,49 @@ export function appendWorkflowNode(
   const path = selectedPath && workflowNodeAt(document, selectedPath) ? selectedPath : "/body";
   const keys = parts(path);
   const selected = workflowNodeAt(document, path);
+  const addedKind = readString(node, "kind");
   if (selected && isWorkflowDraftPlaceholder(selected)) {
-    return replaceAt(document, keys, {
-      ...node,
-      id: readString(selected, "id") || node.id,
-    }) as WorkflowDocument;
+    return ensureBudgetForAddedNode(
+      replaceAt(document, keys, {
+        ...node,
+        id: readString(selected, "id") || node.id,
+      }) as WorkflowDocument,
+      addedKind,
+    );
   }
   const parent = at(document, keys.slice(0, -1));
   if (Array.isArray(parent) && keys.at(-2) === "steps") {
     const siblings: unknown[] = parent;
     const index = Number(keys.at(-1)) + (selected?.kind === "fail" ? 0 : 1);
-    return replaceAt(document, keys.slice(0, -1), [
-      ...siblings.slice(0, index),
-      node,
-      ...siblings.slice(index),
-    ]) as WorkflowDocument;
+    return ensureBudgetForAddedNode(
+      replaceAt(document, keys.slice(0, -1), [
+        ...siblings.slice(0, index),
+        node,
+        ...siblings.slice(index),
+      ]) as WorkflowDocument,
+      addedKind,
+    );
   }
   if (selected?.kind === "sequence" && Array.isArray(selected.steps)) {
     const steps: unknown[] = selected.steps;
     const firstStop = steps.findIndex((step) => asOptionalRecord(step)?.kind === "fail");
     const index = firstStop === -1 ? steps.length : firstStop;
-    return replaceAt(document, keys, {
-      ...selected,
-      steps: [...steps.slice(0, index), node, ...steps.slice(index)],
-    }) as WorkflowDocument;
+    return ensureBudgetForAddedNode(
+      replaceAt(document, keys, {
+        ...selected,
+        steps: [...steps.slice(0, index), node, ...steps.slice(index)],
+      }) as WorkflowDocument,
+      addedKind,
+    );
   }
-  return replaceAt(document, keys, {
-    id: nextWorkflowNodeId(document, "sequence"),
-    kind: "sequence",
-    steps: selected ? (selected.kind === "fail" ? [node, selected] : [selected, node]) : [node],
-  }) as WorkflowDocument;
+  return ensureBudgetForAddedNode(
+    replaceAt(document, keys, {
+      id: nextWorkflowNodeId(document, "sequence"),
+      kind: "sequence",
+      steps: selected ? (selected.kind === "fail" ? [node, selected] : [selected, node]) : [node],
+    }) as WorkflowDocument,
+    addedKind,
+  );
 }
 
 export function moveWorkflowNode(

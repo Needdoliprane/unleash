@@ -32,7 +32,11 @@ import {
 } from "../spaces/shared";
 import { GitBranch } from "lucide-react";
 import { SmartField } from "./SmartField";
-import { WorkflowRunFlowChart } from "./charts/WorkflowRunFlowChart";
+import {
+  WorkflowRunFlowChart,
+  type LiveWorkflowStepProgress,
+  type LiveWorkflowStepState,
+} from "./charts/WorkflowRunFlowChart";
 import { EmptyState } from "./ui/EmptyState";
 import { StructuredDataView, StructuredDetailModal } from "./ui/StructuredDetailModal";
 import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
@@ -61,6 +65,116 @@ type ForEachCursorView = {
   readonly itemCount: number;
   readonly phase: string;
 };
+
+function normalizeLiveStepState(raw: string, approvalRequired = false): LiveWorkflowStepState {
+  if (approvalRequired) return "awaiting_approval";
+  const value = raw.toLowerCase();
+  if (
+    value === "succeeded" ||
+    value === "completed" ||
+    value === "observed_success" ||
+    value === "done"
+  ) {
+    return "succeeded";
+  }
+  if (
+    value === "failed" ||
+    value === "observed_failure" ||
+    value === "cancelled" ||
+    value === "revoked"
+  ) {
+    return "failed";
+  }
+  if (
+    value === "approval_required" ||
+    value === "awaiting_approval" ||
+    value === "approval_pending" ||
+    value === "awaiting_decision" ||
+    value === "paused" ||
+    value === "blocked"
+  ) {
+    return "awaiting_approval";
+  }
+  if (
+    value === "running" ||
+    value === "dispatching" ||
+    value === "dispatched" ||
+    value === "in_flight" ||
+    value === "awaiting_observation" ||
+    value === "waiting_evidence"
+  ) {
+    return "running";
+  }
+  return "pending";
+}
+
+function extractLiveSteps(
+  fields: Record<string, unknown>,
+  forEachCursors: readonly ForEachCursorView[],
+): LiveWorkflowStepProgress[] {
+  const byId = new Map<string, LiveWorkflowStepProgress>();
+  const stepIdToNodeId = new Map<string, string>();
+  const rawSteps = Array.isArray(fields.steps) ? fields.steps : [];
+  for (const entry of rawSteps) {
+    const rec = asOptionalRecord(entry);
+    if (!rec) continue;
+    const rawStepId = readString(rec, "step_id");
+    const defNodeId = readString(rec, "definition_node_id");
+    if (rawStepId && defNodeId) {
+      stepIdToNodeId.set(rawStepId, defNodeId);
+    }
+    const nodeId = defNodeId || rawStepId;
+    if (!nodeId) continue;
+    const state = normalizeLiveStepState(
+      readString(rec, "state", "pending"),
+      rec.approval_required === true,
+    );
+    const prev = byId.get(nodeId);
+    if (!prev || prev.state === "pending" || state === "running" || state === "awaiting_approval") {
+      byId.set(nodeId, {
+        id: nodeId,
+        label: isValidUuid(nodeId) ? "Étape d’exécution" : workflowLabel(nodeId),
+        state,
+      });
+    }
+  }
+  const rawActions = Array.isArray(fields.replay_actions) ? fields.replay_actions : [];
+  for (const entry of rawActions) {
+    const rec = asOptionalRecord(entry);
+    if (!rec) continue;
+    const nodeId = readString(
+      rec,
+      "definition_node_id",
+      readString(rec, "action_type", readString(rec, "action_id")),
+    );
+    if (!nodeId || byId.has(nodeId)) continue;
+    byId.set(nodeId, {
+      id: nodeId,
+      label: workflowLabel(nodeId),
+      state: normalizeLiveStepState(readString(rec, "state", "pending")),
+    });
+  }
+  const runTerminalSucceeded =
+    readString(fields, "state").toLowerCase() === "succeeded" ||
+    readString(fields, "state").toLowerCase() === "completed";
+  for (const cursor of forEachCursors) {
+    const resolvedKey = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
+    const existing = byId.get(resolvedKey);
+    const detail = `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`;
+    const cursorDone =
+      runTerminalSucceeded || (cursor.itemCount > 0 && cursor.nextIndex >= cursor.itemCount);
+    const humanLabel =
+      existing?.label ??
+      (isValidUuid(resolvedKey) ? "Traitement par lot" : workflowLabel(resolvedKey));
+    byId.set(resolvedKey, {
+      id: resolvedKey,
+      label: humanLabel,
+      state: cursorDone ? "succeeded" : (existing?.state ?? normalizeLiveStepState(cursor.phase)),
+      detail,
+    });
+  }
+  return Array.from(byId.values());
+}
 
 type RunTarget = { projectId: string; runId: string; navigationNonce?: number | undefined };
 
@@ -108,6 +222,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
     bundleHash: text(fields.effective_bundle_hash),
     previewDigest,
     forEachCursors,
+    liveSteps: extractLiveSteps(fields, forEachCursors),
     replayWorkersCount,
     snapshot: fields,
     offersStart:
@@ -288,7 +403,13 @@ function RunDetail({
   }, [confirmedStart, onConfirmed]);
 
   useEffect(() => {
-    if (!daemonReady || rawState !== "running") {
+    const watchable =
+      rawState === "prepared" ||
+      rawState === "running" ||
+      rawState === "paused" ||
+      rawState === "blocked" ||
+      rawState === "cancelling";
+    if (!daemonReady || !watchable) {
       return;
     }
     let active = true;
@@ -303,7 +424,7 @@ function RunDetail({
         if (active) {
           refresh();
         }
-      }, 350);
+      }, 40);
     };
     void transport
       .subscribeEvents(
@@ -332,7 +453,8 @@ function RunDetail({
       .catch(() => {
         // The bounded polling below keeps observations current while the stream reconnects.
       });
-    const polling = setInterval(scheduleRefresh, 2000);
+    const pollingMs = rawState === "running" || rawState === "cancelling" ? 400 : 1500;
+    const polling = setInterval(scheduleRefresh, pollingMs);
     return () => {
       clearInterval(polling);
       active = false;
@@ -458,7 +580,8 @@ function RunDetail({
       {detail !== null ? (
         <WorkflowRunFlowChart
           state={detail.rawState}
-          stepCount={detail.forEachCursors.length}
+          stepCount={Math.max(detail.liveSteps.length, detail.forEachCursors.length)}
+          liveSteps={detail.liveSteps}
           {...(detail.forEachCursors[0]
             ? {
                 batchCompleted: detail.forEachCursors[0].nextIndex,
