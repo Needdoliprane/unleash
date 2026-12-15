@@ -4,10 +4,10 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-15T16:22:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-15T21:27:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` synchronisée avec `main` (**Mandat Actif 73 CLOS** — Vague 1C · Arbitrage Verrouillé C1 : Lot 1 déjà intégré, Lot 2 **OPUS-070 U1 + U2** fusionné via PR #10 → `dev@2c1faaed`, Lot 3 CI NAS 5/5 + nettoyage Git complet, Lot 4 image OCI `0C/0H/0M/0L` Docker Scout + DEV `10/10+10b` + QA `11/11+10b` + promotion `--ff-only` `dev → main`, **`0` tag `v*`**)
-- **Worktrees actifs** : `0` worktree actif sous `.claude/worktrees/` (branches `feat/m73-opus070-u1-u2` locale & distante supprimées, `git worktree prune` + `git fetch --prune` exécutés ; note SMB macOS : 21 `.claude/schemas/*.json` lecture seule résiduels `Resource busy` dans `.claude/worktrees/m73-opus070-u1-u2/` hors `git worktree list`)
+- **Branche active** : `feat/m75-opus-astra-closure-and-full-e2e` depuis `dev@4ed43ece` (`main@4ed43ece`, **Mandat Actif 75 `EN COURS`** — Lot 0 terminé : worktree unique `.claude/worktrees/m75-opus-astra-closure-and-full-e2e`, packs Astra vérifiés SHA-256, fiche `.claude/state/goals/g0042-m75-opus-astra-closure/` ; Lot 1 démarré : rapatriement des 13 commits privés Astra + écarts Opus/transverses)
+- **Worktrees actifs** : `1` worktree actif sous `.claude/worktrees/m75-opus-astra-closure-and-full-e2e` (`feat/m75-opus-astra-closure-and-full-e2e`) ; archive lecture seule `/Volumes/Home/MacStudioData/tmp/opus-55-global-audit/wt-unleash` (non modifiée)
 - **SHA Git de l'image OCI qualifiée & déployée (DEV = QA = prod-ha — prête pour `ovtp-ops` Mandat 71 & `ovpt-aifm` Mandat 70 Vague 3 `OPUS-070 A5`)** :
   - **Commit source** : `2c1faaed96d4a6c7b0f1a36bf16bb03fd455a61f` (incluant M63 + fix Linux `isolation.rs:31` + M58 v5 + M74 + **OPUS-070 U1 & U2**)
   - **Index OCI immuable (Docker Hub public, `0` `imagePullSecret`)** : **`docker.io/dolicorp/unleash:sha-2c1faaed@sha256:e6cb252d43bf814c05c2b632c4ef2052e8784ece9307439292df0af3ca1d3697`**
