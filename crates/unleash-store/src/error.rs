@@ -107,6 +107,10 @@ pub enum StoreError {
         message: String,
     },
 
+    /// Instantané autonome identique (même lignée, époque et séquence) à celui déjà publié.
+    #[error("Instantané identique à celui déjà publié")]
+    SnapshotUnchanged,
+
     /// Même `(actor_id, command_id)` avec un digest canonique différent.
     #[error("Conflit d'idempotence pour la commande {command_id}")]
     IdempotencyConflict {
@@ -414,9 +418,9 @@ impl StoreError {
             | Self::WalPressureStop { .. }
             | Self::ReadTimeout { .. } => ErrorCode::ResourceBusy,
 
-            Self::StaleAuthorityGeneration { .. } | Self::StaleFence { .. } => {
-                ErrorCode::StaleFence
-            }
+            Self::StaleAuthorityGeneration { .. }
+            | Self::StaleFence { .. }
+            | Self::SnapshotUnchanged => ErrorCode::StaleFence,
 
             Self::IdempotencyConflict { .. } => ErrorCode::IdempotencyConflict,
 

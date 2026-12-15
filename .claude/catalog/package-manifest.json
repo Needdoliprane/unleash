@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "524ae03c6a0cdcacffac88447260000cd373615b84816e6e114b77a9d0c80ddb",
+  "source_tree_digest": "ca3148f0ac9cd65666b5072442272dcfde5967a5380abf5e1bd7f19c79904660",
   "files": [
     {
       "path": "INDEX.md",
@@ -312,8 +312,8 @@
     },
     {
       "path": "architecture/adr/ADR-25-universal-aifm-hector-execution.md",
-      "sha256": "5bb612451f9f3b77e7644a224fa932040e957d046cc8ba2238eb7aa6c546ef4f",
-      "bytes": 8193,
+      "sha256": "be3525cba3646c3ca147d3a9f51a20e8567829d02ca48d93271111f87376d677",
+      "bytes": 8388,
       "media_type": "text/markdown"
     },
     {
@@ -324,14 +324,14 @@
     },
     {
       "path": "architecture/adr/ADR-27-remote-web-ui.md",
-      "sha256": "381b92e774b586d84131586719924d9e31969d8980cc495194a3c222ef9e8f01",
-      "bytes": 8111,
+      "sha256": "a701aa1eee2eb9f165008861d2b0821037792ef4a7820efcfadeab2e04bf68bf",
+      "bytes": 8313,
       "media_type": "text/markdown"
     },
     {
       "path": "architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md",
-      "sha256": "f54602346a31025f8bb697f22b963450291e0b03f401c9a6258748e2eced5bab",
-      "bytes": 10503,
+      "sha256": "10c65c0c1d18920a3f95435618912e903fe049f8a0a00c754141de93510975e7",
+      "bytes": 10648,
       "media_type": "text/markdown"
     },
     {
@@ -2862,8 +2862,8 @@
     },
     {
       "path": "specs/remote-web-ui.md",
-      "sha256": "429c9cb84b559657313c022cc7ff00f47125a2e414c786e014d88f68f4c65173",
-      "bytes": 14010,
+      "sha256": "20093702f1cdf5bf6749eae246f41ef1ebc8d596577d0684daa8c4e246ee426c",
+      "bytes": 14455,
       "media_type": "text/markdown"
     },
     {
@@ -2916,8 +2916,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "ca80360aaff73ac8292a6938a5904768dce5b1e27b0a5e08e3acf509210647bf",
-      "bytes": 17870,
+      "sha256": "5efbe9ad03dc3a9c4730d340ce03e5d8e48f3fb59bd760c8aec93f5dec0fefe8",
+      "bytes": 18075,
       "media_type": "text/markdown"
     },
     {

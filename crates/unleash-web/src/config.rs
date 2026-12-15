@@ -274,7 +274,7 @@ pub struct OidcAuthConfig {
     /// Scopes OIDC demandés (défaut : `["openid", "profile", "email"]`).
     #[serde(default = "default_oidc_scopes")]
     pub scopes: Vec<String>,
-    /// Liste blanche optionnelle de rôles/groupes autorisés (fail-closed si non vide).
+    /// Liste blanche obligatoire de rôles/groupes autorisés (liste vide refusée au démarrage, fail-closed).
     #[serde(default)]
     pub allowed_roles: Vec<String>,
     /// Rôles OIDC explicitement cantonnés à la lecture seule (en plus des rôles viewer standards, `CDX-UNL-008`).
@@ -968,6 +968,11 @@ impl WebConfig {
         if !oidc.scopes.iter().any(|s| s == "openid") {
             return Err(WebError::Config(String::from(
                 "auth.oidc.scopes doit contenir \"openid\"",
+            )));
+        }
+        if oidc.allowed_roles.is_empty() || oidc.allowed_roles.iter().any(|r| r.trim().is_empty()) {
+            return Err(WebError::Config(String::from(
+                "auth.oidc.allowed_roles doit lister au moins un rôle non vide autorisé (une liste vide admettrait tout le realm)",
             )));
         }
         let secret = match &oidc.client_secret_file {

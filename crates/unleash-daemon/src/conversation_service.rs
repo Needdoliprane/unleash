@@ -572,6 +572,8 @@ fn prepare_remote_request(
         history,
         limits,
     )
+    .map_err(|_| invalid("conversation_remote_request_invalid"))?
+    .with_placement(payload.effective_placement_class())
     .map_err(|_| invalid("conversation_remote_request_invalid"))?;
     if let Some(header_name) = custom_header {
         request = request

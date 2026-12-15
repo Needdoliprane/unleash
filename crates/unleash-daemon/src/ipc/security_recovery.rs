@@ -712,6 +712,11 @@ fn prepare_guard_mutation(
             )?;
         }
     }
+    crate::guard_runtime::check_guard_pin(
+        crate::guard_runtime::pinned_guard_endpoint(state).as_deref(),
+        Some((config.guard_mode, config.endpoint.as_deref())),
+    )
+    .map_err(|_| invalid())?;
     Ok((
         AggregateKind::GuardConfig,
         CommandMutation::ConfigureGuard { config, caller },
@@ -3722,6 +3727,13 @@ async fn decode_and_build_restore_args(
             "RestoreBackup : reason fourni ne peut pas être vide",
         ));
     }
+    if !state.restore_activation_supported {
+        return Err(IpcError::from_reason(
+            ReasonCode::CapabilityUnavailable,
+            "RestoreBackup indisponible sous --persist-sync-dir : la base restaurée ne serait ni publiée ni adoptée",
+        )
+        .with_command_id(cid));
+    }
     Ok(Arc::new(RestoreBlockingArgs {
         store: Arc::clone(&state.store),
         state: Arc::clone(state),
@@ -5793,6 +5805,7 @@ mod tests {
             drain_started_tx,
             stop_tx,
             supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         });
         (state, bkp.backup_id, daemon.authority_generation, sess)
     }
@@ -6110,6 +6123,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(third_err.reason_code, Some(ReasonCode::RecoveryInProgress));
 
+        drop(runtime);
+        drop(state);
+    }
+
+    #[test]
+    fn opus_002_restore_backup_refused_before_barrier_when_persist_sync_publishes_root() {
+        let dir = local_test_dir("opus-002-persist-sync-restore").unwrap();
+        let data = dir.path().join("data");
+        let rdv = dir.path().join("rdv");
+        std::fs::create_dir_all(&rdv).unwrap();
+
+        let (mut state, bkp_id, auth, sess) = build_restore_unit_runtime(&data, &rdv);
+        // `unleashd --persist-sync-dir` : la racine active est republiée puis réhydratée à chaque pod.
+        Arc::get_mut(&mut state)
+            .expect("runtime de test non partagé")
+            .restore_activation_supported = false;
+        let cmd = make_restore_cmd(auth, bkp_id, 0x9401);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = runtime
+            .block_on(handle_restore_backup_with_timeout(
+                &state,
+                &sess,
+                &cmd,
+                Duration::from_secs(10),
+            ))
+            .expect_err("RestoreBackup doit être refusé quand persist-sync republie la racine");
+        assert_eq!(err.reason_code, Some(ReasonCode::CapabilityUnavailable));
+        assert_eq!(state.current_mode(), DaemonMode::Ready);
+        assert!(!state.access.is_restore_barrier_active());
+        assert!(!data.join("restored").exists(), "aucune cible restaurée");
+        let (db_mode, restore_rows): (String, i64) = state
+            .store
+            .read_snapshot(|conn, _| {
+                Ok((
+                    conn.query_row(
+                        "SELECT mode FROM daemon_state WHERE singleton = 1",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT COUNT(*) FROM restore_requests", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            db_mode, "ready",
+            "la base publiée sur le PVC ne doit pas être figée"
+        );
+        assert_eq!(restore_rows, 0);
         drop(runtime);
         drop(state);
     }

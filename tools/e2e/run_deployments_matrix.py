@@ -306,6 +306,7 @@ class WebClient:
         self.origin = origin or self.base_url
         self.jar = http.cookiejar.CookieJar()
         self.sni_override = sni_override or {}
+        self.default_headers: dict[str, str] = {}
 
         ctx = ssl.create_default_context()
         if ca_files:
@@ -364,6 +365,7 @@ class WebClient:
         parsed = urllib.parse.urlparse(url)
         base_parsed = urllib.parse.urlparse(self.base_url)
         if parsed.netloc == base_parsed.netloc:
+            headers.update(self.default_headers)
             headers["Origin"] = self.origin
         data: bytes | None = None
         if body is not None:
@@ -488,10 +490,12 @@ class WebServerInstance:
         self.proc: subprocess.Popen[str] | None = None
         self._stdout_lines: list[str] = []
         self._stderr_lines: list[str] = []
+        self.launch_token: str | None = None
 
     def start(self, wait_url: str | None = None, *, client: WebClient | None = None) -> None:
         self._stdout_lines = []
         self._stderr_lines = []
+        self.launch_token = None
         args = [str(self.bins_dir / "unleash"), "--socket", self.socket_path, "web", "serve"]
         if self.config_path:
             args.extend(["--config", str(self.config_path)])
@@ -501,6 +505,12 @@ class WebServerInstance:
             args.extend(["--auth-mode", self.auth_mode])
         if self.dist_dir:
             args.extend(["--dist-dir", str(self.dist_dir)])
+        token_file: Path | None = None
+        is_loopback = not self.listen_addr or self.listen_addr.startswith(("127.0.0.1:", "[::1]:", "localhost:"))
+        if self.auth_mode == "none" and not self.config_path and is_loopback:
+            token_file = self.cwd / "unleash-web.launch-token"
+            token_file.unlink(missing_ok=True)
+            args.extend(["--launch-token-file", str(token_file)])
         self.proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -510,6 +520,18 @@ class WebServerInstance:
         )
         _start_pipe_drainer(self.proc.stdout, self._stdout_lines)
         _start_pipe_drainer(self.proc.stderr, self._stderr_lines)
+        if token_file is not None:
+            for _ in range(60):
+                if self.proc.poll() is not None:
+                    out = "".join(self._stdout_lines)
+                    err = "".join(self._stderr_lines)
+                    raise RuntimeError(f"unleash web serve arrêté ({self.proc.returncode}): {err} {out}")
+                if token_file.is_file() and token_file.stat().st_size > 0:
+                    self.launch_token = token_file.read_text(encoding="utf-8").strip()
+                    if client is not None and self.launch_token:
+                        client.default_headers["Authorization"] = f"Bearer {self.launch_token}"
+                    break
+                time.sleep(0.1)
         if wait_url and client:
             for _ in range(60):
                 if self.proc.poll() is not None:

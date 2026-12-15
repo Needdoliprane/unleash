@@ -387,6 +387,59 @@ pub(crate) fn verify_configuration_objects(
     Ok(())
 }
 
+fn auth_secret_ref(auth: &ProviderAuthentication) -> Option<&unleash_domain::SecretRef> {
+    match auth {
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => Some(secret_ref),
+        _ => None,
+    }
+}
+
+/// OPUS-189 : une clé fournisseur « write-only » ne peut pas être redirigée silencieusement vers
+/// une autre destination (`endpoint_destination`, `effective_placement_class` ou `tls`) sur une
+/// nouvelle version du profil — y compris par contournement multi-versions (`v1(S1, A) -> v2(S2, B)
+/// -> v3(S1, B)`) — sans dépôt d'un nouveau secret.
+fn verify_secret_destination_binding(
+    tx: &Transaction<'_>,
+    doc: &ProviderProfileConfiguration,
+    expected: Revision,
+) -> Result<(), StoreError> {
+    if expected.as_u64() == 0 {
+        return Ok(());
+    }
+    let Some(new_ref) = auth_secret_ref(doc.payload.auth()) else {
+        return Ok(());
+    };
+    let next_dest = doc
+        .payload
+        .endpoint_destination()
+        .map_err(|_| invalid("destination courante invalide"))?;
+    let mut stmt = tx.prepare(
+        "SELECT config_json FROM provider_profiles WHERE profile_id=?1 ORDER BY profile_version ASC",
+    )?;
+    let rows = stmt.query_map(params![doc.profile_id.to_string()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let prev_json = row?;
+        let prev: ProviderProfileConfiguration = serde_json::from_str(&prev_json)?;
+        if auth_secret_ref(prev.payload.auth()) != Some(new_ref) {
+            continue;
+        }
+        let prev_dest = prev
+            .payload
+            .endpoint_destination()
+            .map_err(|_| invalid("destination précédente invalide"))?;
+        if prev_dest != next_dest
+            || prev.payload.effective_placement_class() != doc.payload.effective_placement_class()
+            || prev.payload.tls() != doc.payload.tls()
+        {
+            return Err(invalid("changement de destination : nouveau secret requis"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_secret(
     tx: &Transaction<'_>,
     config: &ProviderProfileConfiguration,
@@ -593,6 +646,7 @@ pub(crate) fn set_tx(
     validate_new_version(tx, doc, request.envelope.expected_revision)?;
     ensure_scope_not_frozen_tx(tx, doc.project_id, None, None)?;
     verify_secret(tx, doc)?;
+    verify_secret_destination_binding(tx, doc, request.envelope.expected_revision)?;
     let pricing = pricing_row(doc)?;
     let principal: String = tx.query_row("SELECT principal_id FROM principals WHERE actor_id=?1 AND state='active' AND principal_kind='user'", [request.actor_id.as_str()], |row| row.get(0)).optional()?.ok_or_else(|| invalid("principal humain authentifié absent"))?;
     for subject in [principal.as_str(), request.actor_id.as_str()] {

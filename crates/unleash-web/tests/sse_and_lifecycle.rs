@@ -24,9 +24,7 @@ use unleash_web::{
     AuthMode, LOCAL_SESSION_COOKIE_NAME, STRICT_CSP, WebAuthStatus, WebConfig, WebServerOptions,
 };
 
-use common::{
-    FixtureDaemon, RunningWebServer, extract_set_cookie_pair, plain_http_client, recv_json,
-};
+use common::{FixtureDaemon, RunningWebServer, extract_set_cookie_pair, recv_json};
 
 async fn read_sse_until(
     resp: &mut reqwest::Response,
@@ -107,7 +105,7 @@ async fn t_adr27_sse_headers_events_keepalive_resume_last_event_id_and_resync() 
     )
     .await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = open_local_session(&client, &base).await;
 
     // 1. Abonnement initial : SnapshotLoaded + Events + : keepalive
@@ -291,7 +289,7 @@ async fn t_adr27_sse_multi_tab_quotas_logout_cleanup_and_daemon_survival() {
     )
     .await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
 
     let (cookie_a, csrf_a) = open_local_session(&client, &base).await;
     let (cookie_b, csrf_b) = open_local_session(&client, &base).await;
@@ -448,7 +446,7 @@ async fn t_adr27_sse_cancelled_during_init_by_logout_returns_401_not_500() {
     let server =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
     let (cookie, csrf) = open_local_session(&client, &base).await;
 
     let sse_client = client.clone();

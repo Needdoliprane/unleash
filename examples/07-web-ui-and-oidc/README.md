@@ -4,7 +4,7 @@
 
 Configurer et tester les deux modes principaux d'`unleash-web` (`unleash web serve`, ADR-27) sans jamais ouvrir de port TCP sur `unleashd` :
 
-1. **Mode local loopback (`unleash-web-local.toml`)** : `auth_mode = "none"` strictement limité à `127.0.0.1`, avec protection CSRF (`Origin`, `X-Unleash-CSRF`, `Sec-Fetch-Site`).
+1. **Mode local loopback (`unleash-web-local.toml`)** : `auth_mode = "none"` strictement limité à `127.0.0.1` avec jeton de lancement 256 bits (`--launch-token-file` `0600`, même UID) et protection CSRF (`Origin`, `X-Unleash-CSRF`, `Sec-Fetch-Site`).
 2. **Mode SSO OIDC Keycloak (`unleash-web-oidc.toml`)** : Authorization Code + PKCE S256 derrière reverse proxy TLS (`ovtp-ops`), rôles `unleash-operator` (lecture + mutations) vs `unleash-viewer` (lecture seule, 403 sur mutations).
 
 ## Lancer en 1 commande

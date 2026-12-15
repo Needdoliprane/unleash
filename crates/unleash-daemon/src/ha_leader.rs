@@ -29,6 +29,38 @@ pub fn validate_daemon_ha_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), cra
     }
 }
 
+/// Garde unique de démarrage HA (`49cec924` + `OPUS-105`) : contrôle `UNLEASH_HA_MODE` et refuse
+/// les réglages `HA-Active` non câblés (`UNLEASH_STORAGE_BACKEND` autre que `sqlite`,
+/// `UNLEASH_NATS_URL`, et toute autre variable `UNLEASH_HA_*`).
+///
+/// # Errors
+/// Retourne [`crate::DaemonError::InvalidConfiguration`] sur tout réglage HA non pris en charge.
+pub fn validate_daemon_ha_environment(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<(), crate::DaemonError> {
+    for (name, value) in vars {
+        let Some(name) = name.to_str() else { continue };
+        if name == "UNLEASH_HA_MODE" {
+            validate_daemon_ha_mode(Some(value.as_os_str()))?;
+            continue;
+        }
+        let is_blank = value.to_str().is_some_and(|s| s.trim().is_empty());
+        let unsupported = !value.is_empty()
+            && !is_blank
+            && match name {
+                "UNLEASH_STORAGE_BACKEND" => value.to_str().map(str::trim) != Some("sqlite"),
+                "UNLEASH_NATS_URL" => true,
+                _ => name.starts_with("UNLEASH_HA_"),
+            };
+        if unsupported {
+            return Err(crate::DaemonError::InvalidConfiguration(format!(
+                "{name} n'est pas pris en charge : ce daemon reste un écrivain SQLite local"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Durée maximale normative d'un bail HA (`ovtp-ops/docs/ha-contract.md` §2.2).
 pub const MAX_HA_LEASE_DURATION_MS: u64 = 15_000;
 

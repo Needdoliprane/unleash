@@ -24,8 +24,8 @@ unleash dev seed --data-root "$HOME/unleash-local"
 # 2. Démarrer le daemon durable (terminal 1 — socket Unix privé 0600 uniquement, INV-032)
 unleashd --data-root "$HOME/unleash-local" --foreground --ready-json
 
-# 3. Exposer le renderer Web en boucle locale (terminal 2 — accès http://127.0.0.1:7432)
-unleash web serve --listen 127.0.0.1:7432 --auth-mode none --dist-dir apps/gui-renderer/dist
+# 3. Exposer le renderer Web en boucle locale (terminal 2 — ouvrir le lien #unleash_launch= affiché sur stderr ou utiliser --launch-token-file 0600)
+unleash web serve --listen 127.0.0.1:7432 --auth-mode none --launch-token-file "$HOME/unleash-local/unleash-web.launch-token" --dist-dir apps/gui-renderer/dist
 ```
 
 > Sous Linux sans répertoire runtime utilisateur (`/run/user/<uid>`), passer `--rendezvous-dir "$HOME/.unleash-rdv"` (`chmod 0700`) à `unleash dev seed`, `unleashd` et `unleash --socket "$HOME/.unleash-rdv/daemon.sock" web serve`. Sur poste macOS de développement (dépôt SMB), charger d'abord `source tools/bench/env.sh`.
@@ -44,7 +44,7 @@ cp deploy/web/unleash-web.example.toml /etc/unleash-web/unleash-web.toml
 
 ### 1.1 Mode local (`local -> none`, défaut sur poste local)
 
-Destiné uniquement à une consultation locale sur le même hôte. `listen_addr` doit être une adresse loopback (`127.0.0.1` ou `::1`) ; toute adresse non-loopback avec `auth_mode = "none"` est refusée au démarrage.
+Destiné uniquement à une consultation locale par le même compte (UID) que `unleashd`. `listen_addr` doit être une adresse loopback (`127.0.0.1` ou `::1`) ; toute adresse non-loopback avec `auth_mode = "none"` est refusée au démarrage. Un jeton de lancement aléatoire 256 bits est généré au démarrage (écrit en mode `0600` via `--launch-token-file` ou affiché une seule fois sur `stderr` sous forme `…/#unleash_launch=<jeton>`) : un autre UID local ou un conteneur en réseau hôte ne peut pas ouvrir de session (`OPUS-024`).
 
 ```toml
 [web]
@@ -137,7 +137,7 @@ password_hash_file = "/run/secrets/unleash-web/unleash_web_argon2.hash"
      - **Token Claim Name** : `roles` (ou `resource_access.unleash-web.roles`)
      - **Claim JSON Type** : `String`, **Multivalued** : `true`
      - **Add to ID token** : `true` et **Add to access token** : `true`
-   - Configurer `allowed_roles = ["unleash-operator"]` dans `[web.auth.oidc]` (et optionnellement `allowed_subjects` pour une liste blanche stricte de `sub`/e-mails).
+   - Configurer `allowed_roles = ["unleash-operator"]` dans `[web.auth.oidc]` (obligatoire : une liste vide est refusée au démarrage ; optionnellement `allowed_subjects` pour une liste blanche stricte de `sub`/e-mails).
 5. **PKI interne** : si Keycloak utilise une autorité de certification privée, renseigner `ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"` avec **la seule chaîne publique d'AC** (jamais de clé privée d'AC, jamais de désactivation TLS).
 6. **Essai isolé local** : le dépôt `AI-Guard` fournit une pile de démonstration Keycloak 26.8.1 (`deploy/keycloak-demo/`). Ses comptes et son realm de démo sont strictement réservés aux tests locaux isolés et ne doivent jamais être importés en production.
 
@@ -329,6 +329,7 @@ docker compose -f deploy/web/compose.ovtp-ops.yaml down
 | `HTTP 403` sur `/api/v1/auth/oidc/callback` après connexion SSO | Compte authentifié dépourvu d'un rôle autorisé (`allowed_roles`, ex. `unleash-operator`) ou `allowed_subjects` | Attribuer le rôle client/realm `unleash-operator` dans Keycloak (le refus est volontairement fail-closed, zéro cookie émis) ; vérifier le mapper `roles` dans l'ID token et l'access token. |
 | `HTTP 401` ou échec découverte OIDC au démarrage | `ca_cert_file` manquant/invalide pour une PKI privée, ou `issuer_url` différent entre navigateur et serveur | Vérifier que `ca_cert_file` contient la chaîne publique exacte de l'AC IdP (jamais de clé privée) et que `KC_HOSTNAME_STRICT=true` retourne un `issuer` identique à `issuer_url`. |
 | `unleash-web` refuse de démarrer en mode `none` | Bind hors loopback (`0.0.0.0` ou IP non-loopback) sans opt-in explicite, ou en-têtes proxy distants non autorisés | Garder `listen_addr = "127.0.0.1:7432"` en local, ou passer en `oidc` / `password` / `one_time_code` pour tout accès distant. |
+| UI locale bloquée sur *Lien de lancement requis* (`auth_mode = none`) | Onglet ouvert sans le fragment `#unleash_launch=…` ni cookie de session existant | Rouvrir le lien affiché par `make up` / `unleash web serve`, ou lire le fichier `0600` de `--launch-token-file` (`$(DATA_ROOT)/runtime/unleash-web.launch-token`). |
 | Avertissements Nginx `an upstream response is buffered to a temporary file` | Tampons proxy par défaut (`32 KiB`) inférieurs à la taille des bundles JS ou snapshots JSON | Configurer `proxy_buffer_size 64k; proxy_buffers 16 64k;` sur `location /` tout en conservant strictement `proxy_buffering off;` sur `location = /api/v1/events`. |
 | Redémarrage brutal d'`unleashd` ou d'`unleash-web` | Reprise après `SIGKILL` / maintenance conteneur | `unleashd` réconcilie automatiquement son journal SQLite et son socket Unix `0600` au redémarrage ; le navigateur reprend le flux SSE via `Last-Event-ID` sans perte d'état persisté. |
 | Audit de non-fuite de secrets (`INV-052`) | Contrôle périodique Day-2 | Vérifier les journaux `unleashd`, `unleash-web` et reverse proxy : aucun secret fournisseur, `client_secret`, mot de passe, `code=` OAuth ou jeton `eyJ...` ne doit apparaître. |

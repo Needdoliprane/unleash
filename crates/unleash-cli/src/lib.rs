@@ -44,6 +44,7 @@ pub mod terminal;
 pub mod update;
 pub mod web;
 pub mod worker_bootstrap;
+pub mod worker_mission;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
@@ -300,6 +301,8 @@ pub enum WorkerCommand {
     Batch(WorkerBatchArgs),
     /// Superviseur Zero-Config `unleashd` + `unleash-web` confiné pour `ai-guard` (`Mandat 42`).
     PersistentUi(persistent_ui::WorkerPersistentUiArgs),
+    /// Superviseur éphémère d'un Pod `worker-v2*` lancé par AI-Guard (`OPUS-027`, `ADR-25`).
+    Mission(worker_mission::WorkerMissionArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -556,6 +559,9 @@ async fn run_worker_command(
         WorkerCommand::Batch(args) => worker_bootstrap::run_batch(args, socket).await,
         WorkerCommand::PersistentUi(args) => {
             Box::pin(persistent_ui::run_persistent_ui(args, timeout)).await
+        }
+        WorkerCommand::Mission(args) => {
+            Box::pin(worker_mission::run_mission(args, socket, timeout)).await
         }
     }
 }

@@ -6,10 +6,10 @@
 
 | Mode (`auth_mode`) | Usage | Garde-fous fail-closed |
 | --- | --- | --- |
-| **`none`** | Poste local (`127.0.0.1` uniquement) | Refusé hors loopback sauf opt-in `--allow-unauthenticated-remote` (VPN/tunnel privé) |
+| **`none`** | Poste local (`127.0.0.1` uniquement, jeton de lancement 256 bits exigé) | Refusé hors loopback sauf opt-in `--allow-unauthenticated-remote` (VPN/tunnel privé) ; en loopback, frontière = même UID (`--launch-token-file` `0600` ou fragment `#unleash_launch=`) |
 | **`one_time_code`** | Accès ponctuel sans annuaire | Code haute entropie (>= 128 bits), TTL court, usage unique |
 | **`password`** | Équipe légère | Identifiant + hash PHC Argon2id dans fichier `0600`/`0400`, anti brute-force |
-| **`oidc`** | SSO entreprise (Keycloak, IdP OIDC) | Authorization Code + PKCE `S256` côté serveur (BFF) : zéro jeton OIDC exposé au navigateur |
+| **`oidc`** | SSO entreprise (Keycloak, IdP OIDC) | Authorization Code + PKCE `S256` côté serveur (BFF) : zéro jeton OIDC exposé au navigateur ; `allowed_roles` obligatoire (liste vide refusée au démarrage) |
 | **`trusted_proxy`** | Proxy authentifiant frontal (mTLS / oauth2-proxy) | En-têtes acceptés uniquement depuis les CIDR listés dans `trusted_proxies` |
 
 ## 2. Protections réseau & navigateur
@@ -22,8 +22,9 @@ Avec `persistent_confined_ui`, le proxy AI-Guard transmet le nom affiché signé
   - **Affichage UI** : `GET /api/v1/auth/status` expose `data_workspace_scope` avec un libellé humain (jamais d'UUID brut à la place du nom). L'interface affiche le badge `Workspace : <nom>` avec infobulle explicite (`Confiné à ce workspace (+ Commun en lecture)` ou `Confiné à ce workspace uniquement`) dans le bandeau / barre supérieure, les workflows multi-étapes et la file d'approbation GuardPort.
 
 - **Origine dédiée & assets construits** : en déploiement standard (`none`, `one_time_code`, `password`, `oidc`, `trusted_proxy`), `unleash-web` suppose une origine dédiée (ex. `https://unleash.example.com`) et nécessite le bundle compilé `apps/gui-renderer/dist` (`make build` ou `pnpm --dir apps/gui-renderer run build`). Pour un montage derrière préfixe de chemin (ex. `/ui-proxy/workspaces/<id>`), utiliser le profil opt-in `persistent_confined_ui` avec `UNLEASH_WEB_BASE_PATH` (injecte `<meta name="unleash-base-path">` consommé par `webBridge.ts`, les assets, l'API et le flux SSE).
-- **Santé & bootstrap** : `GET /api/v1/healthz` sonde le daemon `unleashd` par IPC borné (`200` sain / `503` si socket figé) ; `GET /api/v1/auth/status` retourne `200 OK` JSON (`auth_mode`, `csrf_token`, etc.).
+- **Santé & bootstrap** : `GET /api/v1/healthz` sonde le daemon `unleashd` par IPC borné (`200` sain / `503` si socket figé) ; `GET /api/v1/auth/status` retourne `200 OK` JSON (`auth_mode`, `csrf_token`, etc.). En `none` et `trusted_proxy`, cet appel sans cookie de session valide crée une session : au plus 60 créations par minute et par IP client (`X-Forwarded-For` relayé par un proxy de `trusted_proxies`), puis `429` avec `Retry-After`.
 - **Anti-CSRF & DNS rebinding** : toute mutation/requête `POST /api/v1/{query,command}/...` valide `Host`, `Origin` (ou `Sec-Fetch-Site`), le cookie de session `HttpOnly` et l'en-tête `X-Unleash-CSRF`.
+- **Transaction de connexion OIDC sans état serveur** : `state`, `nonce` et `code_verifier` voyagent scellés (AES-256-GCM, TTL 5 min) dans le cookie `HttpOnly` `__Host-unleash_oidc_tx` (`Secure; SameSite=Lax; Path=/`, sans `Domain`, contre le cookie-tossing inter-sous-domaines). En multi-réplica, la clé dérive de `session_signing_key_file` et le callback aboutit sur n'importe quel réplica ; sans cette clé, elle est propre au processus. Le rejeu est arrêté par le `code` à usage unique de l'IdP.
 - **CSP stricte & zéro secret navigateur (`INV-052`)** : les clés API ne transitent pas vers le navigateur ; `allow_web_secret_write_only` est désactivé par défaut (et lié strictement à l'acteur authentifié + clôture durable `secret_import_sessions.state = 'completed'` lorsqu'activé).
 - **Flux temps réel SSE** : `GET /api/v1/events` avec reprise `Last-Event-ID` et bornage de connexions simultanées.
 

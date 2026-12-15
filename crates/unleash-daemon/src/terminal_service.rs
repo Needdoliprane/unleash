@@ -2303,6 +2303,7 @@ mod track_b_point4_tests {
         crate::guard_runtime::register_daemon_options(
             daemon_id,
             false,
+            None,
             Vec::new(),
             Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
         );
@@ -2437,6 +2438,7 @@ mod track_b_point4_tests {
             drain_started_tx,
             stop_tx,
             supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         });
 
         let mut child = std::process::Command::new("/bin/sh")

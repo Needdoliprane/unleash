@@ -6,7 +6,7 @@ Configurer et valider l'ensemble des profils fournisseurs pris en charge par Unl
 
 - **Cloud natif** : OpenAI (`openai_responses`), Anthropic (`anthropic_messages`), Google Gemini (`google_gemini_native` — Neon, Carbon, Flash, Pro via en-tête `x-goog-api-key`, jamais `?key=` dans l'URL).
 - **Locaux modernes (`local_loopback`)** : Ollama, LM Studio, `llama.cpp`, MLX (`mlx_lm.server`).
-- **Auto-hébergés & privés (`self_hosted_private`)** : vLLM et endpoint générique `openai_compatible` avec CA privée PEM et mTLS client.
+- **Auto-hébergés & privés (`self_hosted_private`)** : vLLM et endpoint générique `openai_compatible` avec CA privée PEM et mTLS client (l'endpoint `self_hosted_private` doit résoudre vers une adresse privée RFC 1918, CGNAT ou ULA).
 
 ## Lancer en 1 commande
 

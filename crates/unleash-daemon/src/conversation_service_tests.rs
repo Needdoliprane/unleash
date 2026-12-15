@@ -701,3 +701,68 @@ fn t_func_02_prepare_remote_request_supports_gemini_openrouter_and_custom_header
             .expect("F-FUNC-02: self-hosted CustomHeader + TLS must prepare cleanly");
     assert!(req_gw.digest().is_ok());
 }
+
+#[test]
+fn opus_191_prepare_remote_request_binds_self_hosted_private_to_private_network() {
+    use unleash_model_router::conversation_transport::{
+        ConversationHistory, ConversationLimits, ConversationMessage, ConversationRole,
+    };
+    use unleash_model_router::transport::ProfileRef;
+
+    let history = ConversationHistory::new(vec![ConversationMessage {
+        role: ConversationRole::User,
+        content: "Bonjour".into(),
+    }])
+    .unwrap();
+    let limits = ConversationLimits {
+        connect_ms: 2_000,
+        total_ms: 15_000,
+        load_ms: 2_000,
+        first_token_ms: 5_000,
+        generation_ms: 10_000,
+        output_tokens: 256,
+    };
+    let profile_ref = || {
+        ProfileRef::new(
+            "00000000-0000-4000-8000-000000000191",
+            1,
+            unleash_domain::Sha256Digest::from_bytes(b"profile"),
+        )
+        .unwrap()
+    };
+    let auth = serde_json::json!({"kind": "secret_ref", "secret_ref": "sec:vllm"});
+    // vLLM sans placement explicite => SelfHostedPrivate par défaut.
+    let public = remote_profile_payload(
+        "vllm",
+        "openai_chat_completions",
+        "https://8.8.8.8/v1",
+        "qwen2.5-coder-32b",
+        &auth,
+        None,
+    );
+    assert_eq!(
+        public.effective_placement_class(),
+        unleash_protocol::PlacementClass::SelfHostedPrivate
+    );
+    assert!(
+        super::prepare_remote_request(&public, profile_ref(), &history, limits).is_err(),
+        "OPUS-191 : un self_hosted_private vers une IP publique littérale ne doit pas être préparé"
+    );
+    let private = remote_profile_payload(
+        "vllm",
+        "openai_chat_completions",
+        "https://10.0.0.5/v1",
+        "qwen2.5-coder-32b",
+        &auth,
+        None,
+    );
+    let Ok(super::Request::Remote(request)) =
+        super::prepare_remote_request(&private, profile_ref(), &history, limits)
+    else {
+        panic!("un self_hosted_private RFC 1918 doit rester préparable");
+    };
+    assert_eq!(
+        request.placement(),
+        unleash_protocol::PlacementClass::SelfHostedPrivate
+    );
+}

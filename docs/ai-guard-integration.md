@@ -12,6 +12,7 @@ Quand un contexte de trace OVPT est actif, l’adaptateur transmet `X-Request-ID
   - `broker_only` : courtier interne seul sans Guard externe.
   - `guard_optional` : Guard externe avec repli pré-autorisé explicite uniquement sur indisponibilité/timeout (`Unavailable`/`Timeout`) ; un refus d'authentification ou de signature (`Unauthorized`, HTTP 401/403) reste **strictement fail-closed** sans repli local.
   - `guard_required` : fail-closed total — aucune action sensible ne s'exécute si AI-Guard est indisponible ou sa référence secrète révoquée.
+  - Épingle de processus : `unleashd --pinned-guard-endpoint <url>`, posée par `unleash worker persistent-ui` avec `UNLEASH_GUARD_URL`, n'admet que `guard_required` vers cet endpoint. Tout autre `ConfigureGuard` est refusé (`InvalidArgument`). Une configuration non conforme en base (fenêtre de démarrage, édition SQLite, restauration) bloque chaque action (`GuardUnavailable`) jusqu'au réalignement.
 
 ## 2. Les 3 décisions & boucle d'approbation humaine (`approval_v1`)
 
@@ -100,6 +101,13 @@ Pour les callbacks CLI `unleash worker run` (`--llm-relay-prompt`, `--artifact-f
 Lors d’une révocation `GuardPort v1` (`POST /v1/revocations` ou `GET /v1/revocations/{revocation_id}`), Unleash accepte le champ optionnel signé `"audit": "unavailable"` (en excluant strictement `null`, toute autre valeur et tout champ inconnu), vérifie la signature HMAC-SHA256 sur cette projection et signale l’audit différé via `audit_deferred` / incident `guard_revocation_audit_deferred`.
 
 Pour reprendre une simulation de shard avec ses compteurs, passez l’état conservé à `execute_batch_shard_with_state`. La variante `execute_batch_shard` repart avec des compteurs nuls. Le test `adr26_m16_reopened_breaker_matches_uninterrupted_shard` compare le suffixe et l’état final après dix points de reprise locale.
+
+### Pod `worker-v2*` lancé par AI-Guard (`unleash worker mission`, `OPUS-027`)
+
+Lorsque le contrôleur Kubernetes `ai-guard` instancie un Job éphémère `worker-v2*` avec `args: ["worker", "mission"]` (sans passer par `auto-entrypoint`, qui reste fail-closed code `2` dès que `AIGUARD_EXECUTION_MODE` est défini) :
+- `unleash worker mission` valide l'ensemble du contrat d'environnement `AIGUARD_*` (15 variables en `initial`, 16 avec `AIGUARD_CHECKPOINT_SHA256` en `resume`) avant de créer `/workspace/.unleash-mission` ou de démarrer `unleashd` ;
+- le superviseur démarre un `unleashd` éphémère (`--verify-integrity-on-boot`, UDS privé `0700`) puis exécute `run_worker_v2_with_options` (mode `initial`, clôture autonome `Complete` une fois l'état local terminal réussi observé, posture `guard_mode=broker_only` journalisée dans `/events`) ou `run_worker_resume_with_options` (mode `resume`, appel Tool Proxy `C15` au plus une fois) avant arrêt gracieux du daemon ;
+- **limite documentée (`OPUS-027` U-5 / `RC4(b)`)** : le pont automatique entre une approbation `ActionBroker` en attente dans un daemon `GuardRequired` et le dépôt `POST /checkpoint` (`waiting_human_approval`) relève d'un lot dédié (requête IPC dédiée + couture GuardPort `c12-only`).
 
 ## 5. Moindre privilège par Workspace Métier (`ovpt.workspaces.v1`, Mandat 55)
 

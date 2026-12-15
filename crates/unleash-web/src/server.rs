@@ -91,7 +91,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 /// Plafond par défaut de démarrages OIDC (`GET /api/v1/auth/oidc/login`) par minute et par IP.
 const DEFAULT_OIDC_LOGIN_PER_MIN_PER_IP: u32 = 30;
 
-/// Plafond par défaut de créations d'auto-sessions sans cookie (mode `none`) par minute et par IP.
+/// Plafond par défaut de créations d'auto-sessions sans cookie (modes `none` et `trusted_proxy`) par minute et par IP client.
 const DEFAULT_AUTO_SESSION_PER_MIN_PER_IP: u32 = 60;
 
 /// Options d'exécution injectables de [`WebServer`] (notamment pour les tests déterministes).
@@ -111,7 +111,8 @@ pub struct WebServerOptions {
     pub max_active_sessions: usize,
     /// Plafond de requêtes `GET /api/v1/auth/oidc/login` par minute et par IP (défaut : `30`).
     pub oidc_login_max_per_min_per_ip: u32,
-    /// Plafond de créations d'auto-sessions sans cookie par minute et par IP (défaut : `60`).
+    /// Plafond de créations d'auto-sessions sans cookie par minute et par IP client
+    /// (modes `none` et `trusted_proxy`, défaut : `60`).
     pub auto_session_max_per_min_per_ip: u32,
     /// Backend de coffre de secrets optionnel (par défaut : `OsNativeKeyring::detect_default()`).
     pub keyring: Option<Arc<dyn KeyringPort>>,
@@ -375,7 +376,21 @@ impl WebServer {
     /// Retourne l'unique exposition initiale du code OTP en mode `one_time_code` (jamais journalisée).
     #[must_use]
     pub fn initial_one_time_code(&self) -> Option<&Zeroizing<String>> {
-        self.initial_one_time_code.as_ref()
+        if self.state.auth.mode() == AuthMode::OneTimeCode {
+            self.initial_one_time_code.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// OPUS-024 : jeton de lancement du mode `none` loopback, à remettre une seule fois à l'opérateur.
+    #[must_use]
+    pub fn initial_launch_token(&self) -> Option<&Zeroizing<String>> {
+        if self.state.auth.mode() == AuthMode::None {
+            self.initial_one_time_code.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Révoque immédiatement le code unique actif en mode `one_time_code`.
@@ -998,7 +1013,8 @@ fn is_local_none_off_loopback(
     if !matches!(
         state.auth,
         AuthRuntime::None {
-            unauthenticated_remote: false
+            unauthenticated_remote: false,
+            ..
         }
     ) {
         return false;
@@ -1012,6 +1028,18 @@ fn is_local_none_off_loopback(
         || headers.contains_key("forwarded")
         || headers.contains_key("x-real-ip")
         || headers.contains_key("x-forwarded-host")
+}
+
+/// OPUS-024 : compare en temps constant l'empreinte du jeton `Authorization: Bearer` présenté.
+fn presented_launch_token_matches(headers: &HeaderMap, expected_sha256: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|presented| {
+            bool::from(sha256_digest(presented.trim().as_bytes()).ct_eq(expected_sha256))
+        })
 }
 
 fn sanitize_human_display_name(raw: &str) -> Option<String> {
@@ -1366,7 +1394,14 @@ fn handle_auth_status(
     match &state.auth {
         AuthRuntime::None {
             unauthenticated_remote,
+            launch_token_sha256,
         } => {
+            if let Some(expected) = launch_token_sha256
+                && !presented_launch_token_matches(headers, expected)
+            {
+                let status = build_auth_status(state, false, None, None, None);
+                return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+            }
             let actor = if *unauthenticated_remote {
                 "remote:none"
             } else {
@@ -1380,13 +1415,16 @@ fn handle_auth_status(
                     .trusted_proxy_user
                     .as_deref()
                     .and_then(sanitize_human_display_name);
-                tracing::info!(
-                    actor = %actor,
-                    auth_mode = "trusted_proxy",
-                    client_ip = %peer.client_ip,
-                    "Session web créée via trusted_proxy"
-                );
-                issue_auto_session_status(state, peer, &actor, display_name)
+                let response = issue_auto_session_status(state, peer, &actor, display_name);
+                if response.status() == StatusCode::OK {
+                    tracing::info!(
+                        actor = %actor,
+                        auth_mode = "trusted_proxy",
+                        client_ip = %peer.client_ip,
+                        "Session web créée via trusted_proxy"
+                    );
+                }
+                response
             }
             Err(reason) => {
                 tracing::warn!(
@@ -1414,9 +1452,7 @@ fn issue_auto_session_status(
     actor: &str,
     display_name: Option<String>,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if matches!(state.auth, AuthRuntime::None { .. })
-        && let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip)
-    {
+    if let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip) {
         tracing::warn!(
             client_ip = %peer.client_ip,
             retry_after_secs = retry_after,
@@ -1424,7 +1460,7 @@ fn issue_auto_session_status(
         );
         return build_error_response(
             &HttpApiError::too_many_requests(
-                "Trop de créations de sessions anonymes depuis cette adresse IP.",
+                "Trop de créations de sessions sans cookie depuis cette adresse IP.",
                 retry_after,
             ),
             peer.is_secure,
@@ -1795,7 +1831,7 @@ async fn handle_oidc_login(
         );
     }
     let callback_origin = effective_origin_for_request(state, peer.is_secure);
-    match oidc.begin_login(&callback_origin, peer.client_ip).await {
+    match oidc.begin_login(&callback_origin).await {
         Ok(redirect) => {
             let tx_cookie = format_oidc_tx_cookie(
                 redirect.binding_cookie_value.as_str(),

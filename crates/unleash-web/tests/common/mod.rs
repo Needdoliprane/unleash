@@ -312,6 +312,8 @@ pub struct RunningWebServer {
     pub addr: SocketAddr,
     pub control: WebServerControl,
     pub initial_otp: Option<String>,
+    /// OPUS-024 : jeton de lancement du mode `none` loopback.
+    pub launch_token: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -330,6 +332,7 @@ impl RunningWebServer {
         let initial_otp = server
             .initial_one_time_code()
             .map(|c| c.as_str().to_owned());
+        let launch_token = server.initial_launch_token().map(|t| t.as_str().to_owned());
         let (tx, rx) = oneshot::channel::<()>();
         let join_handle = tokio::spawn(async move {
             let _ = server
@@ -342,9 +345,29 @@ impl RunningWebServer {
             addr,
             control,
             initial_otp,
+            launch_token,
             shutdown_tx: Some(tx),
             join_handle: Some(join_handle),
         }
+    }
+
+    /// Client HTTP en clair qui présente le jeton de lancement `none` (`OPUS-024`) s'il existe.
+    pub fn http_client(&self) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(ref token) = self.launch_token {
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {token}")
+                    .parse()
+                    .expect("en-tête Authorization"),
+            );
+        }
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()
+            .expect("reqwest http client")
     }
 
     pub async fn shutdown(mut self) {

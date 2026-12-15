@@ -391,3 +391,39 @@ fn digest_rejects_bad_algorithm_missing_or_invalid_hex() {
         }
     }
 }
+
+#[test]
+fn opus_191_cloud_provider_cannot_declare_self_hosted_private() {
+    for (kind, dialect) in [
+        ("openai", "openai_responses"),
+        ("anthropic", "anthropic_messages"),
+        ("google_gemini", "google_gemini_native"),
+        ("google_vertex", "google_gemini_native"),
+        ("openrouter", "openai_chat_completions"),
+        ("mistral", "openai_chat_completions"),
+    ] {
+        let mut raw = remote();
+        set(&mut raw, "provider_kind", json!(kind));
+        nested(&mut raw, "dialect", "kind", json!(dialect));
+        set(&mut raw, "placement_class", json!("self_hosted_private"));
+        assert!(
+            decode(&raw).is_err(),
+            "{kind} ne peut pas se déclarer self_hosted_private"
+        );
+        set(&mut raw, "placement_class", json!("external_cloud"));
+        assert!(decode(&raw).is_ok(), "{kind} reste admis en external_cloud");
+    }
+    let mut raw = remote();
+    set(&mut raw, "provider_kind", json!("vllm"));
+    nested(
+        &mut raw,
+        "dialect",
+        "kind",
+        json!("openai_chat_completions"),
+    );
+    set(&mut raw, "placement_class", json!("self_hosted_private"));
+    assert!(
+        decode(&raw).is_ok(),
+        "un fournisseur auto-hébergeable garde l'étiquette"
+    );
+}

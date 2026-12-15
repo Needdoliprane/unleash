@@ -38,6 +38,7 @@ Aucune clé API requise (`auth: { "kind": "none" }`, `locality: "local_only"`, `
 Pour un cluster interne (`placement_class: "self_hosted_private"`), vous pouvez spécifier :
 - **`tls`** : `ca_cert_file` (CA privée PEM), `client_cert_file` et `client_key_file` (mTLS mutuel) ;
 - **`extra_headers`** : table clé/valeur non secrète (`BTreeMap<String, String>`), ex. `{"X-Tenant-Boundary": "internal-private"}` ; tout en-tête d'authentification brut y est refusé fail-closed.
+- **Vérification réseau (`OPUS-191`)** : `self_hosted_private` exige que les adresses résolues ou littérales appartiennent à un réseau privé (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` CGNAT ou `fc00::/7` ULA, hors IMDS) ; une adresse IPv6 globale (`2000::/3`) est refusée. Les fournisseurs cloud publics (`openai`, `anthropic`, `google_gemini`, `google_vertex`, `openrouter`, `mistral`) ne peuvent pas déclarer `self_hosted_private`. Un profil `openai_compatible`, `anthropic_compatible` ou `litellm` visant une API publique **doit** déclarer `"placement_class": "external_cloud"`, sinon la classe par défaut `self_hosted_private` fait échouer sonde et conversation. `external_cloud` n'impose aucune classe d'adresse afin de rester compatible avec PrivateLink / Private Endpoint.
 
 Exemple de définition prête à l'emploi : [`examples/06-providers-configuration/self-hosted-mtls.json`](../examples/06-providers-configuration/self-hosted-mtls.json).
 

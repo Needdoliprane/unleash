@@ -64,6 +64,9 @@ struct Args {
     /// Print one JSON readiness line to stdout once ready.
     #[arg(long)]
     ready_json: bool,
+    /// Pin `guard_required` towards this AI-Guard endpoint for the whole process lifetime.
+    #[arg(long)]
+    pinned_guard_endpoint: Option<String>,
 }
 
 #[tokio::main]
@@ -94,9 +97,9 @@ async fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if let Err(error) = unleash_daemon::ha_leader::validate_daemon_ha_mode(
-        std::env::var_os("UNLEASH_HA_MODE").as_deref(),
-    ) {
+    if let Err(error) =
+        unleash_daemon::ha_leader::validate_daemon_ha_environment(std::env::vars_os())
+    {
         tracing::error!(error_code = "HA_COORDINATOR_UNAVAILABLE", %error, "Démarrage refusé");
         return ExitCode::FAILURE;
     }
@@ -157,11 +160,14 @@ async fn main() -> ExitCode {
         data_root: args.data_root.clone(),
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
+        pinned_guard_endpoint: args.pinned_guard_endpoint,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
         allow_loopback_http_guard: parse_allow_loopback_http_guard(
             std::env::var_os("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD").as_deref(),
         ),
         store_overrides,
+        restore_activation_supported: args.persist_sync_dir.is_none()
+            && args.snapshot_dir.is_none(),
         ..DaemonConfig::default()
     };
 
@@ -373,6 +379,14 @@ fn run_hydrate_only(args: &Args) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Ok(HydrationOutcome::LocalRetained { published_dir }) => {
+            tracing::info!(
+                published_dir = %published_dir.display(),
+                data_root = %data_root.display(),
+                "Base locale conservée : même lignée, position au moins égale à la publication"
+            );
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             tracing::error!(
                 error_code = "HYDRATION_FAILED",
@@ -508,8 +522,7 @@ async fn wait_and_snapshot(
                 return Ok::<_, unleash_store::StoreError>(fp);
             }
             match unleash_store::backup::publish_snapshot(&root, &dest) {
-                Ok(()) => Ok(fp),
-                Err(unleash_store::StoreError::StaleFence { .. }) if exists => Ok(fp),
+                Ok(()) | Err(unleash_store::StoreError::SnapshotUnchanged) => Ok(fp),
                 Err(err) => Err(err),
             }
         });

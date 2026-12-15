@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tests d'intégration HA-Active multi-Pod (`replicas: 2`) pour `unleash-web` (`Mandat 23` §1.4).
+//! Tests d'intégration multi-façades (`2` instances `unleash-web` sur un daemon de test partagé ;
+//! ne modélise pas un daemon par Pod `prod-ha`).
 //!
 //! Prouve que deux réplicas `unleash-web` partageant `session_signing_key_file` (`0400`/`0600`,
 //! HMAC-SHA256) servent indifféremment les requêtes authentifiées d'un même utilisateur :

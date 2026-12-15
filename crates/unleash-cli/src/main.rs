@@ -412,7 +412,8 @@ async fn main() -> ExitCode {
         Commands::Web { .. }
             | Commands::AutoEntrypoint
             | Commands::Worker {
-                action: unleash_cli::WorkerCommand::PersistentUi(_),
+                action: unleash_cli::WorkerCommand::PersistentUi(_)
+                    | unleash_cli::WorkerCommand::Mission(_),
             }
     );
     match &cli.command {
@@ -425,7 +426,8 @@ async fn main() -> ExitCode {
         }
         Commands::AutoEntrypoint
         | Commands::Worker {
-            action: unleash_cli::WorkerCommand::PersistentUi(_),
+            action:
+                unleash_cli::WorkerCommand::PersistentUi(_) | unleash_cli::WorkerCommand::Mission(_),
         } => {
             unleash_platform::logging::init_service_tracing(
                 "unleash-worker",

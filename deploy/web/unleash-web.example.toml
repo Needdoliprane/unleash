@@ -33,8 +33,9 @@ public_origin = "https://unleash.example.com"
 dist_dir = "/usr/share/unleash-web/dist"
 
 # Profil d'authentification actif :
-# - "none"          : local loopback sans login, ou distant UNIQUEMENT si
-#                     `allow_unauthenticated_remote = true` (VPN/Tailscale/SSH)
+# - "none"          : local loopback (exige le jeton de lancement 256 bits remis via
+#                     --launch-token-file ou #unleash_launch=, même UID), ou distant
+#                     UNIQUEMENT si `allow_unauthenticated_remote = true` (VPN/Tailscale/SSH)
 # - "one_time_code" : code unique à haute entropie (>= 128 bits), TTL court
 # - "password"      : login + hash Argon2id (fichier 0600/0400)
 # - "oidc"          : SSO OIDC Authorization Code + PKCE S256 (ex. Keycloak)
@@ -110,8 +111,11 @@ client_secret_file = "/run/secrets/unleash-web/unleash_oidc_client_secret"
 # `basic` côté fournisseur afin de garantir la présence du claim `sub`).
 scopes = ["openid", "profile", "email"]
 
-# Liste de rôles/groupes autorisés (fail-closed : si non vide, un jeton sans au
-# moins un rôle correspondant est refusé).
+# Liste de rôles/groupes autorisés, obligatoire en OIDC (une liste vide est
+# refusée au démarrage). Un jeton sans rôle listé est refusé (403). Un compte
+# admis uniquement par un rôle qui n'est ni lecteur standard ni dans
+# `read_only_roles` peut exécuter des commandes : ne jamais y lister un groupe
+# d'annuaire générique.
 allowed_roles = ["unleash-operator"]
 
 # Liste blanche optionnelle de sujets (`sub`) ou adresses e-mail autorisés.

@@ -970,6 +970,7 @@ impl UnleashDaemon {
         crate::guard_runtime::register_daemon_options(
             recovery_row.daemon_instance_id,
             config.allow_loopback_http_guard,
+            config.pinned_guard_endpoint.clone(),
             config.terminal_canary_secrets.clone(),
             Arc::clone(&config.provider_keyring),
         );
@@ -1005,6 +1006,7 @@ impl UnleashDaemon {
             drain_started_tx,
             stop_tx: stop_tx.clone(),
             supported_execution_versions: config.supported_execution_versions.clone(),
+            restore_activation_supported: config.restore_activation_supported,
         });
         state
             .invocation_workers

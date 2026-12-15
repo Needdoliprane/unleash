@@ -104,7 +104,7 @@ def run_keycloak_oidc_login(opener, jar, username: str, password: str):
     assert qs.get("code_challenge_method") == ["S256"], qs
     assert qs.get("client_id") == ["unleash-web"], qs
     assert qs.get("redirect_uri") == [f"{WEB_BASE}/api/v1/auth/oidc/callback"], qs
-    assert any(c.name == "__Secure-unleash_oidc_tx" for c in jar), [c.name for c in jar]
+    assert any(c.name == "__Host-unleash_oidc_tx" for c in jar), [c.name for c in jar]
 
     st, hdrs, body = req_raw(opener, "GET", auth_url)
     assert st == 200, f"Keycloak auth form expected 200, got {st}: {body[:200]!r}"

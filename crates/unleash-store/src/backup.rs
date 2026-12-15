@@ -398,6 +398,37 @@ pub(crate) struct SnapshotLineage {
     pub(crate) daemon_epoch: i64,
     /// Dernière séquence d'événement engagée (`0` si aucun événement).
     pub(crate) last_event_sequence: i64,
+    /// `event_id` engagé à `last_event_sequence` (`None` si aucun événement ou table minimale de test).
+    pub(crate) head_event_id: Option<String>,
+}
+
+fn has_events_event_id_column(conn: &Connection) -> Result<bool, StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(events)")
+        .map_err(StoreError::from_rusqlite)?;
+    let mut rows = stmt.query([]).map_err(StoreError::from_rusqlite)?;
+    while let Some(row) = rows.next().map_err(StoreError::from_rusqlite)? {
+        let name: String = row.get(1).map_err(StoreError::from_rusqlite)?;
+        if name == "event_id" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn event_id_at_sequence(conn: &Connection, sequence: i64) -> Result<Option<String>, StoreError> {
+    use rusqlite::OptionalExtension as _;
+
+    if sequence <= 0 || !has_events_event_id_column(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT event_id FROM events WHERE sequence = ?1",
+        [sequence],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(StoreError::from_rusqlite)
 }
 
 pub(crate) fn read_snapshot_lineage(conn: &Connection) -> Result<SnapshotLineage, StoreError> {
@@ -413,11 +444,13 @@ pub(crate) fn read_snapshot_lineage(conn: &Connection) -> Result<SnapshotLineage
             r.get(0)
         })
         .map_err(StoreError::from_rusqlite)?;
+    let head_event_id = event_id_at_sequence(conn, last_event_sequence)?;
     Ok(SnapshotLineage {
         authority_generation,
         stream_id,
         daemon_epoch,
         last_event_sequence,
+        head_event_id,
     })
 }
 
@@ -441,7 +474,9 @@ pub(crate) fn ensure_monotonic_snapshot(
     }
     if candidate.daemon_epoch < existing.daemon_epoch
         || candidate.last_event_sequence < existing.last_event_sequence
-        || (!allow_equal && candidate == existing)
+        || (!allow_equal
+            && candidate.daemon_epoch == existing.daemon_epoch
+            && candidate.last_event_sequence == existing.last_event_sequence)
     {
         return Err(StoreError::StaleFence {
             message: format!(
@@ -449,6 +484,27 @@ pub(crate) fn ensure_monotonic_snapshot(
                 candidate.daemon_epoch,
                 candidate.last_event_sequence,
                 existing.daemon_epoch,
+                existing.last_event_sequence
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie la filiation anti-fork (`OPUS-104`) : le candidat doit contenir le même `event_id`
+/// que la génération publiée à `existing.last_event_sequence`.
+pub(crate) fn ensure_snapshot_filiation(
+    existing: &SnapshotLineage,
+    candidate_conn: &Connection,
+) -> Result<(), StoreError> {
+    let Some(ref expected_head_id) = existing.head_event_id else {
+        return Ok(());
+    };
+    let actual_id = event_id_at_sequence(candidate_conn, existing.last_event_sequence)?;
+    if actual_id.as_deref() != Some(expected_head_id.as_str()) {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "fork de ledger détecté à la séquence {} : attendu event_id={expected_head_id}, candidat={actual_id:?}",
                 existing.last_event_sequence
             ),
         });
@@ -498,6 +554,7 @@ fn copy_and_verify_backup_objects(
 ///
 /// # Errors
 /// Refuse toute erreur de lecture, de vérification, de régression d'époque/séquence ou de publication durable.
+/// Un candidat de lignée identique à l'instantané publié renvoie [`StoreError::SnapshotUnchanged`] sans écriture.
 pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
     let local = StoreConfig::new(root);
     let stage = StagingFileGuard::snapshot(&local, root)?;
@@ -538,7 +595,14 @@ pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
             Connection::open_with_flags(&published_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let existing_lineage = read_snapshot_lineage(&existing_conn)?;
         drop(existing_conn);
+        if existing_lineage == candidate_lineage {
+            return Err(StoreError::SnapshotUnchanged);
+        }
         ensure_monotonic_snapshot(&existing_lineage, &candidate_lineage, false)?;
+        let candidate_filiation_conn =
+            Connection::open_with_flags(&stage.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ensure_snapshot_filiation(&existing_lineage, &candidate_filiation_conn)?;
+        drop(candidate_filiation_conn);
     }
 
     let snapshot = inspect_backup_snapshot(&stage.path)?;

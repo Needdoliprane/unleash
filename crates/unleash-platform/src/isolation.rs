@@ -47,7 +47,7 @@ pub const CONTAINER_EGRESS_BRIDGE_SOCKET: &str = "/run/unleash/egress/proxy.sock
 
 const MINIMAL_SEATBELT_PREFLIGHT_PROFILE: &str = "(version 1)\n(allow default)\n(deny network*)\n";
 
-const HOME_SENSITIVE_SUBPATHS: [&str; 17] = [
+const HOME_SENSITIVE_SUBPATHS: [&str; 36] = [
     ".claude",
     ".ssh",
     ".aws",
@@ -65,6 +65,25 @@ const HOME_SENSITIVE_SUBPATHS: [&str; 17] = [
     "Library/Application Support/Unleash",
     "Library/Cookies",
     "Library/Accounts",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".vault-token",
+    ".azure",
+    ".terraform.d",
+    ".pgpass",
+    ".my.cnf",
+    ".bash_history",
+    ".zsh_history",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+    ".yarnrc.yml",
+    ".oci",
+    ".password-store",
+    ".gem/credentials",
+    ".s3cfg",
+    ".boto",
+    ".databrickscfg",
+    ".Xauthority",
 ];
 
 const BROWSER_SENSITIVE_HOME_SUBPATHS: [&str; 6] = [
@@ -188,6 +207,13 @@ impl LinuxSeccompArch {
         }
     }
 
+    const fn clone_syscall_nr(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
+
     const fn blocked_syscall_table(self) -> &'static [(&'static str, u32)] {
         match self {
             Self::X86_64 => &[
@@ -200,11 +226,16 @@ impl LinuxSeccompArch {
                 ("mount", 165),
                 ("umount2", 166),
                 ("pivot_root", 155),
+                ("iopl", 172),
+                ("ioperm", 173),
                 ("bpf", 321),
                 ("userfaultfd", 323),
+                ("perf_event_open", 298),
+                ("name_to_handle_at", 303),
                 ("open_by_handle_at", 304),
                 ("unshare", 272),
                 ("setns", 308),
+                ("kcmp", 312),
                 ("reboot", 169),
                 ("swapon", 167),
                 ("swapoff", 168),
@@ -213,6 +244,17 @@ impl LinuxSeccompArch {
                 ("add_key", 248),
                 ("request_key", 249),
                 ("keyctl", 250),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("pidfd_getfd", 438),
+                ("mount_setattr", 442),
             ],
             Self::Aarch64 => &[
                 ("ptrace", 117),
@@ -226,9 +268,12 @@ impl LinuxSeccompArch {
                 ("pivot_root", 41),
                 ("bpf", 280),
                 ("userfaultfd", 282),
+                ("perf_event_open", 241),
+                ("name_to_handle_at", 264),
                 ("open_by_handle_at", 265),
                 ("unshare", 97),
                 ("setns", 268),
+                ("kcmp", 272),
                 ("reboot", 142),
                 ("swapon", 224),
                 ("swapoff", 225),
@@ -237,6 +282,17 @@ impl LinuxSeccompArch {
                 ("add_key", 217),
                 ("request_key", 218),
                 ("keyctl", 219),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("pidfd_getfd", 438),
+                ("mount_setattr", 442),
             ],
         }
     }
@@ -247,7 +303,7 @@ impl LinuxSeccompArch {
 pub struct LinuxSeccompFilter {
     /// Architecture ciblée par les numéros d'appels système et `AUDIT_ARCH`.
     pub arch: LinuxSeccompArch,
-    /// Noms des appels système bloqués (`EPERM`).
+    /// Noms des appels système bloqués (`EPERM` ou `ENOSYS` pour `clone3`).
     pub blocked_syscalls: Vec<&'static str>,
     /// Instructions `struct sock_filter` encodées en octets (`[u16 code, u8 jt, u8 jf, u32 k]`).
     pub bpf_instructions: Vec<[u8; 8]>,
@@ -259,41 +315,49 @@ impl LinuxSeccompFilter {
     /// Construit le filtre `seccomp-bpf` déterministe pour `arch`.
     ///
     /// Bloque l'ABI `x32` sous `x86_64` (`nr >= 0x4000_0000` → `EPERM`), impose `AUDIT_ARCH`
-    /// exact (`SECCOMP_RET_KILL_THREAD` sinon) et retourne `EPERM` sur tous les appels système
-    /// dangereux du profil strict.
+    /// exact (`SECCOMP_RET_KILL_THREAD` sinon), force `clone3` en `ENOSYS` (repli glibc sur
+    /// `clone`), filtre les bits d'espace de noms `CLONE_NEW*` de `clone(2)` (`args[0]` &
+    /// `0x7E02_0000` → `EPERM`) et retourne `EPERM` sur tous les appels système dangereux du
+    /// profil strict.
     ///
     /// # Errors
     /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si la table d'appels système
     /// dépasse la capacité d'offset de saut relatif (`u8::MAX`).
     pub fn for_arch(arch: LinuxSeccompArch) -> Result<Self, StrictIsolationError> {
         const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_ALU_AND_K: u16 = 0x54;
         const BPF_JMP_JEQ_K: u16 = 0x15;
         const BPF_JMP_JGE_K: u16 = 0x35;
         const BPF_RET_K: u16 = 0x06;
         const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
         const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
+        const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026;
         const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
         const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const SYS_CLONE3: u32 = 435;
+        // CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET (jamais 0x80 qui est CSIGNAL dans clone(2)).
+        const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0000;
+        const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
 
         const {
             assert!(
-                LinuxSeccompArch::X86_64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+                LinuxSeccompArch::X86_64.blocked_syscall_table().len() <= (u8::MAX as usize) - 7
             );
             assert!(
-                LinuxSeccompArch::Aarch64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+                LinuxSeccompArch::Aarch64.blocked_syscall_table().len() <= (u8::MAX as usize) - 7
             );
         }
 
         let table = arch.blocked_syscall_table();
         let count = table.len();
-        let mut insns = Vec::with_capacity(count + 7);
+        let mut insns = Vec::with_capacity(count + 13);
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 4));
         insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 0, arch.audit_arch()));
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_THREAD));
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 0));
 
         if arch == LinuxSeccompArch::X86_64 {
-            let x32_jump = u8::try_from(count + 1).map_err(|_| {
+            let x32_jump = u8::try_from(count + 7).map_err(|_| {
                 StrictIsolationError::ObligationUnenforceable {
                     backend: String::from("linux-bubblewrap"),
                     reason: String::from("table seccomp trop grande pour saut relatif BPF (x32)"),
@@ -308,9 +372,9 @@ impl LinuxSeccompFilter {
             ));
         }
 
-        let mut blocked_syscalls = Vec::with_capacity(count);
+        let mut blocked_syscalls = Vec::with_capacity(count + 1);
         for (idx, &(name, nr)) in table.iter().enumerate() {
-            let jump_to_deny = u8::try_from(count - idx).map_err(|_| {
+            let jump_to_deny = u8::try_from(count - idx + 6).map_err(|_| {
                 StrictIsolationError::ObligationUnenforceable {
                     backend: String::from("linux-bubblewrap"),
                     reason: String::from("dépassement d'offset de saut relatif seccomp-bpf"),
@@ -320,7 +384,43 @@ impl LinuxSeccompFilter {
             insns.push(encode_sock_filter(BPF_JMP_JEQ_K, jump_to_deny, 0, nr));
             blocked_syscalls.push(name);
         }
+        blocked_syscalls.push("clone3");
+
+        // T+0: clone3 -> T+5 (ENOSYS, repli propre glibc vers clone(2))
+        insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 4, 0, SYS_CLONE3));
+        // T+1: clone -> T+2 si égal, sinon T+6 (ALLOW)
+        insns.push(encode_sock_filter(
+            BPF_JMP_JEQ_K,
+            0,
+            4,
+            arch.clone_syscall_nr(),
+        ));
+        // T+2: charger args[0] (drapeaux 32 bits de clone)
+        insns.push(encode_sock_filter(
+            BPF_LD_W_ABS,
+            0,
+            0,
+            SECCOMP_DATA_ARG0_LO_OFFSET,
+        ));
+        // T+3: isoler les bits CLONE_NEW*
+        insns.push(encode_sock_filter(
+            BPF_ALU_AND_K,
+            0,
+            0,
+            CLONE_NEW_NAMESPACE_MASK,
+        ));
+        // T+4: aucun bit CLONE_NEW* -> T+6 (ALLOW), sinon T+7 (EPERM)
+        insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 2, 0));
+        // T+5: ENOSYS
+        insns.push(encode_sock_filter(
+            BPF_RET_K,
+            0,
+            0,
+            SECCOMP_RET_ERRNO_ENOSYS,
+        ));
+        // T+6 (len-2): ALLOW
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+        // T+7 (len-1): EPERM
         insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
 
         let mut flat = Vec::with_capacity(insns.len() * 8);
@@ -922,6 +1022,8 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
     let base_args = vec![
         String::from("--unshare-all"),
         String::from("--unshare-net"),
+        String::from("--disable-userns"),
+        String::from("--assert-userns-disabled"),
         String::from("--ro-bind"),
         String::from("/"),
         String::from("/"),
@@ -1103,6 +1205,18 @@ pub fn probe_host_isolation_with(
 pub fn build_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<MacOsSeatbeltProfile, StrictIsolationError> {
+    build_macos_seatbelt_profile_with_program(spec, None)
+}
+
+/// Variante de [`build_macos_seatbelt_profile`] prenant le chemin du binaire cible afin de
+/// conserver son exécution lorsqu'un service `LocalManagedService` masque tout `$HOME` (`OPUS-187`).
+///
+/// # Errors
+/// Mêmes conditions d'erreur que [`build_macos_seatbelt_profile`].
+pub fn build_macos_seatbelt_profile_with_program(
+    spec: &StrictIsolationSpec,
+    program: Option<&Path>,
+) -> Result<MacOsSeatbeltProfile, StrictIsolationError> {
     const BACKEND: &str = "macos-seatbelt";
     let ports = validate_network_spec(spec, BACKEND)?;
     let control_ports = dedup_sorted_ports(&spec.extra_loopback_control_ports);
@@ -1111,9 +1225,10 @@ pub fn build_macos_seatbelt_profile(
     let mut sbpl = String::new();
     sbpl.push_str("(version 1)\n");
     sbpl.push_str("(allow default)\n");
+    append_seatbelt_ipc_and_signal_rules(&mut sbpl);
 
     append_seatbelt_read_denials(&mut sbpl, spec.profile_kind, &validated.deny_reads, BACKEND)?;
-    append_nested_worktree_read_allows(&mut sbpl, &validated, BACKEND)?;
+    append_nested_worktree_read_allows(&mut sbpl, spec.profile_kind, &validated, program, BACKEND)?;
     append_seatbelt_claude_read_denials(&mut sbpl);
     append_seatbelt_write_rules(&mut sbpl, &validated.write_roots, BACKEND)?;
     append_sbpl_network_rules(
@@ -1141,6 +1256,18 @@ pub fn render_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<String, StrictIsolationError> {
     build_macos_seatbelt_profile(spec).map(|profile| profile.sbpl)
+}
+
+/// Variante de [`render_macos_seatbelt_profile`] exposant le binaire cible pour les services
+/// locaux gérés (`OPUS-187`).
+///
+/// # Errors
+/// Mêmes conditions d'erreur que [`build_macos_seatbelt_profile_with_program`].
+pub fn render_macos_seatbelt_profile_with_program(
+    spec: &StrictIsolationSpec,
+    program: Option<&Path>,
+) -> Result<String, StrictIsolationError> {
+    build_macos_seatbelt_profile_with_program(spec, program).map(|profile| profile.sbpl)
 }
 
 /// Construit le plan complet Linux `bubblewrap` (`--unshare-all`, `--unshare-net`, `seccomp`,
@@ -1289,6 +1416,7 @@ pub fn build_linux_bwrap_plan_with_context(
     }
 
     let mut bwrap_args = build_base_bwrap_args(
+        program,
         clean_env,
         &validated,
         spec.profile_kind,
@@ -1385,7 +1513,9 @@ fn validate_bwrap_command_inputs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_base_bwrap_args(
+    program: &str,
     clean_env: &BTreeMap<String, String>,
     validated: &ValidatedIsolationPaths,
     profile_kind: IsolationProfileKind,
@@ -1397,6 +1527,8 @@ fn build_base_bwrap_args(
     let mut bwrap_args = vec![
         String::from("--unshare-all"),
         String::from("--unshare-net"),
+        String::from("--disable-userns"),
+        String::from("--assert-userns-disabled"),
         String::from("--die-with-parent"),
         String::from("--ro-bind"),
         String::from("/"),
@@ -1408,11 +1540,13 @@ fn build_base_bwrap_args(
         String::from("--clearenv"),
     ];
 
-    if egress_bridge.is_some() {
-        // Sous `--ro-bind / /`, `/run` est en lecture seule : monter un tmpfs sur `/run` avant
-        // les masques et montages suivants permet de créer `/run/unleash/egress` sans EROFS.
+    // Masquer systématiquement `/run`, `/tmp` et `/var/tmp` sous `--ro-bind / /` afin qu'aucun
+    // socket Unix hôte (tmux, D-Bus utilisateur, docker.sock, X11, ssh-agent) ni secret `/run`
+    // ne reste joignable malgré `--unshare-net` (un bind RO n'empêche pas `connect(2)`). Les
+    // racines d'écriture assignées (y compris sous `/tmp`) et le pont egress sont montés ensuite.
+    for dir in ["/run", "/tmp", "/var/tmp"] {
         bwrap_args.push(String::from("--tmpfs"));
-        bwrap_args.push(String::from("/run"));
+        bwrap_args.push(String::from(dir));
     }
 
     for (key, val) in clean_env {
@@ -1454,11 +1588,30 @@ fn build_base_bwrap_args(
         append_bwrap_mask(&mut bwrap_args, target, false, backend)?;
     }
 
+    let masked_homes = if profile_kind == IsolationProfileKind::LocalManagedService {
+        collect_whole_home_mask_dirs(home_dir, &validated.write_roots)
+    } else {
+        Vec::new()
+    };
+    for home_target in &masked_homes {
+        bwrap_args.push(String::from("--tmpfs"));
+        bwrap_args.push(home_target.display().to_string());
+    }
+
     for wr in &validated.write_roots {
         let s = wr.display().to_string();
         bwrap_args.push(String::from("--bind"));
         bwrap_args.push(s.clone());
         bwrap_args.push(s);
+    }
+
+    if !masked_homes.is_empty() {
+        append_bwrap_service_program_ro_bind(
+            &mut bwrap_args,
+            Path::new(program),
+            &masked_homes,
+            validated,
+        );
     }
 
     for target in &post_bind_claude_masks {
@@ -1472,6 +1625,100 @@ fn build_base_bwrap_args(
     }
 
     Ok(bwrap_args)
+}
+
+fn collect_whole_home_mask_dirs(home_dir: Option<&Path>, write_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(home) = home_dir else {
+        return Vec::new();
+    };
+    if home.as_os_str().is_empty()
+        || !home.is_absolute()
+        || home
+            .to_str()
+            .is_none_or(|s| s.chars().any(char::is_control))
+    {
+        return Vec::new();
+    }
+    let mut variants = vec![normalize_curdir(home)];
+    if let Ok(canon) = fs::canonicalize(home)
+        && !variants.contains(&canon)
+    {
+        variants.push(canon);
+    }
+    let mut masked = Vec::new();
+    for dir in variants {
+        if write_roots
+            .iter()
+            .any(|wr| dir == *wr || dir.starts_with(wr))
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            masked.push(dir);
+        }
+    }
+    masked
+}
+
+fn append_bwrap_service_program_ro_bind(
+    bwrap_args: &mut Vec<String>,
+    program: &Path,
+    masked_homes: &[PathBuf],
+    validated: &ValidatedIsolationPaths,
+) {
+    if !program.is_absolute() {
+        return;
+    }
+    let mut candidates = vec![normalize_curdir(program)];
+    if let Ok(canon) = fs::canonicalize(program)
+        && !candidates.contains(&canon)
+    {
+        candidates.push(canon);
+    }
+    for cand in candidates {
+        let under_masked_home = masked_homes.iter().any(|h| cand.starts_with(h));
+        if !under_masked_home
+            || validated.write_roots.iter().any(|wr| cand.starts_with(wr))
+            || validated.deny_reads.iter().any(|d| cand.starts_with(d))
+            || is_path_under_sensitive_home_subpath(&cand, masked_homes)
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&cand)
+            && meta.is_file()
+        {
+            let s = cand.display().to_string();
+            bwrap_args.push(String::from("--ro-bind"));
+            bwrap_args.push(s.clone());
+            bwrap_args.push(s);
+        }
+    }
+}
+
+fn is_path_under_sensitive_home_subpath(path: &Path, homes: &[PathBuf]) -> bool {
+    for home in homes {
+        if let Ok(rel) = path.strip_prefix(home)
+            && is_relative_path_sensitive_home_subpath(rel)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_relative_path_sensitive_home_subpath(rel: &Path) -> bool {
+    let rel_str = rel.to_string_lossy();
+    let rel_lower = rel_str.to_ascii_lowercase();
+    for sub in HOME_SENSITIVE_SUBPATHS {
+        let sub_lower = sub.to_ascii_lowercase();
+        if rel_lower == sub_lower || rel_lower.starts_with(&format!("{sub_lower}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_mask_target(
@@ -1758,6 +2005,19 @@ fn dedup_sorted_ports(ports: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+fn append_seatbelt_ipc_and_signal_rules(sbpl: &mut String) {
+    // Bloquer les relais d'évasion hors sandbox (LaunchServices / lsd / AppleEvents) et confiner
+    // l'envoi de signaux aux seuls processus du même sandbox Seatbelt (OPUS-186).
+    sbpl.push_str("(deny mach-lookup\n");
+    sbpl.push_str("  (global-name \"com.apple.coreservices.launchservicesd\")\n");
+    sbpl.push_str("  (global-name-regex #\"^com\\.apple\\.lsd\\.\")\n");
+    sbpl.push_str("  (global-name \"com.apple.coreservices.appleevents\")\n");
+    sbpl.push_str(")\n");
+    sbpl.push_str("(deny appleevent-send)\n");
+    sbpl.push_str("(deny signal)\n");
+    sbpl.push_str("(allow signal (target same-sandbox))\n");
+}
+
 fn append_seatbelt_read_denials(
     sbpl: &mut String,
     profile_kind: IsolationProfileKind,
@@ -1787,6 +2047,18 @@ fn append_seatbelt_read_denials(
 
     for sub in HOME_SENSITIVE_SUBPATHS {
         append_home_regex_denials(sbpl, sub);
+    }
+    if profile_kind == IsolationProfileKind::LocalManagedService {
+        // Un service local géré n'a pas à lire le répertoire personnel utilisateur : refuser
+        // tout $HOME par défaut, les racines assignées (et le binaire cible) étant ré-autorisées
+        // ensuite par `append_nested_worktree_read_allows` avant le ré-interdit `.claude` (OPUS-187).
+        for home_prefix in [
+            "^/Users/[^/]+/",
+            "^/System/Volumes/Data/Users/[^/]+/",
+            "^/home/[^/]+/",
+        ] {
+            let _ = writeln!(sbpl, "  (regex #\"{home_prefix}\")");
+        }
     }
     if profile_kind == IsolationProfileKind::BrowserEngine {
         for sub in BROWSER_SENSITIVE_HOME_SUBPATHS {
@@ -1851,31 +2123,84 @@ fn escape_ere_case_insensitive(raw: &str) -> String {
 
 fn append_nested_worktree_read_allows(
     sbpl: &mut String,
+    profile_kind: IsolationProfileKind,
     validated: &ValidatedIsolationPaths,
+    program: Option<&Path>,
     backend: &'static str,
 ) -> Result<(), StrictIsolationError> {
     use std::fmt::Write as _;
 
-    let nested: Vec<&PathBuf> = validated
-        .write_roots
-        .iter()
-        .filter(|wr| {
-            validated
-                .data_root_variants
-                .iter()
-                .any(|dr| wr.starts_with(dr) && *wr != dr)
-        })
-        .collect();
-    if nested.is_empty() {
+    let allow_subpaths: Vec<&PathBuf> = if profile_kind == IsolationProfileKind::LocalManagedService
+    {
+        validated.write_roots.iter().collect()
+    } else {
+        validated
+            .write_roots
+            .iter()
+            .filter(|wr| {
+                validated
+                    .data_root_variants
+                    .iter()
+                    .any(|dr| wr.starts_with(dr) && *wr != dr)
+            })
+            .collect()
+    };
+
+    let mut allow_program_literals = Vec::new();
+    if profile_kind == IsolationProfileKind::LocalManagedService
+        && let Some(prog) = program
+        && prog.is_absolute()
+        && validate_no_claude_or_control(prog, backend).is_ok()
+    {
+        let mut variants = vec![normalize_curdir(prog)];
+        if let Some(canon) = canonicalize_with_existing_prefix(prog)
+            && validate_no_claude_or_control(&canon, backend).is_ok()
+            && !variants.contains(&canon)
+        {
+            variants.push(canon);
+        }
+        for cand in variants {
+            let under_home = strip_os_home_prefix(&cand);
+            if let Some(rel) = under_home
+                && !is_relative_path_sensitive_home_subpath(rel)
+                && !validated.write_roots.iter().any(|wr| cand.starts_with(wr))
+                && !validated.deny_reads.iter().any(|d| cand.starts_with(d))
+            {
+                allow_program_literals.push(cand);
+            }
+        }
+    }
+
+    if allow_subpaths.is_empty() && allow_program_literals.is_empty() {
         return Ok(());
     }
     sbpl.push_str("(allow file-read*\n");
-    for path in nested {
+    for path in allow_subpaths {
         let escaped = escape_sbpl_path(path, backend)?;
         let _ = writeln!(sbpl, "  (subpath \"{escaped}\")");
     }
+    for path in allow_program_literals {
+        let escaped = escape_sbpl_path(&path, backend)?;
+        let _ = writeln!(sbpl, "  (literal \"{escaped}\")");
+    }
     sbpl.push_str(")\n");
     Ok(())
+}
+
+fn strip_os_home_prefix(path: &Path) -> Option<&Path> {
+    for root in [
+        Path::new("/System/Volumes/Data/Users"),
+        Path::new("/Users"),
+        Path::new("/home"),
+    ] {
+        if let Ok(after_root) = path.strip_prefix(root) {
+            let mut comps = after_root.components();
+            if matches!(comps.next(), Some(Component::Normal(_))) {
+                return Some(comps.as_path());
+            }
+        }
+    }
+    None
 }
 
 fn append_seatbelt_write_rules(
@@ -1895,7 +2220,6 @@ fn append_seatbelt_write_rules(
     sbpl.push_str("  (literal \"/dev/zero\")\n");
     sbpl.push_str("  (literal \"/dev/tty\")\n");
     sbpl.push_str("  (literal \"/dev/dtracehelper\")\n");
-    sbpl.push_str("  (regex #\"^/dev/ttys[0-9]+$\")\n");
     sbpl.push_str(")\n");
     sbpl.push_str("(deny file-write*\n");
     append_claude_ere_lines(sbpl);
@@ -2161,7 +2485,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn eval_cbpf(insns: &[[u8; 8]], arch: u32, nr: u32) -> u32 {
+    fn eval_cbpf_with_arg0(insns: &[[u8; 8]], arch: u32, nr: u32, arg0: u32) -> u32 {
         let mut pc = 0_usize;
         let mut acc = 0_u32;
         for _step in 0..1024 {
@@ -2176,9 +2500,11 @@ mod tests {
                     acc = match k {
                         0 => nr,
                         4 => arch,
+                        16 => arg0,
                         _ => panic!("unexpected seccomp_data offset {k}"),
                     };
                 }
+                0x54 => acc &= k,
                 0x15 => pc += if acc == k { jt } else { jf },
                 0x35 => pc += if acc >= k { jt } else { jf },
                 0x06 => return k,
@@ -2186,6 +2512,10 @@ mod tests {
             }
         }
         panic!("BPF program did not terminate");
+    }
+
+    fn eval_cbpf(insns: &[[u8; 8]], arch: u32, nr: u32) -> u32 {
+        eval_cbpf_with_arg0(insns, arch, nr, 0)
     }
 
     #[test]
@@ -2303,5 +2633,457 @@ mod tests {
         assert!(!ws_sbpl.contains("network-bind"));
         assert!(!ws_sbpl.contains("network-inbound"));
         assert!(!ws_sbpl.contains("network-outbound"));
+    }
+
+    #[test]
+    fn opus_184_seccomp_blocks_clone_namespaces_clone3_mount_api_and_io_uring() {
+        const ALLOW: u32 = 0x7FFF_0000;
+        const EPERM: u32 = 0x0005_0001;
+        const ENOSYS: u32 = 0x0005_0026;
+        const CLONE_THREAD_FLAGS: u32 = 0x003D_0F00; // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+        const CLONE_FORK_WITH_SIGCHLD: u32 = 0x0120_0011; // CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD (includes 0x11)
+        const CLONE_SIG_0X80: u32 = 0x0000_0080; // low byte is CSIGNAL, never CLONE_NEWTIME
+        const CLONE_NEW_FLAGS: [u32; 7] = [
+            0x0002_0000, // CLONE_NEWNS
+            0x0200_0000, // CLONE_NEWCGROUP
+            0x0400_0000, // CLONE_NEWUTS
+            0x0800_0000, // CLONE_NEWIPC
+            0x1000_0000, // CLONE_NEWUSER
+            0x2000_0000, // CLONE_NEWPID
+            0x4000_0000, // CLONE_NEWNET
+        ];
+
+        let x86 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64).unwrap();
+        let arm = LinuxSeccompFilter::for_arch(LinuxSeccompArch::Aarch64).unwrap();
+
+        for (filter, arch_id, clone_nr, extra_blocked) in [
+            (
+                &x86,
+                0xC000_003E_u32,
+                56_u32,
+                &[
+                    172_u32, 173, 298, 303, 312, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438,
+                    442,
+                ][..],
+            ),
+            (
+                &arm,
+                0xC000_00B7_u32,
+                220_u32,
+                &[
+                    241_u32, 264, 272, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438, 442,
+                ][..],
+            ),
+        ] {
+            // clone3 (435) -> ENOSYS so glibc cleanly falls back to clone(2)
+            assert_eq!(
+                eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, 435, 0),
+                ENOSYS,
+                "clone3 must return ENOSYS on arch {arch_id:#x}"
+            );
+            assert!(filter.blocked_syscalls.contains(&"clone3"));
+
+            // Normal clone (threads / fork / CSIGNAL including bit 0x80) -> ALLOW
+            assert_eq!(
+                eval_cbpf_with_arg0(
+                    &filter.bpf_instructions,
+                    arch_id,
+                    clone_nr,
+                    CLONE_THREAD_FLAGS
+                ),
+                ALLOW
+            );
+            assert_eq!(
+                eval_cbpf_with_arg0(
+                    &filter.bpf_instructions,
+                    arch_id,
+                    clone_nr,
+                    CLONE_FORK_WITH_SIGCHLD
+                ),
+                ALLOW
+            );
+            assert_eq!(
+                eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, clone_nr, CLONE_SIG_0X80),
+                ALLOW
+            );
+
+            // clone with any CLONE_NEW* bit -> EPERM
+            for flag in CLONE_NEW_FLAGS {
+                assert_eq!(
+                    eval_cbpf_with_arg0(
+                        &filter.bpf_instructions,
+                        arch_id,
+                        clone_nr,
+                        CLONE_FORK_WITH_SIGCHLD | flag
+                    ),
+                    EPERM,
+                    "clone flag {flag:#x} must be denied with EPERM on arch {arch_id:#x}"
+                );
+            }
+
+            // New mount API, io_uring, perf_event_open, pidfd_getfd, name_to_handle_at, kcmp, iopl/ioperm -> EPERM
+            for &nr in extra_blocked {
+                assert_eq!(
+                    eval_cbpf_with_arg0(&filter.bpf_instructions, arch_id, nr, 0),
+                    EPERM,
+                    "syscall nr={nr} must be denied with EPERM on arch {arch_id:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opus_184_bwrap_plan_disables_nested_user_namespaces() {
+        // bwrap plan must disable nested user namespaces explicitly
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus184-w")],
+            data_root: PathBuf::from("/tmp/opus184-d"),
+            socket_dir: PathBuf::from("/tmp/opus184-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus184-p"),
+        };
+        let plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &spec,
+            LinuxSeccompArch::X86_64,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan.bwrap_args.contains(&String::from("--disable-userns")));
+        assert!(
+            plan.bwrap_args
+                .contains(&String::from("--assert-userns-disabled"))
+        );
+    }
+
+    #[test]
+    fn opus_185_bwrap_unconditionally_masks_run_tmp_and_var_tmp() {
+        let base_spec = |egress: Option<SocketAddr>| StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus185-w")],
+            data_root: PathBuf::from("/tmp/opus185-d"),
+            socket_dir: PathBuf::from("/tmp/opus185-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: egress,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus185-p"),
+        };
+
+        for egress in [None, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 18080)))] {
+            let spec = base_spec(egress);
+            let plan = build_linux_bwrap_plan_with_context(
+                "/bin/echo",
+                &[],
+                &BTreeMap::new(),
+                &spec,
+                LinuxSeccompArch::X86_64,
+                None,
+                None,
+            )
+            .unwrap();
+            let bind_write_pos = plan
+                .bwrap_args
+                .windows(3)
+                .position(|w| w == ["--bind", "/tmp/opus185-w", "/tmp/opus185-w"])
+                .expect("assigned write root bind expected");
+            for dir in ["/run", "/tmp", "/var/tmp"] {
+                let pos = plan
+                    .bwrap_args
+                    .windows(2)
+                    .position(|w| w == ["--tmpfs", dir])
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing unconditional --tmpfs {dir} (egress={egress:?}): {:?}",
+                            plan.bwrap_args
+                        )
+                    });
+                assert!(
+                    pos < bind_write_pos,
+                    "--tmpfs {dir} ({pos}) must precede write root bind ({bind_write_pos})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opus_186_seatbelt_profile_confines_mach_appleevents_signals_and_ttys() {
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![PathBuf::from("/tmp/opus186-w")],
+            data_root: PathBuf::from("/tmp/opus186-d"),
+            socket_dir: PathBuf::from("/tmp/opus186-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/opus186-p"),
+        };
+        let sbpl = render_macos_seatbelt_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains("com.apple.coreservices.launchservicesd"),
+            "LaunchServices mach-lookup must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("com\\.apple\\.lsd\\."),
+            "lsd mach-lookup regex must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("com.apple.coreservices.appleevents"),
+            "AppleEvents mach-lookup must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny appleevent-send)"),
+            "appleevent-send must be denied:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny signal)\n(allow signal (target same-sandbox))"),
+            "signal must be confined to same-sandbox:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("/dev/ttys[0-9]+"),
+            "arbitrary /dev/ttys* write access must be removed:\n{sbpl}"
+        );
+        assert!(sbpl.contains("(literal \"/dev/tty\")"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opus_186_macos_sandbox_exec_blocks_signaling_sibling_process() {
+        let sandbox_exec = Path::new(DEFAULT_MACOS_SANDBOX_EXEC_PATH);
+        if !is_executable_file(sandbox_exec) {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus186-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let work = base.join("work");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![work],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof.clone(),
+        };
+        let sbpl = render_macos_seatbelt_profile(&spec).unwrap();
+        let sbpl_path = prof.join("strict.sb");
+        fs::write(&sbpl_path, &sbpl).unwrap();
+
+        let mut sibling = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sibling_pid = sibling.id();
+
+        let out = Command::new(sandbox_exec)
+            .arg("-f")
+            .arg(&sbpl_path)
+            .arg("/bin/kill")
+            .arg("-0")
+            .arg(sibling_pid.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            !out.status.success(),
+            "Seatbelt strict child must NOT be able to signal sibling process pid={sibling_pid} (stderr={})",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn opus_187_home_masking_covers_credential_stores_and_local_managed_service() {
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus187-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let home = base.join("home-user");
+        let work = home.join("worktree");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&home, &work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let cases = [
+            (".cargo/credentials.toml", ".cargo/credentials.toml"),
+            (".vault-token", ".vault-token"),
+            (".azure/msal_token_cache.json", ".azure"),
+            (".terraform.d/credentials.tfrc.json", ".terraform.d"),
+            (".pgpass", ".pgpass"),
+            (".my.cnf", ".my.cnf"),
+            (".bash_history", ".bash_history"),
+            (".zsh_history", ".zsh_history"),
+            (".m2/settings.xml", ".m2/settings.xml"),
+            (".gradle/gradle.properties", ".gradle/gradle.properties"),
+            (".yarnrc.yml", ".yarnrc.yml"),
+            (".oci/config", ".oci"),
+            (".password-store/prod.gpg", ".password-store"),
+            (".gem/credentials", ".gem/credentials"),
+            (".s3cfg", ".s3cfg"),
+            (".boto", ".boto"),
+            (".databrickscfg", ".databrickscfg"),
+            (".Xauthority", ".Xauthority"),
+        ];
+        for (rel, _) in cases {
+            let p = home.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, b"secret-canary").unwrap();
+        }
+
+        let ws_spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            assigned_write_roots: vec![work.clone()],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof,
+        };
+        let ws_plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &ws_spec,
+            LinuxSeccompArch::X86_64,
+            Some(&home),
+            Some(&work),
+        )
+        .unwrap();
+        for (_, expected_sub) in cases {
+            let full = home.join(expected_sub).display().to_string();
+            assert!(
+                ws_plan.bwrap_args.iter().any(|arg| arg == &full),
+                "WorkspaceCommand bwrap must mask {expected_sub} ({full}): {:?}",
+                ws_plan.bwrap_args
+            );
+        }
+
+        let ws_sbpl = render_macos_seatbelt_profile(&ws_spec).unwrap();
+        for token in [
+            "[cC][aA][rR][gG][oO]/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][.][tT][oO][mM][lL]",
+            "[.][vV][aA][uU][lL][tT]-[tT][oO][kK][eE][nN]",
+            "[.][pP][gG][pP][aA][sS][sS]",
+            "[.][xX][aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+        ] {
+            assert!(
+                ws_sbpl.contains(token),
+                "SBPL must deny sensitive HOME subpath regex {token}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opus_187_local_managed_service_masks_whole_home_and_reallows_write_root() {
+        let base = std::env::temp_dir().join(format!(
+            "unleash-opus187-svc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let home = base.join("home-user");
+        let work = home.join("worktree");
+        let data = base.join("data");
+        let sock = base.join("sock");
+        let prof = base.join("prof");
+        for d in [&home, &work, &data, &sock, &prof] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // LocalManagedService doit masquer $HOME entier (tmpfs $HOME avant --bind write_root,
+        // et regex ^/Users/[^/]+/ dans SBPL avec ré-autorisation des seules racines assignées).
+        let svc_spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![work.clone()],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof,
+        };
+        let svc_plan = build_linux_bwrap_plan_with_context(
+            "/bin/echo",
+            &[],
+            &BTreeMap::new(),
+            &svc_spec,
+            LinuxSeccompArch::X86_64,
+            Some(&home),
+            Some(&work),
+        )
+        .unwrap();
+        let home_str = home.display().to_string();
+        let work_str = work.display().to_string();
+        let tmpfs_home_pos = svc_plan
+            .bwrap_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", &home_str])
+            .unwrap_or_else(|| {
+                panic!(
+                    "LocalManagedService bwrap must mount --tmpfs {home_str}: {:?}",
+                    svc_plan.bwrap_args
+                )
+            });
+        let bind_work_pos = svc_plan
+            .bwrap_args
+            .windows(3)
+            .position(|w| w == ["--bind", &work_str, &work_str])
+            .expect("assigned write_root must be re-bound after --tmpfs $HOME");
+        assert!(tmpfs_home_pos < bind_work_pos);
+
+        let svc_sbpl = render_macos_seatbelt_profile(&svc_spec).unwrap();
+        assert!(
+            svc_sbpl.contains("(regex #\"^/Users/[^/]+/\")"),
+            "LocalManagedService SBPL must deny whole /Users/<user>/ by default:\n{svc_sbpl}"
+        );
+        assert!(
+            svc_sbpl.contains("(regex #\"^/home/[^/]+/\")"),
+            "LocalManagedService SBPL must deny whole /home/<user>/ by default:\n{svc_sbpl}"
+        );
+        assert!(
+            svc_sbpl.contains(&format!("(subpath \"{work_str}\")")),
+            "LocalManagedService SBPL must re-allow assigned write_root:\n{svc_sbpl}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

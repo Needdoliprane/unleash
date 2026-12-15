@@ -4122,6 +4122,8 @@ def main() -> int:
             audit_env["UNLEASH_DEMO_BASE_URL"] = base_url
             audit_env["UNLEASH_DEMO_MANIFEST"] = str(manifest_path)
             audit_env["UNLEASH_DEMO_OUTPUT_DIR"] = str(DEMO_OUTPUT_ROOT)
+            if web and web.launch_token:
+                audit_env["UNLEASH_DEMO_LAUNCH_TOKEN"] = web.launch_token
             run_checked(["/bin/bash", "-lc", args.audit_command], cwd=CACHE_GUI_ROOT, env=audit_env, timeout=900)
             print("[AUDIT OK] Capture UX exécutée avec succès.")
             return 0
@@ -4139,6 +4141,8 @@ def main() -> int:
         pw_env["UNLEASH_DEMO_TMP_DIR"] = str(tmp_root / "pw-results")
         pw_env["UNLEASH_DEMO_SLOW_MO"] = "580"
         pw_env["UNLEASH_DEMO_GIT_SHA"] = resolve_repo_git_sha()
+        if web and web.launch_token:
+            pw_env["UNLEASH_DEMO_LAUNCH_TOKEN"] = web.launch_token
 
         # S'assure que toutes les specs de démo du dépôt courant sont bien présentes juste avant Playwright.
         src_demos_dir = REPO_ROOT / "apps" / "gui-renderer" / "e2e" / "demos"
