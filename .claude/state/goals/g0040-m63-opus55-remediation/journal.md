@@ -54,3 +54,22 @@
   - Python & K8s : `unittest discover -s tools` (`93/93 OK`, `1 skipped`), `generate_sbom.py --root . --check-spdx --check` (`1 322/1 322`, `missing: 0`), `kubectl kustomize` (`dev`, `qa`, `prod-ha` : OK), `current_state.py --check`, `validate.py .` (`0 errors`).
   - `.github/workflows/` : **`0` diff** (8 invariants CI NAS préservés).
 - **Suite** : push `feat/m63-opus55-remediation` + ouverture PR vers `dev` (`EN ATTENTE CI`, zéro attente passive).
+
+## 2026-12-15T06:41:00..10:55:00+01:00 — CI NAS, Fusion PR #7, Publication OCI, Qualification K8s DEV/QA & Promotion `dev → main`
+
+- **CI PR #7 (`feat/m63-opus55-remediation`)** :
+  - Run #1 (`49432203321`) : `Dossier`, `GUI`, `cargo-deny` et `Rust (macos-latest)` PASS ; Clippy Ubuntu a signalé un import `render_macos_seatbelt_profile_with_program` inutilisé hors macOS dans `crates/unleash-process-host/src/isolation.rs:31`.
+  - Correctif `962cbd444` (`#[cfg(any(target_os = "macos", test))]`) + sync `origin/dev` (PR #6 `059aa892`, PR #8 `417e77cb`) → `be2c64bf`.
+  - Run #2 (`49481338938`, https://github.com/Needdoliprane/unleash/actions/runs/49481338938) : **5/5 PASS** (`Dossier`, `GUI`, `cargo-deny`, `Rust (ubuntu-latest)` 26m51s, `Rust (macos-latest)` 50m52s).
+- **Fusion PR #7 & Nettoyage Git post-merge** :
+  - `gh pr merge 7 --merge --delete-branch` → `dev@d3760d1fc020d008aa9d65e8f1dbadd9f6a37db9`.
+  - Branche distante `origin/feat/m63-opus55-remediation` supprimée, branche locale `feat/m63-opus55-remediation` supprimée (`git branch -d`), `git worktree prune` effectué (`m63-opus55-remediation` absent de `git worktree list`), `git fetch --prune` exécuté. (Note SMB macOS : 25 fichiers `.claude/schemas/*.json` du répertoire résiduel restent en `Resource busy` côté serveur SMB hors index/worktree Git.)
+  - `ci` (`49489606084`, https://github.com/Needdoliprane/unleash/actions/runs/49489606084) sur `dev@d3760d1f` : **5/5 PASS**.
+- **Image OCI & Qualification Live K8s DEV + QA (`dev@642a153e`, incluant PR #7 M63 + PR #9 M74)** :
+  - **`container-image` (`49499593672`, https://github.com/Needdoliprane/unleash/actions/runs/49499593672)** : **6/6 PASS** (`CI Gate (exact SHA)` 5/5 Ubuntu + macOS + GUI + cargo-deny + Dossier ; build `linux/amd64` Debian 13 Trixie sans `git`, SBOM + SLSA `mode=max` ; Docker Scout **`0C 0H 0M 0L`** pré- et post-push) → `docker.io/dolicorp/unleash:sha-642a153e@sha256:9bc2b9db74469addd14746088cdc8577496246eabc155b6a58c45d4eab67258d` et `ghcr.io/needdoliprane/unleash:sha-642a153e@sha256:9bc2b9db74469addd14746088cdc8577496246eabc155b6a58c45d4eab67258d`.
+  - **Miroir bit-à-bit Harbor DEV** : `docker buildx imagetools create -t registry.k8s.home.arpa/dev/unleash:sha-642a153e docker.io/dolicorp/unleash@sha256:9bc2b9db74469addd14746088cdc8577496246eabc155b6a58c45d4eab67258d` (digest identique vérifié par `imagetools inspect`).
+  - **Pins K8s** : `deploy/k8s/overlays/{dev,qa,prod-ha}/kustomization.yaml` épinglés sur `sha-642a153e@sha256:9bc2b9db74469addd14746088cdc8577496246eabc155b6a58c45d4eab67258d`, `kubectl kustomize` 3/3 OK, `unittest discover -s tools` `93/93 OK`.
+  - **K8s DEV** (`kubectl --context dev apply -k deploy/k8s/overlays/dev` + `verify_k8s_unleash.py --env dev --expected-digest sha256:9bc2b9db…`) : **`10/10 + 10b PASS`** (`unleash-5d6f86997-bqkr9 -> unleash-5d6f86997-tzvp4`, OIDC PKCE S256 + `__Host-unleash_oidc_tx` OPUS-188 + stateless AES-256-GCM OPUS-025, RBAC `unleash-viewer` 403 OPUS-102, API/SQLite/NFS, SSE 79 ms, Logout, 0 fuite logs, survie hard-kill `--force --grace-period=0`).
+  - **K8s QA** (`kubectl --context qa apply -k deploy/k8s/overlays/qa` + `verify_k8s_unleash.py --env qa --compare-dev --expected-digest sha256:9bc2b9db…`) : **`11/11 + 10b PASS`** (`unleash-6ffb79b8d9-jfdqc -> unleash-6ffb79b8d9-f5xjf`, 0 `imagePullSecret`, parité stricte `imageID` DEV == QA, CA distinctes, rejet strict cookie DEV sur QA `401`).
+- **Résidus explicites hors périmètre M63** : `OPUS-027 U-5` (pont automatique `ActionBroker` `RequireApproval` → `POST /checkpoint` C12, arbitrage architecture dédié) + lots aval `ai-guard` (`G-1..G-3b`) et `ovtp-ops` (`O-1`).
+- **Promotion** : `ci` (`49499593614`, tentative 2) **5/5 PASS** sur `dev@642a153e` ; pins K8s + `HANDOFF.md` + clôture `g0040` committés sur `dev`, poussés sur `origin/dev`, puis promus `--ff-only` vers `main` (**0 tag `v*`**).

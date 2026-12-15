@@ -1,10 +1,10 @@
 # g0040-m63-opus55-remediation — Reprise Opus 5.5 (5/6) : Vague 1, HA/M46, 5 Plans Neon & Confinement Round 3 (Mandat Actif 63)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-14T22:00:00+01:00 par l'utilisateur ; outil : Antigravity
-- Mis à jour : 2026-12-15T01:35:00+01:00
-- Branche : `feat/m63-opus55-remediation` ; base : `origin/dev@dd7e6296`, fusionné avec `origin/dev@920a38da` (`ced624b5`) ; `origin/main@c171328e`
-- Worktree : `.claude/worktrees/m63-opus55-remediation`
+- Mis à jour : 2026-12-15T10:55:00+01:00
+- Branche : `feat/m63-opus55-remediation` (fusionnée via PR #7 `d3760d1f`, branches locale & distante supprimées, worktree pruné de Git) ; intégré sur `dev@642a153e` (+ PR #9 M74) et promu `--ff-only` vers `main` (0 tag `v*`)
+- Worktree : `.claude/worktrees/m63-opus55-remediation` (pruné de `git worktree list`)
 - Options : merge=oui (`dev` si 100 % gates locaux + CI NAS + DEV PASS ; `main` uniquement si `dev` + CI verte + image OCI/Scout `0C/0H fixable` + QA PASS ; 0 tag `v*` sans accord de Louis), dry-run=non
 
 ## Objectif reformulé
@@ -23,7 +23,7 @@ Exécuter le Mandat Actif 63 (Unleash — Reprise Opus 5.5 · 5/6) en discipline
 - [x] Lot 4 : `OPUS-190` (`7147d208`), `OPUS-189` (`6d35e6b5` + durcissement contournement 2 étapes `05785180`), `OPUS-184` (`6e9c241e`), `OPUS-185` (`fb9ed1cc`), `OPUS-186` (`6e171692`), `OPUS-187` (`9c119742`), `OPUS-188` (`381fcc94`).
 - [x] Lot 3 : `OPUS-191` (`4e70bdd6`), `OPUS-023` (`db6ab6b6`), `OPUS-025` (`b4c2be60`), `OPUS-024` (`168dfc1f`), `OPUS-027` côté Unleash U-1..U-4 + `VCS_REF -> UNLEASH_GIT_REVISION` (`e9cffbfe` ; U-5 pont ActionBroker→C12 consigné comme arbitrage dédié).
 - [x] Portes complètes locales (`cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo deny --all-features check`, `cargo test --workspace --all-features --locked` + `--doc` + `--ignored` fixtures = `2 804` tests PASS, `0` FAIL, GUI `format:check`/`typecheck`/`lint`/`vitest` `75/75` `589/589`/`vite build`/`ts-rs` `0` diff, Python `unittest` `93/93`, `generate_sbom.py --check-spdx --check` `1322/1322`, `kubectl kustomize` `dev`/`qa`/`prod-ha`, `current_state.py --check`, `validate.py` `0 errors`, `0` diff `.github/workflows/`) + vérification indépendante (subagent lecture seule).
-- [ ] CI NAS (`EN ATTENTE CI` sur PR → `dev`), puis fusion `dev`, qualification DEV/QA, promotion conditionnelle `main` (0 tag `v*`) et nettoyage Git post-merge (suppression branche distante, locale, worktree, `git fetch --prune`).
+- [x] CI NAS (`ci` `#49481338938` 5/5 sur PR #7, `ci` `#49489606084` 5/5 sur `dev@d3760d1f`, `container-image` `#49499593672` 6/6 + Docker Scout `0C/0H/0M/0L` + SBOM/SLSA `mode=max` sur `dev@642a153e`), fusion `dev`, qualification live K8s **DEV** (`10/10 + 10b PASS`) et **QA** (`11/11 + 10b PASS`, parité digest DEV == QA `sha256:9bc2b9db…`), promotion `dev → main` (`--ff-only`, 0 tag `v*`) et nettoyage Git post-merge (branche distante, branche locale, `git worktree prune`, `git fetch --prune`).
 
 ## Plan
 
@@ -35,4 +35,4 @@ Exécuter le Mandat Actif 63 (Unleash — Reprise Opus 5.5 · 5/6) en discipline
 | T3 | Lot 4a + Lot 3 (`OPUS-190` → `OPUS-191` → `OPUS-189`) : SSRF, `PlacementClass`, secrets write-only | `crates/unleash-{protocol,model-router,store,daemon}/`, `docs/`, `.claude/architecture/adr/` | T2 | `implementer` | `frontier` | `7147d208`, `4e70bdd6`, `6d35e6b5`, `05785180` (`t_f012_profile_service_ipc` + 2-step hop RED → GREEN) | done |
 | T4 | Lot 4b (`OPUS-184..187`) : Confinement Seccomp, bwrap, Seatbelt macOS, `$HOME` | `crates/unleash-{platform,process-host}/` | T3 | `implementer` | `frontier` | `6e9c241e`, `fb9ed1cc`, `6e171692`, `9c119742` (`unleash-platform` + `unleash-process-host` 100 % PASS) | done |
 | T5 | Lot 3 + Lot 4c (`OPUS-023`, `OPUS-025`, `OPUS-188`, `OPUS-024`, `OPUS-027`) : `prod-ha`, OIDC stateless + `__Host-`, launch token loopback `none`, `unleash worker mission` | `deploy/k8s/`, `crates/unleash-{web,cli}/`, `apps/gui-renderer/`, `tools/`, `examples/`, `docs/`, `.claude/` | T4 | `implementer` | `frontier` | `db6ab6b6`, `b4c2be60`, `381fcc94`, `168dfc1f`, `e9cffbfe` (Rust + Vitest + Python + Kustomize 100 % PASS) | done |
-| T6 | Portes complètes locales, revue indépendante (subagent lecture seule), fusion `origin/dev@920a38da`, regen dossier/SBOM, PR → `dev` (`EN ATTENTE CI`) | `HANDOFF.md`, `.claude/`, `CHECKSUMS.sha256` | T5 | `verifier` | `frontier` | Audit indépendant PASS après `05785180` ; 100 % gates locaux PASS ; PR `dev` ouverte (`EN ATTENTE CI`) | in_progress |
+| T6 | Portes complètes locales, revue indépendante (subagent lecture seule), fusion PR #7 (`d3760d1f`), CI NAS + `container-image` (`0C/0H` Scout), qualification live K8s DEV (`10/10`) & QA (`11/11`), pins K8s, nettoyage Git post-merge & promotion `dev → main` (0 tag `v*`) | `HANDOFF.md`, `deploy/k8s/overlays/*/kustomization.yaml`, `.claude/`, `CHECKSUMS.sha256` | T5 | `verifier` | `frontier` | CI `49481338938`/`49489606084` 5/5 + `container-image` `49499593672` 6/6 (`0C/0H/0M/0L`), DEV `10/10+10b PASS`, QA `11/11+10b PASS`, branches supprimées, worktree pruné | done |
