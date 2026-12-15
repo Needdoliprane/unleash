@@ -311,6 +311,79 @@ describe("Exploration et configuration guidées", () => {
     });
   });
 
+  it("BUG-M58-04 : publie l’intégration avec le candidate_id issu de result_ref plutôt que attempt_id", async () => {
+    const user = userEvent.setup();
+    const CANDIDATE = "00000000-0000-4000-8000-000000000399";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: result([
+          {
+            project_id: PROJECT,
+            name: "Atlas",
+            repositories: [{ repo_id: "atlas", root_path: "/repos/atlas", default_branch: "main" }],
+          },
+        ]),
+        ListWorkspaces: result([]),
+        ListMissions: result([
+          { mission_id: MISSION, title: "Montée de version", state: "active" },
+        ]),
+        ListRuns: result({
+          items: [
+            {
+              run_id: RUN,
+              mission_id: MISSION,
+              workflow_version_id: "wf.release@1",
+              state: "running",
+              purpose: "operational",
+            },
+          ],
+        }),
+        ReadPolicySummary: result({
+          project_policy: { policy_version: "release-3" },
+        }),
+        ListWorktrees: result({
+          object_format: "sha1",
+          coverage: { status: "complete" },
+          items: [
+            {
+              path: "/repos/atlas-work",
+              branch_ref: "refs/heads/topic",
+              head_oid: { format: "sha1", hex: HEAD },
+              dirty: "clean",
+            },
+            {
+              path: "/repos/atlas",
+              branch_ref: "refs/heads/main",
+              head_oid: { format: "sha1", hex: TARGET },
+              dirty: "clean",
+            },
+          ],
+        }),
+        GetWorkspaceDiff: result({}),
+      },
+      commands: {
+        PrepareIntegration: ({ command_id, aggregate_id }) => ({
+          ...completed(command_id, aggregate_id, 1),
+          result_ref: `integration-candidate:${CANDIDATE}`,
+        }),
+        PublishIntegration: ({ command_id, aggregate_id }) =>
+          completed(command_id, aggregate_id, 2),
+      },
+    });
+    render(<WorkspacesSpace transport={transport} />);
+    await user.click(await screen.findByText("Préparer une intégration", { selector: "summary" }));
+    await waitFor(() => {
+      expect(screen.getByRole("combobox", { name: "Exécution du workflow" })).toHaveValue(
+        "Montée de version",
+      );
+    });
+    await user.click(screen.getByRole("button", { name: "Préparer l’intégration" }));
+    const publishBtn = await screen.findByRole("button", { name: "Publier l’intégration" });
+    await user.click(publishBtn);
+    expect(transport.commands("PublishIntegration")).toHaveLength(1);
+    expect(transport.commands("PublishIntegration")[0]?.request.aggregate_id).toBe(CANDIDATE);
+  });
+
   it("suit la copie choisie dans le bandeau même hors de la page Git courante", async () => {
     const transport = new FixtureTransport({
       queries: {

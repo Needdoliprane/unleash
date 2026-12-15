@@ -846,6 +846,19 @@ async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
     )
     .unwrap();
     assert!(search_sk.items.len() >= 2);
+    // BUG-M58-05 : SearchSkills doit exposer la révision réelle de l'agrégat `registry_version`
+    // (2 après DeprecateSkillVersion sur v1), jamais `version` (1), afin qu'un client puisse
+    // enchaîner `DeprecateSkillVersion` -> `RevokeSkillVersion` sans RevisionConflict.
+    let v1_item = search_sk
+        .items
+        .iter()
+        .find(|item| item.id == "skill.reconcile" && item.version == 1)
+        .expect("skill.reconcile v1 absent de SearchSkills");
+    assert_eq!(v1_item.status, "deprecated");
+    assert_eq!(
+        v1_item.revision, 2,
+        "SearchSkills doit retourner la révision courante 2 après dépréciation de v1"
+    );
 
     // --- Cycle complet Rôle (avec dépendance sur skill v1 dépréciée) ---
     let role_draft_id = Uuid::from_u128(0x1210);

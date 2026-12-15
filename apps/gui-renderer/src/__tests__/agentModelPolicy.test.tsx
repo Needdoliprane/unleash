@@ -196,4 +196,30 @@ describe("T-F014 — politique modèle du rôle exact des agents", () => {
     expect(inspector.queryByText(/model-policy\.(local|revised)/)).toBeNull();
     expect(inspector.queryByText("Version du rôle publié")).toBeNull();
   });
+
+  it("UX-M58-09 : affiche le nom lisible du rôle publié dans l’inspecteur et masque l’UUID dans Détails techniques", async () => {
+    const user = userEvent.setup();
+    const agents = [agent(1, ROLE)];
+    const transport = new FixtureTransport({
+      queries: {
+        ...background,
+        ListAgents: ok({ items: agents }),
+        GetAgent: ok(agents[0]),
+        GetRoleVersion: ok({
+          ...version(ROLE),
+          role_id: "role.asterive.dora-n2",
+          version: 1,
+        }),
+      },
+    });
+
+    render(show(transport));
+    await user.click(await screen.findByRole("button", { name: /Inspecter Agent 1/ }));
+    const inspector = within(screen.getByTestId("hierarchy-inspector"));
+    expect(await inspector.findByText("role.asterive.dora-n2 v1")).toBeVisible();
+    const details = inspector.getByText("Détails techniques de l’agent").closest("details");
+    expect(details).not.toBeNull();
+    expect(details?.hasAttribute("open")).toBe(false);
+    expect(within(details as HTMLElement).getByText(ROLE)).toBeInTheDocument();
+  });
 });
