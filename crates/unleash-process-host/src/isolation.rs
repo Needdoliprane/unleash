@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::Sha256Digest;
+#[cfg(any(target_os = "macos", test))]
+use unleash_platform::isolation::render_macos_seatbelt_profile_with_program as platform_render_macos_seatbelt_profile_with_program;
 #[cfg(any(target_os = "linux", test))]
 use unleash_platform::isolation::{
     LinuxSeccompArch, build_linux_bwrap_plan_with_context, resolve_os_home_dir,
@@ -28,7 +30,6 @@ use unleash_platform::isolation::{
     OsIsolationPreflight, StrictIsolationError,
     build_linux_bwrap_plan as platform_build_linux_bwrap_plan,
     render_macos_seatbelt_profile as platform_render_macos_seatbelt_profile,
-    render_macos_seatbelt_profile_with_program as platform_render_macos_seatbelt_profile_with_program,
 };
 #[cfg(any(target_os = "macos", test))]
 use unleash_platform::{
