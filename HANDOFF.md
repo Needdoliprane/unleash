@@ -4,16 +4,18 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-15T07:37:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-15T09:35:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `feat/m63-opus55-remediation` → PR #7 (`https://github.com/Needdoliprane/unleash/pull/7`) vers `dev` (Mandat Actif 63 : Reprise Opus 5.5 · 5/6 — 4 Lots / 20/20 items `RED → GREEN` + durcissement revue indépendante + fix `cfg` Linux `962cbd444` + fusion `origin/dev@417e77cb`, `0` tag `v*`)
-- **Worktree actif** : `.claude/worktrees/m63-opus55-remediation` (unique worktree dédié, suppression obligatoire post-merge)
-- **SHA Git de départ** : `dd7e6296` (`origin/dev`, synchronisé avec `origin/dev@417e77cb` incluant PR #5, PR #6 et PR #8) · **SHA qualifié `origin/main`** : `c171328e` (image OCI `sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
+- **Branche active** : `feat/m74-full-video-campaign-refresh` → PR vers `dev` (Mandat Actif 74 : Retournage Intégral 1080p **`52/52` vidéos fraîchement retournées**, **`1915,5 s`**, **`0` vidéo recyclée**, **`0` échec `ffprobe`**, **`0` `.webm` résiduel**, **`0` `.DS_Store`**, **`0` fuite secrète sur `221` fichiers texte**, matrice **`210/210` branches `B1..B6` (`35` features)**, **`deployments-matrix.md` `10/10 PASS`**, **`BUG-M74-01`** + **`UX-M74-01..04`** corrigés `RED → GREEN`, **`Demo 47`** ajoutée, **`HIGHLIGHT_REEL_1080p.mp4` `22` clips / `174,0 s`**, `0` tag `v*`)
+- **Worktree actif** : `.claude/worktrees/m74-full-video-campaign-refresh` (unique worktree dédié M74, suppression systématique post-merge)
+- **SHA Git de base synchronisé** : `d3760d1f` (`origin/dev`, incluant PR #7 `feat/m63-opus55-remediation` + PR #8 `feat/m58-e2e-v5-uncharted-frontiers`) · **SHA qualifié `origin/main`** : `c171328e` (image OCI `sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
 - **SHA Git de l'image OCI déployée & qualifiée (DEV = QA = prod-ha)** : `5297d17e65809a59c0bb48890014c03d3491814b` (`sha-5297d17e@sha256:f0663157712684b8bc9e3dede073a9b29c5e882613d2a643a259cf6d9ebb6027`)
-- **État `git status`** : **`[EN ATTENTE CI — PR #7 feat/m63-opus55-remediation -> dev]`** — Run CI #1 (`49432203321`) : `4/5` verts (`Dossier`, `GUI`, `cargo-deny`, `Rust (macos-latest)`), `Rust (ubuntu-latest)` échoué sur un unique `unused import` (`crates/unleash-process-host/src/isolation.rs:31`) corrigé dans `962cbd444` et fusionné avec `origin/dev@417e77cb` (PR #8). Relance CI PR #7 en cours pour intégration autonome sur `dev` + `container-image` + K8s DEV/QA + nettoyage Git post-merge.
+- **État `git status`** : **`[EN ATTENTE CI — PR feat/m74-full-video-campaign-refresh -> dev]`** — 100 % des portes locales PASS (Frontend `prettier`/`tsc`/`eslint --max-warnings 0`/Vitest `75/75`/`vite build`, Python `unittest`, `validate.py` `0 errors`, `generate_sbom.py --check-spdx --check` `missing: 0`, `0` diff `.github/workflows/`, `verify_demo_campaign.py` **`52/52 PASS`**, `deployments-matrix.md` **`10/10 PASS`**). Promotion `dev → main` différée jusqu'à passage au vert complet de la CI NAS `ci` + `container-image` (Docker Scout `0C/0H fixable`) + QA sur `dev` (zéro attente passive, `0` tag `v*`).
 
 ### Runs CI / Pipelines asynchrones
-- `ci` (`pull_request` PR #7 `feat/m63-opus55-remediation → dev`) : run #1 https://github.com/Needdoliprane/unleash/actions/runs/49432203321 (`4/5` success : `Dossier`, `GUI`, `cargo-deny`, `Rust (macos-latest)` ; `Rust (ubuntu-latest)` corrigé en `962cbd444`) → run #2 **`EN ATTENTE CI`**.
+- `ci` / `container-image` (`dev`) sur intégration **Mandat Actif 74** (`feat/m74-full-video-campaign-refresh → dev`) : **`EN ATTENTE CI`** (déclenché au push/merge PR M74, zéro attente passive).
+- `ci` (`dev`) sur `d3760d1f` (PR #7 `feat/m63-opus55-remediation`) : `DONE` (`success`, `53m20s`).
+- `container-image` (`dev`) sur `d3760d1f` (PR #7 `feat/m63-opus55-remediation`) : https://github.com/Needdoliprane/unleash/actions/runs/49489600816 — `FAILED` (`51m47s`, à re-valider sur le push M74 avant toute promotion `dev → main`).
 - `container-image` (`dev`) sur `417e77cb` (PR #8) : https://github.com/Needdoliprane/unleash/actions/runs/49442333412 — `DONE` (`success`).
 - `ci` (`dev`) sur `059aa892` (PR #6) : https://github.com/Needdoliprane/unleash/actions/runs/49430343319 — `DONE` (`5/5 success`).
 - `container-image` (`dev`) sur `059aa892` (PR #6) : https://github.com/Needdoliprane/unleash/actions/runs/49430343584 — `DONE` (`6/6 success`).
@@ -34,7 +36,21 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 2. Journal chronologique des actions
 
-0bk. **`2026-12-15T07:37:00+01:00` — `[EN ATTENTE CI — PR #7 dev]` Mandat Actif 63 (Unleash — Reprise Opus 5.5 · 5/6) : 4 Lots / 20/20 items `RED → GREEN` + Durcissement Revue Indépendante + Correctif Linux `cfg` (`feat/m63-opus55-remediation`, PR #7 `https://github.com/Needdoliprane/unleash/pull/7`, fiche `.claude/state/goals/g0040-m63-opus55-remediation/`)** :
+0bl. **`2026-12-15T09:35:00+01:00` — `[DONE — PR dev / EN ATTENTE CI]` Mandat Actif 74 — Retournage Intégral de la Campagne Vidéo 1080p, Audit & Comblement 100 % des Trous (`feat/m74-full-video-campaign-refresh`, commits `478e2f01` + `59351d9c` + `96c8db01` + merge `origin/dev@d3760d1f`)** :
+
+     | Indicateur Mandat Actif 74 | Résultat vérifié | Preuve exacte |
+     | :--- | :---: | :--- |
+     | **Vidéos 1080p retournées (100 % fraîches, 0 recyclée)** | **`52 / 52 PASS`** | `L01..L04` + `01..47`, durée cumulée **`1915,5 s`** (~32 min), `1920×1080` `h264` `yuv420p` `30 fps` `+faststart` (`moov < mdat`), toutes `> 10 s` + `HIGHLIGHT_REEL_1080p.mp4` (`22` clips, `174,0 s`) |
+     | **Échecs `ffprobe` / `.webm` résiduels / `.DS_Store` / dossiers horodatés** | **`0 / 0 / 0 / 0`** | `python3 -B tools/e2e/verify_demo_campaign.py --expected-count 52` → **`[PASS]`** (`52/52` kits complets + SHA Git + date ISO) |
+     | **Fuites secrètes (`INV-052`)** | **`0` sur `221` fichiers texte** | Scan regex automatisé `run_demo_suite.py` + `verify_demo_campaign.py` |
+     | **Matrice fonctionnelle `B1..B6` (`ovpt.workspaces.v1`)** | **`210 / 210` (`35` features, `100 %`)** | `/Volumes/Home/MacStudioData/demo/unleash/functional-matrix.{md,json}`, `0` `test.skip`, `0` mock `page.route` |
+     | **Matrice 10 conditions de déploiement** | **`10 / 10 PASS`** | `/Volumes/Home/MacStudioData/demo/unleash/deployments-matrix.md` (`none`/`password`/`OTP`/`OIDC`, Compose `23/23`, SQLite, MySQL ADR-21, NATS ADR-26, K8s DEV `10/10` + QA `11/11` + QuickTest `9/9+9/9`, GuardPort v1.1 + 6 suites Cargo) |
+     | **Couverture boutons & actions Web** | **`158 / 158 (100 %)`** | `/Volumes/Home/MacStudioData/demo/unleash/buttons-coverage.md` |
+     | **Trous audités & comblés (`gaps-audit.md`)** | **`100 % COMBLÉ`** | `GAP-F01..02`, `GAP-R01..05`, `GAP-T01..03`, `UX-M74-01..04` + hygiène complète |
+     | **Bogues produit & frictions UI/UX corrigés (`RED → GREEN`)** | **`1` bogue critique + `4` UX + `3` stabilisations harnais** | `BUG-M74-01` (`StudioSpace.tsx` `registry_version_id` canonique `skill:<scope>:<ns>:<id>@<v>` débloquant `PublishRoleVersion` `422`), `UX-M74-01` (`RegistryPreview.tsx` `0` UUID sous *Dépendances déclarées*), `UX-M74-02` (clôture `UX-M58-08` : `Niveau hiérarchique` `N+2`/`N+1`/`N` + JSON `unleash.role.v1`), `UX-M74-03` (`Lignée : Courante` dans `shared.tsx`), `UX-M74-04` (charte OVPT `#161714`/`#FAFAF8`/`#E2F471` sur `gallery.html`/chapitres/reel) + `Demo 47` live + `spawn_live_pty` `scope_revision` dynamique (`Demo 18`) + mission scopée (`Demo 27`) + poll `action_state=observed_success` (`run_deployments_matrix.py`) |
+     | **Revue visuelle réelle (`read_file` PNG `1080p`)** | **PASS (`0 px` overflow)** | Relu visuellement sur captures fraîches `01`, `03`, `17/02` (`Lignée : Courante`, `0` puce collée), `18/05` (PTY live), `19`, `20`, `27/03`, `29/02`, `31`, `45/02` (`0` UUID), `46`, `47/01..04`, `level-4/06` — `visual-ux-audit.md` & `ux-friction-log.md` mis à jour |
+
+0bk. **`2026-12-15T07:37:00+01:00` — `[DONE — MERGÉ PR #7 dev@d3760d1f]` Mandat Actif 63 (Unleash — Reprise Opus 5.5 · 5/6) : 4 Lots / 20/20 items `RED → GREEN` + Durcissement Revue Indépendante + Correctif Linux `cfg` (`feat/m63-opus55-remediation`, PR #7 `https://github.com/Needdoliprane/unleash/pull/7`, fiche `.claude/state/goals/g0040-m63-opus55-remediation/`)** :
      - **Prévol K8s OPUS-191 L1 (lecture seule)** : `provider list --json` = `[]` en DEV et en QA (`0` violation ; gate D3 levée). Zéro écriture hors `/Volumes/personal_folder/Unleash`.
      - **Lot 1 — Rejeu Vague 1 (`5/5` tests RED seuls vérifiés sur `origin/dev@dd7e6296` → GREEN)** :
        - `44e34aee` (`OPUS-001`, P1) : `--pinned-guard-endpoint` au niveau processus `unleashd` en mode `persistent-ui`.
