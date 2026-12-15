@@ -55,7 +55,7 @@ client_id = "unleash-web"
 client_secret_file = "/run/secrets/unleash_oidc_client_secret"  # Mode 0600/0400 (ou 0440 K8s `..data/`), optionnel si client public PKCE
 ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"                # Optionnel : chaîne publique d'AC pour PKI interne (rustls)
 scopes = ["openid", "profile", "email"]
-allowed_roles = ["unleash-operator"]    # Filtrage optionnel sur claim roles/groups
+allowed_roles = ["unleash-operator"]    # Obligatoire en OIDC (liste vide refusée au démarrage)
 allowed_subjects = []                   # Liste blanche optionnelle de sub/email
 
 [web.auth.password]
@@ -73,7 +73,7 @@ required_group = "unleash-operator"
 ```
 
 ### Matrice des 5 modes demandés
-1. **`local → none`** : `listen_addr` en loopback (`127.0.0.1` ou `::1`) + `auth_mode = "none"`. Fonctionne immédiatement sans login.
+1. **`local → none`** : `listen_addr` en loopback (`127.0.0.1` ou `::1`) + `auth_mode = "none"`. Exige un **jeton de lancement 256 bits** (`--launch-token-file` en `0600` ou fragment `#unleash_launch=` effacé par le renderer, présenté en `Authorization: Bearer` sur `GET /api/v1/auth/status`) afin d’aligner la frontière sur le même UID que `unleashd` (autre UID local ou conteneur en réseau hôte → refusé sans jeton, `OPUS-024`).
 2. **`none` distant** : `listen_addr` non-loopback + `auth_mode = "none"` → **refusé au démarrage** tant que `allow_unauthenticated_remote = true` n’est pas positionné explicitement (cas VPN / Tailscale / tunnel privé). Bandeau d’avertissement permanent dans l’UI.
 3. **`one_time_code`** : génère un code cryptographique aléatoire (`getrandom`, entropie ≥ 128 bits, format lisible borné), affiché une seule fois sur la sortie opérateur ou écrit dans un fichier `0600`, conservé uniquement sous forme hachée en mémoire, expirant après `code_ttl_secs` et invalidé après usage (`single_use = true`).
 4. **`password`** : vérification en temps constant d’un hash **Argon2id**, verrouillage temporaire et rate-limiting progressif sur échecs répétés (anti brute-force), aucune journalisation du mot de passe.
@@ -127,7 +127,7 @@ Exigences opérationnelles à livrer sous forme de modèles de configuration vé
 ## 5. Modèle de menace, audit et critères de qualification
 
 1. **Anti-CSRF & DNS Rebinding** : toute requête mutante (`POST`) et ouverture SSE vérifie `Host` (contre `public_origin` ou loopback), `Origin`, `Sec-Fetch-Site` et un en-tête `X-Unleash-CSRF` lié à la session.
-2. **Brute-force & DoS** : rate-limiting borné sur `/api/v1/auth/login`, plafond de taille de corps (`1 MiB`), plafond de connexions SSE par session (`8`) et global (`64`), timeouts de lecture/écriture stricts.
+2. **Brute-force & DoS** : rate-limiting borné sur `/api/v1/auth/login` et sur la création de sessions sans cookie via `GET /api/v1/auth/status` (`none`, `trusted_proxy` : 60/min par IP client), plafond de taille de corps (`1 MiB`), plafond de connexions SSE par session (`8`) et global (`64`), timeouts de lecture/écriture stricts.
 3. **Audit de l’acteur distant** : chaque connexion, échec d’auth, déconnexion et action mutante journalise l’identité authentifiée (`oidc:sub`, `password:username`, `otp:<hash_prefix>`, `proxy:<user>`, `local:none`), sans aucun secret ni cookie en clair.
 4. **Limites explicites documentées et affichées** :
    - `navigator.clipboard.writeText` requiert un contexte sécurisé (HTTPS ou `localhost`) ;

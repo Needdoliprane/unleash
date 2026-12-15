@@ -141,8 +141,9 @@ impl ProviderKind {
 
 /// Classe de placement et de souveraineté déclarée pour un profil fournisseur (ADR-28).
 ///
-/// Ne prouve pas à elle seule le placement réel : le serveur recoupe l'endpoint, le transport TLS
-/// et les observations de probe avant d'autoriser une admission.
+/// Ne prouve pas à elle seule le placement réel. Le décodage refuse `self_hosted_private` pour un
+/// fournisseur cloud public ; le transport (sonde, inventaire, conversation) exige pour
+/// `self_hosted_private` une adresse RFC 1918, CGNAT ou ULA, résolue ou littérale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -726,9 +727,11 @@ fn bounded_text(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 
-/// Returns `true` when an IP address belongs to link-local/IMDS (`169.254.0.0/16`, `fe80::/10`),
-/// multicast, broadcast, unspecified (`0.0.0.0`, `::`), or an IPv4-mapped/compatible wrapper
-/// around one of those ranges.
+/// Returns `true` when an IP address belongs to link-local/IMDS (`169.254.0.0/16`, `fe80::/10`,
+/// `100.100.100.200`, `fd00:ec2::254`, `fd20:ce::254`), site-local (`fec0::/10`), multicast,
+/// broadcast, unspecified/this-network (`0.0.0.0/8`, `::`), reserved (`240.0.0.0/4`), NAT64
+/// local-use (`64:ff9b:1::/48`), or an IPv4-mapped/compatible/NAT64 (`64:ff9b::/96`)/6to4
+/// (`2002::/16`)/SIIT (`::ffff:0:0:0/96`) wrapper around one of those ranges.
 #[must_use]
 pub const fn is_forbidden_remote_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -738,12 +741,71 @@ pub const fn is_forbidden_remote_ip(ip: std::net::IpAddr) -> bool {
 }
 
 const fn is_forbidden_remote_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_multicast() || ip.is_unspecified() || ip.is_broadcast()
+    let octets = ip.octets();
+    let is_alibaba_imds =
+        octets[0] == 100 && octets[1] == 100 && octets[2] == 100 && octets[3] == 200;
+    let is_this_network = octets[0] == 0;
+    let is_reserved_class_e = octets[0] >= 240;
+    ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || is_alibaba_imds
+        || is_this_network
+        || is_reserved_class_e
+}
+
+const fn ipv4_from_segments(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    std::net::Ipv4Addr::new(a, b, c, d)
 }
 
 const fn is_forbidden_remote_ipv6(ip: std::net::Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
+    let is_link_local = (s0 & 0xffc0) == 0xfe80;
+    let is_site_local = (s0 & 0xffc0) == 0xfec0;
+    // Closed list of IPv6 cloud metadata endpoints (AWS Nitro, OCI/cloud ULA IMDS).
+    let is_cloud_imds_v6 = (s0 == 0xfd00
+        && s1 == 0x0ec2
+        && s2 == 0
+        && s3 == 0
+        && s4 == 0
+        && s5 == 0
+        && s6 == 0
+        && s7 == 0x0254)
+        || (s0 == 0xfd20
+            && s1 == 0x00ce
+            && s2 == 0
+            && s3 == 0
+            && s4 == 0
+            && s5 == 0
+            && s6 == 0
+            && s7 == 0x0254);
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
+    let is_nat64_local = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): decode low 32 bits.
+    let nat64_well_known_forbidden =
+        if s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
+            let v4 = ipv4_from_segments(s6, s7);
+            is_forbidden_remote_ipv4(v4) || v4.is_loopback()
+        } else {
+            false
+        };
+    // 6to4 prefix 2002::/16 (RFC 3056): decode embedded IPv4 in bits 16..47.
+    let six_to_four_forbidden = if s0 == 0x2002 {
+        let v4 = ipv4_from_segments(s1, s2);
+        is_forbidden_remote_ipv4(v4) || v4.is_loopback()
+    } else {
+        false
+    };
+    // SIIT IPv4-translated prefix ::ffff:0:0:0/96 (RFC 2765): decode low 32 bits.
+    let siit_forbidden = if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0 {
+        let v4 = ipv4_from_segments(s6, s7);
+        is_forbidden_remote_ipv4(v4) || v4.is_loopback()
+    } else {
+        false
+    };
     let mapped_forbidden = match ip.to_ipv4_mapped() {
         Some(v4) => is_forbidden_remote_ipv4(v4),
         None => false,
@@ -756,23 +818,61 @@ const fn is_forbidden_remote_ipv6(ip: std::net::Ipv6Addr) -> bool {
     ip.is_unspecified()
         || ip.is_multicast()
         || is_link_local
+        || is_site_local
+        || is_cloud_imds_v6
+        || is_nat64_local
+        || nat64_well_known_forbidden
+        || six_to_four_forbidden
+        || siit_forbidden
         || mapped_forbidden
         || compat_forbidden
 }
 
-/// Returns `true` when an IPv4/IPv6 address is loopback (`127.0.0.0/8`, `::1`, or mapped loopback).
+/// Returns `true` when an IPv4/IPv6 address is loopback (`127.0.0.0/8`, `::1`, mapped loopback,
+/// or NAT64 well-known loopback `64:ff9b::7f00:0/104`).
 #[must_use]
 pub const fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_loopback(),
         std::net::IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            let nat64_loopback = s0 == 0x0064
+                && s1 == 0xff9b
+                && s2 == 0
+                && s3 == 0
+                && s4 == 0
+                && s5 == 0
+                && ipv4_from_segments(s6, s7).is_loopback();
             v6.is_loopback()
+                || nat64_loopback
                 || match v6.to_ipv4_mapped() {
                     Some(v4) => v4.is_loopback(),
                     None => false,
                 }
         }
     }
+}
+
+/// Returns `true` when an address belongs to a private network admissible for
+/// `self_hosted_private`: RFC 1918, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, or an IPv4-mapped
+/// wrapper around those IPv4 ranges. Loopback, link-local and global addresses are excluded.
+#[must_use]
+pub const fn is_private_network_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_private_network_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || match v6.to_ipv4_mapped() {
+                    Some(v4) => is_private_network_ipv4(v4),
+                    None => false,
+                }
+        }
+    }
+}
+
+const fn is_private_network_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
 // Vérification uniquement structurelle. Placement, TLS, DNS et autorisation sont serveur.
@@ -1067,6 +1167,8 @@ impl TryFrom<RawProviderProfile> for SetProviderProfilePayload {
             || (effective_placement == PlacementClass::LocalLoopback && !is_loopback)
             || (raw.endpoint.starts_with("http://")
                 && effective_placement != PlacementClass::LocalLoopback)
+            || (effective_placement == PlacementClass::SelfHostedPrivate
+                && !raw.provider_kind.supports_self_hosted_private())
         {
             return Err(ProviderProfilePayloadError::InvalidReference);
         }
@@ -1253,5 +1355,59 @@ impl SetProviderProfilePayload {
     #[must_use]
     pub const fn extra_headers(&self) -> &BTreeMap<String, String> {
         &self.extra_headers
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn opus_190_is_forbidden_remote_ip_blocks_nat64_6to4_siit_reserved_and_cloud_imds() {
+        for forbidden in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "2002:7f00:1::1",
+            "::ffff:0:a9fe:a9fe",
+            "fec0::1",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "100.100.100.200",
+            "0.1.2.3",
+            "240.0.0.1",
+        ] {
+            let ip: IpAddr = forbidden.parse().expect("valid test ip");
+            assert!(
+                is_forbidden_remote_ip(ip),
+                "OPUS-190 : l'adresse {forbidden} doit être interdite par is_forbidden_remote_ip"
+            );
+        }
+        assert!(
+            is_loopback_ip("64:ff9b::7f00:1".parse().expect("nat64 loopback")),
+            "OPUS-190 : 64:ff9b::7f00:1 doit être reconnu comme loopback"
+        );
+        for allowed in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "fd12:3456::1",
+            "8.8.8.8",
+            "2606:4700::1111",
+            "64:ff9b::0808:0808",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid allowed ip");
+            assert!(
+                !is_forbidden_remote_ip(ip),
+                "OPUS-190 : l'adresse légitime {allowed} ne doit pas être interdite"
+            );
+        }
     }
 }

@@ -22,6 +22,7 @@ use unleash_action_broker::{
     AuthorizationDecision, EffectsClass, ExecutorKind, ResolvedSecret,
 };
 use unleash_domain::{ActionState, ClockPort};
+use unleash_protocol::PlacementClass;
 use zeroize::Zeroizing;
 
 /// Execute once through the caller's durable action broker.
@@ -178,6 +179,28 @@ impl RemoteExecutor<'_> {
             && self.clock.now_ms() < intent.action_deadline
             && decision.expiry.is_none_or(|v| self.clock.now_ms() < v)
     }
+    fn build_http_client(&self, budget: u64) -> Result<reqwest::Client, ()> {
+        let mut builder = https_client_builder_without_read_timeout(budget).connect_timeout(
+            Duration::from_millis(self.request.limits.connect_ms.min(budget)),
+        );
+        if let Some(ref tls) = self.request.tls {
+            builder = crate::tls::apply_provider_tls_to_builder(builder, tls).map_err(|_| ())?;
+        }
+        builder = apply_extra_headers(builder, &self.request.extra_headers)?;
+        if self.request.placement == PlacementClass::SelfHostedPrivate {
+            builder = builder.dns_resolver(Arc::new(crate::tls::PlacementAwareDnsResolver {
+                placement: PlacementClass::SelfHostedPrivate,
+                allow_loopback_for_tests: cfg!(test),
+            }));
+        }
+        #[cfg(test)]
+        let builder = if let Some(ca) = &self.ca {
+            builder.tls_certs_only([ca.clone()])
+        } else {
+            builder
+        };
+        builder.build().map_err(|_| ())
+    }
     async fn run(
         &self,
         dispatch_id: DispatchId,
@@ -247,22 +270,7 @@ impl RemoteExecutor<'_> {
             header.set_sensitive(true);
             credential = Some(header);
         }
-        let mut builder = https_client_builder_without_read_timeout(budget).connect_timeout(
-            Duration::from_millis(self.request.limits.connect_ms.min(budget)),
-        );
-        if let Some(ref tls) = self.request.tls {
-            builder =
-                crate::tls::apply_provider_tls_to_builder(builder, tls).map_err(|_| denied())?;
-        }
-        builder =
-            apply_extra_headers(builder, &self.request.extra_headers).map_err(|()| denied())?;
-        #[cfg(test)]
-        let builder = if let Some(ca) = &self.ca {
-            builder.tls_certs_only([ca.clone()])
-        } else {
-            builder
-        };
-        let client = builder.build().map_err(|_| denied())?;
+        let client = self.build_http_client(budget).map_err(|()| denied())?;
         // Reqwest exposes no connect-complete or load-complete event here. The
         // opaque startup ceiling includes connection and headers from POST invocation.
         let phase = PhaseClock::new(self.request.limits, total_deadline).map_err(|()| unknown())?;

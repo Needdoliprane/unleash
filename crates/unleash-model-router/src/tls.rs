@@ -8,7 +8,8 @@
 //!   client optionnel (`client_cert_file` + `client_key_file`) avec vérification stricte des
 //!   permissions POSIX `0600`/`0400` sur la clé privée avant toute lecture (`INV-052`).
 //! - Résolution DNS consciente du placement (`LocalLoopback` = loopback seul anti-faux-local,
-//!   `SelfHostedPrivate` = LAN/VPC/K8s sans IMDS, `ExternalCloud` = public sans loopback/IMDS),
+//!   `SelfHostedPrivate` = RFC 1918/CGNAT/ULA seulement, résolues ou littérales, sans IMDS ;
+//!   `ExternalCloud` = sans loopback/IMDS ni exigence de classe d'adresse (PrivateLink admis)),
 //!   zéro proxy implicite (`no_proxy()`) et zéro redirection (`Policy::none()`).
 //! - Garde-fous de souveraineté (`validate_fallback_sovereignty`) et découverte d'inventaire
 //!   passive (`/v1/models`, `/v1beta/models`) sans chargement silencieux de poids.
@@ -29,7 +30,10 @@ use unleash_domain::ModelPolicy;
 use unleash_protocol::provider_inventory::{
     GeminiModelsInventory, MAX_INVENTORY_LIST_BYTES, OpenAiModelsInventory,
 };
-use unleash_protocol::{PlacementClass, ProviderTlsConfig, is_forbidden_remote_ip, is_loopback_ip};
+use unleash_protocol::{
+    PlacementClass, ProviderTlsConfig, is_forbidden_remote_ip, is_loopback_ip,
+    is_private_network_ip,
+};
 use zeroize::Zeroizing;
 
 /// Taille maximale autorisée pour un fichier PEM (CA ou certificat/clé mTLS : 256 Kio).
@@ -161,9 +165,9 @@ impl ProviderTransportSecurity {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PlacementAwareDnsResolver {
-    placement: PlacementClass,
-    allow_loopback_for_tests: bool,
+pub(crate) struct PlacementAwareDnsResolver {
+    pub(crate) placement: PlacementClass,
+    pub(crate) allow_loopback_for_tests: bool,
 }
 
 impl PlacementAwareDnsResolver {
@@ -173,9 +177,11 @@ impl PlacementAwareDnsResolver {
         }
         match self.placement {
             PlacementClass::LocalLoopback => is_loopback_ip(ip),
-            PlacementClass::SelfHostedPrivate | PlacementClass::ExternalCloud => {
-                self.allow_loopback_for_tests || !is_loopback_ip(ip)
+            PlacementClass::SelfHostedPrivate => {
+                is_private_network_ip(ip) || (self.allow_loopback_for_tests && is_loopback_ip(ip))
             }
+            // D2 : PrivateLink / Private Endpoint résolvent en RFC 1918.
+            PlacementClass::ExternalCloud => self.allow_loopback_for_tests || !is_loopback_ip(ip),
             _ => false,
         }
     }
@@ -218,6 +224,25 @@ impl reqwest::dns::Resolve for PlacementAwareDnsResolver {
             Ok(addrs)
         })
     }
+}
+
+/// `reqwest` ne consulte pas le résolveur pour une IP littérale : ce garde lui applique la même
+/// politique de placement avant toute connexion (`OPUS-191`).
+pub(crate) fn url_literal_ip_allowed(
+    url: &Url,
+    placement: PlacementClass,
+    allow_loopback_for_tests: bool,
+) -> bool {
+    url.host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|bare| bare.parse::<IpAddr>().ok())
+        .is_none_or(|ip| {
+            PlacementAwareDnsResolver {
+                placement,
+                allow_loopback_for_tests,
+            }
+            .allows_ip(ip)
+        })
 }
 
 fn read_bounded_pem_file(
@@ -341,6 +366,15 @@ pub(crate) fn validate_endpoint_url_for_placement_checked(
                 return Err(TlsTransportError::InvalidUrl {
                     reason: String::from(
                         "adresse IP loopback littérale interdite pour cette classe de placement",
+                    ),
+                });
+            }
+            if placement == PlacementClass::SelfHostedPrivate
+                && !url_literal_ip_allowed(&url, placement, allow_loopback)
+            {
+                return Err(TlsTransportError::InvalidUrl {
+                    reason: String::from(
+                        "self_hosted_private exige une IP privée (RFC 1918, CGNAT ou ULA)",
                     ),
                 });
             }
@@ -662,5 +696,115 @@ mod tests {
                 "secret-bearing query URL MUST be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn opus_190_validate_endpoint_url_rejects_nat64_and_ipv6_imds_literals() {
+        for bad in [
+            "https://[64:ff9b::a9fe:a9fe]/v1/chat/completions",
+            "https://[64:ff9b:1::a9fe:a9fe]/v1/chat/completions",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://[fd20:ce::254]/v1/models",
+            "https://100.100.100.200/v1/models",
+        ] {
+            assert!(
+                validate_endpoint_url_for_placement(bad, PlacementClass::SelfHostedPrivate)
+                    .is_err(),
+                "OPUS-190 : endpoint IMDS/NAT64 interdit doit être refusé : {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn opus_191_self_hosted_private_resolver_requires_private_network() {
+        let shp = PlacementAwareDnsResolver {
+            placement: PlacementClass::SelfHostedPrivate,
+            allow_loopback_for_tests: false,
+        };
+        for public in [
+            "8.8.8.8",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "fd00:ec2::254",
+            "100.100.100.200",
+        ] {
+            assert!(
+                !shp.allows_ip(public.parse().unwrap()),
+                "SelfHostedPrivate admet {public}"
+            );
+        }
+        for private in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "fd12:3456::1",
+            "::ffff:10.0.0.5",
+        ] {
+            assert!(
+                shp.allows_ip(private.parse().unwrap()),
+                "SelfHostedPrivate refuse {private}"
+            );
+        }
+        assert!(!shp.allows_ip("127.0.0.1".parse().unwrap()));
+        let fixture = PlacementAwareDnsResolver {
+            allow_loopback_for_tests: true,
+            ..shp
+        };
+        assert!(fixture.allows_ip("127.0.0.1".parse().unwrap()));
+        assert!(!fixture.allows_ip("8.8.8.8".parse().unwrap()));
+        // D2 : ExternalCloud sans exigence de classe d'adresse (PrivateLink / Private Endpoint).
+        let ext = PlacementAwareDnsResolver {
+            placement: PlacementClass::ExternalCloud,
+            allow_loopback_for_tests: false,
+        };
+        assert!(ext.allows_ip("10.0.0.5".parse().unwrap()));
+        assert!(ext.allows_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn opus_191_self_hosted_private_resolution_rejects_public_address() {
+        use reqwest::dns::Resolve as _;
+        let shp = PlacementAwareDnsResolver {
+            placement: PlacementClass::SelfHostedPrivate,
+            allow_loopback_for_tests: false,
+        };
+        let public = "8.8.8.8".parse::<reqwest::dns::Name>().unwrap();
+        assert!(
+            shp.resolve(public).await.is_err(),
+            "aucune adresse publique ne doit sortir du résolveur"
+        );
+        let private = "10.0.0.5".parse::<reqwest::dns::Name>().unwrap();
+        assert!(shp.resolve(private).await.is_ok());
+    }
+
+    #[test]
+    fn opus_191_self_hosted_private_rejects_public_ip_literal_before_network() {
+        for bad in [
+            "https://8.8.8.8/v1/models",
+            "https://[2606:4700::1111]/v1/models",
+        ] {
+            assert!(
+                validate_endpoint_url_for_placement(bad, PlacementClass::SelfHostedPrivate)
+                    .is_err(),
+                "IP littérale publique admise en self_hosted_private : {bad}"
+            );
+        }
+        assert!(
+            validate_endpoint_url_for_placement(
+                "https://10.0.0.5/v1/models",
+                PlacementClass::SelfHostedPrivate,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_endpoint_url_for_placement(
+                "https://10.0.0.5/v1/models",
+                PlacementClass::ExternalCloud,
+            )
+            .is_ok()
+        );
     }
 }

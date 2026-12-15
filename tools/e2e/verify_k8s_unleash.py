@@ -615,15 +615,15 @@ def run_keycloak_oidc_login(
     assert qs.get("state") and qs.get("nonce"), "OIDC auth URL missing state or nonce"
 
     tx_set_cookies = [
-        sc for sc in (hdrs.get_all("Set-Cookie") or []) if sc.startswith("__Secure-unleash_oidc_tx=")
+        sc for sc in (hdrs.get_all("Set-Cookie") or []) if sc.startswith("__Host-unleash_oidc_tx=")
     ]
-    assert tx_set_cookies, "OIDC login did not set __Secure-unleash_oidc_tx cookie"
+    assert tx_set_cookies, "OIDC login did not set __Host-unleash_oidc_tx cookie"
     tx_attrs = cookie_attributes_only(tx_set_cookies[0]).lower()
     assert "httponly" in tx_attrs and "secure" in tx_attrs and "samesite=lax" in tx_attrs, (
         f"OIDC tx cookie missing required attributes: {cookie_attributes_only(tx_set_cookies[0])}"
     )
-    assert any(c.name == "__Secure-unleash_oidc_tx" for c in jar), (
-        "CookieJar missing __Secure-unleash_oidc_tx"
+    assert any(c.name == "__Host-unleash_oidc_tx" for c in jar), (
+        "CookieJar missing __Host-unleash_oidc_tx"
     )
 
     # Fetch real Keycloak login form

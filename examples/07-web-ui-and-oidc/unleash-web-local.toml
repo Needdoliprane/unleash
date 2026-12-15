@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Configuration locale loopback pour `unleash web serve --config ...`
+# En mode `none` loopback, le jeton de lancement 256 bits est exigé (OPUS-024 : `--launch-token-file` 0600 ou fragment `#unleash_launch=`).
 
 [web]
 listen_addr = "127.0.0.1:7432"

@@ -6,9 +6,12 @@ namespace: unleash
 
 resources:
   - rbac-lease.yaml
+  - pvc-web-revocations.yaml
   - deployment-web-ha.yaml
-  - deployment-daemon-ha.yaml
   - pdb.yaml
+  - networkpolicy-web-ha.yaml
+  - traefik-routing-ha.yaml
+  - certificate-ha.yaml
 
 labels:
   - pairs:

@@ -17,6 +17,7 @@ confiné. Le moteur épingle ces entrées pour les chemins `/input/…` du run.
 - `unleashd`, `unleash-client`, `unleash-tui` et `unleash-gui` demeurent 100 % autonomes open source (Apache-2.0) sans dépendance d’exécution vers `unleash-aifm-bootstrap`, AIFM, Hector ou `AI-Guard` (`F001`, `F005`, `F015`, [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md)).
 - Toutes les capacités décrites dans cette spécification sont strictement **opt-in** et activées uniquement via :
   - `unleash worker {bootstrap,claim-start,run,resume}` avec `--aifm-config <chemin>` (mode worker confiné AIFM/Hector) ;
+  - `unleash worker mission` (`OPUS-027`, Pod `worker-v2*` lancé par AI-Guard sur contrat d’environnement `AIGUARD_*`, supervisant un `unleashd` éphémère avant d’exécuter `initial` ou `resume`) ;
   - `unleash worker pair (--hector-intent-file <chemin> | --hector-intent-stdin)` (mode compagnon appairé `Hector Local Pro`).
 - Les invariants de séparation confiance/mission, relecture confinée de `bearer_token_path` à chaque `POST`, interdiction de lecture/écriture sous `.claude/` (`INV-046`) et interdiction de secret en log/Debug/contexte modèle (`INV-052`) s’appliquent à l’ensemble de `worker-missions.v2`.
 

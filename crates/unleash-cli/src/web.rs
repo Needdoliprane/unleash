@@ -48,6 +48,11 @@ pub struct WebServeArgs {
     /// Surcharge le répertoire des assets statiques compilés (`apps/gui-renderer/dist`).
     #[arg(long)]
     pub dist_dir: Option<PathBuf>,
+
+    /// OPUS-024 : fichier `0600` recevant le jeton de lancement du mode `none` loopback
+    /// (sans ce fichier, le lien de lancement est affiché une seule fois sur `stderr`).
+    #[arg(long)]
+    pub launch_token_file: Option<PathBuf>,
 }
 
 fn parse_auth_mode(raw: &str) -> Result<AuthMode, String> {
@@ -128,6 +133,15 @@ async fn run_serve(
     } else {
         "http"
     };
+    if let Some(path) = args.launch_token_file.as_deref() {
+        let token = server.initial_launch_token().ok_or_else(|| {
+            CliError::InvalidArgument(String::from(
+                "--launch-token-file exige auth_mode=none en loopback",
+            ))
+        })?;
+        unleash_platform::assert_not_under_claude(path)?;
+        unleash_platform::write_private_file_atomic(path, token.as_bytes())?;
+    }
 
     tracing::info!(
         scheme,
@@ -160,6 +174,12 @@ async fn run_serve(
             server.unauthenticated_remote_warning(),
             server.initial_one_time_code().map(|c| c.as_str()),
             otp_output_file.as_deref(),
+        );
+        write_launch_notice(
+            &mut err_out,
+            &format!("{scheme}://{bound_addr}"),
+            server.initial_launch_token().map(|t| t.as_str()),
+            args.launch_token_file.as_deref(),
         );
     }
 
@@ -209,6 +229,31 @@ fn write_startup_operator_notices(
                 "Code unique opérateur (affichage unique, non journalisé) : {code}"
             );
         }
+    }
+}
+
+/// OPUS-024 : remet le lien de lancement `none` loopback sans jamais l'écrire si un fichier `0600` est fourni.
+fn write_launch_notice(
+    out: &mut impl std::io::Write,
+    origin: &str,
+    token: Option<&str>,
+    token_file: Option<&Path>,
+) {
+    match (token, token_file) {
+        (Some(_), Some(path)) => {
+            let _ = writeln!(
+                out,
+                "Jeton de lancement écrit en mode 0600 dans {} : ouvrir {origin}/#unleash_launch=<contenu du fichier>.",
+                path.display()
+            );
+        }
+        (Some(token), None) => {
+            let _ = writeln!(
+                out,
+                "Lien de lancement (affichage unique, non journalisé) : {origin}/#unleash_launch={token}"
+            );
+        }
+        _ => {}
     }
 }
 

@@ -6,14 +6,14 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 
 | Mode | Cible `make` | Persistance | Exposition réseau | Usage recommandé |
 | --- | --- | --- | --- | --- |
-| **Local natif** | `make up` / `make quickstart` | SQLite WAL dans `$(DATA_ROOT)` | `127.0.0.1:7432` (Web) + UDS `0600` | Poste développeur, 5 min |
+| **Local natif** | `make up` / `make quickstart` | SQLite WAL dans `$(DATA_ROOT)` | `127.0.0.1:7432` (Web, jeton de lancement `0600`) + UDS `0600` | Poste développeur, 5 min |
 | **Docker Compose local** | `make up-web-docker` | Volume Docker `unleash_local_data` | `127.0.0.1:17433` (`unleashd` `network_mode: none`) | Isolation conteneur sans Keycloak |
 | **Docker Compose OIDC** | `make up-oidc` | Volume dédié + réseau `ovtp-identity` | `https://unleash.ovpt.localhost:17432` | Recette SSO Keycloak multi-comptes |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | XFS local WAL + sync NFS (`PVC`) | Ingress TLS (`cert-manager` + Keycloak) | Environnement partagé DEV/QA |
 
 ### Jobs éphémères AI-Guard
 
-Avec `AIGUARD_EXECUTION_MODE` défini, `auto-entrypoint` refuse de terminer sur l’aide (code 2). Une image de mission doit fournir une commande explicite `unleash worker run` ou `unleash worker resume`, la configuration `--aifm-config` et les entrées de l’étape attendue. La présence des seuls identifiants de mission ne déclenche aucun travail. Le mode UI persistant s’utilise sans `AIGUARD_EXECUTION_MODE`.
+Avec `AIGUARD_EXECUTION_MODE` défini, `auto-entrypoint` refuse toujours de démarrer une mission (code `2`). Pour un Pod `worker-v2*` lancé par AI-Guard (`OPUS-027`, `ADR-25`), utiliser explicitement `unleash worker mission` (`args: ["worker", "mission"]`) avec le contrat complet des 15 variables `AIGUARD_*` (`AIGUARD_EXECUTION_MODE` ∈ `initial|resume`, `AIGUARD_MISSION_ID`, `AIGUARD_ATTEMPT_ID`, `AIGUARD_TENANT_ID`, `AIGUARD_INSTALLATION_ID`, `AIGUARD_C12_BASE_URL`, `AIGUARD_WORKER_EGRESS_MODE`, `AIGUARD_ACTIVE_DEADLINE_SECONDS`, `AIGUARD_WORKER_MTLS_{CA,CERT,KEY}_PATH`, `AIGUARD_BEARER_TOKEN_PATH`, `AIGUARD_POLICY_DIGEST`, `AIGUARD_IMAGE_DIGEST`, `AIGUARD_POD_UID`, plus `AIGUARD_CHECKPOINT_SHA256` en `resume`). La commande valide tout le contrat en mémoire avant de créer l'état sous `/workspace/.unleash-mission` (refus code `2` si une variable manque ou est invalide), supervise un `unleashd` éphémère sur UDS privé `0700`, puis exécute le pipeline `initial` ou `resume`. Le mode UI persistant s’utilise sans `AIGUARD_EXECUTION_MODE`.
 
 ## 2. Frontière MySQL (`ADR-21`) en V1
 

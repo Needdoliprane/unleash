@@ -81,13 +81,15 @@ with tempfile.TemporaryDirectory(prefix="ul-ex07-") as tmpdir, DaemonSession(for
     oidc_cfg_path = Path(tmpdir) / "oidc.toml"
     oidc_cfg_path.write_text(oidc_toml, encoding="utf-8")
 
-    # 1. Démarre unleash web serve en mode local TOML.
+    # 1. Démarre unleash web serve en mode local TOML avec jeton de lancement 0600 (OPUS-024).
+    launch_tok_path = Path(tmpdir) / "launch.token"
     web_proc = subprocess.Popen(
         [
             str(unleash_bin),
             "--socket", str(cli.socket_path),
             "web", "serve",
             "--config", str(cfg_path),
+            "--launch-token-file", str(launch_tok_path),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -102,7 +104,15 @@ with tempfile.TemporaryDirectory(prefix="ul-ex07-") as tmpdir, DaemonSession(for
                 err = web_proc.stderr.read().decode("utf-8", errors="replace") if web_proc.stderr else ""
                 raise RuntimeError(f"unleash web serve arrêté ({web_proc.returncode}): {err}")
             try:
-                with opener.open(f"{base_url}/api/v1/auth/status", timeout=1.5) as r:
+                if not launch_tok_path.is_file():
+                    time.sleep(0.15)
+                    continue
+                tok = launch_tok_path.read_text(encoding="utf-8").strip()
+                req_st = urllib.request.Request(
+                    f"{base_url}/api/v1/auth/status",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                with opener.open(req_st, timeout=1.5) as r:
                     auth_status = json.loads(r.read().decode("utf-8"))
                     break
             except Exception:

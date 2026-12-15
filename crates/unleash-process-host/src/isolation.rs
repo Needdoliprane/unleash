@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::Sha256Digest;
+#[cfg(any(target_os = "macos", test))]
+use unleash_platform::isolation::render_macos_seatbelt_profile_with_program as platform_render_macos_seatbelt_profile_with_program;
 #[cfg(any(target_os = "linux", test))]
 use unleash_platform::isolation::{
     LinuxSeccompArch, build_linux_bwrap_plan_with_context, resolve_os_home_dir,
@@ -244,7 +246,7 @@ fn prepare_macos_seatbelt_launch(
     probe: &dyn IsolationBackendProbe,
 ) -> Result<PreparedLaunchCommand, ProcessHostError> {
     let sandbox_exec = probe.macos_sandbox_exec_path();
-    let profile_text = render_macos_seatbelt_profile(spec)?;
+    let profile_text = render_macos_seatbelt_profile_with_program(spec, Some(Path::new(program)))?;
 
     assert_not_under_claude(&spec.profile_output_dir)?;
     ensure_private_rendezvous_dir(&spec.profile_output_dir)?;
@@ -305,6 +307,15 @@ pub fn render_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<String, ProcessHostError> {
     platform_render_macos_seatbelt_profile(spec).map_err(map_strict_isolation_error)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_macos_seatbelt_profile_with_program(
+    spec: &StrictIsolationSpec,
+    program: Option<&Path>,
+) -> Result<String, ProcessHostError> {
+    platform_render_macos_seatbelt_profile_with_program(spec, program)
+        .map_err(map_strict_isolation_error)
 }
 
 /// Construit le plan d'isolation Linux `bubblewrap` (`--unshare-all`, `--unshare-net`, `seccomp`,

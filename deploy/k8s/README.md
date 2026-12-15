@@ -1,6 +1,6 @@
 # OVPT Unleash — Guide opérateur Kubernetes (DEV & QA)
 
-Déploiement Kustomize d'OVPT Unleash (`unleashd` + `unleash-web` BFF OIDC) sur les clusters homelab Kubernetes **DEV** (`unleash.dev.k8s.home.arpa`) et **QA** (`unleash.qa.k8s.home.arpa`), adossé au Keycloak 26.8.2 mutualisé `ovtp-ops` (`realm unleash`). Pour le comparatif complet **`HA-Warm-Recovery`** (homelab DEV/QA) vs **`HA-Active`** (`overlays/prod-ha`, `replicas: 2` + `PDB` + `Lease` K8s), voir [`docs/deployment-ha.md`](../../docs/deployment-ha.md).
+Déploiement Kustomize d'OVPT Unleash (`unleashd` + `unleash-web` BFF OIDC) sur les clusters homelab Kubernetes **DEV** (`unleash.dev.k8s.home.arpa`) et **QA** (`unleash.qa.k8s.home.arpa`), adossé au Keycloak 26.8.2 mutualisé `ovtp-ops` (`realm unleash`). Pour le comparatif complet **`HA-Warm-Recovery`** (homelab DEV/QA) vs **`HA-Active`** (`overlays/prod-ha`, cible non qualifiée : 3 Pods `unleashd` + `unleash-web` co-localisés, `PDB`, `Lease` demandé et refusé au démarrage), voir [`docs/deployment-ha.md`](../../docs/deployment-ha.md).
 
 ## 1. Architecture et invariants de sécurité
 
@@ -12,6 +12,8 @@ Le pod unique `Deployment/unleash` (`replicas: 1`, `strategy: Recreate`) respect
     - au démarrage, `init-unleashd-dirs` hydrate `/var/lib/unleash/data` depuis `/var/lib/unleash-persist/data` s'il existe ;
     - à l'arrêt propre (`SIGTERM`/`SIGINT`, `terminationGracePeriodSeconds: 60`), le wrapper attend le checkpoint WAL complet et la sortie d'`unleashd`, puis bascule atomiquement la copie vers `/var/lib/unleash-persist/data` (`data.next.$$` → échange → suppression de `data.old.$$`).
     - *Compromis de reprise après crash* : toute mise à jour ou redémarrage propre préserve 100 % du ledger sur TrueNAS NFS ; en cas de panne matérielle brutale d'un nœud sans `SIGTERM`, le redémarrage repart du dernier instantané NFS synchronisé (jusqu'à l'ajout éventuel d'un CSI bloc).
+    - *Restauration en ligne indisponible* : avec `--persist-sync-dir`, `unleashd` refuse `RestoreBackup` (Paramètres → Sauvegardes) avant toute barrière, avec `CAPABILITY_UNAVAILABLE`. La base restaurée sous `restored/<cid>` serait perdue avec l'`emptyDir`, et la source, figée en `read_only_recovery`, serait réhydratée à chaque pod. La V1 ne livre aucune procédure de restauration K8s.
+    - *Écrivain unique imposé* : `unleashd` refuse de démarrer (`HA_COORDINATOR_UNAVAILABLE`) si `UNLEASH_STORAGE_BACKEND` vaut autre chose que `sqlite`, ou si `UNLEASH_NATS_URL` ou une variable `UNLEASH_HA_*` autre que `UNLEASH_HA_MODE` est définie, car aucun de ces réglages n'est câblé. Un overlay `prod-ha` privé de `UNLEASH_HA_MODE` ne démarre donc pas deux écrivains SQLite locaux.
   - `unleash-web` (port TCP interne `7432`) ne monte **jamais** `unleash-local` ni `unleash-data` et ne sert que les routes fermées `/api/v1/*` + les assets statiques `/usr/share/unleash-web/dist`.
 - **`INV-052` (confinement des secrets)** :
   - Zéro secret dans Git, les ConfigMaps, les variables d'environnement ou l'image conteneur publique (`.dockerignore` exclut `.env*`, `.state/`, `*.pem`, `*.key`, `*.crt`, `*.sqlite*`, `deploy/`).

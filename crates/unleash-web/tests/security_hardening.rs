@@ -28,7 +28,7 @@ use unleash_domain::{CommandId, SecretRef, StreamId};
 use unleash_platform::{KeyringPort as _, LocalSecureKeyring};
 use unleash_testkit::local_test_dir;
 use unleash_web::{
-    AuthMode, LOCAL_SESSION_COOKIE_NAME, OneTimeCodeConfig, PasswordAuthConfig,
+    AuthMode, LOCAL_SESSION_COOKIE_NAME, OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig,
     SECURE_SESSION_COOKIE_NAME, STRICT_CSP, TrustedProxyConfig, WebAuthConfig, WebAuthStatus,
     WebConfig, WebError, WebLogoutResult, WebSecretImportOutcome, WebSecretImportState,
     WebServerOptions, WebTlsConfig, read_confined_secret_string,
@@ -240,6 +240,45 @@ fn t_adr27_fail_closed_startup_rejections_and_secret_file_confinement() {
     ));
 }
 
+// OPUS-102 : `auth_mode = "oidc"` sans `allowed_roles` admettrait tout compte du realm en écriture -> REFUS
+#[test]
+fn opus_102_oidc_without_allowed_roles_is_rejected_at_startup() {
+    let oidc_cfg = |allowed_roles: Vec<String>, allowed_subjects: Vec<String>| WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: String::from("https://sso.example.com/realms/unleash"),
+                client_id: String::from("unleash-web"),
+                client_secret_file: None,
+                ca_cert_file: None,
+                scopes: vec![String::from("openid")],
+                allowed_roles,
+                read_only_roles: Vec::new(),
+                allowed_subjects,
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let operator = || vec![String::from("unleash-operator")];
+    let subject = || vec![String::from("operator@example.com")];
+
+    for (label, cfg) in [
+        ("listes vides", oidc_cfg(Vec::new(), Vec::new())),
+        ("allowed_subjects seul", oidc_cfg(Vec::new(), subject())),
+    ] {
+        let result = cfg.validate();
+        assert!(
+            matches!(&result, Err(WebError::Config(msg)) if msg.contains("allowed_roles")),
+            "OPUS-102 ({label}) : allowed_roles vide doit être refusé au démarrage"
+        );
+    }
+    assert!(oidc_cfg(operator(), Vec::new()).validate().is_ok());
+    assert!(oidc_cfg(operator(), subject()).validate().is_ok());
+}
+
 // T-ADR27-SEC-002 : CSRF, Origin, Sec-Fetch-Site, Host DNS-rebinding, headers sécurité et assets statiques
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_adr27_csrf_origin_fetch_site_host_rebinding_headers_and_static_traversal() {
@@ -266,7 +305,7 @@ async fn t_adr27_csrf_origin_fetch_site_host_rebinding_headers_and_static_traver
     let server =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", server.addr);
-    let client = plain_http_client();
+    let client = server.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))
@@ -1105,7 +1144,7 @@ async fn t_adr27_b3_slow_post_timeout_and_concurrent_connection_cap() {
     )
     .await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))
@@ -1175,7 +1214,7 @@ async fn t_adr27_b3_slow_post_timeout_and_concurrent_connection_cap() {
     drop(c2);
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let fresh_client = plain_http_client();
+    let fresh_client = srv.http_client();
     let ok_resp = fresh_client
         .get(format!("{base}/api/v1/auth/status"))
         .send()
@@ -1208,7 +1247,7 @@ async fn t_adr27_m8_session_eviction_cancels_sse_auto_session_rate_limit_and_pre
     )
     .await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     // Créer session 1 et ouvrir un flux SSE rattaché à session 1
     let s1_resp = client
@@ -1343,9 +1382,9 @@ async fn t_adr27_sec02_local_none_rejects_off_loopback_proxy_headers_fail_closed
     let srv =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
-    // 1. Requête loopback directe légitime -> 200 + session local:none.
+    // 1. Requête loopback directe légitime porteuse du jeton de lancement -> 200 + session local:none.
     let direct = client
         .get(format!("{base}/api/v1/auth/status"))
         .send()
@@ -1409,7 +1448,7 @@ async fn t_adr27_sec05_413_payload_too_large_sets_connection_close() {
     let srv =
         RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
     let base = format!("http://{}", srv.addr);
-    let client = plain_http_client();
+    let client = srv.http_client();
 
     let status_resp = client
         .get(format!("{base}/api/v1/auth/status"))
@@ -1449,6 +1488,99 @@ async fn t_adr27_sec05_413_payload_too_large_sets_connection_close() {
     assert!(
         resp_text.to_ascii_lowercase().contains("connection: close"),
         "413 response MUST include Connection: close header, got: {resp_text}"
+    );
+
+    srv.shutdown().await;
+}
+
+// OPUS-103 : trusted_proxy -> création d'auto-sessions sans cookie plafonnée par IP client,
+// sans éviction LRU de la session d'un autre opérateur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opus_103_trusted_proxy_auto_session_rate_limit_preserves_other_operator_session() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2103));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        public_origin: Some(String::from("https://unleash.example.com")),
+        auth_mode: AuthMode::TrustedProxy,
+        trusted_proxies: vec!["127.0.0.1/32".parse::<IpNet>().expect("cidr")],
+        auth: WebAuthConfig {
+            trusted_proxy: Some(TrustedProxyConfig::default()),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let srv = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            max_active_sessions: 3,
+            auto_session_max_per_min_per_ip: 2,
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let client = plain_http_client();
+    let status_url = format!("http://{}/api/v1/auth/status", srv.addr);
+    let proxied = |user: &str, client_ip: &str| {
+        client
+            .get(&status_url)
+            .header("host", "unleash.example.com")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", client_ip)
+            .header("x-forwarded-user", user)
+    };
+
+    // Session légitime d'alice (1/3).
+    let alice = proxied("alice", "203.0.113.10")
+        .send()
+        .await
+        .expect("alice");
+    assert_eq!(alice.status(), 200);
+    let (alice_tok, _) =
+        extract_set_cookie_pair(&alice, SECURE_SESSION_COOKIE_NAME).expect("alice cookie");
+    let alice_csrf = recv_json::<WebAuthStatus>(alice)
+        .await
+        .csrf_token
+        .expect("alice csrf");
+
+    // Mallory boucle sur /auth/status sans cookie : 2 créations admises (3/3), la 3e est plafonnée.
+    for attempt in 1..=2 {
+        let resp = proxied("mallory", "198.51.100.66")
+            .send()
+            .await
+            .expect("mallory");
+        assert_eq!(resp.status(), 200, "auto-session {attempt} sous le plafond");
+    }
+    let limited = proxied("mallory", "198.51.100.66")
+        .send()
+        .await
+        .expect("mallory limited");
+    assert_eq!(
+        limited.status(),
+        429,
+        "trusted_proxy : la 3e auto-session sans cookie depuis la même IP client doit être refusée"
+    );
+    assert!(limited.headers().get("retry-after").is_some());
+    assert!(limited.headers().get("set-cookie").is_none());
+
+    // La session d'alice n'a pas été évincée : cookie réutilisé, même CSRF, aucun nouveau cookie.
+    let alice_again = proxied("alice", "203.0.113.10")
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={alice_tok}"),
+        )
+        .send()
+        .await
+        .expect("alice again");
+    assert_eq!(alice_again.status(), 200);
+    assert!(
+        alice_again.headers().get("set-cookie").is_none(),
+        "la session d'alice doit être conservée, pas recréée après éviction"
+    );
+    let alice_status: WebAuthStatus = recv_json(alice_again).await;
+    assert_eq!(
+        alice_status.csrf_token.as_deref(),
+        Some(alice_csrf.as_str())
     );
 
     srv.shutdown().await;

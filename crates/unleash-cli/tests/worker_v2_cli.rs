@@ -1340,3 +1340,343 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         "CLI failed CommitReview must NEVER emit RUN_COMPLETED: {events:?}"
     );
 }
+
+#[test]
+fn opus_027_worker_mission_executes_initial_and_resume_end_to_end() {
+    let dir = local_test_dir("cli-worker-mission-opus027").unwrap();
+    let ipc = CliMockDaemon::start();
+    let (ca_crt, srv_crt, srv_key, cli_crt, cli_key) = generate_certs(dir.path());
+    let bearer_path = dir.path().join("bearer-token");
+
+    let tenant_id = Uuid::new_v4();
+    let inst_id = Uuid::new_v4();
+    let publisher = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    let policy_digest = format!("sha256:{}", "a".repeat(64));
+    let image_digest = format!("sha256:{}", "b".repeat(64));
+
+    let m_init = Uuid::new_v4();
+    let a_init = Uuid::new_v4();
+    let m_res = Uuid::new_v4();
+    let a_pod1 = Uuid::new_v4();
+    let a_pod2 = Uuid::new_v4();
+
+    let server_conf_path = dir.path().join("server-conf.json");
+    let ports_file = dir.path().join("ports.json");
+    let audit_file = dir.path().join("audit.json");
+    let script_path = dir.path().join("mock_aifm.py");
+    std::fs::write(&script_path, PYTHON_MOCK_SERVER).unwrap();
+
+    let missions_map = json!({
+        format!("{}:{}", m_init.hyphenated(), a_init.hyphenated()): {
+            "mission_id": m_init.hyphenated().to_string(),
+            "attempt_id": a_init.hyphenated().to_string(),
+            "project_id": project_id.hyphenated().to_string(),
+            "run_id": Uuid::new_v4().hyphenated().to_string(),
+            "admission_id": Uuid::new_v4().hyphenated().to_string(),
+            "mission_kind": "workflow_run",
+            "allow_external": false,
+            "model_policy": "local_only"
+        },
+        format!("{}:{}", m_res.hyphenated(), a_pod1.hyphenated()): {
+            "mission_id": m_res.hyphenated().to_string(),
+            "attempt_id": a_pod1.hyphenated().to_string(),
+            "project_id": project_id.hyphenated().to_string(),
+            "run_id": Uuid::new_v4().hyphenated().to_string(),
+            "admission_id": Uuid::new_v4().hyphenated().to_string(),
+            "mission_kind": "workflow_run",
+            "allow_external": false,
+            "model_policy": "local_only"
+        },
+        format!("{}:{}", m_res.hyphenated(), a_pod2.hyphenated()): {
+            "mission_id": m_res.hyphenated().to_string(),
+            "attempt_id": a_pod2.hyphenated().to_string(),
+            "project_id": project_id.hyphenated().to_string(),
+            "run_id": Uuid::new_v4().hyphenated().to_string(),
+            "admission_id": Uuid::new_v4().hyphenated().to_string(),
+            "mission_kind": "workflow_run",
+            "approval_id": Uuid::new_v4().hyphenated().to_string(),
+            "decision": "approved"
+        }
+    });
+    std::fs::write(
+        &server_conf_path,
+        serde_json::to_vec(&json!({
+            "tenant_id": tenant_id.hyphenated().to_string(),
+            "installation_id": inst_id.hyphenated().to_string(),
+            "publisher": publisher.hyphenated().to_string(),
+            "policy_digest": policy_digest,
+            "image_digest": image_digest,
+            "workflow": FIXTURE_WORKFLOW,
+            "missions": missions_map,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server_stderr_path = dir.path().join("mock-server-stderr.log");
+    let server_stderr = std::fs::File::create(&server_stderr_path).unwrap();
+    let mut server = OwnedChild::new(
+        Command::new("python3")
+            .arg(&script_path)
+            .arg(&server_conf_path)
+            .arg(&ports_file)
+            .arg(&audit_file)
+            .arg(&ca_crt)
+            .arg(&srv_crt)
+            .arg(&srv_key)
+            .arg(&cli_crt)
+            .arg(&cli_key)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(server_stderr))
+            .spawn()
+            .expect("spawn python TLS mock server"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mtls_port = loop {
+        if ports_file.exists() {
+            let ports: Value =
+                serde_json::from_slice(&std::fs::read(&ports_file).unwrap()).unwrap();
+            break ports["mtls_port"].as_u64().unwrap();
+        }
+        if let Some(status) = server.try_wait().unwrap() {
+            let stderr_text = std::fs::read_to_string(&server_stderr_path).unwrap_or_default();
+            panic!("python TLS mock server exited early ({status}): {stderr_text}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting mock server ports"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _server = server;
+
+    let fake_daemon = dir.path().join("fake-unleashd.sh");
+    std::fs::write(
+        &fake_daemon,
+        "#!/bin/sh\nprintf '{\"socket_path\":\"%s\"}\\n' \"$MOCK_SOCKET\"\nexec sleep 600\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_daemon, PermissionsExt::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_unleash");
+    let aifm_origin = format!("https://127.0.0.1:{mtls_port}");
+    let mock_socket = ipc.rendezvous_dir.join("daemon.sock");
+
+    // 1. Mode `initial` : contrat AIGUARD_* complet -> status=completed, ordre C12 strict, 0 checkpoint.
+    let state_init = dir.path().join("mission-initial");
+    let init_out = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("MOCK_SOCKET", &mock_socket)
+        .env("UNLEASH_DAEMON_BIN", &fake_daemon)
+        .env("UNLEASH_GIT_REVISION", UNLEASH_REVISION)
+        .env("AIGUARD_EXECUTION_MODE", "initial")
+        .env("AIGUARD_MISSION_ID", m_init.hyphenated().to_string())
+        .env("AIGUARD_ATTEMPT_ID", a_init.hyphenated().to_string())
+        .env("AIGUARD_TENANT_ID", tenant_id.hyphenated().to_string())
+        .env("AIGUARD_INSTALLATION_ID", inst_id.hyphenated().to_string())
+        .env("AIGUARD_C12_BASE_URL", &aifm_origin)
+        .env("AIGUARD_WORKER_EGRESS_MODE", "c12-only")
+        .env("AIGUARD_ACTIVE_DEADLINE_SECONDS", "70")
+        .env("AIGUARD_WORKER_MTLS_CA_PATH", &ca_crt)
+        .env("AIGUARD_WORKER_MTLS_CERT_PATH", &cli_crt)
+        .env("AIGUARD_WORKER_MTLS_KEY_PATH", &cli_key)
+        .env("AIGUARD_BEARER_TOKEN_PATH", &bearer_path)
+        .env("AIGUARD_POLICY_DIGEST", &policy_digest)
+        .env("AIGUARD_IMAGE_DIGEST", &image_digest)
+        .env("AIGUARD_POD_UID", "pod-uid-mission-initial-01")
+        .args(["worker", "mission", "--json", "--state-dir"])
+        .arg(&state_init)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert_eq!(init_json["status"], "completed");
+
+    let audit_after_init: Value =
+        serde_json::from_slice(&std::fs::read(&audit_file).unwrap()).unwrap();
+    let reqs: Vec<&str> = audit_after_init["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let fetch_pos = reqs
+        .iter()
+        .position(|p| *p == "/internal/v1/worker-missions/fetch")
+        .expect("fetch");
+    let ack_pos = reqs
+        .iter()
+        .position(|p| *p == "/internal/v1/worker-missions/acknowledge")
+        .expect("acknowledge");
+    let claim_pos = reqs
+        .iter()
+        .position(|p| *p == "/internal/v1/worker-missions/claim-start")
+        .expect("claim-start");
+    let event_pos = reqs
+        .iter()
+        .position(|p| *p == "/internal/v1/worker-missions/events")
+        .expect("events");
+    assert!(
+        fetch_pos < ack_pos && ack_pos < claim_pos && claim_pos < event_pos,
+        "ordre C12 inattendu : {reqs:?}"
+    );
+    assert!(
+        !reqs.contains(&"/internal/v1/worker-missions/checkpoint"),
+        "aucun checkpoint attendu en initial : {reqs:?}"
+    );
+    let init_events = audit_after_init["events"].as_array().unwrap();
+    assert!(
+        init_events.iter().any(|e| {
+            e["mission_id"] == m_init.hyphenated().to_string()
+                && e["step_id"] == "guard_mode"
+                && e["status"] == "broker_only"
+        }),
+        "posture BrokerOnly doit être journalisée dans /events : {init_events:?}"
+    );
+    assert!(
+        init_events.iter().any(|e| {
+            e["mission_id"] == m_init.hyphenated().to_string() && e["event_kind"] == "RUN_COMPLETED"
+        }),
+        "RUN_COMPLETED attendu en initial : {init_events:?}"
+    );
+
+    // 2. Amorcer un checkpoint sur le mock C12 pour exercer `unleash worker mission` en mode `resume`.
+    let cfg_pod1_path = dir.path().join("cfg-pod1-opus027.json");
+    std::fs::write(
+        &cfg_pod1_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": "unleash.aifm-bootstrap-config.v2",
+            "base_url": aifm_origin,
+            "server_ca_pem_path": ca_crt,
+            "client_cert_pem_path": cli_crt,
+            "client_key_pem_path": cli_key,
+            "bearer_token_path": bearer_path,
+            "allowed_bootstrap_origins": [aifm_origin],
+            "expected_installation_id": inst_id.hyphenated().to_string(),
+            "expected_policy_digest": policy_digest,
+            "expected_image_digest": image_digest,
+            "unleash_revision": UNLEASH_REVISION,
+            "mission_id": m_res.hyphenated().to_string(),
+            "attempt_id": a_pod1.hyphenated().to_string(),
+            "rendezvous_dir": ipc.rendezvous_dir,
+            "data_root": ipc.data_root,
+            "state_file_path": dir.path().join("state-pod1-opus027.json"),
+            "min_free_bytes": 1024,
+            "allow_external": false,
+            "model_policy": "local_only"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let action_id = Uuid::new_v4();
+    let action_canonical_digest = canonical_sha256(&json!({
+        "verb": "connector.send_email",
+        "recipient": "ops@example.invalid"
+    }));
+    let step_action_path = dir.path().join("require-approval-opus027.json");
+    std::fs::write(
+        &step_action_path,
+        serde_json::to_vec(&json!({
+            "decision": "require_approval",
+            "approval_request_id": "appr_v1_0123456789abcdef0123456789abcdef",
+            "action_id": action_id.hyphenated().to_string(),
+            "previous_evaluation_id": "eval_opus027_phase1_001",
+            "action_canonical_digest": action_canonical_digest,
+            "guard_approval_digest": format!("sha256:{}", "8".repeat(64)),
+            "approval_expires_at": 1_900_000_000_i64,
+            "connector_id": "erp-mail",
+            "step_id": "send_email",
+            "action_verb": "connector.send_email",
+            "target_scope": "mail:ops@example.invalid",
+            "action_payload": { "recipient": "ops@example.invalid", "subject": "OPUS-027" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pod1_out = Command::new(bin)
+        .args(["--json", "worker", "run", "--aifm-config"])
+        .arg(&cfg_pod1_path)
+        .arg("--step-action-file")
+        .arg(&step_action_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pod1_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&pod1_out.stderr)
+    );
+    let pod1_json: Value = serde_json::from_slice(&pod1_out.stdout).unwrap();
+    let ckpt_digest = pod1_json["checkpoint_digest"].as_str().unwrap().to_owned();
+
+    // 3. Mode `resume` : premier lancement -> code 0, 1 appel Tool Proxy C15 ; rejeu -> code 7.
+    let state_resume = dir.path().join("mission-resume");
+    let run_resume_mission = || {
+        Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("MOCK_SOCKET", &mock_socket)
+            .env("UNLEASH_DAEMON_BIN", &fake_daemon)
+            .env("UNLEASH_GIT_REVISION", UNLEASH_REVISION)
+            .env("AIGUARD_EXECUTION_MODE", "resume")
+            .env("AIGUARD_MISSION_ID", m_res.hyphenated().to_string())
+            .env("AIGUARD_ATTEMPT_ID", a_pod2.hyphenated().to_string())
+            .env("AIGUARD_TENANT_ID", tenant_id.hyphenated().to_string())
+            .env("AIGUARD_INSTALLATION_ID", inst_id.hyphenated().to_string())
+            .env("AIGUARD_C12_BASE_URL", &aifm_origin)
+            .env("AIGUARD_WORKER_EGRESS_MODE", "c12-only")
+            .env("AIGUARD_ACTIVE_DEADLINE_SECONDS", "70")
+            .env("AIGUARD_WORKER_MTLS_CA_PATH", &ca_crt)
+            .env("AIGUARD_WORKER_MTLS_CERT_PATH", &cli_crt)
+            .env("AIGUARD_WORKER_MTLS_KEY_PATH", &cli_key)
+            .env("AIGUARD_BEARER_TOKEN_PATH", &bearer_path)
+            .env("AIGUARD_POLICY_DIGEST", &policy_digest)
+            .env("AIGUARD_IMAGE_DIGEST", &image_digest)
+            .env("AIGUARD_POD_UID", "pod-uid-mission-resume-02")
+            .env("AIGUARD_CHECKPOINT_SHA256", &ckpt_digest)
+            .args(["worker", "mission", "--json", "--state-dir"])
+            .arg(&state_resume)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let res_ok = run_resume_mission();
+    assert_eq!(
+        res_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    let res_json: Value = serde_json::from_slice(&res_ok.stdout).unwrap();
+    assert_eq!(res_json["status"], "executed");
+    assert_eq!(res_json["external_effects_executed"], 1);
+
+    let res_replay = run_resume_mission();
+    assert_eq!(
+        res_replay.status.code(),
+        Some(7),
+        "un second lancement resume doit sortir en 7 : {}",
+        String::from_utf8_lossy(&res_replay.stderr)
+    );
+
+    let final_audit: Value = serde_json::from_slice(&std::fs::read(&audit_file).unwrap()).unwrap();
+    assert_eq!(
+        final_audit["tool_proxy_calls"], 1,
+        "le Tool Proxy C15 ne doit être appelé qu'une seule fois : {final_audit:?}"
+    );
+}

@@ -29,7 +29,9 @@ use crate::isolation::{
     PreparedLaunchCommand, SandboxProbeOutcome, StrictIsolationSpec, prepare_strict_launch_command,
 };
 #[cfg(target_os = "macos")]
-use crate::isolation::{MACOS_SEATBELT_PROFILE_FILENAME, render_macos_seatbelt_profile};
+use crate::isolation::{
+    MACOS_SEATBELT_PROFILE_FILENAME, render_macos_seatbelt_profile_with_program,
+};
 use crate::manifest::{
     CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME,
     HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest, ResourceKind,
@@ -94,8 +96,10 @@ fn build_strict_service_confinement(
 ) -> Result<ConfinementArtifact, ProcessHostError> {
     #[cfg(target_os = "macos")]
     {
-        let _ = spec;
-        let seatbelt_profile = render_macos_seatbelt_profile(&plan.confinement)?;
+        let seatbelt_profile = render_macos_seatbelt_profile_with_program(
+            &plan.confinement,
+            Some(Path::new(&spec.program)),
+        )?;
         let digest = Sha256Digest::from_bytes(seatbelt_profile.as_bytes());
         Ok(ConfinementArtifact {
             backend_name: "macos-seatbelt",

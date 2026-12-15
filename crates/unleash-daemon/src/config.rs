@@ -201,10 +201,18 @@ pub struct DaemonConfig {
     /// Autorise `http://` sur loopback explicite pour l'adaptateur AI-Guard
     /// (tests d'intégration locaux uniquement ; défaut `false`, HTTPS exigé sinon).
     pub allow_loopback_http_guard: bool,
+    /// Endpoint AI-Guard épinglé en `guard_required` pour toute la vie du processus
+    /// (`unleashd --pinned-guard-endpoint`, posé par `unleash worker persistent-ui`) : toute autre
+    /// configuration Guard est refusée à la mutation et à l'autorisation. Défaut `None`.
+    pub pinned_guard_endpoint: Option<String>,
     /// Secrets canaris additionnels à expurger des journaux terminal et à transmettre via `canaries.secret` (`SEC-001`).
     pub terminal_canary_secrets: Vec<unleash_platform::keyring::SecretString>,
     /// Versions locales disponibles de compilateur, d'évaluateur et de catalogue (`REQ-ROLE-005`).
     pub supported_execution_versions: ExecutionVersionsAvailability,
+    /// `RestoreBackup` activable sur cette racine (défaut `true`). `unleashd` le désactive sous
+    /// `--persist-sync-dir` : la base restaurée sous `restored/<cid>` n'y serait ni publiée ni
+    /// adoptée, et la source figée en `read_only_recovery` serait réhydratée à chaque pod.
+    pub restore_activation_supported: bool,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -248,8 +256,10 @@ impl Default for DaemonConfig {
             )),
             connector_runtime: Arc::new(crate::connector_runtime::ConnectorRuntimeConfig::default()),
             allow_loopback_http_guard: false,
+            pinned_guard_endpoint: None,
             terminal_canary_secrets: Vec::new(),
             supported_execution_versions: ExecutionVersionsAvailability::default(),
+            restore_activation_supported: true,
         }
     }
 }

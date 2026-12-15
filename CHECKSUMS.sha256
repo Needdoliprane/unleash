@@ -131,10 +131,10 @@ f31af798bcabf9ce4883f246c26aeeb09533bf2380b0b7a54f814953780042fa  .claude/archit
 67ddcadb72fe1682b2b9b6f2d882fd14c54d4e659099fe2645ec70da3be8cca9  .claude/architecture/adr/ADR-21-mysql-persistence.md
 460cb60a10b4648b3f8c4a6f62eab244339481755a217ca9ad3cdf6906a4a711  .claude/architecture/adr/ADR-23-current-database-schema.md
 f18d5d2b8f8f4513363fbfbef256856a7f1977b05313a6541512e330280e1420  .claude/architecture/adr/ADR-24-aifm-worker-pull.md
-5bb612451f9f3b77e7644a224fa932040e957d046cc8ba2238eb7aa6c546ef4f  .claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md
+be3525cba3646c3ca147d3a9f51a20e8567829d02ca48d93271111f87376d677  .claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md
 6b7dd92c6421c8307e65e78cbf2811ffc0faa157ecf5f7d981141ce232a2d411  .claude/architecture/adr/ADR-26-event-scale-redundancy-nats.md
-381b92e774b586d84131586719924d9e31969d8980cc495194a3c222ef9e8f01  .claude/architecture/adr/ADR-27-remote-web-ui.md
-f54602346a31025f8bb697f22b963450291e0b03f401c9a6258748e2eced5bab  .claude/architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md
+a701aa1eee2eb9f165008861d2b0821037792ef4a7820efcfadeab2e04bf68bf  .claude/architecture/adr/ADR-27-remote-web-ui.md
+10c65c0c1d18920a3f95435618912e903fe049f8a0a00c754141de93510975e7  .claude/architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md
 e5bd3c25f977677f69f1d380aa7cc5331bb102856f3fbdc79bade85510f5180e  .claude/architecture/adr/README.md
 ff8d58cd8af7133dc77115acbcc6689bbb6a954f99c0f84aa1263d87ae1a307c  .claude/architecture/automation-artifact-model.md
 103957ea6a997435aad0f73e103e0bc92a2916836a964d8f57292bb2855cef57  .claude/architecture/automation-execution-profile.md
@@ -213,7 +213,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 cb0bfb00563d4d7f2509201c22fd5eb325b566ecd43a4b81c93a3caded080301  .claude/catalog/design-catalog.json
 a315a92a18c8b9883e0e046db309139a31e6de1b21b74c94f291b312994a6995  .claude/catalog/operations.json
-656b767796e1540658c7aa1af66c14388621b35ab90037bb8cb8ec3ddebbf514  .claude/catalog/package-manifest.json
+00ac7d61c6385162cfbc006f1834276d93d60c251103fa3ffcc9cd4850ada2a7  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -557,7 +557,7 @@ c9738f705ee45e9efe05d15c0779ae65d82a775ca4a47f9a7aa81c145458a5bb  .claude/specs/
 0a903b00e2c9eb233fc9578b49f67fab7478f58f1b08e57122140638d8527fb4  .claude/specs/local-models.md
 97333fd8dabb2dc66602cce3249504939d162e0f069d8334c8e9b9eee33beda3  .claude/specs/model-routing.md
 1fe4c30fccd80591fabe6e2f4ebee9bcbf1553e51627fbe44e3628b8dc6b53e0  .claude/specs/product-requirements.md
-429c9cb84b559657313c022cc7ff00f47125a2e414c786e014d88f68f4c65173  .claude/specs/remote-web-ui.md
+20093702f1cdf5bf6749eae246f41ef1ebc8d596577d0684daa8c4e246ee426c  .claude/specs/remote-web-ui.md
 9d1ca27a68a5a62db3e8cde2798ec83e252e27ab883b33097a11cc71e90aa62a  .claude/specs/reusable-automations.md
 aaf36906b508ec31c47e88d26d860a83fb04e6740cb4749069928a6eac185b2c  .claude/specs/role-registry.md
 0c40053789ef81dbd6ab9007997706debbd322c7d8dc1e3d8fdab69ae6a893ad  .claude/specs/scheduling.md
@@ -566,7 +566,7 @@ d4c4ebc3616e024ce8a21679d40ada9307e2d49fe953f26e29fac52a2e98a1a4  .claude/specs/
 b4940161ff10860dd73779a96a2047778a8241062768404054c14e67224d902e  .claude/specs/skills-and-roles.md
 551cfec6d1bee01ad4eadf7f165d3326adab7175ba5ead06f3733c9f4b9063f6  .claude/specs/terminal-management.md
 5ffa7a32b35c4ec7c56c69853d46ee12020f4f411cd0bfdd661f59de027c035b  .claude/specs/traceability.md
-ca80360aaff73ac8292a6938a5904768dce5b1e27b0a5e08e3acf509210647bf  .claude/specs/worker-missions-v2.md
+5efbe9ad03dc3a9c4730d340ce03e5d8e48f3fb59bd760c8aec93f5dec0fefe8  .claude/specs/worker-missions-v2.md
 811a5a6e01364b4cb002abd45f9306385761e3239c6b00ccc28152d757801f36  .claude/specs/workflow-compiler.md
 02fdc924f6a8a2c61dfeb03c6000eb78d7e5433b0ff52ab50f334f115f680414  .claude/specs/workflow-engine.md
 62279a0302d8a858726dd3c98ff514f31c225808c37df43f98606c606049bc91  .claude/testing/acceptance-scenarios.md

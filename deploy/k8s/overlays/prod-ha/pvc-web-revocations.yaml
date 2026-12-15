@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Registre partagé des session_id révoqués (session_revocation_file) monté par chaque réplica Web.
+# RWX obligatoire (3 Pods sur 3 nœuds). StorageClass à confirmer par ovtp-ops avant toute promotion.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unleash-web-revocations-rwx
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: session-revocations
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: truenas-nfs-qa
+  resources:
+    requests:
+      storage: 64Mi

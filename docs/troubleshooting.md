@@ -54,3 +54,7 @@ make reset CONFIRM=1
 make quickstart
 ```
 `make reset` requiert `CONFIRM=1`, vérifie que `DATA_ROOT` ne pointe ni sur `/`, ni sur `$HOME`, ni sur le dépôt, arrête les processus locaux puis supprime uniquement `$(DATA_ROOT)` et les volumes Docker `unleash-local` (jamais `ovtp_ops_pg_data` ni aucun autre service).
+
+## Lien de lancement requis (`auth_mode = none` local)
+
+En mode local loopback (`make up` / `make quickstart` / `unleash web serve --auth-mode none`), ouvrir `http://127.0.0.1:7432/` sans cookie ni fragment affiche *Lien de lancement requis* : c’est la protection anti-élévation inter-UID (`OPUS-024`). Ouvrez le lien complet `http://127.0.0.1:7432/#unleash_launch=…` affiché au démarrage ou lisez le jeton `0600` dans `$(DATA_ROOT)/runtime/unleash-web.launch-token`. Une fois la session ouverte, le cookie suffit pour les rechargements de page.

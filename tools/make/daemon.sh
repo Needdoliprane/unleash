@@ -58,10 +58,10 @@ start_web_bg() {
     require_dist
 
     if is_pid_running "$WEB_PID_FILE" "unleash" && web_status_ok "$WEB_PORT"; then
-        echo "[web] Déjà actif sur http://127.0.0.1:$WEB_PORT (PID $(cat "$WEB_PID_FILE"))"
+        echo "[web] Déjà actif (PID $(cat "$WEB_PID_FILE")) → $(web_launch_url)"
         return 0
     fi
-    rm -f "$WEB_PID_FILE"
+    rm -f "$WEB_PID_FILE" "$WEB_LAUNCH_TOKEN_FILE"
 
     if port_is_listening "$WEB_PORT"; then
         echo "[web] ERREUR : le port 127.0.0.1:$WEB_PORT est déjà utilisé par un autre processus." >&2
@@ -85,12 +85,13 @@ start_web_bg() {
     nohup "$BIN_DIR/unleash" --socket "$SOCKET_PATH" web serve \
         --listen "127.0.0.1:$WEB_PORT" \
         --auth-mode none \
+        --launch-token-file "$WEB_LAUNCH_TOKEN_FILE" \
         --dist-dir "$SERVE_DIST_DIR" >"$WEB_LOG" 2>&1 &
     w_pid=$!
     echo "$w_pid" >"$WEB_PID_FILE"
 
     if wait_for_web_ok "$WEB_PORT" 40; then
-        echo "[web] Prêt (PID $w_pid) → http://127.0.0.1:$WEB_PORT/api/v1/auth/status (HTTP 200)"
+        echo "[web] Prêt (PID $w_pid) → $(web_launch_url)"
     else
         echo "[web] Échec au démarrage sur 127.0.0.1:$WEB_PORT. Dernières lignes de $WEB_LOG :" >&2
         tail -n 30 "$WEB_LOG" >&2 || true
@@ -151,7 +152,7 @@ cmd_up() {
     start_daemon_bg
     start_web_bg
     echo "[up] Stack locale active :"
-    echo "  Web UI : http://127.0.0.1:$WEB_PORT"
+    echo "  Web UI : $(web_launch_url)"
     echo "  Socket : $SOCKET_PATH"
 }
 
@@ -181,12 +182,13 @@ cmd_quickstart() {
     echo "[quickstart] Smoke check rapide..."
     "$BIN_DIR/unleash" --socket "$SOCKET_PATH" --json status >/dev/null
     "$BIN_DIR/unleash" --socket "$SOCKET_PATH" --json project list >/dev/null
-    python3 - "$WEB_PORT" <<'PY'
+    python3 - "$WEB_PORT" "$WEB_LAUNCH_TOKEN_FILE" <<'PY'
 import json, sys, urllib.request
-port = int(sys.argv[1])
-with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/auth/status", timeout=3) as r:
+port, tok = int(sys.argv[1]), open(sys.argv[2], encoding="utf-8").read().strip()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/auth/status", headers={"Authorization": f"Bearer {tok}"})
+with urllib.request.urlopen(req, timeout=3) as r:
     body = json.loads(r.read().decode("utf-8"))
-    assert r.status == 200 and body.get("auth_mode") is not None, body
+    assert r.status == 200 and body.get("authenticated") is True, body.get("auth_mode")
 PY
     dt=$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "$t0")
 
@@ -195,7 +197,7 @@ PY
 +-------------------------------------------------------------------------+
 | OVPT Unleash — Prêt en ${dt}s !                                         |
 +-------------------------------------------------------------------------+
-| Navigateur (Web UI) : http://127.0.0.1:${WEB_PORT}                      |
+| Navigateur (Web UI) : $(web_launch_url)
 | Socket Daemon       : ${SOCKET_PATH}
 | Logs                : ${RUNTIME_DIR}/unleashd.log & unleash-web.log
 +-------------------------------------------------------------------------+
@@ -280,6 +282,7 @@ cmd_backup() {
 
 cmd_down() {
     stop_pid_file "$WEB_PID_FILE" "unleash" "unleash-web"
+    rm -f "$WEB_LAUNCH_TOKEN_FILE"
     if [ -S "$SOCKET_PATH" ] && [ -x "$BIN_DIR/unleash" ]; then
         "$BIN_DIR/unleash" --socket "$SOCKET_PATH" daemon stop >/dev/null 2>&1 || true
         i=0
