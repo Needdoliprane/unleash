@@ -277,6 +277,27 @@ describe("Lot 3 — Correctifs architecture & modernisation UI 2026", () => {
         Object.assign(new Error("Accès refusé"), { code: "CapabilityDenied" }),
       ),
     ).toBe(false);
+    // BUG-M58-06 : un OutcomeUnknown métier (reason_code non nul, ex. GIT_OUTCOME_UNKNOWN)
+    // provient d'un daemon vivant et ne doit jamais déclencher flagTransportDrop().
+    expect(
+      isTransportDisconnectError(
+        Object.assign(new Error("Issue du CAS Git à réconcilier"), {
+          code: "OutcomeUnknown",
+          reason_code: "GIT_OUTCOME_UNKNOWN",
+          retry_class: "after_reconciliation",
+        }),
+      ),
+    ).toBe(false);
+    // Un OutcomeUnknown de transport sans reason_code reste classé comme rupture transport.
+    expect(
+      isTransportDisconnectError(
+        Object.assign(new Error("Connexion IPC interrompue"), {
+          code: "OutcomeUnknown",
+          reason_code: null,
+          retry_class: "after_reconciliation",
+        }),
+      ),
+    ).toBe(true);
 
     const transport = new FixtureTransport({});
     render(

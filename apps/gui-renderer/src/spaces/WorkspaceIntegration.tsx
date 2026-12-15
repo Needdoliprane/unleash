@@ -140,12 +140,17 @@ export function WorkspaceIntegration({
   const submitted = useRef<{ target: string; selection: string } | null>(null);
   const command = useSpaceCommand(transport, (operation, receipt) => {
     if (operation === "PrepareIntegration" && submitted.current) {
+      const candidatePrefix = "integration-candidate:";
+      const candidateId =
+        receipt.result_ref && receipt.result_ref.startsWith(candidatePrefix)
+          ? receipt.result_ref.slice(candidatePrefix.length)
+          : receipt.aggregate_id;
       setPrepared({
-        id: receipt.aggregate_id,
+        id: candidateId,
         revision: receipt.new_revision,
         ...submitted.current,
       });
-      onPrepared(receipt.aggregate_id);
+      onPrepared(candidateId);
     }
     if (operation === "PublishIntegration") setPrepared(null);
     onChange();

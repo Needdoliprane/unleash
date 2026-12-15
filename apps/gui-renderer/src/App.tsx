@@ -153,7 +153,7 @@ type WebAuthProbeState = "pending" | "ready" | "unreachable";
 export function isTransportDisconnectError(error: unknown): boolean {
   const details = extractErrorDetails(error);
   if (details.code === "OutcomeUnknown") {
-    return true;
+    return details.reasonCode === null;
   }
   if (details.code !== null && details.code !== "InternalFailure") {
     return false;

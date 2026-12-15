@@ -151,6 +151,10 @@ CATALOGUE_DEMOS = [
     ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) & Approbation GuardPort v1.1 Scopée `ws-rh` (M58)", "36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson.spec.ts", "Cycle complet `unleash worker {pair,run,resume}` mTLS C12/C15 (Pod 1 `ws-rh` B, double refus fail-closed Pod 2 `ws-rd` D, Pod 2 B `Allow`/`exit 7`/`Deny`) + Atelier confiné `ws-rh` affichant le badge Workspace sur carte & panneau d'examen GuardPort v1.1 (`UX-M58-06`)"),
     ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle Missions & Publication Studio (M58)", "37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts", "Preuve de l'autorité unique : `unleash` CLI -> GUI SSE live sans `F5`, adoption vrai dépôt Git (`WorkspaceAddForm`) + diff CodeMirror dynamique, cycle Missions (`Assign`/`Pause`/`Resume` + échange UTF-8) & chaîne complète Découverte -> `PublishSkillVersion`"),
     ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "38 — Stress 3 Runs Concurrents (`INV-035` 5/50), Annulation à Chaud, `ValidateBackup` & `CompareReports` (M58)", "38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports.spec.ts", "3 workflows 450 lots lancés simultanément sous `INV-035` (Run B annulé à chaud en vol, Runs A & C `100 %`, `0` slot/worker bloqué), validation cryptographique SHA-256 `ValidateBackup` & comparaison structurée `CompareReports` Avant/Après"),
+    ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "39 — Intégration Git CAS Réelle, Issue Inconnue (`INV-027` `.lock`), `Actions à réconcilier` & `RestoreBackup` (M58 v4)", "39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover.spec.ts", "`PrepareIntegration` -> `PublishIntegration` vérifié sur disque (`git rev-parse`), `GitOutcomeUnknown` authentique via `.lock` + refus retry aveugle, réconciliation live (`ReconcileAction` + `ResolveActionOutcome`) & remise de restauration exclusive (`RestoreBackup`)"),
+    ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "40 — Hiérarchie Agents `N+2 → N+1 → N`, Gouvernance Live, Conflit 2 Onglets `409` & `MissionDependencies` (M58 v4)", "40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts", "Rôle publié + création manuelle `N+2`/`N+1`/`N` dans `Agents`, `SuspendSubject` -> `F5` -> `ResumeSubject` -> `RevokeSubject`, conflit optimiste 2 onglets (`expected_revision` -> `409 REVISION_CONFLICT`, 0 résurrection) & `MissionDependencies` (`m1 → m2` + rejet cycle `DependencyCycle`)"),
+    ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "41 — Shards `ADR-26` (`unleash worker batch` mTLS C12 : `DLQ`, Circuit-Breaker, Reprise, Fencing) & Atelier `ws-rh` (M58 v4)", "41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live.spec.ts", "Pipeline mTLS C12 `/shard-context` -> `/item-commit` -> `/batch-report` avec `X-Request-Digest` RFC 8785 : isolation `DLQ` + `outcome_unknown`, ouverture réelle du circuit-breaker (`0` item exécuté après bascule), reprise `--resume-after-index`, fencing `409`, rejet cross-tenant & Atelier confiné `ws-rh` Budgets/Capacité"),
+    ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "42 — Parité Triple-Client (`CLI` + `TUI` PTY + `Web`), Supply-Chain Ed25519 (`ADR-14`), Connecteurs & Budgets USD (M58 v4)", "42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts", "Preuve `INV-002` (CLI + TUI Ratatui en PTY réel + Web UI sur le même `unleashd`), `unleash update check` Ed25519 RFC 8785 (valide/tamper 1-bit/downgrade/canal), `Connecteurs`, plafond USD global Recharts & cycle `DeprecateSkillVersion` -> `RevokeSkillVersion` -> `CreateRoleDraft` + `F5`"),
 ]
 
 
@@ -2315,6 +2319,54 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B4": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Respect strict des bornes d'admission globale INV-035 (5/50) sans sixième place cachée"),
             "B5": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "0 worker actif et 0 réservation d'admission bloquée dans SQLite v35 après stress 3 runs + hot-cancel + F5"),
             "B6": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Comparaison structurée Avant/Après auditable sur les exécutions et sauvegardes du ledger d'autorité"),
+        },
+    },
+    {
+        "feature_id": "F-M58-GIT-CAS-RECONCILE-RESTORE",
+        "feature": "Intégration Git CAS, Issue Inconnue (INV-027), Réconciliation Live & RestoreBackup (M58 v4)",
+        "branches": {
+            "B1": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "PrepareIntegration -> PublishIntegration ff_only vérifié directement sur disque via git rev-parse"),
+            "B2": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Cycle complet Actions à réconcilier : ReconcileAction (unknown) -> ResolveActionOutcome (abandon_effect) -> 0 en attente après F5"),
+            "B3": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Verrou .git/refs/heads/integration.lock provoquant un GitOutcomeUnknown authentique sans corruption du dépôt"),
+            "B4": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "INV-026/INV-027 : refus fail-closed de tout retry aveugle sur issue inconnue + confirmation explicite avant ResolveActionOutcome & RestoreBackup"),
+            "B5": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "RestoreBackup -> remise exclusive sûre (read_only_recovery) sans écrasement silencieux + SQLite v35 0 worker orphelin"),
+            "B6": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Traçabilité complète des actions externes, candidats Git et sauvegardes dans le ledger SQLite d'autorité"),
+        },
+    },
+    {
+        "feature_id": "F-M58-AGENTS-GOVERNANCE-2TABS",
+        "feature": "Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conflit 2 Onglets 409 & MissionDependencies (M58 v4)",
+        "branches": {
+            "B1": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Publication rôle gouverné + création manuelle N+2 bootstrap -> N+1 -> N dans Agents + graphe SVG HierarchyDiagram"),
+            "B2": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Cycle complet gouvernance : SuspendSubject -> F5 (Suspendu) -> ResumeSubject (Actif) -> RevokeSubject (Révoqué définitif)"),
+            "B3": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "RequestDependency valide (m1 -> m2) inspecté dans MissionDependencies + rejet cycle inverse m2 -> m1 (DependencyCycle)"),
+            "B4": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Révocation irréversible d'un agent N (0 résurrection possible sur révision périmée)"),
+            "B5": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Conflit optimiste réel entre 2 onglets concurrents (expected_revision périmée -> HTTP 409 REVISION_CONFLICT)"),
+            "B6": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Cloisonnement hiérarchique par projet et rôle publié gouverné dans le ledger SQLite v35"),
+        },
+    },
+    {
+        "feature_id": "F-M58-BATCH-ADR26-CB-DLQ",
+        "feature": "Shards ADR-26 (unleash worker batch mTLS C12 : DLQ, Circuit-Breaker, Reprise, Fencing) & Atelier ws-rh (M58 v4)",
+        "branches": {
+            "B1": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Pipeline mTLS C12 /shard-context -> /item-commit -> /batch-report avec X-Request-Digest RFC 8785 vérifié"),
+            "B2": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Isolation par item : failed_dlq & outcome_unknown (INV-035) isolés sans contaminer les items sains + ajustement capacité 5 -> 12 -> 5"),
+            "B3": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Ouverture réelle du circuit-breaker ADR-26 (2/3 >= 50 %) : items 3..5 skipped_circuit_open (0 commit serveur)"),
+            "B4": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Fencing 409 STALE_ATTEMPT_FENCED (0 rapport) + rejet cross-tenant TENANT_B != TENANT_A (0 commit)"),
+            "B5": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Reprise post-crash --resume-after-index 0 (at-most-once, seul item 1 exécuté) + persistance F5 Atelier ws-rh"),
+            "B6": ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "Confinement Workspace : Ressources Humaines (0 UUID brut) derrière proxy HMAC v2 AI-Guard"),
+        },
+    },
+    {
+        "feature_id": "F-M58-TRIPLE-CLIENT-ED25519",
+        "feature": "Parité Triple-Client (CLI + TUI PTY + Web), Supply-Chain Ed25519 (ADR-14), Connecteurs & Budgets USD (M58 v4)",
+        "branches": {
+            "B1": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "INV-002 : CLI + TUI Ratatui en PTY macOS réel + Web UI connectés au même daemon unleashd Unix 0600"),
+            "B2": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Cycle complet Studio : DeprecateSkillVersion -> RevokeSkillVersion -> CreateRoleDraft + plafond USD global 25,00 $US + F5"),
+            "B3": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "ADR-14 / Q-16 : unleash update check Ed25519 valide PASS, rejet 1-bit tamper, rejet downgrade 0.9.0 & rejet canal beta sur stable"),
+            "B4": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Connecteurs documentaires (scopes lisibles FR, 0 secret en clair) & TUI q quitte sans arrêter le daemon"),
+            "B5": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Persistance F5 confirmée sur compétence révoquée, brouillon de rôle et budget USD global (SQLite v35 0 orphelin)"),
+            "B6": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Unicité du ledger d'autorité partagé entre 3 interfaces indépendantes sans divergence d'état"),
         },
     },
 ]
