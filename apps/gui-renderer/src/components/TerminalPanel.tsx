@@ -9,6 +9,7 @@ import { Button } from "react-aria-components";
 import { buildSendTerminalInputCommand } from "../ipc/terminalInput";
 import type { CommandReceipt, TerminalProjection, TransportAdapter } from "../ipc/types";
 import { extractErrorDetails } from "../spaces/shared";
+import { formatPlainTerminalLog } from "../spaces/terminals/terminalReads";
 
 /**
  * Intercepter `document.createElement("style")` pour que le moteur DOM de xterm.js
@@ -675,7 +676,7 @@ export function TerminalPanel({
       <details className="local-disclosure terminal-text-view">
         <summary>Sortie en texte</summary>
         <pre className="mono space-code-preview" aria-label="Journal textuel borné du terminal">
-          {lines.join("\n")}
+          {formatPlainTerminalLog(lines)}
         </pre>
       </details>
 

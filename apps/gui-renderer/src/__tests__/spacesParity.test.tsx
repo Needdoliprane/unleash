@@ -1356,7 +1356,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(transport.commands("RefreshResource")).toHaveLength(1);
   });
 
-  it("ReportsSpace : lit les rapports, compare et soumet RepairAutomation", async () => {
+  it("ReportsSpace : lit les rapports, compare et soumet RepairAutomation avec source_automation_version_id (BUG-M58-07)", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
@@ -1369,6 +1369,24 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
             scope: PROJECT_ID,
           },
         ]),
+        SearchAutomations: okQuery({
+          items: [
+            {
+              automation_id: "auto.asterive.finops",
+              version: 1,
+              mode: "replay",
+              model_policy: "forbidden",
+              status: "published",
+            },
+          ],
+          next_cursor: null,
+        }),
+        GetAutomationVersion: okQuery({
+          automation_version_id: "av-asterive-finops-v1",
+          entry_id: "auto.asterive.finops",
+          version: 1,
+          modes: [{ automation_mode: "replay" }],
+        }),
       },
       commands: {
         CreateReportSnapshot: ({ command_id, aggregate_id }) =>
@@ -1387,8 +1405,16 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     );
     expect(await screen.findByText(/Rapport M5/)).toBeInTheDocument();
     await user.click(screen.getByText("Réparation d’automatisation", { selector: "summary" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Demander une réparation" })).toBeEnabled();
+    });
     await user.click(screen.getByRole("button", { name: "Demander une réparation" }));
-    expect(transport.commands("RepairAutomation")).toHaveLength(1);
+    const repairCmds = transport.commands("RepairAutomation");
+    expect(repairCmds).toHaveLength(1);
+    expect(repairCmds[0]?.request.payload).toMatchObject({
+      source_automation_version_id: "av-asterive-finops-v1",
+      source_report_id: AGGREGATE_ID,
+    });
   });
 
   it("SettingsSpace : lit effective_isolation_mode=strict, utilise authority_generation pour SetSettings, et garde 0 input password", async () => {

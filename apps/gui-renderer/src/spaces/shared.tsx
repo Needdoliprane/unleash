@@ -398,6 +398,14 @@ export function formatEnumLabel(value: string): string {
     local_read: "Lecture locale",
     process_exec: "Exécution de processus",
     network_egress: "Sortie réseau",
+    pending: "En attente",
+    satisfied: "Satisfaite",
+    unsatisfied: "Non satisfaite",
+    open: "Ouvert",
+    closed: "Fermé",
+    reconciled: "Réconciliée",
+    abandoned: "Abandonnée",
+    disposed: "Traitée",
   };
   return labels[value] ?? value.replace(/_/g, " ");
 }
@@ -412,6 +420,12 @@ export function formatApprovalReason(reason: string, commandSummary?: string | n
   if (trimmed.startsWith("state:")) {
     const code = trimmed.slice("state:".length).trim();
     return formatEnumLabel(code);
+  }
+  if (/^[a-z][a-z0-9_]*$/u.test(trimmed)) {
+    const translated = formatEnumLabel(trimmed);
+    if (translated !== trimmed.replace(/_/g, " ")) {
+      return translated;
+    }
   }
   return trimmed;
 }

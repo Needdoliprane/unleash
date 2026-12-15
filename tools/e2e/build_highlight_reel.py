@@ -36,6 +36,10 @@ REEL_CLIPS: list[tuple[str, float, float]] = [
     ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", 4.0, 8.0),
     ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", 4.0, 8.0),
     ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", 4.0, 8.0),
+    ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", 4.0, 8.0),
+    ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", 4.0, 8.0),
+    ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", 4.0, 8.0),
+    ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", 4.0, 8.0),
     ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 7.0),
 ]
 

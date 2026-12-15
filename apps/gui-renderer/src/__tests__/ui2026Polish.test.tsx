@@ -15,8 +15,11 @@ import {
   writeThemePreference,
   writeUiScalePreference,
 } from "../ipc/uiPreferences";
+import { MissionsSpace } from "../spaces/MissionsSpace";
 import { OverviewSpace } from "../spaces/OverviewSpace";
 import { DisplaySettings } from "../spaces/settings/DisplaySettings";
+import { formatApprovalReason, formatEnumLabel } from "../spaces/shared";
+import { TerminalsSpace } from "../spaces/TerminalsSpace";
 import { FixtureTransport } from "../test/fixtureTransport";
 import appCssRaw from "virtual:app-css";
 import hierarchyPanelCssRaw from "virtual:hierarchy-panel-css";
@@ -434,5 +437,105 @@ describe("Lot 3 — Correctifs architecture & modernisation UI 2026", () => {
   it("supprime Arial et Courier New des feuilles tokens.css et app.css", () => {
     expect(tokensCssRaw).not.toMatch(/Arial|Courier New/i);
     expect(appCssRaw).not.toMatch(/Arial|Courier New/i);
+  });
+
+  it("UX-M58-10 & UX-M58-11 : traduit les états de dépendance (pending/satisfied) et motifs bruts (outcome_unknown) en français", () => {
+    expect(formatEnumLabel("pending")).toBe("En attente");
+    expect(formatEnumLabel("satisfied")).toBe("Satisfaite");
+    expect(formatEnumLabel("unsatisfied")).toBe("Non satisfaite");
+    expect(formatApprovalReason("outcome_unknown")).toBe("Issue inconnue");
+    expect(formatApprovalReason("state:outcome_unknown")).toBe("Issue inconnue");
+    expect(formatApprovalReason("Effet incertain abandonné après audit")).toBe(
+      "Effet incertain abandonné après audit",
+    );
+  });
+
+  it("UX-M58-12 : nettoie les séquences ANSI CSI/OSC dans Historique du terminal (TerminalsSpace)", async () => {
+    const user = userEvent.setup();
+    const TERMINAL_ID = "00000000-0000-4000-8000-000000000t01".replace("t", "1");
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Astérive", revision: 1 }]),
+        ListProcesses: okQuery([
+          {
+            terminal_id: TERMINAL_ID,
+            process_run_uuid: "proc-ansi-1",
+            cwd_canonical: "/tmp/asterive",
+            state: "live",
+            fence: 1,
+            control_revision: 1,
+          },
+        ]),
+        InspectRecovery: okQuery([]),
+        ReadTerminalLog: okQuery({
+          offset: 0,
+          next_offset: null,
+          lines: [
+            "\u001b[?1034hsh-3.2$ \u001b[Kecho ASTERIVE-OK\r",
+            "\u001b]0;xterm-title\u0007\u001b[32mASTERIVE-OK\u001b[0m",
+          ],
+        }),
+      },
+    });
+    const { container } = render(<TerminalsSpace transport={transport} />);
+    const historySummary = await screen.findByText("Historique du terminal", {
+      selector: "summary",
+    });
+    await user.click(historySummary);
+    await waitFor(() => {
+      const pres = container.querySelectorAll("pre.space-code-preview");
+      expect(pres.length).toBeGreaterThanOrEqual(2);
+      for (const pre of pres) {
+        expect(pre.textContent).toContain("ASTERIVE-OK");
+        expect(pre.textContent).not.toContain("[?1034h");
+        expect(pre.textContent).not.toContain("[K");
+        expect(pre.textContent).not.toContain("[32m");
+        expect(pre.textContent).not.toContain("xterm-title");
+      }
+    });
+  });
+
+  it("UX-M58-13 : humanise les décisions de mission (pas de token brut mission_decision (mission)) et affiche le motif", async () => {
+    const user = userEvent.setup();
+    const MISSION_ID = "00000000-0000-4000-8000-000000000e01";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Astérive", revision: 1 }]),
+        ListMissions: okQuery([
+          {
+            mission_id: MISSION_ID,
+            goal_id: "00000000-0000-4000-8000-000000000e02",
+            title: "Mission Conformité",
+            state: "active",
+            revision: 2,
+          },
+        ]),
+        ListAgents: okQuery([]),
+        ListDependencies: okQuery([]),
+        ListAlerts: okQuery([]),
+        ListDecisions: okQuery([
+          {
+            decision_id: "00000000-0000-4000-8000-000000000e03",
+            decision_kind: "mission_decision",
+            subject_kind: "mission",
+            title: "mission_decision (mission)",
+            verdict: "accept",
+            status: "succeeded",
+            reason: "Revue de conformité validée après déclassification DPO",
+          },
+        ]),
+      },
+    });
+    render(<MissionsSpace transport={transport} />);
+    const openDecisions = await screen.findByRole("button", { name: "Examiner une décision" });
+    await user.click(openDecisions);
+    const panel = await screen.findByRole("region", { name: "Décisions et approbations" });
+    expect(
+      await within(panel).findByText(/Décision de mission · Accepter la clôture/i),
+    ).toBeVisible();
+    expect(
+      within(panel).getByText("Revue de conformité validée après déclassification DPO"),
+    ).toBeVisible();
+    expect(within(panel).queryByText(/mission_decision/i)).not.toBeInTheDocument();
   });
 });

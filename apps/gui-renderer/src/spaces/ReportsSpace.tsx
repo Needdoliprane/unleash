@@ -32,10 +32,38 @@ import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
+  asRecord,
+  decodeRecordList,
   useProjectDirectory,
   useSpaceCommand,
   formatEnumLabel,
+  readNumber,
+  readOptionalString,
+  readString,
 } from "./shared";
+
+type RepairAutomationOption = {
+  readonly key: string;
+  readonly entryId: string;
+  readonly version: number;
+  readonly status: string;
+};
+
+function decodeRepairAutomations(value: unknown): RepairAutomationOption[] {
+  const seen = new Set<string>();
+  const rows: RepairAutomationOption[] = [];
+  for (const row of decodeRecordList(value, ["automations", "items"])) {
+    const entryId = readOptionalString(row, "automation_id") ?? readOptionalString(row, "id");
+    const status = readString(row, "status", "draft");
+    if (!entryId || (status !== "published" && status !== "deprecated")) continue;
+    const version = readNumber(row, "version", 1);
+    const key = `${entryId}@${String(version)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ key, entryId, version, status });
+  }
+  return rows;
+}
 
 function ReportStatus({ status }: { status: string }) {
   return (
@@ -136,6 +164,9 @@ export function ReportsSpace({
     nonce: null,
   });
   const [exportFormat, setExportFormat] = useState<"markdown" | "json">("markdown");
+  const [selectedRepairAutomationKey, setSelectedRepairAutomationKey] = useState<string | null>(
+    null,
+  );
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
@@ -182,6 +213,51 @@ export function ReportsSpace({
     decodeReportSnapshot,
     attempt,
   );
+  const automationsReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && activeProject && selectedReport
+        ? { project_id: activeProject, payload: {} }
+        : null,
+    [activeProject, daemonReady, selectedReport],
+  );
+  const automationsRead = useIpcRead(
+    transport,
+    "SearchAutomations",
+    automationsReq,
+    decodeRepairAutomations,
+    attempt,
+  );
+  const repairTargets =
+    automationsRead.state === "ready" ? automationsRead.data : (automationsRead.previousData ?? []);
+  const selectedRepairTarget =
+    repairTargets.find((item) => item.key === selectedRepairAutomationKey) ??
+    repairTargets[0] ??
+    null;
+  const repairVersionReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && activeProject && selectedRepairTarget
+        ? {
+            project_id: activeProject,
+            payload: {
+              entry_id: selectedRepairTarget.entryId,
+              version: selectedRepairTarget.version,
+            },
+          }
+        : null,
+    [activeProject, daemonReady, selectedRepairTarget],
+  );
+  const repairVersionRead = useIpcRead(
+    transport,
+    "GetAutomationVersion",
+    repairVersionReq,
+    asRecord,
+    attempt,
+  );
+  const repairAutomationVersionId =
+    repairVersionRead.state === "ready"
+      ? readOptionalString(repairVersionRead.data, "automation_version_id")
+      : null;
+  const noPublishedAutomation = automationsRead.state === "ready" && repairTargets.length === 0;
   const snapshot = snapshotRead.state === "ready" ? snapshotRead.data : null;
   const outcome = snapshot?.sections.find((section) => section.key === "outcome");
   const supportingSections =
@@ -208,6 +284,10 @@ export function ReportsSpace({
   const actionsEnabled = Boolean(
     activeProject && selectedReport && reportsRead.state === "ready" && !busy,
   );
+  const canRequestRepair =
+    actionsEnabled &&
+    !noPublishedAutomation &&
+    (repairTargets.length === 0 || repairAutomationVersionId !== null);
 
   return (
     <section className="catalog-page reports-space" aria-labelledby={headingId}>
@@ -371,14 +451,37 @@ export function ReportsSpace({
                   <p className="catalog-caption">
                     La demande ouvre une tâche séparée pour le rapport sélectionné.
                   </p>
+                  {repairTargets.length > 0 ? (
+                    <SmartField
+                      label="Automatisation à réparer"
+                      options={repairTargets.map((item) => ({
+                        value: item.key,
+                        label: `${item.entryId} · v${String(item.version)}`,
+                        description: formatEnumLabel(item.status),
+                        keywords: [item.entryId],
+                      }))}
+                      value={selectedRepairTarget?.key ?? ""}
+                      onValueChange={(value) => {
+                        setSelectedRepairAutomationKey(value || null);
+                      }}
+                    />
+                  ) : noPublishedAutomation ? (
+                    <p className="catalog-caption">
+                      Aucune automatisation publiée dans ce projet — publiez une automatisation
+                      avant de lancer une réparation.
+                    </p>
+                  ) : null}
                   <div className="space-actions">
                     <Button
                       className="control-button"
-                      isDisabled={!actionsEnabled}
+                      isDisabled={!canRequestRepair}
                       onPress={() => {
                         void cmd.submit("RepairAutomation", {
                           projectId: activeProject,
                           payload: {
+                            ...(repairAutomationVersionId
+                              ? { source_automation_version_id: repairAutomationVersionId }
+                              : {}),
                             source_report_id: selectedReport.reportId,
                             reason: "Réparation séparée après dérive observée",
                           },

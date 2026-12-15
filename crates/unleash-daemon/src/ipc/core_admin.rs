@@ -4511,7 +4511,7 @@ fn resolve_repo_root_scoped_conn(
     let mut wt_stmt = conn.prepare(
         "SELECT project_id, canonical_path
          FROM worktrees
-         WHERE repo_id = ?1
+         WHERE repo_id = ?1 AND state != 'retired'
          ORDER BY revision DESC, created_at_ms DESC",
     )?;
     let mut wt_rows = wt_stmt.query([repo_id])?;
@@ -8257,5 +8257,47 @@ mod workspace_repository_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn bug_m58_09_resolve_repo_root_skips_retired_worktree_and_falls_back_to_project_repo() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE worktrees (
+                worktree_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                canonical_path TEXT NOT NULL,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                repositories_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let pid = unleash_domain::ProjectId::from_uuid(uuid::Uuid::new_v4());
+        let repos_json = json!([
+            {"repo_id": "repo-retire", "root_path": "/repos/live-main", "default_branch": "main"}
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO projects (project_id, repositories_json) VALUES (?1, ?2)",
+            rusqlite::params![pid.to_string(), repos_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worktrees (worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
+             VALUES ('wt-retired', ?1, 'repo-retire', '/repos/deleted-worktree', 'retired', 2, 2000)",
+            rusqlite::params![pid.to_string()],
+        )
+        .unwrap();
+
+        let resolved = super::resolve_repo_root_scoped_conn(&conn, "repo-retire", Some(pid), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved, std::path::PathBuf::from("/repos/live-main"));
     }
 }
