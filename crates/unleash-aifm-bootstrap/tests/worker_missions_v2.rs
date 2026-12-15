@@ -2582,6 +2582,10 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     assert_eq!(saved_ckpt["approval_request_id"], approval_req_id);
     assert_eq!(saved_ckpt["previous_evaluation_id"], prev_eval_id);
     assert_eq!(saved_ckpt["guard_approval_digest"], guard_approval_digest);
+    // OPUS-070 U1: Pod 1 emits validated connector_id, tool_name and action_summary to C12.
+    assert_eq!(saved_ckpt["connector_id"], "erp-mail");
+    assert_eq!(saved_ckpt["tool_name"], "connector.send_email");
+    assert_eq!(saved_ckpt["action_summary"], "mail:dest@example.invalid");
     let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
         .as_str()
         .unwrap()

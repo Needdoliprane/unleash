@@ -2720,7 +2720,8 @@ fn build_checkpoint_request_from_pending(
         pending.action_canonical_digest.clone(),
         pending.guard_approval_digest.clone(),
         pending.approval_expires_at,
-    )?;
+    )?
+    .with_c15_action_display(&blob)?;
     if let Some(scope) = data_workspace_scope {
         ckpt_req = ckpt_req.with_data_workspace_id(scope.data_workspace_id)?;
     }

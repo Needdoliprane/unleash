@@ -771,6 +771,15 @@ pub struct WorkerCheckpointRequest {
     /// Identifiant UUID optionnel du workspace métier/données (`ovpt.workspaces.v1`, Mandat 55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_workspace_id: Option<String>,
+    /// OPUS-070 : connecteur `C15` scellé dans le blob, que C12 lie à l'approbation (`WAITING_HUMAN_APPROVAL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    /// OPUS-070 : verbe d'action montré à l'approbateur (`^[A-Za-z0-9._:-]{1,128}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// OPUS-070 : périmètre cible expurgé montré à l'approbateur (`<= 512` caractères, zéro secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_summary: Option<String>,
 }
 
 /// Alias `OpenAPI` canonique de [`WorkerCheckpointRequest`].
@@ -814,6 +823,9 @@ impl WorkerCheckpointRequest {
             guard_approval_digest,
             approval_expires_at,
             data_workspace_id: None,
+            connector_id: None,
+            tool_name: None,
+            action_summary: None,
         };
         req.validate()?;
         Ok(req)
@@ -834,8 +846,53 @@ impl WorkerCheckpointRequest {
         Ok(self)
     }
 
+    /// OPUS-070 : recopie et valide depuis le blob scellé le connecteur, le verbe et le périmètre
+    /// montrés à l'approbateur `C15` (`WAITING_HUMAN_APPROVAL`).
+    ///
+    /// Toute forme incomplète (champ absent, vide, blanc, hors grammaire ou porteur de secret) est
+    /// refusée en fail-closed avant émission vers `C12`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si l'un des trois champs manque, sort de la
+    /// grammaire `C12` ou contient un marqueur de secret.
+    pub fn with_c15_action_display(
+        mut self,
+        blob: &SuspendedCheckpointBlob,
+    ) -> Result<Self, BootstrapError> {
+        let connector_id =
+            blob.connector_id
+                .as_deref()
+                .ok_or_else(|| BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "WAITING_HUMAN_APPROVAL exige connector_id scellé dans le blob checkpoint",
+                    ),
+                })?;
+        let tool_name =
+            blob.action_verb
+                .as_deref()
+                .ok_or_else(|| BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "WAITING_HUMAN_APPROVAL exige tool_name (action_verb) scellé dans le blob checkpoint",
+                    ),
+                })?;
+        let raw_summary =
+            blob.target_scope
+                .as_deref()
+                .ok_or_else(|| BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "WAITING_HUMAN_APPROVAL exige action_summary (target_scope) scellé dans le blob checkpoint",
+                    ),
+                })?;
+        validate_scrubbed_event_text("action_summary", raw_summary, 512)?;
+        self.connector_id = Some(connector_id.to_owned());
+        self.tool_name = Some(tool_name.to_owned());
+        self.action_summary = Some(raw_summary.trim().to_owned());
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Construit et vérifie une requête `/checkpoint` en état `PAUSED_RETRYABLE`
-    /// en omettant strictement les 6 champs d'approbation.
+    /// en omettant strictement les 9 champs d'approbation et d'affichage `C15`.
     ///
     /// # Errors
     /// Retourne [`BootstrapError::IntegrityViolation`] si le payload ou le digest est invalide.
@@ -861,6 +918,9 @@ impl WorkerCheckpointRequest {
             guard_approval_digest: None,
             approval_expires_at: None,
             data_workspace_id: None,
+            connector_id: None,
+            tool_name: None,
+            action_summary: None,
         };
         req.validate()?;
         Ok(req)
@@ -968,7 +1028,32 @@ impl WorkerCheckpointRequest {
                 }
             }
         }
+        self.validate_c15_action_display()?;
         let _ = encode_bounded_utf8_request_with_limit(self, MAX_CHECKPOINT_REQUEST_BYTES)?;
+        Ok(())
+    }
+
+    /// OPUS-070 : champs `C15` d'affichage, admis seulement en `WAITING_HUMAN_APPROVAL` et bornés comme `C12`.
+    fn validate_c15_action_display(&self) -> Result<(), BootstrapError> {
+        let present = [&self.connector_id, &self.tool_name, &self.action_summary];
+        if self.checkpoint_state == CheckpointState::PausedRetryable
+            && present.iter().any(|f| f.is_some())
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from(
+                    "PAUSED_RETRYABLE interdit connector_id, tool_name et action_summary",
+                ),
+            });
+        }
+        if let Some(ref cid) = self.connector_id {
+            validate_connector_id(cid, "connector_id")?;
+        }
+        if let Some(ref verb) = self.tool_name {
+            validate_evaluation_id(verb, "tool_name")?;
+        }
+        if let Some(ref scope) = self.action_summary {
+            validate_scrubbed_event_text("action_summary", scope, 512)?;
+        }
         Ok(())
     }
 }
@@ -2689,5 +2774,181 @@ mod tests {
             );
         }
         assert!(decode_resume_context_strict(tampered_sha.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn opus_070_checkpoint_request_admits_c15_display_fields() {
+        // AIFM C12 (v2_ops.rs handle_save_checkpoint) accepts these three keys; Unleash must emit & admit them.
+        let wire = serde_json::json!({
+            "schema_version": "aifm.worker.checkpoint.save.v2",
+            "mission_id": "11110000-4000-8000-0000-000000000001",
+            "attempt_id": "22210000-4000-8000-0000-000000000001",
+            "step_id": "step-erp-write",
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": format!("sha256:{}", "c".repeat(64)),
+            "checkpoint_payload_b64": "e30=",
+            "connector_id": "erp",
+            "tool_name": "erp.order_calibration",
+            "action_summary": "project:demo"
+        });
+        let parsed = serde_json::from_value::<WorkerCheckpointRequest>(wire);
+        assert!(parsed.is_ok(), "{parsed:?}");
+    }
+
+    fn sample_c15_checkpoint_blob(
+        m: Uuid,
+        a1: Uuid,
+        action_id: Uuid,
+        approval_req_id: &str,
+        prev_eval_id: &str,
+        action_digest: &str,
+    ) -> SuspendedCheckpointBlob {
+        SuspendedCheckpointBlob {
+            schema_version: String::from(SCHEMA_CHECKPOINT_BLOB_V2),
+            mission_id: m.hyphenated().to_string(),
+            attempt_id: Some(a1.hyphenated().to_string()),
+            mission_kind: Some(MissionKind::WorkflowRun),
+            run_id: None,
+            step_id: Some(String::from("step-erp-write")),
+            approval_request_id: approval_req_id.to_owned(),
+            action_id: action_id.hyphenated().to_string(),
+            previous_evaluation_id: prev_eval_id.to_owned(),
+            action_canonical_digest: action_digest.to_owned(),
+            guard_approval_digest: None,
+            approval_expires_at: None,
+            connector_id: Some(String::from("erp")),
+            action_verb: Some(String::from("erp.order_calibration")),
+            target_scope: Some(String::from(" project:demo ")),
+            action_payload: Some(serde_json::json!({ "sensor": "H25", "qty": 4 })),
+            local_state_cursor: None,
+            last_event_sequence: Some(2),
+            tenant_id: None,
+            data_workspace_id: None,
+        }
+    }
+
+    #[test]
+    fn opus_070_checkpoint_request_carries_sealed_c15_action_display() {
+        let m = Uuid::from_u128(0x1111_0000_4000_8000_0000_0000_0000_0001);
+        let a1 = Uuid::from_u128(0x2221_0000_4000_8000_0000_0000_0000_0001);
+        let action_id = Uuid::from_u128(0x4444_0000_4000_8000_0000_0000_0000_0004);
+        let approval_req_id = format!("appr_v1_{}", "a".repeat(32));
+        let prev_eval_id = String::from("eval-phase1-0001");
+        let action_digest = format!("sha256:{}", "c".repeat(64));
+        let blob = sample_c15_checkpoint_blob(
+            m,
+            a1,
+            action_id,
+            &approval_req_id,
+            &prev_eval_id,
+            &action_digest,
+        );
+        let (b64, digest) = blob.to_canonical_b64_with_digest().unwrap();
+        let req = WorkerCheckpointRequest::new_waiting_approval(
+            m,
+            a1,
+            String::from("step-erp-write"),
+            b64,
+            digest,
+            approval_req_id,
+            action_id,
+            prev_eval_id,
+            action_digest,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_c15_action_display(&blob)
+        .unwrap();
+        let req_json = serde_json::to_value(&req).unwrap();
+        for (key, want) in [
+            ("connector_id", "erp"),
+            ("tool_name", "erp.order_calibration"),
+            ("action_summary", "project:demo"),
+        ] {
+            assert_eq!(
+                req_json.get(key).and_then(Value::as_str),
+                Some(want),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn opus_070_checkpoint_request_rejects_incomplete_invalid_or_paused_display_fields() {
+        let m = Uuid::from_u128(0x1111_0000_4000_8000_0000_0000_0000_0001);
+        let a1 = Uuid::from_u128(0x2221_0000_4000_8000_0000_0000_0000_0001);
+        let action_id = Uuid::from_u128(0x4444_0000_4000_8000_0000_0000_0000_0004);
+        let approval_req_id = format!("appr_v1_{}", "a".repeat(32));
+        let prev_eval_id = String::from("eval-phase1-0001");
+        let action_digest = format!("sha256:{}", "c".repeat(64));
+        let base_blob = sample_c15_checkpoint_blob(
+            m,
+            a1,
+            action_id,
+            &approval_req_id,
+            &prev_eval_id,
+            &action_digest,
+        );
+        let build = |blob: &SuspendedCheckpointBlob| {
+            let (b64, digest) = blob.to_canonical_b64_with_digest()?;
+            WorkerCheckpointRequest::new_waiting_approval(
+                m,
+                a1,
+                String::from("step-erp-write"),
+                b64,
+                digest,
+                approval_req_id.clone(),
+                action_id,
+                prev_eval_id.clone(),
+                action_digest.clone(),
+                None,
+                None,
+            )?
+            .with_c15_action_display(blob)
+        };
+        let bad_cases: [fn(&mut SuspendedCheckpointBlob); 12] = [
+            |b| b.connector_id = None,
+            |b| b.action_verb = None,
+            |b| b.target_scope = None,
+            |b| b.connector_id = Some(String::from("erp prod")),
+            |b| b.connector_id = Some(String::new()),
+            |b| b.action_verb = Some(String::from("rm -rf /")),
+            |b| b.action_verb = Some(String::new()),
+            |b| b.target_scope = Some(String::from("   ")),
+            |b| b.target_scope = Some(String::from("a\u{7}b")),
+            |b| b.target_scope = Some("x".repeat(513)),
+            |b| b.target_scope = Some(String::from("Authorization: Bearer abcdefghijklmnop")),
+            |b| b.target_scope = Some(String::from("{\"raw\":\"json\"}")),
+        ];
+        for mutate in bad_cases {
+            let mut bad = base_blob.clone();
+            mutate(&mut bad);
+            assert!(matches!(
+                build(&bad),
+                Err(BootstrapError::IntegrityViolation { .. })
+            ));
+        }
+
+        let (b64, digest) = base_blob.to_canonical_b64_with_digest().unwrap();
+        let paused = WorkerCheckpointRequest::new_paused_retryable(
+            m,
+            a1,
+            String::from("step-erp-write"),
+            b64,
+            digest,
+        )
+        .unwrap();
+        assert!(paused.clone().with_c15_action_display(&base_blob).is_err());
+        for set_field in [
+            (|r: &mut WorkerCheckpointRequest| r.connector_id = Some(String::from("erp")))
+                as fn(&mut WorkerCheckpointRequest),
+            |r| r.tool_name = Some(String::from("erp.order_calibration")),
+            |r| r.action_summary = Some(String::from("project:demo")),
+        ] {
+            let mut bad_paused = paused.clone();
+            set_field(&mut bad_paused);
+            assert!(bad_paused.validate().is_err());
+        }
     }
 }
