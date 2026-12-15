@@ -327,6 +327,10 @@ async fn load_replay_state(
     let store = Arc::clone(&runtime.store);
     match tokio::task::spawn_blocking(move || store.inspect_mechanical_replay_state(run_id)).await {
         Ok(Ok(state)) => Some(state),
+        Ok(Err(err @ (StoreError::EvidenceUnavailable(_) | StoreError::StorageCorrupt(_)))) => {
+            tracing::warn!(%run_id, %err, "Reprise du replay différée : état durable indisponible");
+            None
+        }
         Ok(Err(err)) => {
             tracing::debug!(%run_id, %err, "Lecture état mécanique impossible");
             None
@@ -633,6 +637,14 @@ async fn admit_and_start_worker(
                 let Some(fresh) = load_replay_state(runtime, run_id).await else {
                     return false;
                 };
+                if fresh.run_state == "failed" {
+                    let store = Arc::clone(&runtime.store);
+                    if let Ok(Ok(cursor)) =
+                        tokio::task::spawn_blocking(move || store.latest_event_cursor()).await
+                    {
+                        runtime.publish_cursor(cursor, 4).await;
+                    }
+                }
                 if fresh.worker.revision != state.worker.revision {
                     observed_rev = None;
                 }
@@ -707,6 +719,11 @@ async fn start_admitted_worker(
         Ok(Ok(cursor)) => {
             runtime.publish_cursor(cursor, 2).await;
             true
+        }
+        Ok(Err(StoreError::ReplayExpired { cursor })) => {
+            runtime.publish_cursor(cursor, 4).await;
+            runtime.wake_scheduler();
+            false
         }
         Ok(Err(err)) => {
             tracing::warn!(%worker_id, %err, "Démarrage worker replay admis refusé");
@@ -983,6 +1000,8 @@ fn rebuild_effect_barrier(
             continue;
         }
         match (act.state.as_str(), act.disposition.as_deref()) {
+            ("observed_success", _)
+                if act.action_type == "demo.data.reconcile" && act.outputs.is_none() => {}
             ("observed_success", _)
             | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
                 barrier.mark_succeeded(key.as_str());
@@ -1313,7 +1332,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             });
         }
         if self.reconciliation_nodes.contains_key(leaf_id) {
-            return self.execute_reconciliation(leaf_id, effect_key);
+            return self.execute_reconciliation(leaf_id, effect_key, None);
         }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(ActionInvocationOutcome {
@@ -1428,6 +1447,11 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
                 ),
             });
+        }
+        if self.reconciliation_nodes.contains_key(leaf_id) {
+            return self
+                .execute_reconciliation(leaf_id, effect_key, Some(batch))
+                .map(|_| ());
         }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(());

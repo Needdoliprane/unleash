@@ -259,29 +259,8 @@ pub fn sync_live_snapshot(
             copy_dir_durable(&src_artifacts, &dst_artifacts, copy_file_durable)?;
         }
 
-        let mut rejections = Vec::new();
-        let mut current = resolve_current_symlink(persist_root, &mut rejections);
-        if !rejections.is_empty() {
-            return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
-        }
-        if current
-            .as_deref()
-            .map(generation_digest)
-            .transpose()?
-            .flatten()
-            .is_none()
-        {
-            let mut candidates = scan_persist_inventory(persist_root)?.generations_newest_first;
-            candidates.retain(|path| path != &generation_dir);
-            let previous_required = current.is_some() || !candidates.is_empty();
-            current = fallback_generation(candidates, &mut rejections)?.map(|(path, _)| path);
-            if previous_required && current.is_none() {
-                return Err(StoreError::RestoreIncomplete(
-                    "aucune génération valide".into(),
-                ));
-            }
-        }
-        if let Some(current) = current
+        let current = resolve_previous_verified_generation(persist_root, &generation_dir)?;
+        if let Some(current) = current.as_deref()
             && let Some(previous) = ledger_position(&current.join(AUTHORITY_DB_FILENAME))?
         {
             let candidate = ledger_position(&dst_db_path)?.ok_or_else(|| {
@@ -313,6 +292,7 @@ pub fn sync_live_snapshot(
         let pruned_generations = prune_old_generations(
             persist_root,
             &generation_name,
+            current.as_deref(),
             retain_generations.max(DEFAULT_RETAINED_GENERATIONS),
         )?;
 
@@ -329,6 +309,32 @@ pub fn sync_live_snapshot(
         let _ = fs::remove_dir_all(&generation_dir);
     }
     sync_result
+}
+
+fn resolve_previous_verified_generation(
+    persist_root: &Path,
+    new_generation_dir: &Path,
+) -> Result<Option<PathBuf>, StoreError> {
+    let mut rejections = Vec::new();
+    let mut current = resolve_current_symlink(persist_root, &mut rejections);
+    if !rejections.is_empty() {
+        return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
+    }
+    if current
+        .as_deref()
+        .is_none_or(|path| verify_generation_dir(path).is_err())
+    {
+        let mut candidates = scan_persist_inventory(persist_root)?.generations_newest_first;
+        candidates.retain(|path| path != new_generation_dir);
+        let previous_required = current.is_some() || !candidates.is_empty();
+        current = fallback_generation(candidates, &mut rejections)?.map(|(path, _)| path);
+        if previous_required && current.is_none() {
+            return Err(StoreError::RestoreIncomplete(
+                "aucune génération valide".into(),
+            ));
+        }
+    }
+    Ok(current)
 }
 
 /// Hydrate `local_data_root` depuis `persist_root` en mode **fail-closed**.
@@ -822,6 +828,7 @@ fn swap_current_symlink_atomic(_persist_root: &Path, _target_name: &str) -> Resu
 fn prune_old_generations(
     persist_root: &Path,
     active_generation_name: &str,
+    verified_fallback: Option<&Path>,
     retain: usize,
 ) -> Result<usize, StoreError> {
     let mut complete_gens: Vec<(String, PathBuf)> = Vec::new();
@@ -838,7 +845,7 @@ fn prune_old_generations(
         if !name.starts_with(GENERATION_PREFIX) {
             continue;
         }
-        if !path.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         if name == active_generation_name || path.join(COMPLETE_MARKER_NAME).is_file() {
@@ -856,11 +863,21 @@ fn prune_old_generations(
     }
 
     complete_gens.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut kept = 0_usize;
-    for (name, dir) in complete_gens {
-        if name == active_generation_name || kept < retain {
-            kept = kept.saturating_add(1);
+    let mut kept = 1 + usize::from(verified_fallback.is_some());
+    for (rank, (name, dir)) in complete_gens.into_iter().enumerate() {
+        if name == active_generation_name || Some(dir.as_path()) == verified_fallback {
             continue;
+        }
+        if kept < retain || rank < retain {
+            match verify_generation_dir(&dir) {
+                Ok(_) if kept < retain => {
+                    kept += 1;
+                    continue;
+                }
+                // Les générations invalides encore dans la fenêtre nominale restent examinables.
+                Err(_) if rank < retain => continue,
+                _ => {}
+            }
         }
         if fs::remove_dir_all(&dir).is_ok() {
             pruned = pruned.saturating_add(1);

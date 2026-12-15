@@ -1309,6 +1309,12 @@ where
     } else {
         now
     };
+    if let AdmissionUnit::Replay(worker) = unit
+        && crate::mechanical_replay::tx_expire_replay_worker_if_due(tx, config, now, worker)?
+            .is_some()
+    {
+        return Ok((AdmissionOutcome::Unchanged, report));
+    }
     if let AdmissionUnit::Invocation(inv_id) = unit
         && candidate.class == AdmissionClass::Control
         && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(stalled_chain)) =

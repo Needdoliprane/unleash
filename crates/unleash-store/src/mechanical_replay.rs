@@ -110,6 +110,9 @@ pub struct ReplayActionRecord {
     pub revision: Revision,
 }
 
+/// Code d'échec observé et, le cas échéant, couple (valeur observée, limite).
+pub type ReplayReconciliationFailure = (String, Option<(u32, u32)>);
+
 /// Réservation et bail actifs d'un worker de replay admis ou en cours d'exécution.
 #[derive(Debug, Clone)]
 pub struct ActiveMechanicalReservation {
@@ -440,6 +443,9 @@ impl UnleashStore {
                 ));
             }
             validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
+            if let Some(cursor) = tx_expire_replay_worker_if_due(tx, &cfg, now, replay_worker_id)? {
+                return Ok(Err(StoreError::ReplayExpired { cursor }));
+            }
             tx_start_replay_worker(
                 tx,
                 &cfg,
@@ -450,7 +456,8 @@ impl UnleashStore {
                 lease_id,
                 fence,
             )
-        })
+            .map(Ok)
+        })?
     }
 
     // L’expiration est un résultat durable. Les autres erreurs doivent annuler la transaction.
@@ -476,18 +483,7 @@ impl UnleashStore {
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, worker, lease, fence)?;
-            let run: String = tx.query_row(
-                "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
-                [worker.to_string()],
-                |row| row.get(0),
-            )?;
-            let run_id = run.parse()?;
-            if replay_expired(tx, run_id, now)? {
-                let Some((_, cursor)) =
-                    tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?.pop()
-                else {
-                    return Err(invalid("échéance du replay dépassée"));
-                };
+            if let Some(cursor) = tx_expire_replay_worker_if_due(tx, &cfg, now, worker)? {
                 return Ok(Err(StoreError::ReplayExpired { cursor }));
             }
             let value = operation(tx, now, daemon, cfg)?;
@@ -609,7 +605,30 @@ impl UnleashStore {
         self.finish_mechanical_item_action_result(req, None)
     }
 
-    /// Conserve des sorties effectivement observées avec le succès de l'action, sans artefact implicite.
+    /// Retrouve un échec observé pour la reprise du rapprochement, même sans diagnostic ancien.
+    ///
+    /// # Errors
+    /// Retourne une erreur de lecture du journal.
+    pub fn replay_reconciliation_failure(
+        &self,
+        run: RunId,
+        key: &str,
+    ) -> Result<Option<ReplayReconciliationFailure>, StoreError> {
+        self.read_snapshot(|conn, _| Ok(conn.query_row(
+            "SELECT COALESCE(json_extract(e.payload_json, '$.outputs.failure_code'), 'CONTRACT_REJECTED'),
+                    json_extract(e.payload_json, '$.outputs.actual'), json_extract(e.payload_json, '$.outputs.limit')
+             FROM actions a LEFT JOIN events e ON e.aggregate_id=a.action_id
+               AND e.aggregate_type='action' AND e.event_type='ActionObservedFailure' AND e.payload_state='full'
+             WHERE a.run_id=?1 AND a.provider_idempotency_key=?2 AND a.origin_kind='replay'
+               AND a.action_type='demo.data.reconcile' AND a.state='observed_failure'
+             ORDER BY a.rowid DESC, e.sequence DESC LIMIT 1",
+            params![run.to_string(), key], |row| {
+                Ok((row.get(0)?, row.get::<_, Option<u32>>(1)?.zip(row.get(2)?)))
+            },
+        ).optional()?))
+    }
+
+    /// Conserve les sorties d'un succès ou le diagnostic d'un échec sans artefact implicite.
     ///
     /// # Errors
     /// Refuse une sortie non objet, hors borne ou un bail/fence obsolète.
@@ -618,9 +637,10 @@ impl UnleashStore {
         req: FinishMechanicalItemActionRequest,
         outputs: Value,
     ) -> Result<EventCursor, StoreError> {
-        if req.outcome_state != "observed_success" || !outputs.is_object() {
+        let state = req.outcome_state.as_str();
+        if !matches!(state, "observed_success" | "observed_failure") || !outputs.is_object() {
             return Err(invalid(
-                "des sorties observées exigent un succès et un objet",
+                "des sorties de replay exigent une observation finale et un objet",
             ));
         }
         if canonicalize_to_vec(&outputs)?.len() > 64 * 1024 {
@@ -1290,6 +1310,27 @@ fn require_live_replay(
         return Err(invalid("échéance du replay dépassée"));
     }
     Ok(())
+}
+
+pub(crate) fn tx_expire_replay_worker_if_due(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    worker: ReplayWorkerId,
+) -> Result<Option<EventCursor>, StoreError> {
+    let run: String = tx.query_row(
+        "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
+        [worker.to_string()],
+        |row| row.get(0),
+    )?;
+    let run_id = run.parse()?;
+    if !replay_expired(tx, run_id, now)? {
+        return Ok(None);
+    }
+    tx_expire_due_workflow_timers(tx, cfg, now, Some(run_id))?
+        .pop()
+        .map(|(_, cursor)| Some(cursor))
+        .ok_or_else(|| invalid("échéance du replay dépassée"))
 }
 
 pub(crate) fn replay_expired(
@@ -4549,10 +4590,22 @@ fn read_replay_run_header_conn(
     let def_hash = parse_hash(&def_hash_str)?;
     let def_bytes = read_verified_object_bytes_conn(conn, cfg, def_hash)?;
     let bundle_hash = parse_hash(&bundle_hash_str)?;
-    let pinned_inputs = read_verified_object_bytes_conn(conn, cfg, bundle_hash)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|doc| doc.get("inputs").and_then(Value::as_object).cloned());
+    let bytes = read_verified_object_bytes_conn(conn, cfg, bundle_hash)?;
+    let bundle: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        StoreError::StorageCorrupt("JSON du manifeste de replay invalide".to_owned())
+    })?;
+    let bundle = bundle
+        .as_object()
+        .ok_or_else(|| StoreError::StorageCorrupt("manifeste de replay non objet".to_owned()))?;
+    let pinned_inputs = match bundle.get("inputs") {
+        Some(Value::Object(inputs)) => Some(inputs.clone()),
+        Some(Value::Null) | None => None,
+        _ => {
+            return Err(StoreError::StorageCorrupt(
+                "entrées du manifeste de replay non objet".to_owned(),
+            ));
+        }
+    };
     Ok(ReplayRunHeader {
         project_id: proj_str.parse()?,
         mission_id,

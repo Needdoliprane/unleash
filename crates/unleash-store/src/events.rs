@@ -857,7 +857,7 @@ pub(crate) fn read_retention_purge_statuses_conn(
     }
     Ok(records)
 }
-/// Sauvegarde gérée impactée contenant encore des octets antérieurs à la purge (rotation <= 35 j).
+/// Sauvegarde gérée impactée pouvant conserver des octets antérieurs à la purge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedBackupEntry {
     /// Identifiant de la sauvegarde gérée.
@@ -868,8 +868,8 @@ pub struct AffectedBackupEntry {
     pub destination_path: Option<String>,
     /// Date de création de la sauvegarde.
     pub created_at_ms: TimestampMs,
-    /// Durée maximale de rétention résiduelle dans la rotation (au plus 35 j).
-    pub max_residual_days: u32,
+    /// Échéance maximale en jours, inconnue pour une rotation par nombre de copies.
+    pub max_residual_days: Option<u32>,
 }
 
 /// Rapport complet d'audit retourné par `execute_retention_purge` (`PurgeHistory` Q-12).
@@ -889,7 +889,7 @@ pub struct RetentionPurgeReport {
     pub objects_purged_count: usize,
     /// Objets/événements âgés épargnés car requis par un run/action/preuve/version/pin actif.
     pub protected_skipped_count: usize,
-    /// Sauvegardes locales gérées impactées pouvant encore contenir ces octets (<= 35 j).
+    /// Sauvegardes locales susceptibles de conserver ces octets. Leur durée résiduelle est indéterminée.
     pub affected_backups: Vec<AffectedBackupEntry>,
     /// Limites explicites affichées (`APFS`/Time Machine, exports remis, copies distantes, manuelles).
     pub limitations: Vec<String>,
@@ -903,7 +903,7 @@ pub struct RetentionPurgeReport {
 
 fn retention_limitations() -> Vec<String> {
     vec![
-        "Les sauvegardes gérées listées ci-contre peuvent conserver les octets purgés au plus 35 jours selon leur rotation (7 quotidiennes + 4 hebdomadaires), sauf suppression explicite.".to_owned(),
+        "Les sauvegardes gérées suivent une rotation par nombre lors des sauvegardes suivantes (7 quotidiennes et 4 hebdomadaires). La durée résiduelle est indéterminée.".to_owned(),
         "Unleash n'efface ni les sauvegardes manuelles ou externes, ni les snapshots APFS / Time Machine, ni les exports déjà remis, ni les copies conservées chez les fournisseurs distants.".to_owned(),
     ]
 }
@@ -1209,7 +1209,7 @@ pub(crate) fn tx_execute_retention_purge(
         }
     }
 
-    // 4. Sauvegardes gérées contenant encore potentiellement ces octets (<= 35 j rotation)
+    // 4. Sauvegardes susceptibles de contenir encore ces octets.
     let mut affected_backups = Vec::new();
     {
         let mut bkp_stmt = tx
@@ -1230,7 +1230,6 @@ pub(crate) fn tx_execute_retention_purge(
                 ))
             })
             .map_err(StoreError::from_rusqlite)?;
-        let residual = policy.max_backup_rotation_days.min(35);
         for item in rows {
             let (bid_s, tier_s, dst, cr) = item.map_err(StoreError::from_rusqlite)?;
             let tier = match tier_s.as_str() {
@@ -1243,7 +1242,7 @@ pub(crate) fn tx_execute_retention_purge(
                 retention_tier: tier,
                 destination_path: dst,
                 created_at_ms: TimestampMs::new(cr),
-                max_residual_days: residual,
+                max_residual_days: None,
             });
         }
     }

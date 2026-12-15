@@ -35,7 +35,8 @@ use unleash_protocol::{
     EventEnvelope, HelloRequest, HelloResponse, IpcError, IpcTraceContextFrame,
     MAX_CLIENT_UPLOAD_BYTES, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion,
     QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, SubscribeEventsRequest,
-    TRACE_CONTEXT_CAPABILITY, from_json_str_strict, parse_json_value_strict,
+    TRACE_CONTEXT_CAPABILITY, TRACE_CONTEXT_WORKSPACE_CAPABILITY, from_json_str_strict,
+    parse_json_value_strict,
 };
 #[cfg(all(test, feature = "mysql"))]
 use unleash_store::mysql::MySqlProjectStore;
@@ -1006,13 +1007,12 @@ async fn perform_hello_handshake(
             granted
         }
     };
-    if !capabilities
-        .iter()
-        .any(|cap| cap == TRACE_CONTEXT_CAPABILITY)
-    {
-        capabilities.push(TRACE_CONTEXT_CAPABILITY.to_owned());
-        capabilities.sort();
+    for capability in [TRACE_CONTEXT_CAPABILITY, TRACE_CONTEXT_WORKSPACE_CAPABILITY] {
+        if !capabilities.iter().any(|cap| cap == capability) {
+            capabilities.push(capability.to_owned());
+        }
     }
+    capabilities.sort();
     let resp = HelloResponse {
         protocol_version: ProtocolVersion,
         authority_generation,
@@ -1155,7 +1155,7 @@ fn decode_trace_context_frame(frame: &[u8]) -> Option<TraceContext> {
                 span_id: decoded.trace_context.span_id,
                 parent_span_id: decoded.trace_context.parent_span_id,
                 tenant_id: decoded.trace_context.tenant_id,
-                workspace_id: None,
+                workspace_id: decoded.trace_context.workspace_id,
             }
             .validated()
         })
@@ -1226,12 +1226,16 @@ where
         span_id = child.span_id.as_str(),
         parent_span_id = tracing::field::Empty,
         tenant_id = tracing::field::Empty,
+        workspace_id = tracing::field::Empty,
     );
     if let Some(ref parent_span) = child.parent_span_id {
         span.record("parent_span_id", parent_span.as_str());
     }
     if let Some(ref tenant_id) = child.tenant_id {
         span.record("tenant_id", tenant_id.as_str());
+    }
+    if let Some(ref workspace_id) = child.workspace_id {
+        span.record("workspace_id", workspace_id.as_str());
     }
     scope_trace_context(child, fut).instrument(span).await
 }
@@ -2597,6 +2601,54 @@ mod tests {
     use unleash_domain::Revision;
 
     use super::*;
+
+    #[test]
+    fn astra_137_daemon_records_validated_workspace_from_optional_trace_frame() {
+        use unleash_platform::logging::{EnvLogFilter, LogLevel, StderrTracingSubscriber};
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let workspace = "00000000-0000-4000-8000-000000000137";
+        for (incoming, expected) in [
+            (None, None),
+            (Some(workspace), Some(workspace)),
+            (Some("invalid workspace"), None),
+        ] {
+            let mut trace = serde_json::json!({"protocol_version":ProtocolVersion,
+                "trace_context":{"request_id":"astra-137","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736",
+                "span_id":"00f067aa0ba902b7","tenant_id":"tenant-test"}});
+            if let Some(value) = incoming {
+                trace
+                    .pointer_mut("/trace_context")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("workspace_id".to_owned(), serde_json::json!(value));
+            }
+            let context = decode_trace_context_frame(&serde_json::to_vec(&trace).unwrap())
+                .expect("a trace frame with optional workspace should decode");
+            assert_eq!(context.workspace_id.as_deref(), expected);
+
+            let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let filter = EnvLogFilter::parse(LogLevel::Info, None);
+            let subscriber =
+                StderrTracingSubscriber::with_json_buffer("unleashd", filter, Arc::clone(&buffer));
+            tracing::subscriber::with_default(subscriber, || {
+                tokio.block_on(run_with_ipc_trace(Some(context), async {
+                    tracing::info!("ipc.fixture");
+                }));
+            });
+            let event: serde_json::Value = serde_json::from_slice(&buffer.lock().unwrap()).unwrap();
+            assert_eq!(event.get("tenant_id").unwrap(), "tenant-test");
+            assert_eq!(
+                event
+                    .get("workspace_id")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+        }
+    }
 
     fn validate_known_command_payload(cmd: &CommandEnvelope) -> Result<(), IpcError> {
         match cmd.command_type.as_str() {

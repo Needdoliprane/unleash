@@ -257,17 +257,7 @@ pub async fn run_persistent_ui(
         };
 
     let bound_addr = server.local_addr();
-    tracing::info!(
-        listen_addr = %bound_addr,
-        base_path = cfg.base_path.as_deref().unwrap_or(""),
-        workspace_id = %cfg.workspace_id,
-        data_workspace_id = ?cfg.data_workspace_id,
-        data_workspace_slug = ?cfg.data_workspace_slug,
-        allow_public_workspace_read = cfg.allow_public_workspace_read,
-        guard_mode = REQUIRED_GUARD_MODE,
-        model_profile = cfg.model_profile_id.as_str(),
-        "persistent-ui.ready"
-    );
+    log_persistent_ui_ready(bound_addr, &cfg);
 
     // Sert jusqu'à réception SIGTERM/SIGINT ou sortie prématurée d'`unleashd`.
     let mut daemon_exited_early = false;
@@ -975,9 +965,136 @@ async fn wait_shutdown_signal() {
     }
 }
 
+fn log_persistent_ui_ready(bound_addr: SocketAddr, cfg: &PersistentUiRuntimeConfig) {
+    tracing::info!(
+        listen_addr = %bound_addr,
+        base_path = cfg.base_path.as_deref().unwrap_or(""),
+        persistent_workspace_id = %cfg.workspace_id,
+        workspace_id = cfg.data_workspace_id.as_ref().map(tracing::field::display),
+        data_workspace_slug = ?cfg.data_workspace_slug,
+        allow_public_workspace_read = cfg.allow_public_workspace_read,
+        guard_mode = REQUIRED_GUARD_MODE,
+        model_profile = cfg.model_profile_id.as_str(),
+        "persistent-ui.ready"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    struct ReadyFieldCapture {
+        fields: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    struct MapVisitor(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for MapVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    impl tracing::Subscriber for ReadyFieldCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MapVisitor(BTreeMap::new());
+            event.record(&mut visitor);
+            self.fields.lock().expect("capture lock").push(visitor.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn sample_runtime_cfg(atelier_ws: Uuid, data_ws: Option<Uuid>) -> PersistentUiRuntimeConfig {
+        PersistentUiRuntimeConfig {
+            state_dir: PathBuf::from("/tmp/unleash-pui-test"),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 7432)),
+            base_path: Some(String::from("/ws/test")),
+            dist_dir: None,
+            daemon_bin: PathBuf::from("/usr/local/bin/unleashd"),
+            guard_url: String::from("https://guard.internal:8443"),
+            allow_loopback_http_guard: false,
+            c14_relay_url: String::from("https://aifm.internal/c14"),
+            model_profile_id: String::from("sovereign-c14-default"),
+            return_url: None,
+            workspace_id: atelier_ws,
+            tenant_id: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
+            owner_principal_id: String::from("user-alice"),
+            workspace_label: Some(String::from("Atelier A")),
+            data_workspace_id: data_ws,
+            data_workspace_slug: data_ws.map(|_| String::from("ws-rh")),
+            data_workspace_label: data_ws.map(|_| String::from("RH")),
+            allow_public_workspace_read: false,
+            proxy_auth_key_file: PathBuf::from("/run/secrets/hmac.key"),
+            mtls_dir: None,
+        }
+    }
+
+    #[test]
+    fn astra_138_ready_log_separates_persistent_workspace_from_data_workspace_id() {
+        let atelier_ws = Uuid::from_u128(0xaaaa_1111_2222_3333_4444_5555_6666_7777);
+        let data_ws = Uuid::from_u128(0xbbbb_1111_2222_3333_4444_5555_6666_7777);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = ReadyFieldCapture {
+            fields: Arc::clone(&captured),
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], 7432));
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_persistent_ui_ready(addr, &sample_runtime_cfg(atelier_ws, None));
+            log_persistent_ui_ready(addr, &sample_runtime_cfg(atelier_ws, Some(data_ws)));
+        });
+
+        let events = captured.lock().expect("capture lock");
+        let [without_data, with_data] = events.as_slice() else {
+            panic!("expected 2 captured ready events, got {}", events.len());
+        };
+
+        // Without data workspace: persistent_workspace_id is logged, workspace_id MUST be absent.
+        assert_eq!(
+            without_data
+                .get("persistent_workspace_id")
+                .map(String::as_str),
+            Some(atelier_ws.to_string().as_str())
+        );
+        assert!(
+            !without_data.contains_key("workspace_id"),
+            "workspace_id must not receive atelier workspace_id when data_workspace_id is None: {without_data:?}"
+        );
+
+        // With data workspace: persistent_workspace_id == atelier_ws, workspace_id == data_ws.
+        assert_eq!(
+            with_data.get("persistent_workspace_id").map(String::as_str),
+            Some(atelier_ws.to_string().as_str())
+        );
+        assert_eq!(
+            with_data.get("workspace_id").map(String::as_str),
+            Some(data_ws.to_string().as_str())
+        );
+        assert_ne!(
+            with_data.get("persistent_workspace_id"),
+            with_data.get("workspace_id")
+        );
+    }
 
     #[test]
     fn zero_secret_env_rejects_llm_api_keys_and_accepts_aiguard_vars() {

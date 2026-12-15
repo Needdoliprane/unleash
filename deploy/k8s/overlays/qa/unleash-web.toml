@@ -11,8 +11,8 @@ auth_mode = "oidc"
 allow_unauthenticated_remote = false
 allow_insecure_http_remote = false
 allow_web_secret_write_only = false
-# CIDR pods QA (Traefik) + loopback uniquement.
-trusted_proxies = ["10.120.0.0/16", "127.0.0.1/32", "::1/128"]
+# OPUS-178 : sous-réseaux exacts des nœuds workers QA (Traefik) + loopback uniquement.
+trusted_proxies = ["10.120.0.0/24", "10.120.2.0/24", "10.120.4.0/24", "127.0.0.1/32", "::1/128"]
 session_ttl_secs = 28800
 session_idle_timeout_secs = 3600
 max_concurrent_sse_per_session = 8

@@ -346,12 +346,11 @@ async fn run_worker_claim_start_internal(
         .or_else(|| validated.trust.egress_profile.clone());
     let effective_model_policy =
         merge_model_policy(validated.trust.model_policy, manifest_model_policy);
-    let effective_allow_external = validated.trust.allow_external
-        && manifest_allow_external.unwrap_or(true)
-        && !matches!(
-            effective_model_policy,
-            Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
-        );
+    let effective_allow_external = resolve_effective_allow_external(
+        validated.trust.allow_external,
+        manifest_allow_external,
+        effective_model_policy,
+    );
     let effective_data_workspace_scope = if let Some(ref manifest) = fetched_manifest {
         resolve_manifest_workspace_scope(manifest, &validated)?
     } else if let Some(ref locked) = validated.trust.data_workspace_scope {
@@ -3878,6 +3877,31 @@ pub async fn run_worker_llm_relay(
     }
     validate_step_identifier(&options.step_id, "step_id")?;
     let (validated, material) = cfg.validate_and_load()?;
+    // OPUS-180 : si un état bootstrap persisté existe déjà pour cette tentative, honorer la
+    // politique du manifeste (fail-closed si `allow_external` omis ou `false`, ou `local_only`/`forbidden`).
+    if let Some(state_path) = cfg.state_file_path()
+        && let Some(persisted) = load_bootstrap_state(
+            state_path,
+            validated.mission.mission_id,
+            validated.mission.attempt_id,
+        )?
+    {
+        let merged_policy = merge_model_policy(
+            validated.trust.model_policy,
+            persisted.manifest_model_policy,
+        );
+        if !resolve_effective_allow_external(
+            validated.trust.allow_external,
+            persisted.manifest_allow_external,
+            merged_policy,
+        ) {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "relais LLM externe /llm-relay interdit par le manifeste persisté (allow_external absent/false ou local_only/forbidden)",
+                ),
+            });
+        }
+    }
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
     let idem_key = derive_v2_idempotency_key(
@@ -4348,6 +4372,7 @@ where
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = item_executor(item)?;
+            disp.validate_executor_outcome()?;
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);
@@ -4361,9 +4386,7 @@ where
                 ItemDisposition::OutcomeUnknown { .. } => {
                     outcome_unknown_count = outcome_unknown_count.saturating_add(1);
                 }
-                ItemDisposition::SkippedCircuitOpen => {
-                    skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
-                }
+                ItemDisposition::SkippedCircuitOpen => {}
             }
             cb_state.record_executed(&disp, spec);
             disp
@@ -4714,6 +4737,58 @@ async fn t_adr25_m16_reopen_after_receipt_before_local_commit() {
             .is_err()
         );
     }
+}
+
+/// OPUS-180 : résolution fail-closed de l'autorisation d'egress externe d'une mission.
+///
+/// Un manifeste omettant `allow_external` (`None`) ne peut jamais lever le refus d'egress.
+const fn resolve_effective_allow_external(
+    trust_allow_external: bool,
+    manifest_allow_external: Option<bool>,
+    effective_model_policy: Option<WorkerModelPolicy>,
+) -> bool {
+    trust_allow_external
+        && matches!(manifest_allow_external, Some(true))
+        && !matches!(
+            effective_model_policy,
+            Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
+        )
+}
+
+#[test]
+fn opus_180_missing_manifest_allow_external_fails_closed() {
+    assert!(!resolve_effective_allow_external(true, None, None));
+    assert!(!resolve_effective_allow_external(
+        true,
+        None,
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(false),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        false,
+        Some(true),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::LocalOnly)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::Forbidden)
+    ));
+    assert!(resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(resolve_effective_allow_external(true, Some(true), None));
 }
 
 #[test]

@@ -60,6 +60,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Docker CLI configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          config_dir="$(mktemp -d "${RUNNER_TEMP}/docker-config.XXXXXXXX")"
+          printf 'DOCKER_CONFIG=%s\n' "${config_dir}" >> "${GITHUB_ENV}"
+
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
         with:
           driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
@@ -266,9 +274,9 @@ jobs:
             "https://github.com/docker/scout-cli/releases/download/v${SCOUT_VERSION}/${SCOUT_TARBALL}" \
             -o "${TMP_DIR}/${SCOUT_TARBALL}"
           echo "${SCOUT_SHA256}  ${TMP_DIR}/${SCOUT_TARBALL}" | sha256sum -c -
-          install -d -m 0755 "${HOME}/.docker/cli-plugins"
-          tar -xzf "${TMP_DIR}/${SCOUT_TARBALL}" -C "${HOME}/.docker/cli-plugins" docker-scout
-          chmod 0755 "${HOME}/.docker/cli-plugins/docker-scout"
+          install -d -m 0755 "${DOCKER_CONFIG}/cli-plugins"
+          tar -xzf "${TMP_DIR}/${SCOUT_TARBALL}" -C "${DOCKER_CONFIG}/cli-plugins" docker-scout
+          chmod 0755 "${DOCKER_CONFIG}/cli-plugins/docker-scout"
           docker scout version
 
       - name: Gate Docker Scout CVEs (0 Critical / 0 High fixable before publish)

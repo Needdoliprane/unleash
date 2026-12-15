@@ -1791,13 +1791,17 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             .execute_batch_hook_with_key(leaf_id, summary, &key)
         {
             Ok(()) => {
+                let outputs = self.action_outputs(
+                    &key,
+                    serde_json::json!({
+                        "batch_start": summary.start_index,
+                        "batch_end": summary.end_exclusive,
+                    }),
+                )?;
                 self.effect_barrier.mark_succeeded(key);
                 let out = serde_json::json!({
                     "status": "succeeded",
-                    "outputs": {
-                        "batch_start": summary.start_index,
-                        "batch_end": summary.end_exclusive,
-                    },
+                    "outputs": outputs,
                 });
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 Ok(out)

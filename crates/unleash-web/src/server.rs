@@ -26,7 +26,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -81,6 +81,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Délai maximal pour la lecture des en-têtes HTTP d'une requête.
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Délai maximal par défaut pour la lecture du corps HTTP d'une requête (anti Slow POST).
 const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -476,10 +477,17 @@ impl WebServer {
             }
         }
 
+        drop(self.listener);
         let _ = self.shutdown_tx.send(true);
         self.state.core.stop_all_streams();
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        if tokio::time::timeout(HTTP_DRAIN_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            connections.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -517,10 +525,11 @@ async fn serve_single_connection(
     state: Arc<WebAppState>,
 ) {
     let _ = tcp.set_nodelay(true);
-    let mut http_builder = http1::Builder::new();
-    http_builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+    let shutdown = state.shutdown_rx.clone();
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
+    });
 
     if let Some(acceptor) = tls_acceptor {
         let Ok(Ok(tls_stream)) =
@@ -528,20 +537,31 @@ async fn serve_single_connection(
         else {
             return;
         };
-        let io = TokioIo::new(tls_stream);
-        let svc = service_fn(move |req: Request<Incoming>| {
-            let st = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
-        });
-        let _ = http_builder.serve_connection(io, svc).await;
+        serve_http1(tls_stream, svc, shutdown).await;
     } else {
-        let io = TokioIo::new(tcp);
-        let svc = service_fn(move |req: Request<Incoming>| {
-            let st = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
-        });
-        let _ = http_builder.serve_connection(io, svc).await;
+        serve_http1(tcp, svc, shutdown).await;
     }
+}
+
+async fn serve_http1<I, S, B>(stream: I, svc: S, mut shutdown: watch::Receiver<bool>)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = std::convert::Infallible>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+    let connection = builder.serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => connection.as_mut().graceful_shutdown(),
+        _ = &mut connection => return,
+    }
+    let _ = connection.await;
 }
 
 const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -2554,5 +2574,120 @@ fn append_set_cookies(headers: &mut HeaderMap, cookies: &[String]) {
         if let Ok(val) = HeaderValue::from_str(cookie) {
             headers.append(SET_COOKIE, val);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn astra_134_serve_http1_drains_inflight_response_on_shutdown() {
+        let (mut client, server_stream) = tokio::io::duplex(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let server_task = tokio::spawn(async move {
+            let svc = service_fn(move |_req: Request<Incoming>| {
+                let entered_slot = Arc::clone(&entered_slot);
+                let release_slot = Arc::clone(&release_slot);
+                async move {
+                    let entered_tx = entered_slot.lock().expect("entered lock").take();
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    let release_rx = release_slot.lock().expect("release lock").take();
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from_static(
+                        b"drained-ok",
+                    ))))
+                }
+            });
+            serve_http1(server_stream, svc, shutdown_rx).await;
+        });
+
+        client
+            .write_all(b"GET /api/v1/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .expect("write request");
+
+        // Wait until the handler is actively processing the request, then trigger shutdown.
+        entered_rx.await.expect("handler entered");
+        shutdown_tx.send(true).expect("signal shutdown");
+        tokio::task::yield_now().await;
+        assert!(
+            !server_task.is_finished(),
+            "serve_http1 must not abort while an HTTP response is still in flight"
+        );
+
+        // Release the handler and verify the complete HTTP response is delivered before close.
+        release_tx.send(()).expect("release handler");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .expect("client must observe response + clean EOF")
+            .expect("read response");
+        let response_text = String::from_utf8(response).expect("utf8 response");
+        assert!(
+            response_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected status line: {response_text}"
+        );
+        assert!(
+            response_text.ends_with("drained-ok"),
+            "in-flight body must be fully drained: {response_text}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task finishes cleanly")
+            .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn astra_134_serve_http1_closes_idle_keepalive_on_shutdown() {
+        let (mut client, server_stream) = tokio::io::duplex(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from_static(
+                    b"pong",
+                ))))
+            });
+            serve_http1(server_stream, svc, shutdown_rx).await;
+        });
+
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .expect("write ping");
+        let mut buf = [0_u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("read ping response")
+            .expect("read ok");
+        assert!(
+            String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).ends_with("pong"),
+            "keep-alive response expected"
+        );
+
+        // Connection is now idle keep-alive: signaling shutdown must close it immediately.
+        shutdown_tx.send(true).expect("signal shutdown");
+        let mut tail = Vec::new();
+        let eof = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut tail))
+            .await
+            .expect("idle keep-alive must close promptly on shutdown")
+            .expect("eof");
+        assert_eq!(eof, 0);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task exits")
+            .expect("no panic");
     }
 }

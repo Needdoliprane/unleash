@@ -339,6 +339,21 @@ pub enum ItemDisposition {
     SkippedCircuitOpen,
 }
 
+impl ItemDisposition {
+    /// Vérifie qu'une disposition est un résultat d'exécution fourni au worker.
+    ///
+    /// # Errors
+    /// Le coupe-circuit est seul habilité à produire `skipped_circuit_open`.
+    pub fn validate_executor_outcome(&self) -> Result<(), BootstrapError> {
+        if matches!(self, Self::SkippedCircuitOpen) {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: "skipped_circuit_open est réservé au coupe-circuit du worker".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Résultat observé et horodaté d'un item d'un shard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -837,6 +852,9 @@ impl BatchCircuitBreakerState {
 
     /// Comptabilise une disposition exécutée et met à jour l'état du coupe-circuit.
     pub fn record_executed(&mut self, disp: &ItemDisposition, spec: &BatchShardSpec) {
+        if matches!(disp, ItemDisposition::SkippedCircuitOpen) {
+            return;
+        }
         self.executed_samples = self.executed_samples.saturating_add(1);
         if matches!(
             disp,
@@ -954,6 +972,7 @@ where
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = executor(item);
+            disp.validate_executor_outcome()?;
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);
@@ -967,9 +986,7 @@ where
                 ItemDisposition::OutcomeUnknown { .. } => {
                     outcome_unknown_count = outcome_unknown_count.saturating_add(1);
                 }
-                ItemDisposition::SkippedCircuitOpen => {
-                    skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
-                }
+                ItemDisposition::SkippedCircuitOpen => {}
             }
             cb_state.record_executed(&disp, spec);
             disp
@@ -1299,6 +1316,44 @@ mod tests {
         let req = WorkerBatchReportRequest::from_report(report).expect("requête batch-report");
         assert_eq!(req.schema_version, SCHEMA_BATCH_REPORT_REQUEST_V2);
         assert!(req.report_sha256.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn astra_026_only_the_breaker_can_skip_an_item() {
+        let mut spec = make_micro_batch_spec(2);
+        spec.circuit_breaker_min_samples = 1;
+        let mut breaker = BatchCircuitBreakerState::default();
+        let run = |breaker: &mut BatchCircuitBreakerState, disposition: ItemDisposition| {
+            execute_batch_shard_with_state(
+                &spec,
+                TEST_MISSION_ID,
+                TEST_ATTEMPT_ID,
+                None,
+                breaker,
+                |_| disposition.clone(),
+                || 1_796_590_301,
+            )
+        };
+
+        let result = run(&mut breaker, ItemDisposition::SkippedCircuitOpen);
+        assert!(matches!(
+            result,
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+        assert_eq!(breaker, BatchCircuitBreakerState::default());
+
+        let report = run(
+            &mut breaker,
+            ItemDisposition::FailedDlq {
+                error_code: "STOP".to_owned(),
+                reason: "synthetic failure".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(report.circuit_breaker_tripped);
+        assert_eq!(report.failed_dlq_count, 1);
+        assert_eq!(report.skipped_circuit_open_count, 1);
+        assert_eq!(breaker.executed_samples, 1);
     }
 
     #[test]

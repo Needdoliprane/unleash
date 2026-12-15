@@ -1377,22 +1377,26 @@ impl SimExplorer {
                         .map_or(1, |n| usize::try_from(n.get()).unwrap_or(1)),
                 };
                 let (mut successes, mut unknown) = (0, 0);
-                for branch in par.branches() {
+                let mut first_failure = None;
+                for (index, branch) in par.branches().enumerate() {
                     self.failed = false;
+                    self.failure_code = None;
                     let before = self.unexplored_branches.len();
                     self.visit_child(branch, depth + 1);
-                    if !self.failed {
-                        if self.unexplored_branches.len() == before {
-                            successes += 1;
-                        } else {
-                            unknown += 1;
-                        }
+                    if self.failed {
+                        first_failure = first_failure.or_else(|| self.failure_code.take());
+                    } else if self.unexplored_branches.len() == before {
+                        successes += 1;
+                    } else {
+                        unknown += 1;
                     }
-                    if successes >= required {
+                    let remaining = par.branches().len() - index - 1;
+                    if successes >= required || successes + unknown + remaining < required {
                         break;
                     }
                 }
                 self.failed = successes + unknown < required;
+                self.failure_code = if self.failed { first_failure } else { None };
             }
             NodeKind::Choice(choice) => self.visit_choice(node.id().as_str(), choice, depth),
             NodeKind::Repeat(rep) => self.visit_repeat(node.id().as_str(), rep, depth),
@@ -2289,6 +2293,41 @@ fn t_f006_008_m16_choice_sees_each_row() {
     assert_eq!(out.trace.pointer("/steps/0/node_id").unwrap(), "left");
     assert_eq!(out.trace.pointer("/steps/1/node_id").unwrap(), "right");
     assert_eq!(out.status, StoreSimStatus::Completed);
+}
+
+#[test]
+fn t_f006_008_astra_025_simulation_stops_at_impossible_parallel_join() {
+    let fail = |id: &str, code: &str| json!({"kind":"fail","id":id,"code":code,"message":"stop"});
+    let fixtures = Map::from_iter([("input".to_owned(), json!({"ok":true}))]);
+    let completion = json!({"op":"exists","path":"/input/ok"});
+    for (body, expected_steps) in [
+        (
+            json!({"id":"p","kind":"parallel","join":"all","branches":[
+                fail("first", "FIRST"), fail("unreachable", "LATE")]}),
+            vec!["first"],
+        ),
+        (
+            json!({"id":"p","kind":"parallel","join":"quorum","required_successes":2,"branches":[
+                fail("first", "FIRST"), fail("second", "SECOND"), fail("unreachable", "LATE")]}),
+            vec!["first", "second"],
+        ),
+    ] {
+        let out = simulate_ast_paths(&m16_definition(&body, &completion), &fixtures, 0, 8);
+        let steps: Vec<_> = out
+            .trace
+            .get("steps")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|step| step.get("node_id").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(steps, expected_steps);
+        assert_eq!(out.status, StoreSimStatus::Failed);
+        assert_eq!(
+            out.trace.get("failure_code").and_then(Value::as_str),
+            Some("FIRST")
+        );
+    }
 }
 
 #[test]

@@ -1024,8 +1024,7 @@ impl Subscriber for StderrTracingSubscriber {
                     Level::ERROR => "error",
                     Level::WARN => "warn",
                     Level::INFO => "info",
-                    Level::DEBUG => "debug",
-                    Level::TRACE => "trace",
+                    Level::DEBUG | Level::TRACE => "debug",
                 };
                 let message = visitor
                     .message
@@ -1225,6 +1224,61 @@ mod tests {
             1,
             "les sauts de ligne doivent être neutralisés : {text}"
         );
+    }
+
+    #[test]
+    fn astra_195_trace_admission_and_text_label_survive_json_normalization() {
+        let emit = || {
+            tracing::error!(target: "fixture_dependency", "error-event");
+            tracing::warn!(target: "fixture_dependency", "warn-event");
+            tracing::info!(target: "fixture_dependency", "info-event");
+            tracing::debug!(target: "fixture_dependency", "debug-event");
+            tracing::trace!(target: "fixture_dependency", "trace-event");
+            tracing::trace!(target: "other_dependency", "other-trace-event");
+        };
+        let profiles = [
+            None,
+            Some("debug"),
+            Some("trace"),
+            Some("info,fixture_dependency=trace"),
+        ];
+        let actual: Vec<_> = profiles
+            .into_iter()
+            .map(|directive| {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let filter = EnvLogFilter::parse(LogLevel::Info, directive);
+                let subscriber = StderrTracingSubscriber::with_json_buffer(
+                    "unleash",
+                    filter,
+                    Arc::clone(&buffer),
+                );
+                tracing::subscriber::with_default(subscriber, emit);
+                String::from_utf8(buffer.lock().unwrap().clone())
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let event: JsonValue = serde_json::from_str(line).unwrap();
+                        event.get("level").unwrap().as_str().unwrap().to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                vec!["error", "warn", "info"],
+                vec!["error", "warn", "info", "debug"],
+                vec!["error", "warn", "info", "debug", "debug", "debug"],
+                vec!["error", "warn", "info", "debug", "debug"],
+            ]
+        );
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let filter = EnvLogFilter::parse(LogLevel::Info, Some("trace"));
+        let subscriber = StderrTracingSubscriber::with_buffer(filter, Arc::clone(&buffer));
+        tracing::subscriber::with_default(subscriber, emit);
+        let text = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(" TRACE fixture_dependency: trace-event"));
     }
 
     #[test]

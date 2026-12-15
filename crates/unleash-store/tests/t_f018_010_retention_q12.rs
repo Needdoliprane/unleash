@@ -47,6 +47,71 @@ fn make_env(
 }
 
 #[test]
+fn astra_139_purge_discloses_no_wall_clock_limit_on_old_backups() {
+    let dir = local_test_dir("astra-139").unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = clock.clone();
+    let store = UnleashStore::open(cfg).unwrap();
+    store
+        .register_principal("test-operator", "user", "user:test-operator")
+        .unwrap();
+    let backups = dir.path().join("backups");
+    let daily = backups.join("daily-old");
+    let manual = backups.join("manual-old");
+    let prepare = |path, retention_tier| {
+        store
+            .prepare_backup(PrepareBackupRequest {
+                destination_dir: path,
+                retention_tier,
+                coverage: "db_and_objects".to_owned(),
+            })
+            .unwrap();
+    };
+    prepare(daily.clone(), BackupRetentionTier::Daily);
+    prepare(manual.clone(), BackupRetentionTier::Manual);
+    clock.advance(Duration::from_secs(40 * 86_400));
+
+    for another_daily in [false, true] {
+        if another_daily {
+            prepare(backups.join("daily-new"), BackupRetentionTier::Daily);
+        }
+        let report = store
+            .execute_retention_purge(RetentionPurgeRequest {
+                scope_kind: "user".to_owned(),
+                scope_id: "default".to_owned(),
+                requested_by_actor: "user:test-operator".to_owned(),
+                reason: "synthetic backup retention proof".to_owned(),
+                older_than_override_ms: None,
+                is_automatic_sweep: false,
+            })
+            .unwrap();
+        for path in [&daily, &manual] {
+            assert!(
+                path.is_dir(),
+                "purging history must preserve retained backups"
+            );
+            let entry = report
+                .affected_backups
+                .iter()
+                .find(|entry| entry.destination_path.as_deref() == path.to_str())
+                .unwrap();
+            let wire = serde_json::to_value(entry).unwrap();
+            assert_eq!(
+                wire.get("max_residual_days"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|text| text.contains("7 quotidiennes et 4 hebdomadaires"))
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "Couvre Q-12 complet : défauts, raccourcissement 24h, protections run/action/preuve/version/pin, backup impact, WAL TRUNCATE et clock_uncertain"
@@ -526,11 +591,9 @@ fn test_t_f018_010_retention_q12_delayed_shortening_protections_and_wal_truncate
     assert!(rep1.events_tombstoned_count >= 1);
     assert!(rep1.protected_skipped_count >= 8);
     assert!(!rep1.affected_backups.is_empty());
-    assert!(
-        rep1.affected_backups
-            .iter()
-            .all(|b| b.max_residual_days <= 35)
-    );
+    assert!(rep1.affected_backups.iter().all(|b| {
+        serde_json::to_value(b).unwrap().get("max_residual_days") == Some(&serde_json::Value::Null)
+    }));
     assert!(!rep1.limitations.is_empty());
 
     // Vérifier états objets

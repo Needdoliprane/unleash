@@ -574,6 +574,250 @@ fn t_f019_m16_after_batch_matches_sqlite_replay() {
 }
 
 #[test]
+fn astra_194_manifest_failure_waits_and_the_same_run_can_continue() {
+    use super::super::workflows::m16_batch_body;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for bad_json in [false, true] {
+        let dir = local_test_dir("astra-194").unwrap();
+        let cfg = StoreConfig::new(dir.path());
+        let mut definition = demo_truth_definition(
+            "demo.data.observe",
+            &json!({"op":"exists","path":"/input/rows"}),
+        );
+        let mut body = m16_batch_body();
+        body.as_object_mut().unwrap().remove("after_batch");
+        *definition.get_mut("body").unwrap() = body;
+        let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
+        let run_id = RunId::from_u128(0xD005_0194);
+        bench.create_and_start_run_with_inputs(
+            run_id,
+            Some(serde_json::Map::from_iter([(
+                "rows".to_owned(),
+                json!([1]),
+            )])),
+        );
+        let (worker, lease) = bench.admit_worker(run_id);
+        let store = &bench.runtime.store;
+        store
+            .start_mechanical_replay_worker(
+                worker,
+                lease.reservation_id,
+                lease.lease_id,
+                lease.fence,
+            )
+            .unwrap();
+        let original_hash = store
+            .get_run_snapshot(run_id, bench.project, None)
+            .unwrap()
+            .value
+            .effective_bundle_hash;
+        let relative: String = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT relative_path FROM object_records WHERE object_hash=?1",
+                    [original_hash.as_prefixed_str()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let path = store.config().artifacts_dir.join(relative);
+        let backup_path = bench.dir.path().join("bundle-under-test");
+        let replace_bundle = |hash: Sha256Digest| {
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                    tx.execute(
+                        "UPDATE workflow_runs SET effective_bundle_hash=?1 WHERE run_id=?2",
+                        rusqlite::params![hash.as_prefixed_str(), run_id.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        if bad_json {
+            let invalid =
+                retain_test_object(store, b"{", "fixture", "astra-194", "invalid_manifest");
+            replace_bundle(invalid);
+        } else {
+            std::fs::rename(&path, &backup_path).unwrap();
+        }
+
+        runtime.block_on(drive_mechanical_run_once(&bench.runtime, run_id));
+        let (state, actions): (String, i64) = store.read_snapshot(|conn, _| Ok(conn.query_row(
+            "SELECT state, (SELECT count(*) FROM actions WHERE run_id=?1) FROM workflow_runs WHERE run_id=?1",
+            [run_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)).unwrap();
+        assert_eq!(
+            state, "running",
+            "a manifest fault must not become terminal input failure"
+        );
+        assert_eq!(actions, 0);
+        let read = store.inspect_mechanical_replay_state(run_id);
+        assert!(if bad_json {
+            matches!(read, Err(StoreError::StorageCorrupt(_)))
+        } else {
+            matches!(read, Err(StoreError::EvidenceUnavailable(_)))
+        });
+
+        if bad_json {
+            replace_bundle(original_hash);
+        } else {
+            std::fs::rename(&backup_path, &path).unwrap();
+        }
+        for _ in 0..2 {
+            runtime.block_on(drive_mechanical_run_once(&bench.runtime, run_id));
+        }
+        let after = store.inspect_mechanical_replay_state(run_id).unwrap();
+        assert_eq!(after.run_state, "succeeded");
+        assert_eq!(after.actions.len(), 1);
+        assert_eq!(after.actions.first().unwrap().state, "observed_success");
+    }
+}
+
+#[test]
+fn astra_194_an_empty_collection_or_permitted_absence_still_runs() {
+    use super::super::workflows::m16_batch_body;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for empty_collection in [true, false] {
+        let dir = local_test_dir("a194-empty").unwrap();
+        let cfg = StoreConfig::new(dir.path());
+        let mut definition = demo_truth_definition(
+            "demo.data.observe",
+            &json!({"op":"exists","path":"/results/probe/status"}),
+        );
+        let inputs =
+            empty_collection.then(|| serde_json::Map::from_iter([("rows".to_owned(), json!([]))]));
+        if empty_collection {
+            *definition.get_mut("body").unwrap() = m16_batch_body();
+            *definition.pointer_mut("/completion/success_when").unwrap() =
+                json!({"op":"exists","path":"/input/rows"});
+        }
+        let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
+        let run_id = RunId::from_u128(0xD005_0195);
+        bench.create_and_start_run_with_inputs(run_id, inputs);
+        let _ = bench.admit_worker(run_id);
+        runtime.block_on(drive_mechanical_run_once(&bench.runtime, run_id));
+        let after = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_id)
+            .unwrap();
+        assert_eq!(after.run_state, "succeeded");
+        assert_eq!(after.actions.len(), usize::from(!empty_collection));
+    }
+}
+
+#[test]
+fn t_f005_astra_032_deadline_refuses_replay_reservation() {
+    let (bench, clock, run_id, worker_id) = astra_032_short_deadline_run();
+    let store = &bench.runtime.store;
+    assert!(
+        store
+            .observe_replay_worker_eligibility(worker_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+    let unit = AdmissionUnit::Replay(worker_id);
+    let (outcome, ()) = store
+        .commit_replay_worker_admission(bench.pool, worker_id, move |snapshot| {
+            let candidate = snapshot
+                .queued
+                .iter()
+                .find(|candidate| candidate.unit == unit)
+                .unwrap();
+            clock.advance_ms(1_000);
+            Ok((
+                AdmissionDecision::Admit {
+                    unit,
+                    deficit_deltas: BTreeMap::from([(candidate.project_id, 0)]),
+                    consecutive_controls: 0,
+                    budgets: Vec::new(),
+                },
+                (),
+            ))
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, AdmissionOutcome::Unchanged),
+        "an expired run must never be reserved"
+    );
+    astra_032_assert_expiration_committed(store, run_id);
+}
+
+#[test]
+fn t_f005_astra_032_deadline_refuses_start_after_valid_admission() {
+    let (bench, clock, run_id, worker_id) = astra_032_short_deadline_run();
+    let (admitted, lease) = bench.admit_worker(run_id);
+    assert_eq!(admitted, worker_id);
+    let store = &bench.runtime.store;
+    assert!(
+        store
+            .inspect_mechanical_replay_state(run_id)
+            .unwrap()
+            .active_reservation
+            .is_some()
+    );
+    clock.advance_ms(1_000);
+    let outcome = store.start_mechanical_replay_worker(
+        worker_id,
+        lease.reservation_id,
+        lease.lease_id,
+        lease.fence,
+    );
+    assert!(
+        matches!(outcome, Err(StoreError::ReplayExpired { .. })),
+        "a valid reservation may not start after expiry"
+    );
+    astra_032_assert_expiration_committed(store, run_id);
+}
+
+fn astra_032_short_deadline_run() -> (
+    DriverTestBench,
+    Arc<unleash_testkit::ManualClock>,
+    RunId,
+    ReplayWorkerId,
+) {
+    let dir = local_test_dir("astra-032").unwrap();
+    let clock = Arc::new(unleash_testkit::ManualClock::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = clock.clone();
+    let mut definition = demo_truth_definition(
+        "demo.data.observe",
+        &json!({"op":"exists","path":"/results/probe"}),
+    );
+    *definition
+        .pointer_mut("/budget/max_duration_seconds")
+        .unwrap() = json!(1);
+    *definition.pointer_mut("/body/timeout_seconds").unwrap() = json!(1);
+    let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
+    let run_id = RunId::from_u128(0xD005_8032);
+    bench.create_and_start_run(run_id);
+    let worker_id = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(run_id)
+        .unwrap()
+        .worker
+        .replay_worker_id;
+    (bench, clock, run_id, worker_id)
+}
+
+fn astra_032_assert_expiration_committed(store: &UnleashStore, run_id: RunId) {
+    let state = store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(state.run_state, "failed");
+    assert_eq!(state.worker.state, "failed");
+    assert!(state.active_reservation.is_none());
+    assert!(state.actions.is_empty());
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+}
+
+#[test]
 fn t_f005_m16_deadline_commits_before_refusing_late_replay() {
     for late_finish in [false, true] {
         let dir = local_test_dir("m16-late").unwrap();

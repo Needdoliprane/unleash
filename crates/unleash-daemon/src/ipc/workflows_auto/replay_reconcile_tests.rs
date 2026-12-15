@@ -19,6 +19,31 @@ fn reconciliation_bench_with_guard(
     MechanicalReplayState,
     unleash_store::ActiveMechanicalReservation,
 ) {
+    reconciliation_bench_with_definition(label, guard, false)
+}
+
+fn reconciliation_bench_with_definition(
+    label: &str,
+    guard: Option<Value>,
+    after_batch: bool,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
+    reconciliation_bench_with_options(label, guard, after_batch, |_| {})
+}
+
+fn reconciliation_bench_with_options(
+    label: &str,
+    guard: Option<Value>,
+    after_batch: bool,
+    configure: impl FnOnce(&mut Value),
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
     use unleash_harness::templates::{GuidedTemplateId, compile_template_from_value};
     let compiled = compile_template_from_value(
         GuidedTemplateId::ReconcileCsv,
@@ -30,6 +55,26 @@ fn reconciliation_bench_with_guard(
     )
     .unwrap();
     let mut definition: Value = serde_json::from_slice(&compiled.normalized_bytes).unwrap();
+    configure(&mut definition);
+    if after_batch {
+        use super::super::workflows::m16_batch_body;
+        let body = definition.get_mut("body").unwrap();
+        let compare = body.take();
+        let row = m16_batch_body().get("body").unwrap().clone();
+        let mut report_seen = row.clone();
+        *report_seen.get_mut("id").unwrap() = json!("report_seen");
+        *body = json!({
+            "id":"rows","kind":"for_each","items":{"source":"path","path":"/input/rows"},
+            "max_items":1,"batch_size":1,"body":row,
+            "after_batch":{"id":"hook","kind":"sequence","steps":[compare,
+                {"id":"check_report","kind":"choice","cases":[{
+                    "when":{"op":"exists","path":"/results/compare/outputs/report_complete"},
+                    "then":report_seen
+                }],"otherwise":{"id":"missing_report","kind":"fail","code":"MISSING_REPORT",
+                    "message":"rapprochement terminé sans rapport"}}
+            ]}
+        });
+    }
     if let Some(guard) = guard {
         *definition
             .get_mut("completion")
@@ -61,7 +106,9 @@ fn reconciliation_bench_with_guard(
         })
         .unwrap();
     let run = RunId::from_u128(0xD019_1501);
-    bench.create_and_start_run(run);
+    let rows = after_batch
+        .then(|| serde_json::Map::from_iter([("rows".to_owned(), json!([{"id":"invoice-a"}]))]));
+    bench.create_and_start_run_with_inputs(run, rows);
     let (worker, active) = bench.admit_worker(run);
     bench
         .runtime
@@ -98,6 +145,292 @@ fn reconciliation_bench_with_guard(
         data_bytes: left,
     });
     (bench, state, active)
+}
+
+#[test]
+fn t_f019_astra_024_after_batch_observes_and_retains_reconciliation_report() {
+    let (bench, state, active) = reconciliation_bench_with_definition(
+        "astra-024-report",
+        Some(json!({"op":"eq","path":"/results/rows/outputs/all_items_completed","value":true})),
+        true,
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    let store = &bench.runtime.store;
+    let snapshot = store
+        .get_run_snapshot(state.run_id, bench.project, None)
+        .unwrap();
+    let comparison = snapshot
+        .value
+        .replay_actions
+        .iter()
+        .find(|action| action.definition_node_id.as_deref() == Some("compare"))
+        .unwrap();
+    let outputs = comparison
+        .outputs
+        .as_ref()
+        .expect("after_batch reconciliation must retain outputs");
+    assert_eq!(comparison.state, "observed_success");
+    assert_eq!(outputs.get("batch_start").and_then(Value::as_u64), Some(0));
+    assert_eq!(outputs.get("batch_end").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        outputs
+            .pointer("/summary/amount_totals/0/delta_minor")
+            .unwrap(),
+        "-1"
+    );
+    let hash: Sha256Digest = outputs
+        .get("report_content_hash")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bytes = store.read_verified_object_bytes(hash).unwrap();
+    let report: unleash_harness::engine::automation::replay::ReconciliationReport =
+        serde_json::from_slice(&bytes).unwrap();
+    assert!(report.verify_digest());
+    assert_eq!(Sha256Digest::from_bytes(&bytes), hash);
+    assert!(matches!(
+        outcome,
+        BlockingReplayOutcome::Completed {
+            done: GuardTruth::True,
+            ..
+        }
+    ));
+    let cursor = store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap()
+        .cursor
+        .unwrap();
+    assert_eq!(
+        (cursor.next_index, cursor.batch_start, cursor.phase.as_str()),
+        (1, 1, "body")
+    );
+}
+
+#[test]
+fn t_f019_astra_024_after_batch_refuses_modified_right_source() {
+    let (bench, state, active) = reconciliation_bench_with_definition(
+        "astra-024-drift",
+        Some(json!({"op":"eq","path":"/results/rows/status","value":"succeeded"})),
+        true,
+    );
+    std::fs::write(
+        bench.dir.path().join("csv-sources/right.csv"),
+        b"id,qty,currency\ninvoice-a,999,EUR\n",
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(32);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    let after = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    let comparison = after
+        .actions
+        .iter()
+        .find(|action| action.action_type == "demo.data.reconcile")
+        .unwrap();
+    assert_eq!(
+        comparison.state, "observed_failure",
+        "a changed source must leave no successful after_batch comparison"
+    );
+    assert!(comparison.outputs.is_none());
+    assert!(
+        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "STALE_EVIDENCE")
+    );
+    let cursor = after.cursor.unwrap();
+    assert_eq!(
+        (cursor.next_index, cursor.batch_start, cursor.phase.as_str()),
+        (1, 0, "after_batch")
+    );
+}
+
+#[test]
+fn t_f019_astra_036_recovery_returns_observed_failure_without_retry() {
+    let (bench, state, active) = astra_036_recover_after_comparison_failure(false);
+    let (tx, _rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    let BlockingReplayOutcome::Failed { code, message } = outcome else {
+        panic!("a recovered never-retry leaf must return its existing failure");
+    };
+    assert_eq!(code, "STALE_EVIDENCE");
+    bench
+        .runtime
+        .store
+        .fail_or_block_mechanical_replay_run(
+            state.run_id,
+            state.worker.replay_worker_id,
+            Some((active.reservation_id, active.lease_id, active.fence)),
+            &code,
+            &message,
+            false,
+        )
+        .unwrap();
+    let after = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    assert_eq!(after.actions.len(), 1);
+    assert_eq!(after.actions.first().unwrap().state, "observed_failure");
+    assert_eq!(after.run_state, "failed");
+    assert!(after.active_reservation.is_none());
+}
+
+#[test]
+fn t_f019_astra_036_recovery_can_compare_again_when_read_only_retry_is_allowed() {
+    let (bench, state, active) = astra_036_recover_after_comparison_failure(true);
+    let (tx, _rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    assert!(matches!(
+        outcome,
+        BlockingReplayOutcome::Completed {
+            done: GuardTruth::True,
+            ..
+        }
+    ));
+    let after = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    assert_eq!(after.actions.len(), 2);
+    assert_eq!(after.actions.first().unwrap().state, "observed_failure");
+    assert_eq!(after.actions.last().unwrap().state, "observed_success");
+}
+
+#[test]
+fn t_f019_astra_036_recovery_preserves_a_blocking_csv_bound_inside_any_success() {
+    use super::super::workflows::m16_batch_body;
+    let (bench, mut state, initial) = reconciliation_bench_with_options(
+        "astra036-bound",
+        Some(json!({"op":"exists","path":"/results/joined/status"})),
+        false,
+        |definition| {
+            let body = definition.get_mut("body").unwrap();
+            let mut compare = body.take();
+            *compare.pointer_mut("/inputs/max_items/value").unwrap() = json!(1);
+            let fallback = m16_batch_body().get("body").unwrap().clone();
+            *body = json!({"id":"joined","kind":"parallel","join":"any_success","branches":[compare, fallback]});
+        },
+    );
+    let left = b"id,qty,currency\ninvoice-a,2,EUR\ninvoice-b,1,EUR\n";
+    let automation = state.automation.as_mut().unwrap();
+    "astra036-bound".clone_into(&mut automation.data_revision_id);
+    automation.data_content_hash = retain_test_object(
+        &bench.runtime.store,
+        left,
+        "automation_data_revision",
+        &automation.data_revision_id,
+        "content_hash",
+    );
+    automation.data_bytes = left.to_vec();
+    automation.row_count = 2;
+    let (tx, _rx) = mpsc::channel(16);
+    let before = run_blocking_ast_replay(&bench.runtime, &state, &initial, &tx);
+    assert!(
+        matches!(before, BlockingReplayOutcome::Failed { ref code, ref message }
+        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 3, maximum 2"))
+    );
+    let store = &bench.runtime.store;
+    let interrupted = store.inspect_mechanical_replay_state(state.run_id).unwrap();
+    assert_eq!(interrupted.run_state, "running");
+    assert_eq!(interrupted.actions.len(), 1);
+    assert_eq!(
+        interrupted.actions.first().unwrap().state,
+        "observed_failure"
+    );
+
+    let (bench, resumed, active) = astra_036_restart(bench, state, initial.fence);
+    let after = run_blocking_ast_replay(&bench.runtime, &resumed, &active, &tx);
+    let durable = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(resumed.run_id)
+        .unwrap();
+    assert_eq!(
+        durable.actions.len(),
+        1,
+        "the alternative branch may not dispatch after a persisted CSV bound failure"
+    );
+    assert!(
+        matches!(after, BlockingReplayOutcome::Failed { ref code, ref message }
+        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 3, maximum 2"))
+    );
+}
+
+fn astra_036_recover_after_comparison_failure(
+    read_only_retry: bool,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
+    let (bench, state, initial) =
+        reconciliation_bench_with_options("astra-036", None, false, |definition| {
+            if read_only_retry {
+                *definition.pointer_mut("/body/retry_policy").unwrap() = json!("read_only");
+                *definition.pointer_mut("/body/max_attempts").unwrap() = json!(2);
+            }
+        });
+    let right = bench.dir.path().join("csv-sources/right.csv");
+    std::fs::write(&right, b"id,qty,currency\ninvoice-a,999,EUR\n").unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &initial, &tx);
+    assert!(
+        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "STALE_EVIDENCE")
+    );
+    let store = &bench.runtime.store;
+    let interrupted = store.inspect_mechanical_replay_state(state.run_id).unwrap();
+    assert_eq!(interrupted.run_state, "running");
+    assert_eq!(
+        interrupted.actions.first().unwrap().state,
+        "observed_failure"
+    );
+    std::fs::write(&right, b"id,qty,currency\ninvoice-a,3,EUR\n").unwrap();
+    astra_036_restart(bench, state, initial.fence)
+}
+
+fn astra_036_restart(
+    bench: DriverTestBench,
+    state: MechanicalReplayState,
+    initial_fence: Fence,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
+    let store = &bench.runtime.store;
+    let (_, previous, entered) = store
+        .enter_daemon_recovery(
+            "boot-astra-036",
+            DaemonInstanceId::from_u128(0x0D01_9036),
+        )
+        .unwrap();
+    store
+        .finish_daemon_recovery(previous, entered.event_id, Vec::new())
+        .unwrap();
+    let worker = store
+        .recover_or_requeue_mechanical_worker(state.run_id)
+        .unwrap()
+        .unwrap();
+    let (admitted, active) = bench.admit_worker(state.run_id);
+    assert_eq!(worker, admitted);
+    assert!(active.fence > initial_fence);
+    store
+        .start_mechanical_replay_worker(
+            worker,
+            active.reservation_id,
+            active.lease_id,
+            active.fence,
+        )
+        .unwrap();
+    let mut resumed = store.inspect_mechanical_replay_state(state.run_id).unwrap();
+    resumed.automation = state.automation;
+    (bench, resumed, active)
 }
 
 #[test]

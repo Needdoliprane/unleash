@@ -247,7 +247,7 @@ pub struct RetentionPolicySettings {
     pub local_backups_daily: u32,
     /// Nombre de sauvegardes locales hebdomadaires conservées (4).
     pub local_backups_weekly: u32,
-    /// Borne maximale de rétention résiduelle dans la rotation des sauvegardes (35 j).
+    /// Valeur historique en jours. La rotation effective applique des quotas en nombre de copies.
     pub max_backup_rotation_days: u32,
 }
 

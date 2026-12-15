@@ -154,6 +154,65 @@ fn t_aud_unl_003_corrupt_current_falls_back_to_previous_verified_generation() {
 }
 
 #[test]
+#[cfg(unix)]
+fn astra_136_rotation_keeps_a_verified_fallback_after_two_corrupt_generations() {
+    use std::os::unix::fs::symlink;
+    use unleash_domain::DaemonInstanceId;
+    use unleash_store::{StoreConfig, UnleashStore};
+
+    let tmp = unleash_testkit::local_test_dir("astra-136").unwrap();
+    let local = tmp.path().join("local");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+    let store = UnleashStore::open(StoreConfig::new(&local)).unwrap();
+    let advance = |epoch: u128| {
+        let (_, previous, entered) = store
+            .enter_daemon_recovery(
+                &format!("boot-astra-136-{epoch}"),
+                DaemonInstanceId::from_u128(epoch),
+            )
+            .unwrap();
+        store
+            .finish_daemon_recovery(previous, entered.event_id, Vec::new())
+            .unwrap();
+    };
+
+    advance(1);
+    let g1 = sync_live_snapshot(&local, &persist, 2).unwrap();
+    advance(2);
+    let g2 = sync_live_snapshot(&local, &persist, 2).unwrap();
+    let g1_path = persist.join("gen-000000000000001-1-000001");
+    let g2_path = persist.join("gen-999999999999999-1-000001");
+    fs::rename(&g1.generation_dir, &g1_path).unwrap();
+    fs::rename(&g2.generation_dir, &g2_path).unwrap();
+    let current = persist.join(CURRENT_LINK_NAME);
+    fs::remove_file(&current).unwrap();
+    symlink(g2_path.file_name().unwrap(), current).unwrap();
+    fs::write(g2_path.join(AUTHORITY_DB_FILENAME), b"corrupt snapshot g2").unwrap();
+    assert!(g2_path.join(COMPLETE_MARKER_NAME).is_file());
+
+    advance(3);
+    let g3 = sync_live_snapshot(&local, &persist, 2).unwrap();
+    fs::write(
+        g3.generation_dir.join(AUTHORITY_DB_FILENAME),
+        b"corrupt snapshot g3",
+    )
+    .unwrap();
+    let actual = hydrate_from_persist_root(&persist, &restored);
+    let HydrationOutcome::Restored {
+        source_dir,
+        source_kind,
+        db_sha256,
+    } = actual.expect("rotation must retain a recoverable generation")
+    else {
+        panic!("expected a restored generation");
+    };
+    assert_eq!(source_dir, g1_path);
+    assert_eq!(source_kind, HydrationSourceKind::CompleteGenerationFallback);
+    assert_eq!(db_sha256, g1.db_sha256);
+}
+
+#[test]
 fn t_aud_unl_003_orphan_data_old_recovered_after_legacy_mv_crash() {
     let tmp = tempdir().expect("tempdir");
     let persist = tmp.path().join("persist");
