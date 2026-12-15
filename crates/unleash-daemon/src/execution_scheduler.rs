@@ -2,9 +2,12 @@
 //! Composition of the pure scheduling policy and the transactional admission port.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
-use unleash_domain::{AdmissionClass, InvocationId, PoolId, ReservationId};
-use unleash_protocol::CommandEnvelope;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use unleash_domain::{
+    AdmissionClass, AuthorityGeneration, DaemonEpoch, Fence, InvocationId, PoolId, ReservationId,
+};
+use unleash_protocol::{CommandEnvelope, EventCursor};
 use unleash_scheduler::{
     ActiveExecution, AdmissionSnapshot, CheckpointEligibility, CheckpointRequest,
     ControlReserveMode, Decision, ExecutionUnit, ObservedCheckpoint, ProjectFairness,
@@ -12,11 +15,277 @@ use unleash_scheduler::{
 };
 use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
-    BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot,
+    BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot, ExecutionContinuation,
     ManagedGenerationAdmission, RemoteGenerationAdmission,
     RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
 };
 use uuid::Uuid;
+
+/// Frontière sûre préemptible observée par un exécuteur sous son identité exacte (`ASTRA-033`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedSafeBoundary {
+    /// Réservation exacte détenue.
+    pub reservation_id: ReservationId,
+    /// Lignée d'autorité observée.
+    pub authority_generation: AuthorityGeneration,
+    /// Époque daemon observée.
+    pub daemon_epoch: DaemonEpoch,
+    /// Fence monotone observé.
+    pub fence: Fence,
+    /// Éligibilité de checkpoint à cette frontière.
+    pub eligibility: CheckpointEligibility,
+}
+
+/// Port d'observation des frontières préemptibles et de remise des demandes de checkpoint
+/// au tour automatique (`ASTRA-033`).
+pub trait CheckpointExecutorPort: Send + Sync {
+    /// Retourne les frontières sûres actuellement observées pour les exécuteurs actifs.
+    fn observe_safe_boundaries(&self) -> Vec<ObservedSafeBoundary>;
+
+    /// Retourne la durée monotone écoulée depuis la demande de checkpoint si et seulement si
+    /// elle a été journalisée dans la même `(authority_generation, daemon_epoch)`.
+    fn observed_request_elapsed(
+        &self,
+        waiting_control: InvocationId,
+        target: ReservationId,
+        requested_authority: AuthorityGeneration,
+        requested_epoch: DaemonEpoch,
+        current_authority: AuthorityGeneration,
+        current_epoch: DaemonEpoch,
+    ) -> Option<Duration>;
+
+    /// Remet à l'exécuteur cible une demande de checkpoint déjà journalisée dans `SQLite`.
+    fn deliver_checkpoint_request(
+        &self,
+        request: CheckpointRequest,
+        continuation: &ExecutionContinuation,
+    );
+}
+
+/// Adaptateur monotone par défaut du daemon pour le suivi des demandes de checkpoint
+/// dans l'incarnation courante (`ASTRA-033`).
+#[derive(Debug, Default)]
+pub struct DefaultCheckpointExecutorPort {
+    /// Horodatages monotones en RAM des demandes remises dans cette époque exacte.
+    delivered_at: Mutex<BTreeMap<(InvocationId, ReservationId, Uuid, DaemonEpoch), Instant>>,
+}
+
+impl CheckpointExecutorPort for DefaultCheckpointExecutorPort {
+    fn observe_safe_boundaries(&self) -> Vec<ObservedSafeBoundary> {
+        Vec::new()
+    }
+
+    fn observed_request_elapsed(
+        &self,
+        waiting_control: InvocationId,
+        target: ReservationId,
+        requested_authority: AuthorityGeneration,
+        requested_epoch: DaemonEpoch,
+        current_authority: AuthorityGeneration,
+        current_epoch: DaemonEpoch,
+    ) -> Option<Duration> {
+        if requested_authority != current_authority || requested_epoch != current_epoch {
+            return None;
+        }
+        let guard = self
+            .delivered_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&(
+                waiting_control,
+                target,
+                requested_authority.as_uuid(),
+                requested_epoch,
+            ))
+            .map(Instant::elapsed)
+    }
+
+    fn deliver_checkpoint_request(
+        &self,
+        request: CheckpointRequest,
+        continuation: &ExecutionContinuation,
+    ) {
+        let mut guard = self
+            .delivered_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard
+            .entry((
+                request.waiting_control,
+                request.target,
+                continuation.authority_generation.as_uuid(),
+                continuation.daemon_epoch,
+            ))
+            .or_insert_with(Instant::now);
+    }
+}
+
+/// Résultat d'un tour automatique relié au port de checkpoint (`ASTRA-033`).
+#[derive(Debug, Clone)]
+pub struct AutomaticCheckpointTurnOutcome {
+    /// Résultat d'admission transactionnelle.
+    pub admission: AdmissionOutcome,
+    /// Décision pure rendue sur le snapshot.
+    pub decision: Decision,
+    /// Curseur de l'événement `*CheckpointRequested` si une demande a été journalisée et remise.
+    pub checkpoint_cursor: Option<EventCursor>,
+}
+
+/// Alimente [`ExecutionSchedulingInputs`] avec les frontières sûres validées (identité de
+/// réservation, autorité, époque et fence exactes) et les durées monotones de la même époque
+/// (`ASTRA-033`).
+///
+/// # Errors
+/// Retourne [`StoreError`] si la lecture des continuations actives échoue.
+pub fn populate_checkpoint_inputs(
+    store: &UnleashStore,
+    snapshot: &ExecutionAdmissionSnapshot,
+    port: &dyn CheckpointExecutorPort,
+    inputs: &mut ExecutionSchedulingInputs,
+) -> Result<(), StoreError> {
+    let active_ids: BTreeSet<ReservationId> = snapshot
+        .active
+        .iter()
+        .map(|entry| entry.reservation_id)
+        .collect();
+    for obs in port.observe_safe_boundaries() {
+        if !active_ids.contains(&obs.reservation_id) {
+            continue;
+        }
+        let Some(cont) = store.active_execution_continuation(obs.reservation_id)? else {
+            continue;
+        };
+        if cont.authority_generation == snapshot.authority_generation
+            && cont.daemon_epoch == snapshot.daemon_epoch
+            && cont.authority_generation == obs.authority_generation
+            && cont.daemon_epoch == obs.daemon_epoch
+            && cont.fence == obs.fence
+        {
+            let _ = inputs
+                .checkpoint_eligibility
+                .insert(obs.reservation_id, obs.eligibility);
+        }
+    }
+    for rec in &snapshot.checkpoints {
+        if rec.authority_generation != snapshot.authority_generation
+            || rec.daemon_epoch != snapshot.daemon_epoch
+        {
+            continue;
+        }
+        if let Some(elapsed) = port.observed_request_elapsed(
+            rec.waiting_control,
+            rec.reservation_id,
+            rec.authority_generation,
+            rec.daemon_epoch,
+            snapshot.authority_generation,
+            snapshot.daemon_epoch,
+        ) {
+            let _ = inputs
+                .checkpoint_elapsed
+                .insert((rec.waiting_control, rec.reservation_id), elapsed);
+        }
+    }
+    Ok(())
+}
+
+/// Revalide et persiste une proposition de checkpoint du tour, puis la remet à l'exécuteur cible
+/// sans jamais libérer de capacité (`ASTRA-033`).
+///
+/// # Errors
+/// Retourne [`StoreError`] en cas d'erreur de stockage inattendue ; les refus d'état périmé
+/// (contrôle disparu, cible libérée, délai non atteint, autre époque) retournent `Ok(None)`.
+pub fn consume_checkpoint_proposal(
+    store: &UnleashStore,
+    pool: PoolId,
+    request: CheckpointRequest,
+    port: &dyn CheckpointExecutorPort,
+) -> Result<Option<EventCursor>, StoreError> {
+    let snapshot = store.execution_admission_snapshot(pool)?;
+    let Some(continuation) = store.active_execution_continuation(request.target)? else {
+        return Ok(None);
+    };
+    let boundary_confirmed = port.observe_safe_boundaries().iter().any(|obs| {
+        obs.reservation_id == request.target
+            && obs.eligibility == CheckpointEligibility::SafeBoundary
+            && obs.authority_generation == continuation.authority_generation
+            && obs.daemon_epoch == continuation.daemon_epoch
+            && obs.fence == continuation.fence
+    });
+    if !boundary_confirmed {
+        return Ok(None);
+    }
+    let mut prior_elapsed = BTreeMap::new();
+    for rec in &snapshot.checkpoints {
+        if rec.waiting_control != request.waiting_control {
+            continue;
+        }
+        if rec.authority_generation != snapshot.authority_generation
+            || rec.daemon_epoch != snapshot.daemon_epoch
+        {
+            continue;
+        }
+        if let Some(elapsed) = port.observed_request_elapsed(
+            rec.waiting_control,
+            rec.reservation_id,
+            rec.authority_generation,
+            rec.daemon_epoch,
+            snapshot.authority_generation,
+            snapshot.daemon_epoch,
+        ) {
+            let _ = prior_elapsed.insert(rec.reservation_id, elapsed);
+        }
+    }
+    match store.request_execution_checkpoint_with_elapsed(
+        request.waiting_control,
+        continuation.clone(),
+        prior_elapsed,
+    ) {
+        Ok(cursor) => {
+            port.deliver_checkpoint_request(request, &continuation);
+            Ok(Some(cursor))
+        }
+        Err(
+            StoreError::InvalidArgument { .. }
+            | StoreError::StaleFence { .. }
+            | StoreError::RevisionConflict { .. }
+            | StoreError::NotFound(_),
+        ) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// Exécute un tour d'ordonnancement complet alimenté par [`CheckpointExecutorPort`] et consomme
+/// immédiatement toute proposition de checkpoint émise à capacité pleine (`ASTRA-033`).
+///
+/// # Errors
+/// Retourne [`StoreError`] si la lecture, l'admission ou le stockage échoue.
+pub fn schedule_turn_with_checkpoint_port(
+    store: &UnleashStore,
+    pool: PoolId,
+    budgets: BTreeMap<AdmissionUnit, Vec<BudgetReservationRequest>>,
+    port: &dyn CheckpointExecutorPort,
+) -> Result<AutomaticCheckpointTurnOutcome, StoreError> {
+    let snapshot = store.execution_admission_snapshot(pool)?;
+    let mut inputs = ExecutionSchedulingInputs {
+        budgets,
+        ..ExecutionSchedulingInputs::default()
+    };
+    populate_checkpoint_inputs(store, &snapshot, port, &mut inputs)?;
+    let (admission, decision) = schedule_execution(store, pool, snapshot.token, inputs)?;
+    let checkpoint_cursor = match decision {
+        Decision::Wait {
+            checkpoint: Some(req),
+            ..
+        } => consume_checkpoint_proposal(store, pool, req, port)?,
+        _ => None,
+    };
+    Ok(AutomaticCheckpointTurnOutcome {
+        admission,
+        decision,
+        checkpoint_cursor,
+    })
+}
 
 /// Trusted scheduling inputs prepared for an admission snapshot.
 #[derive(Debug, Default)]

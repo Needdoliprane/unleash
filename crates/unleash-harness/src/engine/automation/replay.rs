@@ -73,6 +73,24 @@ pub struct BatchSummary {
     pub is_last: bool,
     /// Empreinte SHA-256 des résultats de ce lot.
     pub item_results_digest: Sha256Digest,
+    /// Référence immuable publiée des résultats de ce lot dans le magasin d'objets (`ASTRA-035`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_results_ref: Option<String>,
+}
+
+/// Contexte immuable d'exécution d'un replay mécanique (`ASTRA-023`, `ASTRA-034`, `ASTRA-035`).
+#[derive(Clone, Debug, Default)]
+pub struct ReplayExecutionContext<'a> {
+    /// Entrées JSON épinglées de `CreateRun.inputs`.
+    pub pinned_inputs: Option<&'a serde_json::Map<String, Value>>,
+    /// Faits/preuves admis résolus sans jamais muter les entrées épinglées (`ASTRA-034`).
+    pub admitted_facts: Option<&'a serde_json::Map<String, Value>>,
+    /// Référence de révision de données CSV lorsqu'issue d'une `AutomationVersion` (`ASTRA-035`).
+    pub automation_data_revision_ref: Option<&'a str>,
+    /// Empreinte SHA-256 de la révision de données CSV lorsqu'issue d'une `AutomationVersion`.
+    pub automation_data_digest: Option<Sha256Digest>,
+    /// Vrai si `items` provient d'une révision CSV `AutomationVersion` servie à `/input/rows`.
+    pub has_automation_rows: bool,
 }
 
 /// Résultat global d'un bloc `for_each` en mode replay sans modèle.
@@ -226,6 +244,21 @@ pub trait ReplayActionPort {
         self.execute_batch_hook(step_id, batch)
     }
 
+    /// Notifie le port qu'une activation de boucle `for_each` démarre avec sa source exacte
+    /// (`ASTRA-023`, `ASTRA-035`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si l'enregistrement du curseur d'activation échoue.
+    fn on_for_each_loop_started(
+        &mut self,
+        _loop_activation_key: &str,
+        _data_digest: &str,
+        _item_count: usize,
+        _data_revision_ref: &str,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
     /// Notifie le port qu'un élément complet du `for_each` a réussi son sous-arbre `body`.
     ///
     /// # Errors
@@ -240,6 +273,29 @@ pub trait ReplayActionPort {
         Ok(())
     }
 
+    /// Variante enrichie (`ASTRA-023` / `ASTRA-035`) permettant au port de publier l'artefact
+    /// immuable `item_results_ref` du lot atomiquement avec l'avancement du curseur.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la persistance de l'artefact ou du curseur échoue.
+    fn on_for_each_item_completed_with_results(
+        &mut self,
+        loop_activation_key: &str,
+        item_index: usize,
+        batch_size: usize,
+        has_after_batch: bool,
+        _batch_start: usize,
+        _batch_results: &[Value],
+    ) -> Result<Option<String>, AutomationError> {
+        self.on_for_each_item_completed(
+            loop_activation_key,
+            item_index,
+            batch_size,
+            has_after_batch,
+        )?;
+        Ok(None)
+    }
+
     /// Notifie le port que le sous-arbre `after_batch` complet d'un lot `for_each` a réussi.
     ///
     /// # Errors
@@ -250,6 +306,20 @@ pub trait ReplayActionPort {
         _batch: &BatchSummary,
     ) -> Result<(), AutomationError> {
         Ok(())
+    }
+
+    /// Notifie le port que l'activation complète d'une boucle `for_each` est close et permet
+    /// d'obtenir la référence finale immuable `item_results_ref` (`ASTRA-035`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la publication de l'artefact final échoue.
+    fn on_for_each_loop_completed(
+        &mut self,
+        _loop_activation_key: &str,
+        _data_revision_ref: &str,
+        _all_item_results: &[Value],
+    ) -> Result<Option<String>, AutomationError> {
+        Ok(None)
     }
 
     /// Trace optionnelle de fin d'activation d'un nœud AST (ex. qualification dry-run).
@@ -768,6 +838,7 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
 fn preflight_mechanical_replay<P: ModelCallPort>(
     definition: &Definition,
     items: &[Value],
+    context: &ReplayExecutionContext<'_>,
     budget: &ReplayExecutionBudget,
     gate: &ModelDispatchGate<'_, P>,
     effect_barrier: &EffectBarrierRegistry,
@@ -806,7 +877,15 @@ fn preflight_mechanical_replay<P: ModelCallPort>(
     let step_limit = budget
         .max_steps
         .min(definition.budget().max_step_activations().get());
-    let _preflight_steps = precheck_replay_bounds(definition.body(), items, budget, step_limit)?;
+    let pinned_root = context.pinned_inputs.cloned().map(Value::Object);
+    let _preflight_steps = precheck_replay_bounds(
+        definition.body(),
+        items,
+        pinned_root.as_ref(),
+        context.has_automation_rows,
+        budget,
+        step_limit,
+    )?;
     check_items_byte_budget(items, budget.max_bytes)?;
 
     // Pré-contrôle strict (`REQ-AUTO-011`, R1) : tout effet du workflow encore
@@ -878,9 +957,49 @@ pub fn execute_mechanical_replay_with_inputs<A: ReplayActionPort, P: ModelCallPo
     effect_barrier: &mut EffectBarrierRegistry,
     capabilities: &[OperationCapability],
 ) -> Result<ForEachExecutionResult, AutomationError> {
+    let context = ReplayExecutionContext {
+        pinned_inputs,
+        admitted_facts: None,
+        automation_data_revision_ref: None,
+        automation_data_digest: None,
+        has_automation_rows: false,
+    };
+    execute_mechanical_replay_with_context(
+        definition,
+        items,
+        &context,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        capabilities,
+    )
+}
+
+/// Exécute une procédure mécanique (`v1.1` ou `v1.2`) avec contexte complet (entrées épinglées,
+/// faits admis résolus sans mutation d'entrées, et référence de révision de données CSV).
+///
+/// # Errors
+/// Identiques à [`execute_mechanical_replay_with_capabilities`], plus
+/// [`AutomationError::IntermediateGuardUnknown`] si une garde `choice`/`repeat` manque de preuve.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Point d'entrée explicite du moteur mécanique avec contexte complet"
+)]
+pub fn execute_mechanical_replay_with_context<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    context: &ReplayExecutionContext<'_>,
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
     let step_limit = preflight_mechanical_replay(
         definition,
         items,
+        context,
         budget,
         gate,
         effect_barrier,
@@ -891,7 +1010,11 @@ pub fn execute_mechanical_replay_with_inputs<A: ReplayActionPort, P: ModelCallPo
         workflow_id: definition.workflow_id().as_str(),
         top_items: items,
         top_items_value: Value::Array(items.to_vec()),
-        pinned_inputs_value: pinned_inputs.cloned().map(Value::Object),
+        pinned_inputs_value: context.pinned_inputs.cloned().map(Value::Object),
+        admitted_facts_value: context.admitted_facts.cloned().map(Value::Object),
+        automation_data_revision_ref: context.automation_data_revision_ref,
+        automation_data_digest: context.automation_data_digest,
+        has_automation_rows: context.has_automation_rows,
         budget,
         step_limit,
         steps_used: 0,
@@ -905,33 +1028,6 @@ pub fn execute_mechanical_replay_with_inputs<A: ReplayActionPort, P: ModelCallPo
         batches: Vec::new(),
         is_root_for_each: matches!(definition.body().kind(), NodeKind::ForEach(_)),
     };
-
-    // Cas racine `for_each` vide sans enveloppe : conserve la sortie vide exacte à zéro activation,
-    // puis évalue malgré tout la garde finale (`completion.success_when`).
-    if items.is_empty() && matches!(definition.body().kind(), NodeKind::ForEach(_)) {
-        let empty_out = serde_json::json!({
-            "status": "succeeded",
-            "outputs": {
-                "item_count": 0,
-                "completed_count": 0,
-                "batch_count": 0,
-                "all_items_completed": true,
-            }
-        });
-        let _ = ctx
-            .results
-            .insert(definition.body().id().as_str().to_owned(), empty_out);
-        evaluate_completion_guard(definition, &ctx)?;
-        return Ok(ForEachExecutionResult {
-            item_count: 0,
-            completed_count: 0,
-            batch_count: 0,
-            all_items_completed: true,
-            batches: Vec::new(),
-            model_dispatch_count: gate.dispatch_count(),
-            model_denied_attempt_count: gate.denied_attempt_count(),
-        });
-    }
 
     ctx.execute_node(definition.body(), &ExecutionFrame::Root)?;
     evaluate_completion_guard(definition, &ctx)?;
@@ -979,10 +1075,20 @@ fn contains_for_each(node: &Node) -> bool {
 fn precheck_replay_bounds(
     node: &Node,
     items: &[Value],
+    pinned_inputs: Option<&Value>,
+    has_automation_rows: bool,
     budget: &ReplayExecutionBudget,
     step_limit: u64,
 ) -> Result<u64, AutomationError> {
-    let required = estimate_node_steps(node, items, budget, true)?;
+    let required = estimate_node_steps(
+        node,
+        items,
+        pinned_inputs,
+        has_automation_rows,
+        budget,
+        true,
+        false,
+    )?;
     if required > step_limit {
         return Err(AutomationError::BoundExceeded {
             resource: "step_activations",
@@ -993,11 +1099,107 @@ fn precheck_replay_bounds(
     Ok(required)
 }
 
+fn resolve_input_collection_for_preflight<'a>(
+    path: &ProjectionPath,
+    items: &'a [Value],
+    pinned_inputs: Option<&'a Value>,
+    has_automation_rows: bool,
+) -> Option<Result<&'a [Value], AutomationError>> {
+    if path.as_str() == "/input/rows" && has_automation_rows {
+        return Some(Ok(items));
+    }
+    if let Some(root) = pinned_inputs {
+        let suffix = path
+            .as_str()
+            .strip_prefix("/input")
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let target = if suffix.is_empty() {
+            Some(root)
+        } else {
+            resolve_json_pointer(root, suffix)
+        };
+        return match target {
+            Some(Value::Array(arr)) => Some(Ok(arr.as_slice())),
+            Some(_) => Some(Err(AutomationError::InputInvalid {
+                message: format!(
+                    "le chemin `{}` d'un bloc for_each doit désigner un tableau JSON",
+                    path.as_str()
+                ),
+            })),
+            None => None,
+        };
+    }
+    Some(Ok(items))
+}
+
+fn estimate_for_each_steps(
+    fe: &ForEachNode,
+    items: &[Value],
+    pinned_inputs: Option<&Value>,
+    has_automation_rows: bool,
+    budget: &ReplayExecutionBudget,
+    in_conditional_branch: bool,
+) -> Result<u64, AutomationError> {
+    let resolved_slice = match resolve_input_collection_for_preflight(
+        fe.items_path(),
+        items,
+        pinned_inputs,
+        has_automation_rows,
+    ) {
+        Some(Ok(slice)) => slice,
+        Some(Err(err)) => return Err(err),
+        None if in_conditional_branch => return Ok(1),
+        None => {
+            return Err(AutomationError::InputInvalid {
+                message: format!(
+                    "collection introuvable au chemin `{}`",
+                    fe.items_path().as_str()
+                ),
+            });
+        }
+    };
+    let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
+    let effective_max_items = budget.max_items.min(ast_max_items);
+    if resolved_slice.len() > effective_max_items {
+        return Err(AutomationError::BoundExceeded {
+            resource: "for_each_items",
+            actual: u64::try_from(resolved_slice.len()).unwrap_or(u64::MAX),
+            limit: u64::try_from(effective_max_items).unwrap_or(u64::MAX),
+        });
+    }
+    check_items_byte_budget(resolved_slice, budget.max_bytes)?;
+    let body_bound =
+        compute_activation_bound(fe.body()).map_err(|err| AutomationError::ContractViolation {
+            reason: err.to_string(),
+        })?;
+    let after_bound = match fe.after_batch() {
+        Some(after) => {
+            compute_activation_bound(after).map_err(|err| AutomationError::ContractViolation {
+                reason: err.to_string(),
+            })?
+        }
+        None => 0,
+    };
+    let actual_items_u64 = u64::try_from(resolved_slice.len()).unwrap_or(u64::MAX);
+    let planned_batches = if resolved_slice.is_empty() {
+        0
+    } else {
+        actual_items_u64.div_ceil(fe.batch_size().get())
+    };
+    Ok(1_u64
+        .saturating_add(actual_items_u64.saturating_mul(body_bound))
+        .saturating_add(planned_batches.saturating_mul(after_bound)))
+}
+
 fn estimate_node_steps(
     node: &Node,
     items: &[Value],
+    pinned_inputs: Option<&Value>,
+    has_automation_rows: bool,
     budget: &ReplayExecutionBudget,
     is_root_input_scope: bool,
+    in_conditional_branch: bool,
 ) -> Result<u64, AutomationError> {
     match node.kind() {
         NodeKind::Action(action) => Ok(action.max_attempts().get()),
@@ -1008,8 +1210,11 @@ fn estimate_node_steps(
                 total = total.saturating_add(estimate_node_steps(
                     child,
                     items,
+                    pinned_inputs,
+                    has_automation_rows,
                     budget,
                     is_root_input_scope,
+                    in_conditional_branch,
                 )?);
             }
             Ok(total)
@@ -1020,66 +1225,61 @@ fn estimate_node_steps(
                 total = total.saturating_add(estimate_node_steps(
                     branch,
                     items,
+                    pinned_inputs,
+                    has_automation_rows,
                     budget,
                     is_root_input_scope,
+                    in_conditional_branch,
                 )?);
             }
             Ok(total)
         }
         NodeKind::Choice(choice) => {
-            let mut max_branch =
-                estimate_node_steps(choice.otherwise(), items, budget, is_root_input_scope)?;
+            let mut max_branch = estimate_node_steps(
+                choice.otherwise(),
+                items,
+                pinned_inputs,
+                has_automation_rows,
+                budget,
+                is_root_input_scope,
+                true,
+            )?;
             for case in choice.cases() {
                 max_branch = max_branch.max(estimate_node_steps(
                     case.then(),
                     items,
+                    pinned_inputs,
+                    has_automation_rows,
                     budget,
                     is_root_input_scope,
+                    true,
                 )?);
             }
             Ok(1_u64.saturating_add(max_branch))
         }
         NodeKind::Repeat(repeat) => {
-            let body_steps =
-                estimate_node_steps(repeat.body(), items, budget, is_root_input_scope)?;
+            let body_steps = estimate_node_steps(
+                repeat.body(),
+                items,
+                pinned_inputs,
+                has_automation_rows,
+                budget,
+                is_root_input_scope,
+                in_conditional_branch,
+            )?;
             Ok(1_u64.saturating_add(repeat.max_iterations().get().saturating_mul(body_steps)))
         }
         NodeKind::ForEach(fe) => {
             if is_root_input_scope && fe.items_path().root() == Root::Input {
-                let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
-                let effective_max_items = budget.max_items.min(ast_max_items);
-                if items.len() > effective_max_items {
-                    return Err(AutomationError::BoundExceeded {
-                        resource: "for_each_items",
-                        actual: u64::try_from(items.len()).unwrap_or(u64::MAX),
-                        limit: u64::try_from(effective_max_items).unwrap_or(u64::MAX),
-                    });
-                }
-                let body_bound = compute_activation_bound(fe.body()).map_err(|err| {
-                    AutomationError::ContractViolation {
-                        reason: err.to_string(),
-                    }
-                })?;
-                let after_bound = match fe.after_batch() {
-                    Some(after) => compute_activation_bound(after).map_err(|err| {
-                        AutomationError::ContractViolation {
-                            reason: err.to_string(),
-                        }
-                    })?,
-                    None => 0,
-                };
-                let actual_items_u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
-                let planned_batches = if items.is_empty() {
-                    0
-                } else {
-                    actual_items_u64.div_ceil(fe.batch_size().get())
-                };
-                Ok(1_u64
-                    .saturating_add(actual_items_u64.saturating_mul(body_bound))
-                    .saturating_add(planned_batches.saturating_mul(after_bound)))
+                estimate_for_each_steps(
+                    fe,
+                    items,
+                    pinned_inputs,
+                    has_automation_rows,
+                    budget,
+                    in_conditional_branch,
+                )
             } else {
-                // Boucle imbriquée sur `/items/...` : la taille exacte est contrôlée au passage
-                // d'exécution ; ici on exige au moins 1 activation de structure.
                 Ok(1)
             }
         }
@@ -1142,6 +1342,44 @@ impl ExecutionFrame {
         }
     }
 
+    fn nested_parent_suffix(&self) -> String {
+        match self {
+            Self::Root => String::new(),
+            Self::Item {
+                item_digest,
+                occurrence,
+                nested_suffix,
+                ..
+            } => format!("@parent:{item_digest}:{occurrence}{nested_suffix}"),
+            Self::AfterBatch {
+                input_digest,
+                nested_suffix,
+                ..
+            } => format!("@after:{input_digest}{nested_suffix}"),
+        }
+    }
+
+    fn activation_scope_label(&self) -> String {
+        match self {
+            Self::Root => "root".to_owned(),
+            Self::Item {
+                item_index,
+                item_digest,
+                occurrence,
+                nested_suffix,
+                ..
+            } => format!("item:{item_index}:{item_digest}:{occurrence}{nested_suffix}"),
+            Self::AfterBatch {
+                summary,
+                nested_suffix,
+                ..
+            } => format!(
+                "after_batch:{}..{}{nested_suffix}",
+                summary.start_index, summary.end_exclusive
+            ),
+        }
+    }
+
     fn item_barrier_key(&self, wf_id: &str, leaf_id: &str) -> String {
         match self {
             Self::Root => format!("{wf_id}:{leaf_id}:root"),
@@ -1162,6 +1400,8 @@ impl ExecutionFrame {
 
 struct ForEachBatchContext<'a> {
     loop_id: &'a str,
+    loop_activation_key: &'a str,
+    data_revision_ref: &'a str,
     fe: &'a ForEachNode,
     parent_nested_suffix: &'a str,
     batch_idx: usize,
@@ -1194,6 +1434,10 @@ struct ReplayAstContext<'a, A: ReplayActionPort> {
     top_items: &'a [Value],
     top_items_value: Value,
     pinned_inputs_value: Option<Value>,
+    admitted_facts_value: Option<Value>,
+    automation_data_revision_ref: Option<&'a str>,
+    automation_data_digest: Option<Sha256Digest>,
+    has_automation_rows: bool,
     budget: &'a ReplayExecutionBudget,
     step_limit: u64,
     steps_used: u64,
@@ -1244,6 +1488,17 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
                 if self.pinned_inputs_value.is_some() {
                     return ProjectionRead::Absent;
+                }
+                return ProjectionRead::Unknown;
+            }
+            (Root::Facts, "facts") => {
+                if let Some(facts) = self.admitted_facts_value.as_ref() {
+                    if suffix.is_empty() {
+                        return ProjectionRead::Present(facts);
+                    }
+                    if let Some(val) = resolve_json_pointer(facts, suffix) {
+                        return ProjectionRead::Present(val);
+                    }
                 }
                 return ProjectionRead::Unknown;
             }
@@ -1426,7 +1681,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let branch = match selection {
             ChoiceSelection::Selected(node) => node,
             ChoiceSelection::Suspended => {
-                return Err(AutomationError::GuardUnknown {
+                return Err(AutomationError::IntermediateGuardUnknown {
+                    node_id: node_id.to_owned(),
+                    node_kind: "choice",
+                    activation_scope: frame.activation_scope_label(),
                     reason: format!("garde choice indéterminée pour `{node_id}`"),
                 });
             }
@@ -1465,7 +1723,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
                 Ok(GuardTruth::False) => {}
                 Ok(GuardTruth::Unknown) => {
-                    return Err(AutomationError::GuardUnknown {
+                    return Err(AutomationError::IntermediateGuardUnknown {
+                        node_id: node_id.to_owned(),
+                        node_kind: "repeat",
+                        activation_scope: iter_frame.activation_scope_label(),
                         reason: format!("garde repeat indéterminée pour `{node_id}`"),
                     });
                 }
@@ -1484,17 +1745,77 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
 
     fn resolve_for_each_items(
         &self,
+        loop_activation_key: &str,
         fe: &ForEachNode,
-    ) -> Result<(Vec<Value>, bool), AutomationError> {
+    ) -> Result<(Vec<Value>, bool, String, Sha256Digest), AutomationError> {
         let path = fe.items_path();
-        if path.root() == Root::Input && self.item_scopes.is_empty() {
-            return Ok((self.top_items.to_vec(), true));
-        }
-        if path.root() == Root::Input && path.as_str() == "/input/rows" {
-            return Ok((self.top_items.to_vec(), true));
+        if path.root() == Root::Input {
+            if path.as_str() == "/input/rows" && self.has_automation_rows {
+                let arr = self.top_items.to_vec();
+                let digest = match self.automation_data_digest {
+                    Some(d) => d,
+                    None => canonical_jcs_digest(&Value::Array(arr.clone()))?,
+                };
+                let rev_ref = self.automation_data_revision_ref.map_or_else(
+                    || format!("data_revision:{}", digest.as_prefixed_str()),
+                    ToOwned::to_owned,
+                );
+                return Ok((arr, true, rev_ref, digest));
+            }
+            if self.pinned_inputs_value.is_some() {
+                match self.read_projection(path) {
+                    ProjectionRead::Present(Value::Array(arr)) => {
+                        let cloned = arr.clone();
+                        let digest = canonical_jcs_digest(&Value::Array(cloned.clone()))?;
+                        let rev_ref = format!(
+                            "pinned_input:{}:{}",
+                            path.as_str(),
+                            digest.as_prefixed_str()
+                        );
+                        return Ok((cloned, self.item_scopes.is_empty(), rev_ref, digest));
+                    }
+                    ProjectionRead::Present(_) => {
+                        return Err(AutomationError::InputInvalid {
+                            message: format!(
+                                "le chemin `{}` d'un bloc for_each doit désigner un tableau JSON",
+                                path.as_str()
+                            ),
+                        });
+                    }
+                    ProjectionRead::Absent | ProjectionRead::Unknown => {
+                        return Err(AutomationError::InputInvalid {
+                            message: format!(
+                                "collection introuvable au chemin `{}`",
+                                path.as_str()
+                            ),
+                        });
+                    }
+                }
+            }
+            let arr = self.top_items.to_vec();
+            let digest = canonical_jcs_digest(&Value::Array(arr.clone()))?;
+            let rev_ref = self.automation_data_revision_ref.map_or_else(
+                || {
+                    format!(
+                        "pinned_input:{}:{}",
+                        path.as_str(),
+                        digest.as_prefixed_str()
+                    )
+                },
+                ToOwned::to_owned,
+            );
+            return Ok((arr, self.item_scopes.is_empty(), rev_ref, digest));
         }
         match self.read_projection(path) {
-            ProjectionRead::Present(Value::Array(arr)) => Ok((arr.clone(), false)),
+            ProjectionRead::Present(Value::Array(arr)) => {
+                let cloned = arr.clone();
+                let digest = canonical_jcs_digest(&Value::Array(cloned.clone()))?;
+                let rev_ref = format!(
+                    "derived_collection:{loop_activation_key}:{}",
+                    digest.as_prefixed_str()
+                );
+                Ok((cloned, false, rev_ref, digest))
+            }
             ProjectionRead::Present(_) => Err(AutomationError::InputInvalid {
                 message: format!(
                     "le chemin `{}` d'un bloc for_each doit désigner un tableau JSON",
@@ -1509,14 +1830,45 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         }
     }
 
+    fn build_for_each_result_value(
+        item_count: usize,
+        completed_count: usize,
+        batch_count: usize,
+        all_items_completed: bool,
+        item_results_ref: Option<String>,
+    ) -> Value {
+        let mut outputs = serde_json::json!({
+            "item_count": item_count,
+            "completed_count": completed_count,
+            "batch_count": batch_count,
+            "all_items_completed": all_items_completed,
+        });
+        if let Some(r) = item_results_ref
+            && let Some(obj) = outputs.as_object_mut()
+        {
+            let _ = obj.insert("item_results_ref".to_owned(), Value::String(r));
+        }
+        serde_json::json!({
+            "status": "succeeded",
+            "outputs": outputs,
+        })
+    }
+
     fn execute_for_each_node(
         &mut self,
         loop_id: &str,
         fe: &ForEachNode,
         outer_frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
+        let parent_nested_suffix = outer_frame.nested_parent_suffix();
+        let loop_activation_key = if parent_nested_suffix.is_empty() {
+            loop_id.to_owned()
+        } else {
+            format!("{loop_id}{parent_nested_suffix}")
+        };
         self.account_step()?;
-        let (loop_items, is_top_level) = self.resolve_for_each_items(fe)?;
+        let (loop_items, is_top_level, data_revision_ref, collection_digest) =
+            self.resolve_for_each_items(&loop_activation_key, fe)?;
         let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
         let effective_max = self.budget.max_items.min(ast_max_items);
         if loop_items.len() > effective_max {
@@ -1526,42 +1878,32 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 limit: u64::try_from(effective_max).unwrap_or(u64::MAX),
             });
         }
+        check_items_byte_budget(&loop_items, self.budget.max_bytes)?;
+        self.action_port.on_for_each_loop_started(
+            &loop_activation_key,
+            &collection_digest.as_prefixed_str(),
+            loop_items.len(),
+            &data_revision_ref,
+        )?;
         if is_top_level {
             self.total_items = self.total_items.saturating_add(loop_items.len());
         }
         if loop_items.is_empty() {
-            let val = serde_json::json!({
-                "status": "succeeded",
-                "outputs": {
-                    "item_count": 0,
-                    "completed_count": 0,
-                    "batch_count": 0,
-                    "all_items_completed": true,
-                }
-            });
+            let final_ref = self.action_port.on_for_each_loop_completed(
+                &loop_activation_key,
+                &data_revision_ref,
+                &[],
+            )?;
+            let val = Self::build_for_each_result_value(0, 0, 0, true, final_ref);
             let _ = self.results.insert(loop_id.to_owned(), val.clone());
             return Ok(val);
         }
-
-        let parent_nested_suffix = match outer_frame {
-            ExecutionFrame::Root => String::new(),
-            ExecutionFrame::Item {
-                item_digest,
-                occurrence,
-                nested_suffix,
-                ..
-            } => format!("@parent:{item_digest}:{occurrence}{nested_suffix}"),
-            ExecutionFrame::AfterBatch {
-                input_digest,
-                nested_suffix,
-                ..
-            } => format!("@after:{input_digest}{nested_suffix}"),
-        };
 
         let item_meta = prepare_for_each_item_meta(&loop_items)?;
         let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
         let total_batches = loop_items.len().div_ceil(batch_size);
         let mut loop_completed = 0_usize;
+        let mut all_loop_results = Vec::with_capacity(loop_items.len());
         let baseline_results = self.results.clone();
 
         for (batch_idx, (chunk, meta_chunk)) in loop_items
@@ -1571,6 +1913,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         {
             let ctx = ForEachBatchContext {
                 loop_id,
+                loop_activation_key: &loop_activation_key,
+                data_revision_ref: &data_revision_ref,
                 fe,
                 parent_nested_suffix: &parent_nested_suffix,
                 batch_idx,
@@ -1579,7 +1923,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 is_top_level,
                 baseline_results: &baseline_results,
             };
-            let summary = self.execute_for_each_batch(&ctx, chunk, meta_chunk)?;
+            let (summary, batch_entries) = self.execute_for_each_batch(&ctx, chunk, meta_chunk)?;
+            all_loop_results.extend(batch_entries);
             loop_completed += chunk.len();
             if is_top_level || !self.is_root_for_each {
                 self.batches.push(summary);
@@ -1591,17 +1936,58 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         if is_top_level {
             self.all_items_completed &= all_loop_ok;
         }
-        let val = serde_json::json!({
-            "status": "succeeded",
-            "outputs": {
-                "item_count": loop_items.len(),
-                "completed_count": loop_completed,
-                "batch_count": total_batches,
-                "all_items_completed": all_loop_ok,
-            }
-        });
+        let final_ref = self.action_port.on_for_each_loop_completed(
+            &loop_activation_key,
+            &data_revision_ref,
+            &all_loop_results,
+        )?;
+        let val = Self::build_for_each_result_value(
+            loop_items.len(),
+            loop_completed,
+            total_batches,
+            all_loop_ok,
+            final_ref,
+        );
         let _ = self.results.insert(loop_id.to_owned(), val.clone());
         Ok(val)
+    }
+
+    fn execute_after_batch_node(
+        &mut self,
+        ctx: &ForEachBatchContext<'_>,
+        after_node: &Node,
+        summary: &BatchSummary,
+        inputs: &[Sha256Digest],
+    ) -> Result<(), AutomationError> {
+        self.action_port.checkpoint_poll()?;
+        self.results = ctx.baseline_results.clone();
+        let mut batch_scope = serde_json::json!({
+            "start_index": summary.start_index,
+            "end_exclusive": summary.end_exclusive,
+            "completed_count": summary.completed_count,
+            "is_last": summary.is_last,
+            "item_results_digest": summary.item_results_digest.as_prefixed_str(),
+        });
+        if let Some(ref r) = summary.item_results_ref
+            && let Some(obj) = batch_scope.as_object_mut()
+        {
+            let _ = obj.insert("item_results_ref".to_owned(), Value::String(r.clone()));
+        }
+        let _ = self.item_scopes.insert(
+            ctx.loop_id.to_owned(),
+            serde_json::json!({ "batch": batch_scope }),
+        );
+        let after_frame = ExecutionFrame::AfterBatch {
+            input_digest: canonical_jcs_digest(&inputs)?,
+            summary: summary.clone(),
+            is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
+            nested_suffix: ctx.parent_nested_suffix.to_owned(),
+        };
+        let after_res = self.execute_node(after_node, &after_frame);
+        let _ = self.item_scopes.remove(ctx.loop_id);
+        after_res?;
+        self.action_port
+            .on_for_each_batch_completed(ctx.loop_activation_key, summary)
     }
 
     fn execute_for_each_batch(
@@ -1609,10 +1995,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         ctx: &ForEachBatchContext<'_>,
         chunk: &[Value],
         meta_chunk: &[(Sha256Digest, usize)],
-    ) -> Result<BatchSummary, AutomationError> {
+    ) -> Result<(BatchSummary, Vec<Value>), AutomationError> {
         let start_index = ctx.batch_idx * ctx.batch_size;
         let end_exclusive = start_index + chunk.len();
         let mut batch_digests = Vec::with_capacity(chunk.len());
+        let mut batch_entries = Vec::with_capacity(chunk.len());
+        let mut latest_item_results_ref: Option<String> = None;
         let mut inputs = Vec::new();
 
         for (offset, (item, (item_digest, occ))) in chunk.iter().zip(meta_chunk.iter()).enumerate()
@@ -1626,6 +2014,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     "index": item_index,
                     "value": item,
                     "item_digest": item_digest.as_prefixed_str(),
+                    "data_revision_ref": ctx.data_revision_ref,
                 }),
             );
             let item_frame = ExecutionFrame::Item {
@@ -1638,19 +2027,37 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             let step_res = self.execute_node(ctx.fe.body(), &item_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
             step_res?;
-            self.action_port.on_for_each_item_completed(
-                ctx.loop_id,
+            let item_res_digest = item_result_digest(item_index, item, &self.results)?;
+            let item_outputs: serde_json::Map<String, Value> = self
+                .results
+                .iter()
+                .filter(|(k, v)| ctx.baseline_results.get(*k) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            batch_entries.push(serde_json::json!({
+                "item_index": item_index,
+                "item_digest": item_digest.as_prefixed_str(),
+                "data_revision_ref": ctx.data_revision_ref,
+                "outputs": Value::Object(item_outputs),
+                "result_digest": item_res_digest.as_prefixed_str(),
+            }));
+            if let Some(published) = self.action_port.on_for_each_item_completed_with_results(
+                ctx.loop_activation_key,
                 item_index,
                 ctx.batch_size,
                 ctx.fe.after_batch().is_some(),
-            )?;
+                start_index,
+                &batch_entries,
+            )? {
+                latest_item_results_ref = Some(published);
+            }
             if ctx.is_top_level {
                 self.total_completed = self.total_completed.saturating_add(1);
             }
             if ctx.fe.after_batch().is_some() {
                 inputs.push(canonical_jcs_digest(&(item_index, item))?);
             }
-            batch_digests.push(item_result_digest(item_index, item, &self.results)?);
+            batch_digests.push(item_res_digest);
         }
 
         let summary = BatchSummary {
@@ -1659,34 +2066,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             completed_count: chunk.len(),
             is_last: ctx.batch_idx + 1 == ctx.total_batches,
             item_results_digest: canonical_jcs_digest(&batch_digests)?,
+            item_results_ref: latest_item_results_ref,
         };
         if let Some(after_node) = ctx.fe.after_batch() {
-            self.action_port.checkpoint_poll()?;
-            self.results = ctx.baseline_results.clone();
-            let _ = self.item_scopes.insert(
-                ctx.loop_id.to_owned(),
-                serde_json::json!({
-                    "batch": {
-                        "start_index": summary.start_index,
-                        "end_exclusive": summary.end_exclusive,
-                        "completed_count": summary.completed_count,
-                        "is_last": summary.is_last,
-                    }
-                }),
-            );
-            let after_frame = ExecutionFrame::AfterBatch {
-                input_digest: canonical_jcs_digest(&inputs)?,
-                summary: summary.clone(),
-                is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
-                nested_suffix: ctx.parent_nested_suffix.to_owned(),
-            };
-            let after_res = self.execute_node(after_node, &after_frame);
-            let _ = self.item_scopes.remove(ctx.loop_id);
-            after_res?;
-            self.action_port
-                .on_for_each_batch_completed(ctx.loop_id, &summary)?;
+            self.execute_after_batch_node(ctx, after_node, &summary, &inputs)?;
         }
-        Ok(summary)
+        Ok((summary, batch_entries))
     }
 
     fn action_outputs(&self, key: &str, fallback: Value) -> Result<Value, AutomationError> {
@@ -2551,6 +2936,7 @@ fn t_f019_m16_item_digest_binds_observed_output() {
                 completed_count: 1,
                 is_last: true,
                 item_results_digest: digest(result),
+                item_results_ref: None,
             },
             is_composite_after: false,
             nested_suffix: String::new(),

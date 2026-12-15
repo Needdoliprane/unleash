@@ -4,9 +4,9 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-15T21:27:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-15T23:30:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `feat/m75-opus-astra-closure-and-full-e2e` depuis `dev@4ed43ece` (`main@4ed43ece`, **Mandat Actif 75 `EN COURS`** — Lot 0 terminé : worktree unique `.claude/worktrees/m75-opus-astra-closure-and-full-e2e`, packs Astra vérifiés SHA-256, fiche `.claude/state/goals/g0042-m75-opus-astra-closure/` ; Lot 1 démarré : rapatriement des 13 commits privés Astra + écarts Opus/transverses)
+- **Branche active** : `feat/m75-opus-astra-closure-and-full-e2e` depuis `dev@4ed43ece` (`main@4ed43ece`, **Mandat Actif 75 `EN COURS`** — Lot 0 `ffecb1c0` + Lot 1 `52890d47` + Lot 2A `ASTRA-023/033/034/035` + schéma SQLite v36 vérifiés `100 % PASS`, prochain : Lot 2B `ASTRA-030/027-029`, Lot 2C `ASTRA-135/140-144`, Lot 2D `ASTRA-120`, Lot 3 gates+matrice+verifier, Lot 4 53/53 vidéos 1080p, Lot 5 PR+CI+DEV/QA+Tampon V1)
 - **Worktrees actifs** : `1` worktree actif sous `.claude/worktrees/m75-opus-astra-closure-and-full-e2e` (`feat/m75-opus-astra-closure-and-full-e2e`) ; archive lecture seule `/Volumes/Home/MacStudioData/tmp/opus-55-global-audit/wt-unleash` (non modifiée)
 - **SHA Git de l'image OCI qualifiée & déployée (DEV = QA = prod-ha — prête pour `ovtp-ops` Mandat 71 & `ovpt-aifm` Mandat 70 Vague 3 `OPUS-070 A5`)** :
   - **Commit source** : `2c1faaed96d4a6c7b0f1a36bf16bb03fd455a61f` (incluant M63 + fix Linux `isolation.rs:31` + M58 v5 + M74 + **OPUS-070 U1 & U2**)

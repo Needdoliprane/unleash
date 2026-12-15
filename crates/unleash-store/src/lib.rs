@@ -154,10 +154,11 @@ pub use invocation_projection::{InvocationAttemptProjection, InvocationProjectio
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use mechanical_replay::{
     ActiveMechanicalReservation, BeginMechanicalActionOutcome, BeginMechanicalActionRequest,
-    FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
-    MechanicalAutomationInputs, MechanicalReplayState, MechanicalReplayWorkerRow,
-    NeutralizeAdmittedReplayBeforeStartRequest, PauseAdmittedReplayBeforeStartRequest,
-    REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, ReplayActionRecord,
+    FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ForEachItemResultsPage,
+    ItemCursorAdvance, MechanicalAutomationInputs, MechanicalReplayState,
+    MechanicalReplayWorkerRow, NeutralizeAdmittedReplayBeforeStartRequest,
+    PauseAdmittedReplayBeforeStartRequest, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL,
+    ReplayActionRecord, SuspendReplayForEvidenceRequest,
 };
 pub use mission_scope::PreparedMissionScope;
 pub use model_policy_versions::{

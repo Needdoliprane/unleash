@@ -621,18 +621,20 @@ fn record_mechanical_start(
          VALUES (?1,?2,NULL,?3,'[]',1,'ready',1)",
         params![step_str, run_str, mech.node_id],
     )?;
-    if mech.has_for_each {
-        let item_count = i64::try_from(mech.item_count).map_err(|_| {
+    for cursor in &mech.cursors {
+        let item_count = i64::try_from(cursor.item_count).map_err(|_| {
             StoreError::InvariantViolation("for_each item_count exceeds SQLite range".to_owned())
         })?;
         tx.execute(
             "INSERT INTO for_each_cursors
-              (step_id,run_id,data_digest,item_count,next_index,batch_start,phase,item_results_ref,revision)
-             VALUES (?1,?2,?3,?4,0,0,'body',NULL,1)",
+              (step_id,loop_id,run_id,data_digest,data_revision_ref,item_count,next_index,batch_start,phase,item_results_ref,revision)
+             VALUES (?1,?2,?3,?4,?5,?6,0,0,'body',NULL,1)",
             params![
                 step_str,
+                cursor.loop_id,
                 run_str,
-                mech.data_digest.as_prefixed_str(),
+                cursor.data_digest.as_prefixed_str(),
+                cursor.data_revision_ref,
                 item_count
             ],
         )?;

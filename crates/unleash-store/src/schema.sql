@@ -475,15 +475,18 @@ CREATE TABLE execution_reservation_owners (
 CREATE TABLE execution_scheduler_state(pool_id TEXT PRIMARY KEY REFERENCES capacity_pools(pool_id),consecutive_controls INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_controls>=0)) STRICT;
 
 CREATE TABLE for_each_cursors (
-    step_id TEXT PRIMARY KEY REFERENCES step_instances(step_id),
+    step_id TEXT NOT NULL REFERENCES step_instances(step_id),
+    loop_id TEXT NOT NULL DEFAULT '',
     run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
     data_digest TEXT NOT NULL,
+    data_revision_ref TEXT,
     item_count INTEGER NOT NULL CHECK (item_count >= 0),
     next_index INTEGER NOT NULL CHECK (next_index >= 0),
     batch_start INTEGER NOT NULL CHECK (batch_start >= 0),
     phase TEXT NOT NULL CHECK (phase IN ('body', 'after_batch')),
     item_results_ref TEXT,
     revision INTEGER NOT NULL CHECK (revision >= 0),
+    PRIMARY KEY (step_id, loop_id),
     CHECK (0 <= batch_start AND batch_start <= next_index AND next_index <= item_count)
 ) STRICT;
 
