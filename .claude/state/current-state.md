@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0040-m63-opus55-remediation — Reprise Opus 5.5 (5/6) : Vague 1, HA/M46, 5 Plans Neon & Confinement Round 3 (Mandat Actif 63) — En cours
+
+[Fiche](goals/g0040-m63-opus55-remediation/goal.md) · [Journal](goals/g0040-m63-opus55-remediation/journal.md)
+
 ## Travaux à venir
