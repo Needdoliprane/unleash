@@ -159,6 +159,7 @@ CATALOGUE_DEMOS = [
     ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "44 — Intention → Normalisation RFC 8785 → `ExportBundle` → `ExportReport` & `RepairAutomation` (`BUG-M58-07` · M58 v5)", "44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation.spec.ts", "`DraftWorkflowFromIntent` + `NormalizeWorkflowDraft` RFC 8785, `ExportBundle` + `ReadArtifact` (`0` fuite canari `INV-052`), `ExportReport` Markdown & JSON, et `RepairAutomation` live depuis `Rapports` prouvant **`BUG-M58-07`** corrigé (`source_automation_version_id`) + `F5` SQLite v35"),
     ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "45 — Réaffectation Agent, `GetVersionDiff`/`Usages`, `RetireWorktree`, `PurgeHistory` & `StopDaemon` (M58 v5)", "45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop.spec.ts", "`ReviseGoal` + `RequestAgentReassignment` (`Mission 1 → Mission 2`, `UX-M58-09`), `GetVersionDiff` `v1 → v2` + `ListVersionUsages`, vrai `RetireWorktree` supprimant le worktree sur disque (`existsSync == false`), `PurgeHistory` + `StopDaemon` gracieux (`exitCode === 0`) et redémarrage zéro-perte `F5`"),
     ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "46 — Décisions Gouvernées, Déclassification, Garde Épistémique `INV-029` & Parité (`UX-M58-10` · M58 v5)", "46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees.spec.ts", "Garde épistémique `INV-029` (`403 FORBIDDEN_GUI_OPERATIONS` sur `RecordClaim`/`RecordObservation`/`RecordJudgment`), `RecordDeclassificationDecision` (F012), `UX-M58-10` (`État · En attente`), `ReviseMission` + `RecordMissionDecision` confirmé en UI + `Commandes avancées` (`ParityOperationDrawer`) + `F5` SQLite v35"),
+    ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "47 — Studio Rôle Canonique Guidé (`N+2`), Zéro UUID & Délégation Directe (`UX-M74-01..03` · M74)", "47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts", "Fermeture `UX-M58-08` (`UX-M74-02`) : création guidée `N+2` `unleash.role.v1` dans `Atelier Compétences`, aperçu sans UUID brut (`UX-M74-01`), délégation directe d'agent `N+2` + `F5` + 2e session & sauvegarde affichant `Lignée : Courante` (`UX-M74-03`)"),
 ]
 
 
@@ -1963,51 +1964,77 @@ def scan_zero_leak(secrets_to_check: list[str]) -> None:
     print(f"[PASS] Contrôle Zero-Leak (INV-052) : {scanned_files} fichiers textes audités, 0 fuite détectée.")
 
 
+def resolve_repo_git_sha() -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--short=8", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return "unknown"
+
+
 def _render_demo_rows(entries: list[tuple[str, str, str, str]], *, numbered_prefix: str = "") -> list[str]:
     rows = []
+    fallback_sha = resolve_repo_git_sha()
     for idx, (slug, title, _, promise) in enumerate(entries, start=1):
         d = DEMO_OUTPUT_ROOT / slug
         mp4 = d / "demo.mp4"
-        webm = d / "demo.webm"
-        video = mp4 if mp4.is_file() else webm
         probes_file = d / "backend-probes.json"
         probes_ok = False
         res_label = "1920×1080"
-        dur_label = ""
-        kit_ok = (d / "thumbnail.png").is_file() and (d / "chapters.txt").is_file() and (d / "youtube-description.md").is_file()
+        codec_label = "h264/yuv420p/30fps"
+        dur_str = "0.0 s"
+        dur_val = 0.0
+        sha_val = fallback_sha
+        rec_date = "-"
+        kit_ok = (
+            (d / "thumbnail.png").is_file()
+            and (d / "chapters.txt").is_file()
+            and (d / "youtube-description.md").is_file()
+            and (d / "summary.md").is_file()
+        )
         if probes_file.is_file():
             try:
                 pjson = json.loads(probes_file.read_text(encoding="utf-8"))
                 probes_ok = bool(pjson.get("oracle2_pass"))
+                if pjson.get("git_sha"):
+                    sha_val = str(pjson["git_sha"])
+                if pjson.get("generated_at"):
+                    rec_date = str(pjson["generated_at"])[:19] + "Z"
                 vp = (pjson.get("oracle1_ui") or {}).get("video_probe") or {}
                 if vp.get("width") and vp.get("height"):
                     res_label = f"{vp['width']}×{vp['height']}"
+                codec_name = vp.get("codec_name") or "h264"
+                pix_fmt = vp.get("pix_fmt") or "yuv420p"
+                fps_v = vp.get("fps") or 30
+                codec_label = f"{codec_name}/{pix_fmt}/{fps_v}fps/+faststart"
                 if vp.get("duration_seconds"):
-                    dur_label = f", {vp['duration_seconds']} s"
+                    dur_val = float(vp["duration_seconds"])
+                    dur_str = f"{dur_val:.1f} s"
             except Exception:
                 probes_ok = False
         steps = sorted((d / "steps").glob("*.png")) if (d / "steps").is_dir() else []
-        is_1080p = res_label == "1920×1080"
+        is_1080p = res_label == "1920×1080" and dur_val > 10.0
         status = (
             "**PASS**"
             if mp4.is_file() and mp4.stat().st_size > 50 * 1024 and len(steps) >= 2 and probes_ok and kit_ok and is_1080p
             else "**MISSING**"
         )
-        size_kib = f"{round(video.stat().st_size / 1024)} KiB" if video.is_file() else "0 KiB"
-        vname = video.name if video.is_file() else "demo.mp4"
-        extras = []
-        if (d / "thumbnail.png").is_file():
-            extras.append(f"[Miniature](./{slug}/thumbnail.png)")
-        if (d / "chapters.txt").is_file():
-            extras.append(f"[Chapitres](./{slug}/chapters.txt)")
-        if (d / "youtube-description.md").is_file():
-            extras.append(f"[YouTube](./{slug}/youtube-description.md)")
-        if probes_file.is_file():
-            extras.append(f"[Sondes](./{slug}/backend-probes.json)")
-        extra_str = (" · " + " · ".join(extras)) if extras else ""
+        size_kib = f"{round(mp4.stat().st_size / 1024)} KiB" if mp4.is_file() else "0 KiB"
+        extras = [
+            f"[MP4](./{slug}/demo.mp4) ({size_kib})",
+            f"[Thumb](./{slug}/thumbnail.png)",
+            f"[Chapitres](./{slug}/chapters.txt)",
+            f"[YouTube](./{slug}/youtube-description.md)",
+            f"[Sondes](./{slug}/backend-probes.json) ({len(steps)} png)",
+        ]
+        replay_cmd = f"`./tools/e2e/run-demo-suite.sh --only {slug[:18]}`"
         code = f"{numbered_prefix}{idx:02d}"
         rows.append(
-            f"| `{code}` | [{title}](./{slug}/summary.md) | {promise} | [Vidéo](./{slug}/{vname}) (`{res_label}`, {size_kib}{dur_label}, {len(steps)} captures){extra_str} | {status} |"
+            f"| `{code}` | `{slug}` | [{title}](./{slug}/summary.md) — {promise} | `{dur_str}` | `{res_label}` `{codec_label}` · {' · '.join(extras)} | `{sha_val}` | `{rec_date}` | {status} | {replay_cmd} |"
         )
     return rows
 
@@ -2421,6 +2448,18 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B6": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Parité 200+ opérations gouvernées : exécution contrôlée via tiroir Commandes avancées sans contournement d'autorité"),
         },
     },
+    {
+        "feature_id": "F-M74-STUDIO-ROLE-CANONICAL",
+        "feature": "Studio Rôle Canonique Guidé (N+2/N+1/N), Zéro UUID & Délégation Directe (M74)",
+        "branches": {
+            "B1": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Création manuelle d'un rôle canonique unleash.role.v1 N+2 dans Atelier Compétences + délégation directe d'agent N+2 + F5"),
+            "B2": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Validation, publication et sauvegarde validée affichant Lignée « Courante » en français (UX-M74-03)"),
+            "B3": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Aperçu du rôle publié masquant tout UUID projet brut dans Dépendances déclarées (UX-M74-01)"),
+            "B4": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Vérification multi-session navigateur (Session 2 relit l'agent N+2 créé avec le rôle Studio) + SQLite v35"),
+            "B5": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Persistance F5 de l'agent délégué, 0 worker bloqué, 0 réservation orpheline, 0 erreur console JS"),
+            "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Respect strict des droits OIDC viewer/opérateur et confinement workspace sur la création de rôles et d'agents"),
+        },
+    },
 ]
 
 
@@ -2523,16 +2562,18 @@ def generate_functional_matrix() -> None:
 
 def generate_index_md() -> None:
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    git_sha = resolve_repo_git_sha()
     level_rows = _render_demo_rows(LEVEL_CATALOGUE_DEMOS, numbered_prefix="L")
     promise_rows = _render_demo_rows(CATALOGUE_DEMOS, numbered_prefix="")
 
     lines = [
-        "# OVPT Unleash — Catalogue YouTube Full HD 1080p & Matrice Quadruple-Oracle E2E Playwright (Standard v3)",
+        "# OVPT Unleash — Catalogue YouTube Full HD 1080p & Matrice Quadruple-Oracle E2E Playwright (Standard v3 · Mandat 74)",
         "",
-        f"- **Date de génération** : `{now_iso}`",
-        "- **Format vidéo YouTube** : **`1920×1080` Full HD**, H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié), rythme humain `slowMo=580ms`, halo curseur, kit complet (`demo.mp4`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`), zéro secret (`INV-052`).",
+        f"- **Date de génération** : `{now_iso}` · **SHA Git courant** : `{git_sha}`",
+        "- **Format vidéo YouTube** : **`1920×1080` Full HD**, H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié, `durée > 10 s`, `0` `.webm` résiduel), rythme humain `slowMo=580ms`, halo curseur, kit complet (`demo.mp4`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`, `steps/*.png`, `backend-probes.json`, `summary.md`), zéro secret (`INV-052`).",
         "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5` + Multi-Sessions) + Oracle 2 (Sondes Store SQLite v35/GuardPort/C14/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Chasse aux Frictions UX 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
-        "- **Galerie vidéo interactive 100 % offline (lecteur HTML5 + chapitres cliquables)** : [gallery.html](./gallery.html)",
+        "- **Audit exhaustif des trous & comblement 100 % (Mandat 74)** : [gaps-audit.md](./gaps-audit.md)",
+        "- **Galerie vidéo interactive 100 % offline (charte OVPT, lecteur HTML5 + chapitres cliquables)** : [gallery.html](./gallery.html)",
         "- **Playlist YouTube prête à publier (titres, durées `ffprobe`, chapitres)** : [YOUTUBE_PLAYLIST.md](./YOUTUBE_PLAYLIST.md)",
         "- **Matrice fonctionnelle exhaustive (`B1`..`B6`, `0` skip)** : [functional-matrix.md](./functional-matrix.md) · [functional-matrix.json](./functional-matrix.json)",
         "- **Journal de chasse aux frictions UI/UX (`Avant → Après`, `RED → GREEN`)** : [ux-friction-log.md](./ux-friction-log.md)",
@@ -2545,14 +2586,14 @@ def generate_index_md() -> None:
         "",
         "## 1. Parcours Progressif de Prise en Main en 4 Paliers (`L01` → `L04` Stress 25→26 Étapes Construit en Direct)",
         "",
-        "| Palier | Démonstration & Dossier | Progression fonctionnelle couverte | Médias 1080p, Kit YouTube & Sondes | Statut |",
-        "| :---: | :--- | :--- | :--- | :---: |",
+        "| Palier | Slug | Titre & Progression couverte | Durée | Résolution / Codec `ffprobe` & Kit | SHA Git | Date du tournage | Statut | Commande de rejeu 1-ligne |",
+        "| :---: | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
         *level_rows,
         "",
         f"## 2. Catalogue Complet des {len(CATALOGUE_DEMOS)} Promesses Clientes, Extensions, Matrice B1..B6 & Résilience V1 (`01` → `{len(CATALOGUE_DEMOS):02d}`)",
         "",
-        "| # | Démonstration & Dossier | Promesse cliente couverte | Médias 1080p, Kit YouTube & Sondes | Statut |",
-        "| :---: | :--- | :--- | :--- | :---: |",
+        "| # | Slug | Titre & Promesse couverte | Durée | Résolution / Codec `ffprobe` & Kit | SHA Git | Date du tournage | Statut | Commande de rejeu 1-ligne |",
+        "| :---: | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
         *promise_rows,
         "",
     ]
@@ -2707,23 +2748,23 @@ def generate_showcase_gallery_html() -> None:
     if reel_file.is_file():
         reel_mb = reel_file.stat().st_size / (1024 * 1024)
         reel_banner = (
-            '<section style="margin:18px 28px 6px;padding:18px 20px;background:linear-gradient(135deg,#131b2e,#0f172a);'
-            'border:1px solid #334155;border-radius:14px;display:grid;grid-template-columns:minmax(300px,460px) 1fr;gap:20px;align-items:center">'
+            '<section style="margin:18px 28px 6px;padding:18px 20px;background:#1c1f19;'
+            'border:1px solid #393a34;border-radius:10px;display:grid;grid-template-columns:minmax(300px,460px) 1fr;gap:20px;align-items:center">'
             '<video controls preload="metadata" poster="./28-audit-complet-accessibilite-wcag-mobile-390-tablette-768-et-sombre/thumbnail.png" '
-            'style="width:100%;border-radius:10px;background:#000;aspect-ratio:16/9">'
+            'style="width:100%;border-radius:8px;background:#111111;aspect-ratio:16/9">'
             '<source src="./HIGHLIGHT_REEL_1080p.mp4" type="video/mp4" /></video>'
             '<div><span class="pill ok">Bande-Annonce Officielle 1080p</span>'
             '<h2 style="margin:10px 0 8px;font-size:20px">OVPT Unleash V1 — Best-Of Full HD 1080p (Zéro Mock)</h2>'
-            '<p style="margin:0 0 12px;color:#94a3b8;font-size:13.5px;line-height:1.5">'
+            '<p style="margin:0 0 12px;color:#b9bfaf;font-size:13.5px;line-height:1.5">'
             'Montage automatique <code>ffmpeg</code> H.264 High CRF 18 30 fps assemblant nos démonstrations phares : '
             'Chat multi-LLM (OpenAI &amp; Anthropic), Workflows 25 étapes fluides, AI-Guard GuardPort v1.1, '
-            'Chaos <code>SIGKILL</code>, Red-Team HTTP, K8s QA HA et vitrine UI 2026 Sombre/Mobile.'
+            'Chaos <code>SIGKILL</code>, Red-Team HTTP, K8s QA HA, Studio Rôles N+2 et vitrine UI 2026 Sombre/Mobile.'
             '</p>'
-            f'<div style="font-size:12px;color:#cbd5e1">Fichier : <code>HIGHLIGHT_REEL_1080p.mp4</code> ({reel_mb:.1f} MiB) · '
-            '<a href="./YOUTUBE_PLAYLIST.md" style="color:#38bdf8">Playlist YouTube</a> · '
-            '<a href="./extensions-tests-report.md" style="color:#38bdf8">Rapport Extensions</a> · '
-            '<a href="./functional-matrix.md" style="color:#38bdf8">Matrice B1..B6</a> · '
-            '<a href="./ux-friction-log.md" style="color:#38bdf8">Chasse Frictions UX</a></div>'
+            f'<div style="font-size:12px;color:#f2f4eb">Fichier : <code>HIGHLIGHT_REEL_1080p.mp4</code> ({reel_mb:.1f} MiB) · '
+            '<a href="./gaps-audit.md" style="color:#e2f471">Audit Trous M74</a> · '
+            '<a href="./YOUTUBE_PLAYLIST.md" style="color:#e2f471">Playlist YouTube</a> · '
+            '<a href="./functional-matrix.md" style="color:#e2f471">Matrice B1..B6</a> · '
+            '<a href="./ux-friction-log.md" style="color:#e2f471">Chasse Frictions UX</a></div>'
             '</div></section>'
         )
 
@@ -2735,38 +2776,38 @@ def generate_showcase_gallery_html() -> None:
 <title>OVPT Unleash — Galerie Vidéo 1080p &amp; Preuves Quadruple-Oracle</title>
 <style>
 :root {{
-  --bg:#0b1120; --panel:#111827; --card:#162033; --border:rgba(148,163,184,.18);
-  --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b;
+  --bg:#161714; --panel:#1c1f19; --card:#22241f; --border:#393a34;
+  --text:#fafaf8; --muted:#b9bfaf; --accent:#e2f471; --accent-ink:#171b07; --ok:#6ee7b7; --warn:#edc66b;
 }}
 * {{ box-sizing:border-box; }}
 body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }}
-header {{ padding:28px 32px 20px; border-bottom:1px solid var(--border); background:linear-gradient(180deg,#0f172a,#0b1120); }}
+header {{ padding:28px 32px 20px; border-bottom:1px solid var(--border); background:#111111; }}
 h1 {{ margin:0 0 8px; font-size:24px; letter-spacing:-.02em; }}
 .meta {{ display:flex; flex-wrap:wrap; gap:10px; font-size:13px; color:var(--muted); }}
-.pill {{ display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,.12); color:#7dd3fc; border:1px solid rgba(56,189,248,.25); font-weight:600; font-size:12px; }}
-.pill.ok {{ background:rgba(34,197,94,.14); color:#86efac; border-color:rgba(34,197,94,.28); }}
-.toolbar {{ display:flex; flex-wrap:wrap; gap:10px; padding:16px 32px; align-items:center; position:sticky; top:0; z-index:10; background:rgba(11,17,32,.92); backdrop-filter:blur(10px); border-bottom:1px solid var(--border); }}
+.pill {{ display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; background:#272b23; color:#f2f4eb; border:1px solid var(--border); font-weight:600; font-size:12px; }}
+.pill.ok {{ background:#052e20; color:#7ed7ae; border-color:#156840; }}
+.toolbar {{ display:flex; flex-wrap:wrap; gap:10px; padding:16px 32px; align-items:center; position:sticky; top:0; z-index:10; background:rgba(22,23,20,.96); border-bottom:1px solid var(--border); }}
 .toolbar button {{ background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 14px; cursor:pointer; font-size:13px; font-weight:600; }}
-.toolbar button.active {{ background:var(--accent); color:#0b1120; border-color:var(--accent); }}
+.toolbar button.active {{ background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }}
 .toolbar input {{ margin-left:auto; min-width:260px; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; }}
 .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:18px; padding:24px 32px 48px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; transition:transform .15s ease,border-color .15s ease; }}
-.card:hover {{ transform:translateY(-2px); border-color:rgba(56,189,248,.45); }}
-.thumb {{ position:relative; aspect-ratio:16/9; background:#020617; cursor:pointer; overflow:hidden; }}
+.card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; transition:transform .15s ease,border-color .15s ease; }}
+.card:hover {{ transform:translateY(-2px); border-color:var(--accent); }}
+.thumb {{ position:relative; aspect-ratio:16/9; background:#111111; cursor:pointer; overflow:hidden; }}
 .thumb img {{ width:100%; height:100%; object-fit:cover; display:block; }}
-.thumb .dur {{ position:absolute; right:10px; bottom:10px; background:rgba(2,6,23,.85); color:#fff; padding:2px 8px; border-radius:6px; font-size:12px; font-variant-numeric:tabular-nums; font-weight:600; }}
-.thumb .play {{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,6,23,.25); font-size:38px; opacity:0; transition:opacity .15s; }}
+.thumb .dur {{ position:absolute; right:10px; bottom:10px; background:rgba(17,17,17,.9); color:#fafaf8; padding:2px 8px; border-radius:6px; font-size:12px; font-variant-numeric:tabular-nums; font-weight:600; }}
+.thumb .play {{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(17,17,17,.25); font-size:38px; opacity:0; transition:opacity .15s; }}
 .thumb:hover .play {{ opacity:1; }}
 .body {{ padding:14px 16px 16px; display:flex; flex-direction:column; gap:8px; flex:1; }}
 .body h2 {{ margin:0; font-size:15px; line-height:1.35; }}
 .body p {{ margin:0; font-size:13px; color:var(--muted); flex:1; }}
 .badges {{ display:flex; flex-wrap:wrap; gap:6px; }}
-.b {{ font-size:11px; padding:2px 8px; border-radius:6px; background:rgba(148,163,184,.12); color:#cbd5e1; }}
-.b.ok {{ background:rgba(34,197,94,.16); color:#86efac; }}
+.b {{ font-size:11px; padding:2px 8px; border-radius:6px; background:#272b23; color:#f2f4eb; }}
+.b.ok {{ background:#052e20; color:#7ed7ae; }}
 .links {{ display:flex; gap:10px; font-size:12px; padding-top:6px; border-top:1px solid var(--border); }}
 .links a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
-dialog {{ width:min(1180px,95vw); max-height:92vh; background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:16px; padding:0; overflow:hidden; }}
-dialog::backdrop {{ background:rgba(2,6,23,.82); backdrop-filter:blur(4px); }}
+dialog {{ width:min(1180px,95vw); max-height:92vh; background:#161714; color:var(--text); border:1px solid var(--border); border-radius:12px; padding:0; overflow:hidden; }}
+dialog::backdrop {{ background:rgba(17,17,17,.82); }}
 .modal-head {{ display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--border); gap:12px; }}
 .modal-head h3 {{ margin:0; font-size:16px; }}
 .modal-head button {{ background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:8px; padding:6px 12px; cursor:pointer; font-weight:600; }}
@@ -3947,6 +3988,22 @@ def main() -> int:
         # 8. Spawn d'un terminal PTY vivant via AcquireTerminal
         def spawn_live_pty() -> str:
             tid = str(uuid.uuid4())
+            # Relit la révision courante du projet p1 (peut avoir progressé via Demos précédentes)
+            live_scope_rev = 2
+            projects_res = query_post(client, csrf, "ListProjects", project_id=None, payload={})
+            proj_items = (
+                projects_res
+                if isinstance(projects_res, list)
+                else (projects_res.get("projects") or projects_res.get("items") or [])
+                if isinstance(projects_res, dict)
+                else []
+            )
+            for proj in proj_items:
+                if isinstance(proj, dict) and str(proj.get("id") or proj.get("project_id") or "") == p1:
+                    rev_val = proj.get("revision") or proj.get("scope_revision")
+                    if isinstance(rev_val, int) and rev_val > 0:
+                        live_scope_rev = rev_val
+                    break
             cmd_post(
                 client,
                 csrf,
@@ -3957,10 +4014,10 @@ def main() -> int:
                 payload={
                     "mission_id": m1,
                     "invocation_id": None,
-                    "purpose_key": "demo-shell",
+                    "purpose_key": f"demo-shell-{tid[:8]}",
                     "reuse_policy": "reuse_compatible",
                     "scope_id": p1,
-                    "scope_revision": 2,
+                    "scope_revision": live_scope_rev,
                     "worktree_id": None,
                     "cwd": ".",
                     "program": "/bin/sh",
@@ -4083,6 +4140,7 @@ def main() -> int:
         pw_env["UNLEASH_DEMO_OUTPUT_DIR"] = str(DEMO_OUTPUT_ROOT)
         pw_env["UNLEASH_DEMO_TMP_DIR"] = str(tmp_root / "pw-results")
         pw_env["UNLEASH_DEMO_SLOW_MO"] = "580"
+        pw_env["UNLEASH_DEMO_GIT_SHA"] = resolve_repo_git_sha()
         if web and web.launch_token:
             pw_env["UNLEASH_DEMO_LAUNCH_TOKEN"] = web.launch_token
 

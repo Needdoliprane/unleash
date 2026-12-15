@@ -443,6 +443,10 @@ describe("Lot 3 — Correctifs architecture & modernisation UI 2026", () => {
     expect(formatEnumLabel("pending")).toBe("En attente");
     expect(formatEnumLabel("satisfied")).toBe("Satisfaite");
     expect(formatEnumLabel("unsatisfied")).toBe("Non satisfaite");
+    expect(formatEnumLabel("current")).toBe("Courante");
+    expect(formatEnumLabel("stale")).toBe("Obsolète");
+    expect(formatEnumLabel("diverged")).toBe("Divergente");
+    expect(formatEnumLabel("restored")).toBe("Restaurée");
     expect(formatApprovalReason("outcome_unknown")).toBe("Issue inconnue");
     expect(formatApprovalReason("state:outcome_unknown")).toBe("Issue inconnue");
     expect(formatApprovalReason("Effet incertain abandonné après audit")).toBe(

@@ -406,6 +406,10 @@ export function formatEnumLabel(value: string): string {
     reconciled: "Réconciliée",
     abandoned: "Abandonnée",
     disposed: "Traitée",
+    current: "Courante",
+    stale: "Obsolète",
+    diverged: "Divergente",
+    restored: "Restaurée",
   };
   return labels[value] ?? value.replace(/_/g, " ");
 }

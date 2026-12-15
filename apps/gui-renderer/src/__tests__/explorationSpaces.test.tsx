@@ -223,8 +223,66 @@ describe("Exploration et configuration guidées", () => {
     expect(await screen.findByText("Aucune compétence correspondante.")).toBeVisible();
     expect(roleSkill).toHaveValue("skill.relecture");
     await user.click(screen.getByRole("button", { name: "Créer le brouillon de rôle" }));
-    expect(transport.commands("CreateRoleDraft")[0]?.request.payload).toMatchObject({
+    const rolePayload = transport.commands("CreateRoleDraft")[0]?.request.payload as Record<
+      string,
+      unknown
+    >;
+    expect(rolePayload).toMatchObject({
       skills: ["skill.relecture"],
+    });
+    expect(typeof rolePayload.content).toBe("string");
+    const parsedRoleDoc = JSON.parse(String(rolePayload.content)) as Record<string, unknown>;
+    expect(parsedRoleDoc).toMatchObject({
+      schema_version: "unleash.role.v1",
+      role_id: "role.verifier",
+      level: "N",
+    });
+  });
+
+  it("UX-M74-02 & BUG-M74-01 : permet de choisir le niveau hiérarchique N+2 dans Nouveau rôle, résout la clé canonique de compétence et émet un document unleash.role.v1", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        SearchSkills: result({
+          items: [
+            {
+              id: "skill.asterive.dora",
+              version: 1,
+              status: "published",
+              scope_kind: "project",
+              namespace: PROJECT,
+            },
+          ],
+        }),
+        SearchRoles: result([]),
+        SearchKnowledge: result({ items: [] }),
+      },
+      commands: {
+        CreateRoleDraft: ({ command_id, aggregate_id }) => completed(command_id, aggregate_id, 1),
+      },
+    });
+    render(<StudioSpace transport={transport} projectId={PROJECT} />);
+    await screen.findByText("skill.asterive.dora", { selector: "strong" });
+    await user.click(screen.getByText("Nouveau rôle", { selector: "summary" }));
+    const levelCombo = screen.getByRole("combobox", { name: "Niveau hiérarchique" });
+    await user.click(levelCombo);
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: /N\+2/i }));
+    const skillCombo = screen.getByRole("combobox", { name: "Compétence associée" });
+    await user.click(skillCombo);
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "skill.asterive.dora" }));
+    await user.click(screen.getByRole("button", { name: "Créer le brouillon de rôle" }));
+    const payload = transport.commands("CreateRoleDraft")[0]?.request.payload as Record<
+      string,
+      unknown
+    >;
+    expect(payload.skills).toEqual([`skill:project:${PROJECT}:skill.asterive.dora@1`]);
+    const doc = JSON.parse(String(payload.content)) as Record<string, unknown>;
+    expect(doc).toMatchObject({
+      schema_version: "unleash.role.v1",
+      level: "N+2",
+      scope: { kind: "project", owner_id: PROJECT },
     });
   });
 

@@ -40,6 +40,7 @@ REEL_CLIPS: list[tuple[str, float, float]] = [
     ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", 4.0, 8.0),
     ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", 4.0, 8.0),
     ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", 4.0, 8.0),
+    ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", 4.0, 8.0),
     ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 7.0),
 ]
 
@@ -91,7 +92,7 @@ def build_reel() -> Path:
             fade_out_start = max(0.0, dur - 0.5)
             vf = (
                 "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=#0b1020,"
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=#161714,"
                 "fps=30,format=yuv420p,"
                 f"fade=t=in:st=0:d=0.4,fade=t=out:st={fade_out_start:.2f}:d=0.5"
             )

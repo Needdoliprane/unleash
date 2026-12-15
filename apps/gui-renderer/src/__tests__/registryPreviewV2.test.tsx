@@ -58,6 +58,28 @@ describe("REQ-UI-007/014 — aperçu des consignes et contrats", () => {
     expect(screen.getByText("Lire l’espace de travail")).toBeVisible();
     expect(screen.getByText("contract.relecture@1")).toBeVisible();
   });
+
+  it("UX-M74-01 : masque l’UUID projet brut dans les dépendances déclarées en façade", () => {
+    const rawDep = "skill:project:00794a8d-bb2b-4850-a53b-ec2114401042:skill.asterive.audit-v5@1";
+    const { container } = render(
+      <RegistryDocumentPreview
+        document={{
+          title: "role.asterive.v5-n1",
+          instructions_markdown: "Supervision DORA.",
+          contract: {},
+          permissions: [],
+          dependencies: [rawDep, "role:global:global:role.asterive.audit@2"],
+          metadata: {},
+        }}
+      />,
+    );
+    expect(screen.getByText("Compétence · skill.asterive.audit-v5 v1 (projet)")).toBeVisible();
+    expect(screen.getByText("Rôle · role.asterive.audit v2 (global)")).toBeVisible();
+    const visibleItems = Array.from(container.querySelectorAll("ul li")).map(
+      (el) => el.textContent,
+    );
+    expect(visibleItems.join(" ")).not.toContain("00794a8d-bb2b-4850-a53b-ec2114401042");
+  });
   it("présente les autorisations et contrôles sans exécuter le contenu du document", () => {
     render(
       <RegistryDocumentPreview
