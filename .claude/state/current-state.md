@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0041-m73-opus070-u1-u2 — Mandat Actif 73 (Unleash — Vague 1C · Arbitrage Verrouillé C1) : OPUS-070 U1/U2, Validation Dual macOS + Docker Linux, OCI DEV/QA & Promotion main — En cours
+
+[Fiche](goals/g0041-m73-opus070-u1-u2/goal.md) · [Journal](goals/g0041-m73-opus070-u1-u2/journal.md)
+
 ## Travaux à venir
