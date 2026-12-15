@@ -31,6 +31,30 @@ const VERDICTS = [
 ] as const;
 type Verdict = (typeof VERDICTS)[number]["value"];
 
+const DECISION_KIND_LABELS: Record<string, string> = {
+  mission_decision: "Décision de mission",
+  goal_decision: "Décision d’objectif",
+  declassification: "Décision de déclassification",
+  approval: "Approbation",
+};
+
+function formatDecisionTitle(record: Record<string, unknown>): string {
+  const rawTitle = readString(record, "title", "").trim();
+  const kind = readOptionalString(record, "decision_kind") ?? "";
+  const subject = readOptionalString(record, "subject_kind") ?? "";
+  const verdict = readOptionalString(record, "verdict") ?? "";
+  const isMachineFallback =
+    !rawTitle ||
+    (kind && rawTitle === `${kind} (${subject})`) ||
+    /^[a-z0-9_]+ \([a-z0-9_]+\)$/u.test(rawTitle);
+  if (!isMachineFallback) {
+    return rawTitle;
+  }
+  const kindLabel = DECISION_KIND_LABELS[kind] ?? (kind ? formatEnumLabel(kind) : "Décision");
+  const verdictLabel = VERDICTS.find((v) => v.value === verdict)?.label;
+  return verdictLabel ? `${kindLabel} · ${verdictLabel}` : kindLabel;
+}
+
 function decodeDecisions(value: unknown) {
   return decodeRecordList(value, ["items", "decisions"]).flatMap((record) => {
     const id = readOptionalString(record, "decision_id");
@@ -38,7 +62,8 @@ function decodeDecisions(value: unknown) {
       ? [
           {
             id,
-            title: readString(record, "title", "Décision"),
+            title: formatDecisionTitle(record),
+            reason: readOptionalString(record, "reason"),
             status: readString(record, "status", "unknown"),
           },
         ]
@@ -330,7 +355,10 @@ export function MissionsSpace({
               <ul className="space-list">
                 {items.map((item) => (
                   <li key={item.id} className="space-list-row">
-                    <span>{item.title}</span>
+                    <div>
+                      <strong>{item.title}</strong>
+                      {item.reason ? <p className="space-subtitle">{item.reason}</p> : null}
+                    </div>
                     <span className="badge">{formatEnumLabel(item.status)}</span>
                   </li>
                 ))}

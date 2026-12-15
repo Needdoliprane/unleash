@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useContext, useId, useMemo, useState } from "react";
+import { useCallback, useContext, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
@@ -163,6 +163,9 @@ export function WorkspacesSpace({
   const [prepared, setPrepared] = useState<{ repo: string; source: string; id: string } | null>(
     null,
   );
+  const [retiredIds, setRetiredIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [retiringId, setRetiringId] = useState<string | null>(null);
+  const retiringIdRef = useRef<string | null>(null);
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
 
@@ -264,15 +267,26 @@ export function WorkspacesSpace({
       ? [...worktrees, matchingDetail.row]
       : worktrees;
 
+  const isSelectedRetired = Boolean(
+    selectedId &&
+    (matchingDetail?.state === "retired" ||
+      retiredIds.has(selectedId) ||
+      retiringId === selectedId),
+  );
+  const diffWorktreeId = selectedId && !isSelectedRetired ? selectedId : null;
+
   const diffRequest = useMemo<GuiQueryInput | null>(
     () =>
       daemonReady && !demoMode && providedDiff === undefined && activeProject && activeRepoId
         ? {
             project_id: activeProject,
-            payload: { repo_id: activeRepoId, ...(selectedId ? { worktree_id: selectedId } : {}) },
+            payload: {
+              repo_id: activeRepoId,
+              ...(diffWorktreeId ? { worktree_id: diffWorktreeId } : {}),
+            },
           }
         : null,
-    [activeProject, activeRepoId, daemonReady, demoMode, providedDiff, selectedId],
+    [activeProject, activeRepoId, daemonReady, demoMode, diffWorktreeId, providedDiff],
   );
   const decodeDiff = useCallback(
     (value: unknown) =>
@@ -290,8 +304,22 @@ export function WorkspacesSpace({
   const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
 
   const refresh = useCallback(() => {
+    const retired = retiringIdRef.current;
+    if (retired) {
+      retiringIdRef.current = null;
+      setRetiringId(null);
+      setRetiredIds((prev) => {
+        const next = new Set(prev);
+        next.add(retired);
+        return next;
+      });
+      setSelected(null);
+      if (contextWorktreeId === retired) {
+        context?.setWorkspace?.(null);
+      }
+    }
     setAttempt((number) => number + 1);
-  }, []);
+  }, [context, contextWorktreeId]);
   const command = useSpaceCommand(transport, refresh);
   const aggregateId =
     prepared && activeRepoId === prepared.repo && preferredWorktree?.path === prepared.source
@@ -386,7 +414,9 @@ export function WorkspacesSpace({
                             }
                           />
                         </div>
-                        {context?.setWorkspace && item.id !== workspaceId ? (
+                        {context?.setWorkspace &&
+                        item.id !== workspaceId &&
+                        item.status !== "retired" ? (
                           <Button
                             className="control-button"
                             onPress={() => {
@@ -529,12 +559,24 @@ export function WorkspacesSpace({
                     }
                     onPress={() => {
                       if (managed?.revision === null || !managed) return;
-                      void command.submit("RetireWorktree", {
-                        projectId: activeProject,
-                        aggregateId: selectedId,
-                        expectedRevision: managed.revision,
-                        payload: { worktree_id: selectedId, reason: "Nettoyage post-intégration" },
-                      });
+                      retiringIdRef.current = selectedId;
+                      setRetiringId(selectedId);
+                      void command
+                        .submit("RetireWorktree", {
+                          projectId: activeProject,
+                          aggregateId: selectedId,
+                          expectedRevision: managed.revision,
+                          payload: {
+                            worktree_id: selectedId,
+                            reason: "Nettoyage post-intégration",
+                          },
+                        })
+                        .then((ok) => {
+                          if (!ok && retiringIdRef.current === selectedId) {
+                            retiringIdRef.current = null;
+                            setRetiringId(null);
+                          }
+                        });
                     }}
                   >
                     Retirer cette copie

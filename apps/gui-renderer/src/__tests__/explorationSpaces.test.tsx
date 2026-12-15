@@ -453,6 +453,166 @@ describe("Exploration et configuration guidées", () => {
     });
   });
 
+  it("BUG-M58-08 : après RetireWorktree, ne rappelle jamais GetWorkspaceDiff sur la copie retirée (zéro 502)", async () => {
+    const user = userEvent.setup();
+    let retired = false;
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: result([
+          {
+            project_id: PROJECT,
+            name: "Atlas",
+            repositories: [{ repo_id: "atlas", root_path: "/repos/atlas", default_branch: "main" }],
+          },
+        ]),
+        ListWorkspaces: () =>
+          result([
+            {
+              workspace_id: "ws-cleanup",
+              kind: "git_worktree",
+              repo_id: "atlas",
+              worktree_id: WORKTREE,
+              root_path: "/repos/atlas-cleanup",
+              status: retired ? "retired" : "active",
+            },
+          ]),
+        ListWorktrees: () =>
+          result({
+            object_format: "sha1",
+            coverage: { status: "complete" },
+            items: retired
+              ? [
+                  {
+                    path: "/repos/atlas",
+                    branch_ref: "refs/heads/main",
+                    head_oid: { format: "sha1", hex: TARGET },
+                    dirty: "clean",
+                    ownership: "external",
+                  },
+                ]
+              : [
+                  {
+                    path: "/repos/atlas-cleanup",
+                    branch_ref: "refs/heads/feat/cleanup",
+                    head_oid: { format: "sha1", hex: HEAD },
+                    dirty: "clean",
+                    ownership: "managed",
+                  },
+                  {
+                    path: "/repos/atlas",
+                    branch_ref: "refs/heads/main",
+                    head_oid: { format: "sha1", hex: TARGET },
+                    dirty: "clean",
+                    ownership: "external",
+                  },
+                ],
+          }),
+        GetWorktree: () =>
+          result({
+            worktree_id: WORKTREE,
+            repo_id: "atlas",
+            canonical_path: "/repos/atlas-cleanup",
+            state: retired ? "retired" : "active",
+            revision: retired ? 2 : 1,
+          }),
+        GetWorkspaceDiff: result({}),
+      },
+      commands: {
+        RetireWorktree: ({ command_id, aggregate_id }) => {
+          retired = true;
+          return completed(command_id, aggregate_id, 2);
+        },
+      },
+    });
+
+    render(<WorkspacesSpace transport={transport} />);
+    const retireSummary = await screen.findByText("Retirer la copie gérée", {
+      selector: "summary",
+    });
+    await user.click(retireSummary);
+    const retireBtn = await screen.findByRole("button", { name: "Retirer cette copie" });
+    await waitFor(() => {
+      expect(retireBtn).toBeEnabled();
+    });
+
+    transport.clearCalls();
+    await user.click(retireBtn);
+    await waitFor(() => {
+      expect(transport.commands("RetireWorktree")).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(transport.queries("GetWorkspaceDiff").length).toBeGreaterThanOrEqual(1);
+    });
+    for (const diffCall of transport.queries("GetWorkspaceDiff")) {
+      expect(diffCall.request.payload).not.toHaveProperty("worktree_id", WORKTREE);
+    }
+  });
+
+  it("UX-M58-14 : masque le bouton Utiliser cet espace sur une copie Git déjà retirée", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: result([
+          {
+            project_id: PROJECT,
+            name: "Atlas",
+            repositories: [{ repo_id: "atlas", root_path: "/repos/atlas", default_branch: "main" }],
+          },
+        ]),
+        ListWorkspaces: result([
+          {
+            workspace_id: "ws-retired",
+            kind: "git_worktree",
+            repo_id: "atlas",
+            worktree_id: WORKTREE,
+            root_path: "/repos/atlas-retired",
+            status: "retired",
+          },
+          {
+            workspace_id: "ws-active",
+            kind: "git_worktree",
+            repo_id: "atlas",
+            worktree_id: null,
+            root_path: "/repos/atlas",
+            status: "active",
+          },
+        ]),
+        ListWorktrees: result({
+          object_format: "sha1",
+          coverage: { status: "complete" },
+          items: [
+            {
+              path: "/repos/atlas",
+              branch_ref: "refs/heads/main",
+              head_oid: { format: "sha1", hex: TARGET },
+              dirty: "clean",
+              ownership: "external",
+            },
+          ],
+        }),
+        GetWorkspaceDiff: result({}),
+      },
+    });
+    const context = {
+      projectId: PROJECT,
+      setProjectId: () => {},
+      workspace: null,
+      setWorkspace: () => {},
+    };
+    render(
+      <ProjectContext.Provider value={context}>
+        <WorkspacesSpace transport={transport} />
+      </ProjectContext.Provider>,
+    );
+    expect(await screen.findByText("atlas-retired", { selector: "strong" })).toBeVisible();
+    const retiredCard = screen.getByText("atlas-retired", { selector: "strong" }).closest("li");
+    const activeCard = screen.getByText("atlas", { selector: "strong" }).closest("li");
+    expect(retiredCard).not.toBeNull();
+    expect(activeCard).not.toBeNull();
+    if (!retiredCard || !activeCard) return;
+    expect(within(retiredCard).queryByRole("button", { name: "Utiliser cet espace" })).toBeNull();
+    expect(within(activeCard).getByRole("button", { name: "Utiliser cet espace" })).toBeVisible();
+  });
+
   it("propose l’ajout d’un compte et réserve ses références au détail technique", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({

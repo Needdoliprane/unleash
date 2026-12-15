@@ -155,6 +155,10 @@ CATALOGUE_DEMOS = [
     ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "40 — Hiérarchie Agents `N+2 → N+1 → N`, Gouvernance Live, Conflit 2 Onglets `409` & `MissionDependencies` (M58 v4)", "40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts", "Rôle publié + création manuelle `N+2`/`N+1`/`N` dans `Agents`, `SuspendSubject` -> `F5` -> `ResumeSubject` -> `RevokeSubject`, conflit optimiste 2 onglets (`expected_revision` -> `409 REVISION_CONFLICT`, 0 résurrection) & `MissionDependencies` (`m1 → m2` + rejet cycle `DependencyCycle`)"),
     ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "41 — Shards `ADR-26` (`unleash worker batch` mTLS C12 : `DLQ`, Circuit-Breaker, Reprise, Fencing) & Atelier `ws-rh` (M58 v4)", "41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live.spec.ts", "Pipeline mTLS C12 `/shard-context` -> `/item-commit` -> `/batch-report` avec `X-Request-Digest` RFC 8785 : isolation `DLQ` + `outcome_unknown`, ouverture réelle du circuit-breaker (`0` item exécuté après bascule), reprise `--resume-after-index`, fencing `409`, rejet cross-tenant & Atelier confiné `ws-rh` Budgets/Capacité"),
     ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "42 — Parité Triple-Client (`CLI` + `TUI` PTY + `Web`), Supply-Chain Ed25519 (`ADR-14`), Connecteurs & Budgets USD (M58 v4)", "42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts", "Preuve `INV-002` (CLI + TUI Ratatui en PTY réel + Web UI sur le même `unleashd`), `unleash update check` Ed25519 RFC 8785 (valide/tamper 1-bit/downgrade/canal), `Connecteurs`, plafond USD global Recharts & cycle `DeprecateSkillVersion` -> `RevokeSkillVersion` -> `CreateRoleDraft` + `F5`"),
+    ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "43 — Terminal PTY Multi-Clients, Lease Fencing (`1→2`), `ResizeTerminal` & `StopProcess` (F010 · M58 v5)", "43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts", "Vrai PTY `unleash-process-host` (`/bin/sh -i`) : bail Session 1 (`fence1`), `ResizeTerminal` `36×120`, `SendTerminalInput` Unicode, reprise de bail Session 2 (`fence2 > fence1`) rejetant `409 STALE_FENCE` sur le bail périmé (`0` injection), `ReleaseTerminal` & `StopProcess` persisté après `F5` SQLite v35"),
+    ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "44 — Intention → Normalisation RFC 8785 → `ExportBundle` → `ExportReport` & `RepairAutomation` (`BUG-M58-07` · M58 v5)", "44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation.spec.ts", "`DraftWorkflowFromIntent` + `NormalizeWorkflowDraft` RFC 8785, `ExportBundle` + `ReadArtifact` (`0` fuite canari `INV-052`), `ExportReport` Markdown & JSON, et `RepairAutomation` live depuis `Rapports` prouvant **`BUG-M58-07`** corrigé (`source_automation_version_id`) + `F5` SQLite v35"),
+    ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "45 — Réaffectation Agent, `GetVersionDiff`/`Usages`, `RetireWorktree`, `PurgeHistory` & `StopDaemon` (M58 v5)", "45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop.spec.ts", "`ReviseGoal` + `RequestAgentReassignment` (`Mission 1 → Mission 2`, `UX-M58-09`), `GetVersionDiff` `v1 → v2` + `ListVersionUsages`, vrai `RetireWorktree` supprimant le worktree sur disque (`existsSync == false`), `PurgeHistory` + `StopDaemon` gracieux (`exitCode === 0`) et redémarrage zéro-perte `F5`"),
+    ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "46 — Décisions Gouvernées, Déclassification, Garde Épistémique `INV-029` & Parité (`UX-M58-10` · M58 v5)", "46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees.spec.ts", "Garde épistémique `INV-029` (`403 FORBIDDEN_GUI_OPERATIONS` sur `RecordClaim`/`RecordObservation`/`RecordJudgment`), `RecordDeclassificationDecision` (F012), `UX-M58-10` (`État · En attente`), `ReviseMission` + `RecordMissionDecision` confirmé en UI + `Commandes avancées` (`ParityOperationDrawer`) + `F5` SQLite v35"),
 ]
 
 
@@ -2369,6 +2373,54 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B6": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Unicité du ledger d'autorité partagé entre 3 interfaces indépendantes sans divergence d'état"),
         },
     },
+    {
+        "feature_id": "F-M58-TERMINAL-PTY-FENCING",
+        "feature": "Terminal PTY Multi-Clients, Lease Fencing (1→2), ResizeTerminal & StopProcess (F010 · M58 v5)",
+        "branches": {
+            "B1": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Vrai PTY unleash-process-host (/bin/sh -i) : AcquireTerminal (fence1) -> ResizeTerminal 36x120 -> SendTerminalInput live"),
+            "B2": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Cycle de vie complet bail & processus : ReleaseTerminal verrouillant la saisie puis StopProcess propre"),
+            "B3": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Entrées Unicode lourdes (Élodie / ASTERIVE-FENCE-1) rendues sur stdout PTY sans corruption + UX-M58-11 traduit"),
+            "B4": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Défense fail-closed F010 : ancien bail (lease1, fence1) rejeté HTTP 409 STALE_FENCE après reprise Session 2 (0 injection)"),
+            "B5": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "2 contextes navigateur concurrents sur le même PTY (fence2 > fence1) + persistance journaux F5 & SQLite v35 0 orphelin"),
+            "B6": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Traçabilité complète du terminal, des baux et de l'arrêt processus dans le ledger SQLite d'autorité"),
+        },
+    },
+    {
+        "feature_id": "F-M58-INTENT-EXPORT-REPAIR",
+        "feature": "Intention Workflow -> Normalisation RFC 8785, ExportBundle, ExportReport & RepairAutomation (BUG-M58-07 · M58 v5)",
+        "branches": {
+            "B1": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "DraftWorkflowFromIntent + NormalizeWorkflowDraft (RFC 8785) + ExportBundle Skill + ExportReport MD & JSON"),
+            "B2": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "RepairAutomation live dans Rapports avec sélecteur Automatisation à réparer (BUG-M58-07 corrigé) & F5"),
+            "B3": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Vérification stricte source_automation_version_id non vide + zéro UUID brut exposé dans le sélecteur Rapports"),
+            "B4": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Contrôle anti-fuite INV-052 : 0 canari secret dans le bundle exporté, les artefacts ReadArtifact et les rapports MD/JSON"),
+            "B5": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Persistance F5 confirmée sur brouillon normalisé, instantané de rapport et brouillon de réparation SQLite v35"),
+            "B6": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Intégrité SHA-256 des artefacts exportés & cohérence ledger entre Registre, Workflows et Rapports"),
+        },
+    },
+    {
+        "feature_id": "F-M58-REASSIGN-DIFF-RETIRE-STOP",
+        "feature": "Réaffectation Agent, GetVersionDiff/Usages, RetireWorktree Disque, PurgeHistory & StopDaemon (M58 v5)",
+        "branches": {
+            "B1": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "ReviseGoal + RequestAgentReassignment (Mission 1 -> Mission 2 au point sûr) & GetVersionDiff v1->v2 / ListVersionUsages"),
+            "B2": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "RetireWorktree réel supprimant le worktree Git sur disque (existsSync == false) + ExportBundle rôle + PurgeHistory"),
+            "B3": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "UX-M58-09 sans UUID brut dans le sélecteur de réaffectation + validation des transitions de cycle de vie"),
+            "B4": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "Confirmations explicites obligatoires avant PurgeHistory et StopDaemon gracieux (0 action destructrice accidentelle)"),
+            "B5": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "StopDaemon gracieux vérifié (exitCode === 0) puis redémarrage unleashd sur même dataDir -> 100 % données intactes après F5"),
+            "B6": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "Cohérence totale disque Git + SQLite v35 avant et après arrêt/relance complet du daemon d'autorité"),
+        },
+    },
+    {
+        "feature_id": "F-M58-DECISIONS-DECLASS-EPISTEMIC",
+        "feature": "Décisions Mission, Déclassification F012, Garde Épistémique INV-029 & Commandes Avancées (M58 v5)",
+        "branches": {
+            "B1": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "RecordDeclassificationDecision (F012) + ReviseMission + RecordMissionDecision confirmé en UI + ParityOperationDrawer ListDecisions"),
+            "B2": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Cycle de révision de mission et d'enregistrement décisionnel persisté en base domain_decisions & declassification_decisions"),
+            "B3": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "UX-M58-10 : dépendance de mission affichée en français (« État · En attente » au lieu du brut « pending ») + Unicode"),
+            "B4": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Garde épistémique INV-029 fail-closed : HTTP 403 FORBIDDEN_GUI_OPERATIONS sur RecordClaim, RecordObservation & RecordJudgment"),
+            "B5": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Persistance F5 vérifiée dans SQLite v35 (domain_decisions + declassification_decisions, 0 worker orphelin) + 0 erreur console"),
+            "B6": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Parité 200+ opérations gouvernées : exécution contrôlée via tiroir Commandes avancées sans contournement d'autorité"),
+        },
+    },
 ]
 
 
@@ -2526,9 +2578,9 @@ def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
 def _demo_category(slug: str) -> str:
     if slug.startswith("level-"):
         return "paliers"
-    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-", "34-", "35-")):
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-", "34-", "35-", "36-", "41-", "42-", "46-")):
         return "securite"
-    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-")):
+    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-", "38-", "39-", "43-", "45-")):
         return "resilience"
     return "socle"
 

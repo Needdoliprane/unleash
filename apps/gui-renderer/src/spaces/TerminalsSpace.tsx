@@ -12,6 +12,7 @@ import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
+  formatApprovalReason,
   formatEnumLabel,
   isValidUuid,
   useProjectDirectory,
@@ -22,6 +23,7 @@ import {
   decodeProcesses,
   decodeRecovery,
   decodeTerminalLog,
+  formatPlainTerminalLog,
   formatProcessObservationTime,
   formatProcessState,
   isActiveProcessState,
@@ -591,7 +593,9 @@ export function TerminalsSpace({
               >
                 {(page) => (
                   <>
-                    <pre className="mono space-code-preview">{page.lines.join("\n")}</pre>
+                    <pre className="mono space-code-preview">
+                      {formatPlainTerminalLog(page.lines)}
+                    </pre>
                     <div className="space-actions space-mt-2">
                       <Button
                         className="control-button"
@@ -678,7 +682,7 @@ export function TerminalsSpace({
                       data-selected={selectedRecoveryItem?.actionId === item.actionId}
                     >
                       <div>
-                        <strong>{item.reason}</strong>
+                        <strong>{formatApprovalReason(item.reason)}</strong>
                         <p className="space-subtitle">{formatEnumLabel(item.classification)}</p>
                         <details className="local-disclosure">
                           <summary>Détails techniques</summary>
