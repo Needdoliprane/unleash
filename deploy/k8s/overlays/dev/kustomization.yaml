@@ -26,7 +26,7 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Qualified immutable linux/amd64 OCI index (Debian 13 Trixie, no git, SBOM + SLSA mode=max, 0C/0H fixable, CI run 49499593672 gated by ci-gate, Mandats 58 + 63 + 74) mirrored bit-for-bit to Harbor DEV.
+    # Qualified immutable linux/amd64 OCI index (Debian 13 Trixie, no git, SBOM + SLSA mode=max, 0C/0H/0M/0L Docker Scout, CI run 49551119219 gated by ci-gate, Mandat 73 OPUS-070 U1/U2) mirrored bit-for-bit to Harbor DEV.
     newName: registry.k8s.home.arpa/dev/unleash
-    newTag: sha-642a153e
-    digest: sha256:9bc2b9db74469addd14746088cdc8577496246eabc155b6a58c45d4eab67258d
+    newTag: sha-2c1faaed
+    digest: sha256:e6cb252d43bf814c05c2b632c4ef2052e8784ece9307439292df0af3ca1d3697
