@@ -47,8 +47,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use unleash_aifm_bootstrap::{
-    ArtifactInputSpec, ArtifactKind, ArtifactScanStatus, BatchItemOutcome, BatchShardItem,
-    BatchShardSpec, BootstrapError, CheckpointState, DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+    ArtifactInputSpec, ArtifactKind, ArtifactScanStatus, BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE,
+    BatchItemOutcome, BatchReportReconciliationOutcome, BatchShardItem, BatchShardSpec,
+    BootstrapError, CheckpointState, DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
     DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, ERR_APPROVAL_DENIED_OR_REVOKED, ERR_IDEMPOTENCY_CONFLICT,
     ERR_MISSION_REVOKED, ERR_POD1_NOT_TERMINATED, ERR_PROVIDER_UNAVAILABLE_NO_EXTERNAL_FALLBACK,
     ERR_REPORT_DIGEST_CONFLICT, ERR_SECRET_MATERIAL_FORBIDDEN, ERR_STALE_ATTEMPT_FENCED,
@@ -56,21 +57,22 @@ use unleash_aifm_bootstrap::{
     ExecutionProfile, ItemDisposition, LlmRelayCapability, LlmRelayEgressClass,
     MAX_BATCH_SHARD_ITEMS, MissionKind, PairedLocalProConfig, PendingApprovalSpec,
     RedactedPairingRef, ReviewReportInput, SCHEMA_ARTIFACT_RECEIPT_V2,
-    SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2, SCHEMA_CHECKPOINT_RECEIPT_V2,
-    SCHEMA_EVENT_RECEIPT_V2, SCHEMA_HECTOR_PAIRING_CLAIM_V1, SCHEMA_ITEM_COMMIT_RECEIPT_V2,
-    SCHEMA_LLM_RELAY_RESPONSE_V2, SCHEMA_MANIFEST_V1, SCHEMA_MANIFEST_V2, SCHEMA_RESUME_CONTEXT_V2,
-    SCHEMA_REVIEW_CONTEXT_V1, SCHEMA_REVIEW_REPORT_V1, SCHEMA_SHARD_CONTEXT_V2,
-    SCHEMA_START_CLAIM_V1, SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
-    STATUS_WORKER_DECLARATION_RECORDED, STATUS_WORKER_REVIEW_RECORDED, StartClaimDisposition,
+    SCHEMA_BATCH_REPORT_READ_RESPONSE_V2, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2,
+    SCHEMA_CHECKPOINT_RECEIPT_V2, SCHEMA_EVENT_RECEIPT_V2, SCHEMA_HECTOR_PAIRING_CLAIM_V1,
+    SCHEMA_ITEM_COMMIT_RECEIPT_V2, SCHEMA_LLM_RELAY_RESPONSE_V2, SCHEMA_MANIFEST_V1,
+    SCHEMA_MANIFEST_V2, SCHEMA_RESUME_CONTEXT_V2, SCHEMA_REVIEW_CONTEXT_V1,
+    SCHEMA_REVIEW_REPORT_V1, SCHEMA_SHARD_CONTEXT_V2, SCHEMA_START_CLAIM_V1,
+    SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2, STATUS_WORKER_DECLARATION_RECORDED,
+    STATUS_WORKER_REVIEW_RECORDED, ShardCircuitBreakerResumeState, StartClaimDisposition,
     ToolExecutionOutcome, ToolProxyExecuteRequest, WorkerArtifactReceipt, WorkerArtifactRequest,
     WorkerBatchOptions, WorkerBatchReportRequest, WorkerBootstrapConfig, WorkerBootstrapConfigV2,
     WorkerCheckpointRequest, WorkerEventKind, WorkerEventRequest, WorkerItemCommitRequest,
     WorkerLlmRelayOptions, WorkerLlmRelayRequest, WorkerModelPolicy, WorkerPairRequest,
     WorkerResumeContextRequest, WorkerResumeOptions, WorkerShardContextRequest, WorkerStepDecision,
     WorkerStepOutput, WorkerV2Outcome, WorkerV2RunOptions, canonical_ascii_json_bytes,
-    canonical_utf8_json_bytes, execute_batch_shard, prefixed_sha256, run_worker_batch_shard,
-    run_worker_llm_relay, run_worker_pair, run_worker_resume_with_options,
-    run_worker_v2_with_options,
+    canonical_utf8_json_bytes, execute_batch_shard, prefixed_sha256,
+    reconcile_worker_batch_receipt, run_worker_batch_shard, run_worker_llm_relay, run_worker_pair,
+    run_worker_resume_with_options, run_worker_v2_with_options,
 };
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DraftId, OperationId, ProjectId, ReceiptId,
@@ -781,8 +783,16 @@ struct MockAifmV2State {
     checkpoints: HashMap<String, Value>,
     resume_contexts: HashMap<String, ResumeMockReply>,
     shards: HashMap<String, Value>,
+    shard_circuit_breakers: HashMap<String, Value>,
     committed_items: HashMap<String, u32>,
     batch_reports: HashMap<String, String>,
+    batch_report_receipts: HashMap<(String, String), Value>,
+    batch_report_submissions: Vec<(String, String, Vec<u8>)>,
+    drop_next_batch_report_after_commit: bool,
+    drop_next_batch_report_before_commit: bool,
+    batch_report_read_override: Option<Value>,
+    batch_report_read_unavailable: bool,
+    batch_report_read_calls: usize,
     consumed_nonces: std::collections::HashSet<String>,
     next_tool_proxy_outcome: Option<ToolExecutionOutcome>,
     next_tool_proxy_error: Option<(u16, String, bool)>,
@@ -822,8 +832,16 @@ impl MockAifmV2State {
             checkpoints: HashMap::new(),
             resume_contexts: HashMap::new(),
             shards: HashMap::new(),
+            shard_circuit_breakers: HashMap::new(),
             committed_items: HashMap::new(),
             batch_reports: HashMap::new(),
+            batch_report_receipts: HashMap::new(),
+            batch_report_submissions: Vec::new(),
+            drop_next_batch_report_after_commit: false,
+            drop_next_batch_report_before_commit: false,
+            batch_report_read_override: None,
+            batch_report_read_unavailable: false,
+            batch_report_read_calls: 0,
             consumed_nonces: std::collections::HashSet::new(),
             next_tool_proxy_outcome: None,
             next_tool_proxy_error: None,
@@ -979,6 +997,7 @@ fn is_v2_route(path: &str) -> bool {
             | "/internal/v1/worker-missions/shard-context"
             | "/internal/v1/worker-missions/item-commit"
             | "/internal/v1/worker-missions/batch-report"
+            | "/internal/v1/worker-missions/batch-report/read"
     )
 }
 
@@ -1225,7 +1244,7 @@ fn dispatch_aifm_v2_route(
             Ok(v) => v,
             Err(reply) => return reply,
         };
-        return dispatch_canonical_v2_route(st, path, &cid, &idem, &req_digest, &req_val);
+        return dispatch_canonical_v2_route(st, path, &cid, &idem, &req_digest, &req_val, body);
     }
     match path {
         "/internal/v1/worker-missions/fetch" => {
@@ -1524,6 +1543,7 @@ fn dispatch_canonical_v2_route(
     idem: &str,
     req_digest: &str,
     req_val: &Value,
+    body: &[u8],
 ) -> HttpReplyAction {
     match path {
         "/internal/v1/worker-missions/llm-relay" => {
@@ -1818,6 +1838,9 @@ fn dispatch_canonical_v2_route(
                 String::from("resume_after_index"),
                 resume_after.map_or(Value::Null, |idx| json!(idx)),
             );
+            if let Some(cb_val) = st.shard_circuit_breakers.get(shard_id) {
+                obj.insert(String::from("circuit_breaker_state"), cb_val.clone());
+            }
             respond_v2(
                 200,
                 "OK",
@@ -1861,6 +1884,15 @@ fn dispatch_canonical_v2_route(
                 req_val["schema_version"],
                 "aifm.worker-batch-report-request.v2"
             );
+            st.batch_report_submissions.push((
+                idem.to_owned(),
+                req_digest.to_owned(),
+                body.to_vec(),
+            ));
+            if st.drop_next_batch_report_before_commit {
+                st.drop_next_batch_report_before_commit = false;
+                return HttpReplyAction::DropConnection;
+            }
             if st.stale_attempt_fence {
                 return v2_error_reply(
                     409,
@@ -1871,6 +1903,7 @@ fn dispatch_canonical_v2_route(
                 );
             }
             let shard_id = req_val["report"]["shard_id"].as_str().unwrap().to_owned();
+            let attempt_id = req_val["report"]["attempt_id"].as_str().unwrap().to_owned();
             let report_sha = req_val["report_sha256"].as_str().unwrap().to_owned();
             if let Some(prev_sha) = st.batch_reports.get(&shard_id)
                 && prev_sha != &report_sha
@@ -1885,17 +1918,86 @@ fn dispatch_canonical_v2_route(
             }
             st.batch_reports
                 .insert(shard_id.clone(), report_sha.clone());
-            let raw = serde_json::to_vec(&json!({
-                "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
-                "shard_id": shard_id,
-                "report_sha256": report_sha,
-                "queue_paused": false,
-                "dlq_routed_count": req_val["report"]["failed_dlq_count"],
-                "requeued_count": 0,
-                "recorded_at_unix_secs": now_unix_secs(),
-            }))
-            .unwrap();
+            let rcpt_val = st
+                .batch_report_receipts
+                .entry((shard_id.clone(), attempt_id))
+                .or_insert_with(|| {
+                    json!({
+                        "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+                        "shard_id": shard_id,
+                        "report_sha256": report_sha,
+                        "queue_paused": req_val["report"]["circuit_breaker_tripped"],
+                        "dlq_routed_count": req_val["report"]["failed_dlq_count"],
+                        "requeued_count": req_val["report"]["retryable_count"].as_u64().unwrap_or(0)
+                            + req_val["report"]["skipped_circuit_open_count"].as_u64().unwrap_or(0),
+                        "recorded_at_unix_secs": now_unix_secs(),
+                    })
+                })
+                .clone();
+            if st.drop_next_batch_report_after_commit {
+                st.drop_next_batch_report_after_commit = false;
+                return HttpReplyAction::DropConnection;
+            }
+            let raw = serde_json::to_vec(&rcpt_val).unwrap();
             respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/batch-report/read" => {
+            st.batch_report_read_calls += 1;
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker-batch-report-read-request.v2"
+            );
+            if st.batch_report_read_unavailable {
+                return v2_error_reply(
+                    503,
+                    "STORAGE_UNAVAILABLE",
+                    "PostgreSQL C12 temporairement indisponible",
+                    cid,
+                    true,
+                );
+            }
+            if let Some(mut forced) = st.batch_report_read_override.take() {
+                if let Some(obj) = forced.as_object_mut() {
+                    obj.insert(String::from("correlation_id"), json!(cid));
+                }
+                return respond_v2(200, "OK", cid, serde_json::to_vec(&forced).unwrap());
+            }
+            let tenant_id = req_val["tenant_id"].as_str().unwrap();
+            let mission_id = req_val["mission_id"].as_str().unwrap();
+            let attempt_id = req_val["attempt_id"].as_str().unwrap();
+            let shard_id = req_val["shard_id"].as_str().unwrap();
+            if let Some(rcpt) = st
+                .batch_report_receipts
+                .get(&(shard_id.to_owned(), attempt_id.to_owned()))
+                .cloned()
+            {
+                let sha = rcpt["report_sha256"].as_str().unwrap().to_owned();
+                let raw = serde_json::to_vec(&json!({
+                    "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+                    "correlation_id": cid,
+                    "tenant_id": tenant_id,
+                    "mission_id": mission_id,
+                    "attempt_id": attempt_id,
+                    "shard_id": shard_id,
+                    "attempt_status": "completed",
+                    "report_sha256": sha,
+                    "receipt": rcpt,
+                }))
+                .unwrap();
+                respond_v2(200, "OK", cid, raw)
+            } else {
+                let raw = serde_json::to_vec(&json!({
+                    "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+                    "correlation_id": cid,
+                    "tenant_id": tenant_id,
+                    "mission_id": mission_id,
+                    "attempt_id": attempt_id,
+                    "shard_id": shard_id,
+                    "attempt_status": "active",
+                }))
+                .unwrap();
+                respond_v2(200, "OK", cid, raw)
+            }
         }
         other => panic!("unexpected v2 path: {other}"),
     }
@@ -5247,4 +5349,555 @@ async fn t_opus_070_u2_resume_binds_connector_to_sealed_checkpoint_fail_closed()
         server.state.lock().unwrap().tool_proxy_calls,
         proxy_before + 1
     );
+}
+
+fn make_shard_item_json(
+    idx: u32,
+    event_id: &str,
+    ordering_key: Option<&str>,
+    payload: &Value,
+) -> Value {
+    let payload_sha256 = prefixed_sha256(&canonical_ascii_json_bytes(payload).unwrap());
+    let mut trigger = serde_json::Map::new();
+    trigger.insert(String::from("event_id"), json!(event_id));
+    if let Some(key) = ordering_key {
+        trigger.insert(String::from("ordering_key"), json!(key));
+    }
+    trigger.insert(
+        String::from("ingested_at_unix_ms"),
+        json!(1_767_225_600_000_i64 + i64::from(idx)),
+    );
+    trigger.insert(String::from("nats_stream_seq"), json!(u64::from(idx) + 1));
+    json!({
+        "item_index": idx,
+        "trigger": Value::Object(trigger),
+        "payload": payload,
+        "payload_sha256": payload_sha256,
+    })
+}
+
+#[tokio::test]
+async fn t_astra_030_exact_batch_report_envelope_over_256kib_and_disk_loss_reconciliation() {
+    let pki = PkiBundle::generate();
+    let ipc = MockIpcDaemon::start();
+    let server = MockAifmV2Server::start(&pki, false).await;
+    let dir = local_test_dir("astra-030-batch-recovery").unwrap();
+
+    let tenant_id = next_v4();
+    let mission_id = next_v4();
+    let attempt_id = next_v4();
+    let shard_id = next_v4();
+
+    // 1) Avec disque, rapport > 256 KiB (au-delà du plafond 256 KiB des journaux standards) :
+    //    couper la réponse TCP après commit C12, puis reprendre avec une horloge avancée (+999 s)
+    //    et vérifier : 0 nouvelle exécution d'item, clé Idempotency-Key & octets filaires IDENTIQUES
+    //    au bit près, puis suppression de l'enveloppe seulement après vérification du reçu.
+    let key_pad = "k".repeat(90);
+    let items: Vec<Value> = (0_u32..800)
+        .map(|idx| {
+            let eid = format!("evt-astra030-{key_pad}-{idx:04}");
+            let ord = format!("ord-astra030-{key_pad}-{idx:04}");
+            make_shard_item_json(
+                idx,
+                &eid,
+                Some(&ord),
+                &json!({ "kind": "invoice", "idx": idx }),
+            )
+        })
+        .collect();
+    server.state.lock().unwrap().shards.insert(
+        shard_id.hyphenated().to_string(),
+        json!({
+            "schema_version": SCHEMA_BATCH_SHARD_V2,
+            "shard_id": shard_id.hyphenated().to_string(),
+            "tenant_id": tenant_id.hyphenated().to_string(),
+            "workflow": "wf.astra030.billing",
+            "workflow_revision": 1,
+            "mission_kind": "workflow_run",
+            "execution_profile": "micro_batch",
+            "max_items": 850,
+            "circuit_breaker_failure_ratio_bps": DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+            "circuit_breaker_min_samples": DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+            "items": items,
+        }),
+    );
+    server
+        .state
+        .lock()
+        .unwrap()
+        .drop_next_batch_report_after_commit = true;
+
+    let state_path = dir.path().join("batch-state.json");
+    let cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_id,
+        state_path.clone(),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let exec_count = Arc::new(AtomicU64::new(0));
+    let exec_c1 = Arc::clone(&exec_count);
+    let first_err = run_worker_batch_shard(
+        &cfg,
+        WorkerBatchOptions {
+            shard_id,
+            pod_uid: Some(String::from("pod-astra030-1")),
+            resume_after_index: None,
+        },
+        move |item| {
+            exec_c1.fetch_add(1, Ordering::SeqCst);
+            Ok(ItemDisposition::Succeeded {
+                result_sha256: prefixed_sha256(format!("result-{}", item.item_index).as_bytes()),
+            })
+        },
+        || 1_767_225_600,
+    )
+    .await
+    .expect_err("la coupure TCP post-commit doit échouer sans perdre l'enveloppe");
+    assert!(matches!(first_err, BootstrapError::HttpTransport { .. }));
+    assert_eq!(exec_count.load(Ordering::SeqCst), 800);
+
+    let envelope_path = dir.path().join(format!(
+        "shard-report-envelope-{}-{}-{}.json",
+        mission_id.hyphenated(),
+        attempt_id.hyphenated(),
+        shard_id.hyphenated()
+    ));
+    assert!(
+        envelope_path.is_file(),
+        "l'enveloppe doit rester persistée après échec transport"
+    );
+    let env_meta = std::fs::metadata(&envelope_path).unwrap();
+    assert_eq!(env_meta.permissions().mode() & 0o7777, 0o600);
+    assert!(
+        env_meta.len() > 256 * 1024,
+        "l'enveloppe doit dépasser 256 KiB pour prouver ASTRA-030 (len={})",
+        env_meta.len()
+    );
+
+    // Simuler en plus un /shard-context en cache avec curseur nul (cas décrit par ASTRA-030) :
+    // la reprise avec disque doit resoumettre l'enveloppe exacte sans rappeler l'exécuteur ni /shard-context.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .committed_items
+        .remove(&shard_id.hyphenated().to_string());
+    let exec_c2 = Arc::clone(&exec_count);
+    let resumed = run_worker_batch_shard(
+        &cfg,
+        WorkerBatchOptions {
+            shard_id,
+            pod_uid: Some(String::from("pod-astra030-1")),
+            resume_after_index: None,
+        },
+        move |_| {
+            exec_c2.fetch_add(1, Ordering::SeqCst);
+            panic!("zéro réexécution d'item permise lors de la reprise d'enveloppe ASTRA-030");
+        },
+        || 1_767_226_599, // Horloge différente : ne doit JAMAIS altérer les octets ni le digest !
+    )
+    .await
+    .expect("resoumission exacte depuis l'enveloppe persistée");
+    assert_eq!(exec_count.load(Ordering::SeqCst), 800, "0 item réexécuté");
+    assert!(
+        !envelope_path.exists(),
+        "enveloppe retirée uniquement après reçu vérifié"
+    );
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.batch_report_submissions.len(), 2);
+        let (k1, d1, b1) = &st.batch_report_submissions[0];
+        let (k2, d2, b2) = &st.batch_report_submissions[1];
+        assert_eq!(k1, k2, "Idempotency-Key identique");
+        assert_eq!(d1, d2, "X-Request-Digest identique");
+        assert_eq!(
+            b1, b2,
+            "octets filaires /batch-report identiques au bit près"
+        );
+        assert!(
+            b1.len() > 256 * 1024,
+            "corps > 256 KiB vérifié ({})",
+            b1.len()
+        );
+    }
+
+    // 2) Sans disque : rapprochement lecture seule AVANT commit puis APRÈS commit,
+    //    reçu divergent, tentative remplacée et stockage C12 indisponible.
+    let shard2 = next_v4();
+    let attempt2 = next_v4();
+    let cfg_diskless = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt2,
+        dir.path().join("diskless-state.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    // 2a) Avant commit : état en attente de rapprochement (jamais confirmé, 0 rapport fabriqué).
+    let before_commit = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        before_commit,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "ATTEMPT_ACTIVE"
+    ));
+
+    // 2b) Stockage C12 indisponible (503) : reste en attente de rapprochement, jamais absence d'effet.
+    server.state.lock().unwrap().batch_report_read_unavailable = true;
+    let unavailable = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        unavailable,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "C12_UNAVAILABLE"
+    ));
+    server.state.lock().unwrap().batch_report_read_unavailable = false;
+
+    // 2c) Tentative remplacée sur C12 : jamais substituée à l'originale -> PendingReconciliation.
+    server.state.lock().unwrap().batch_report_read_override = Some(json!({
+        "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+        "correlation_id": next_v4().hyphenated().to_string(),
+        "tenant_id": tenant_id.hyphenated().to_string(),
+        "mission_id": mission_id.hyphenated().to_string(),
+        "attempt_id": attempt2.hyphenated().to_string(),
+        "shard_id": shard2.hyphenated().to_string(),
+        "attempt_status": "replaced",
+    }));
+    let replaced = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        replaced,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "ATTEMPT_REPLACED"
+    ));
+
+    // 2d) Reçu incohérent (digest du reçu != report_sha256 de la ligne) -> PendingReconciliation fail-closed.
+    server.state.lock().unwrap().batch_report_read_override = Some(json!({
+        "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+        "correlation_id": next_v4().hyphenated().to_string(),
+        "tenant_id": tenant_id.hyphenated().to_string(),
+        "mission_id": mission_id.hyphenated().to_string(),
+        "attempt_id": attempt2.hyphenated().to_string(),
+        "shard_id": shard2.hyphenated().to_string(),
+        "attempt_status": "completed",
+        "report_sha256": format!("sha256:{}", "a".repeat(64)),
+        "receipt": {
+            "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+            "shard_id": shard2.hyphenated().to_string(),
+            "report_sha256": format!("sha256:{}", "b".repeat(64)),
+            "queue_paused": false,
+            "dlq_routed_count": 0,
+            "requeued_count": 0,
+            "recorded_at_unix_secs": now_unix_secs(),
+        }
+    }));
+    let bad_rcpt = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bad_rcpt,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "RECEIPT_INTEGRITY_MISMATCH"
+    ));
+
+    // 2e) Après commit durable sur C12 (sans disque local) : restitution du reçu original SEUL
+    //     avec la mention canonique "clôture confirmée, rapport indisponible" et 0 nouvelle soumission.
+    let submissions_before_read = server.state.lock().unwrap().batch_report_submissions.len();
+    let confirmed = reconcile_worker_batch_receipt(
+        &cfg,
+        tenant_id,
+        shard_id,
+        Some(&resumed.receipt.report_sha256),
+    )
+    .await
+    .unwrap();
+    match confirmed {
+        BatchReportReconciliationOutcome::ConfirmedReceiptOnly {
+            report_sha256,
+            receipt,
+            notice,
+            attempt_id: confirmed_attempt,
+            ..
+        } => {
+            assert_eq!(confirmed_attempt, attempt_id);
+            assert_eq!(report_sha256, resumed.receipt.report_sha256);
+            assert_eq!(receipt, resumed.receipt);
+            assert_eq!(notice, BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE);
+        }
+        other @ BatchReportReconciliationOutcome::PendingReconciliation { .. } => {
+            panic!("attendu ConfirmedReceiptOnly, obtenu {other:?}")
+        }
+    }
+    // Intention locale divergente refusée même si C12 est Completed.
+    let wrong_expected = reconcile_worker_batch_receipt(
+        &cfg,
+        tenant_id,
+        shard_id,
+        Some(&format!("sha256:{}", "f".repeat(64))),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        wrong_expected,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "RECEIPT_DIGEST_MISMATCH"
+    ));
+    assert_eq!(
+        server.state.lock().unwrap().batch_report_submissions.len(),
+        submissions_before_read,
+        "la consultation lecture seule ne déclenche jamais de nouvelle soumission"
+    );
+}
+
+#[tokio::test]
+async fn t_astra_028_029_unleash_breaker_takeover_empty_suffix_and_inv035_dlq_contract() {
+    let pki = PkiBundle::generate();
+    let ipc = MockIpcDaemon::start();
+    let server = MockAifmV2Server::start(&pki, false).await;
+    let dir = local_test_dir("astra-028-029-contract").unwrap();
+
+    let tenant_id = next_v4();
+    let mission_id = next_v4();
+
+    // Cas 1 (ASTRA-028) : relève sans fichier local au curseur 14 (M46) avec circuit déjà ouvert
+    // transmis par C12 -> aucune réexécution des positions 0..=14, positions 15..=17 marquées
+    // skipped_circuit_open sans appel à l'exécuteur et compteurs suffixe exacts.
+    let shard_m46 = next_v4();
+    let attempt_m46 = next_v4();
+    let items_m46: Vec<Value> = (0_u32..18)
+        .map(|idx| {
+            let eid = format!("evt-m46-{idx:02}");
+            make_shard_item_json(idx, &eid, None, &json!({ "idx": idx }))
+        })
+        .collect();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.shards.insert(
+            shard_m46.hyphenated().to_string(),
+            json!({
+                "schema_version": SCHEMA_BATCH_SHARD_V2,
+                "shard_id": shard_m46.hyphenated().to_string(),
+                "tenant_id": tenant_id.hyphenated().to_string(),
+                "workflow": "wf.astra028.m46",
+                "workflow_revision": 2,
+                "mission_kind": "workflow_run",
+                "execution_profile": "micro_batch",
+                "max_items": 100,
+                "circuit_breaker_failure_ratio_bps": DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+                "circuit_breaker_min_samples": DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+                "items": items_m46,
+            }),
+        );
+        st.committed_items
+            .insert(shard_m46.hyphenated().to_string(), 14);
+        st.shard_circuit_breakers.insert(
+            shard_m46.hyphenated().to_string(),
+            serde_json::to_value(ShardCircuitBreakerResumeState {
+                last_committed_index: 14,
+                executed_samples: 10,
+                hard_failures: 8,
+                tripped: true,
+            })
+            .unwrap(),
+        );
+    }
+    let cfg_m46 = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_m46,
+        dir.path().join("pod2-m46-no-local.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let out_m46 = run_worker_batch_shard(
+        &cfg_m46,
+        WorkerBatchOptions {
+            shard_id: shard_m46,
+            pod_uid: Some(String::from("pod-astra028-m46")),
+            resume_after_index: None,
+        },
+        |_| panic!("circuit déjà ouvert transmis par C12 : 0 exécution autorisée"),
+        || 1_767_225_700,
+    )
+    .await
+    .expect("relève sans fichier local avec coupe-circuit durable C12");
+    assert_eq!(out_m46.effective_resume_after_index, Some(14));
+    assert_eq!(out_m46.committed_items, 3);
+    assert_eq!(out_m46.report.items.len(), 3);
+    assert_eq!(out_m46.report.items[0].item_index, 15);
+    assert_eq!(out_m46.report.items[2].item_index, 17);
+    assert_eq!(out_m46.report.skipped_circuit_open_count, 3);
+    assert!(out_m46.report.circuit_breaker_tripped);
+    assert_eq!(out_m46.report.last_committed_index, Some(17));
+
+    // Cas 2 (ASTRA-029) : dernier item déjà commité -> rapport de suffixe vide valide
+    // (items=[], 5 compteurs=0, last_committed_index=Some(1)), 0 exécution d'item.
+    let shard_empty_suffix = next_v4();
+    let attempt_empty = next_v4();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.shards.insert(
+            shard_empty_suffix.hyphenated().to_string(),
+            json!({
+                "schema_version": SCHEMA_BATCH_SHARD_V2,
+                "shard_id": shard_empty_suffix.hyphenated().to_string(),
+                "tenant_id": tenant_id.hyphenated().to_string(),
+                "workflow": "wf.astra029.suffix",
+                "workflow_revision": 1,
+                "mission_kind": "workflow_run",
+                "execution_profile": "micro_batch",
+                "max_items": 10,
+                "circuit_breaker_failure_ratio_bps": DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+                "circuit_breaker_min_samples": DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+                "items": [
+                    make_shard_item_json(0, "evt-s0", None, &json!({ "n": 0 })),
+                    make_shard_item_json(1, "evt-s1", None, &json!({ "n": 1 })),
+                ],
+            }),
+        );
+        st.committed_items
+            .insert(shard_empty_suffix.hyphenated().to_string(), 1);
+        st.shard_circuit_breakers.insert(
+            shard_empty_suffix.hyphenated().to_string(),
+            serde_json::to_value(ShardCircuitBreakerResumeState {
+                last_committed_index: 1,
+                executed_samples: 2,
+                hard_failures: 1,
+                tripped: false,
+            })
+            .unwrap(),
+        );
+    }
+    let cfg_empty = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_empty,
+        dir.path().join("pod2-empty-suffix.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let out_empty = run_worker_batch_shard(
+        &cfg_empty,
+        WorkerBatchOptions {
+            shard_id: shard_empty_suffix,
+            pod_uid: Some(String::from("pod-astra029-empty")),
+            resume_after_index: None,
+        },
+        |_| panic!("dernier item déjà commité : 0 exécution d'item"),
+        || 1_767_225_710,
+    )
+    .await
+    .expect("suffixe vide valide lorsque le dernier item est déjà commité");
+    assert!(out_empty.report.items.is_empty());
+    assert_eq!(out_empty.report.succeeded_count, 0);
+    assert_eq!(out_empty.report.retryable_count, 0);
+    assert_eq!(out_empty.report.failed_dlq_count, 0);
+    assert_eq!(out_empty.report.outcome_unknown_count, 0);
+    assert_eq!(out_empty.report.skipped_circuit_open_count, 0);
+    assert_eq!(out_empty.report.last_committed_index, Some(1));
+
+    // Cas 3 (ASTRA-029 + INV-035) : préfixe de 1 item déjà commité + suffixe portant
+    // FailedDlq + OutcomeUnknown + RetryableError -> compteurs exacts, INV-035 préservé sans retry.
+    let shard_mix = next_v4();
+    let attempt_mix = next_v4();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.shards.insert(
+            shard_mix.hyphenated().to_string(),
+            json!({
+                "schema_version": SCHEMA_BATCH_SHARD_V2,
+                "shard_id": shard_mix.hyphenated().to_string(),
+                "tenant_id": tenant_id.hyphenated().to_string(),
+                "workflow": "wf.astra029.inv035",
+                "workflow_revision": 1,
+                "mission_kind": "workflow_run",
+                "execution_profile": "micro_batch",
+                "max_items": 10,
+                "circuit_breaker_failure_ratio_bps": DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+                "circuit_breaker_min_samples": DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+                "items": [
+                    make_shard_item_json(0, "evt-m0", None, &json!({ "n": 0 })),
+                    make_shard_item_json(1, "evt-m1", None, &json!({ "n": 1 })),
+                    make_shard_item_json(2, "evt-m2", None, &json!({ "n": 2 })),
+                    make_shard_item_json(3, "evt-m3", None, &json!({ "n": 3 })),
+                ],
+            }),
+        );
+        st.committed_items
+            .insert(shard_mix.hyphenated().to_string(), 0);
+        st.shard_circuit_breakers.insert(
+            shard_mix.hyphenated().to_string(),
+            serde_json::to_value(ShardCircuitBreakerResumeState {
+                last_committed_index: 0,
+                executed_samples: 1,
+                hard_failures: 0,
+                tripped: false,
+            })
+            .unwrap(),
+        );
+    }
+    let cfg_mix = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_mix,
+        dir.path().join("pod2-mix.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let mut seen_indices = Vec::new();
+    let out_mix = run_worker_batch_shard(
+        &cfg_mix,
+        WorkerBatchOptions {
+            shard_id: shard_mix,
+            pod_uid: Some(String::from("pod-astra029-mix")),
+            resume_after_index: None,
+        },
+        |item| {
+            seen_indices.push(item.item_index);
+            match item.item_index {
+                1 => Ok(ItemDisposition::FailedDlq {
+                    error_code: String::from("SCHEMA_INVALID"),
+                    reason: String::from("champ obligatoire absent"),
+                }),
+                2 => Ok(ItemDisposition::OutcomeUnknown {
+                    action_id: next_v4().hyphenated().to_string(),
+                    reconciliation_ref: String::from("rec-inv035-002"),
+                }),
+                3 => Ok(ItemDisposition::RetryableError {
+                    error_code: String::from("RATE_LIMITED"),
+                    retry_after_secs: Some(30),
+                }),
+                other => panic!("index inattendu {other}"),
+            }
+        },
+        || 1_767_225_720,
+    )
+    .await
+    .expect("suffixe mixte DLQ + OutcomeUnknown + Retryable");
+    assert_eq!(seen_indices, vec![1, 2, 3]);
+    assert_eq!(out_mix.report.failed_dlq_count, 1);
+    assert_eq!(out_mix.report.outcome_unknown_count, 1);
+    assert_eq!(out_mix.report.retryable_count, 1);
+    assert_eq!(out_mix.report.succeeded_count, 0);
+    assert_eq!(out_mix.report.last_committed_index, Some(3));
 }

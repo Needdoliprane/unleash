@@ -25,10 +25,12 @@ use zeroize::Zeroizing;
 use crate::config::{InstallationTrustConfig, LoadedTrustMaterial, read_bearer_token_file};
 use crate::error::BootstrapError;
 use crate::v2::{
+    MAX_BATCH_REPORT_READ_REQUEST_BYTES, MAX_BATCH_REPORT_READ_RESPONSE_BYTES,
     MAX_BATCH_REPORT_REQUEST_BYTES, MAX_ITEM_COMMIT_REQUEST_BYTES, MAX_SHARD_CONTEXT_REQUEST_BYTES,
-    MAX_SHARD_RESPONSE_BYTES, WorkerBatchReportReceipt, WorkerBatchReportRequest,
-    WorkerItemCommitReceipt, WorkerItemCommitRequest, WorkerShardContextRequest,
-    WorkerShardContextResponse, decode_batch_report_receipt_strict,
+    MAX_SHARD_RESPONSE_BYTES, WorkerBatchReportReadRequest, WorkerBatchReportReadResponse,
+    WorkerBatchReportReceipt, WorkerBatchReportRequest, WorkerItemCommitReceipt,
+    WorkerItemCommitRequest, WorkerShardContextRequest, WorkerShardContextResponse,
+    decode_batch_report_read_response_strict, decode_batch_report_receipt_strict,
     decode_item_commit_receipt_strict, decode_shard_context_strict,
 };
 use crate::wire::{
@@ -114,6 +116,7 @@ const TOOL_PROXY_EXECUTE_PATH: &str = "/internal/v1/worker-missions/tool-proxy/e
 const SHARD_CONTEXT_PATH: &str = "/internal/v1/worker-missions/shard-context";
 const ITEM_COMMIT_PATH: &str = "/internal/v1/worker-missions/item-commit";
 const WORKER_BATCH_REPORT_PATH: &str = "/internal/v1/worker-missions/batch-report";
+const WORKER_BATCH_REPORT_READ_PATH: &str = "/internal/v1/worker-missions/batch-report/read";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -910,6 +913,123 @@ impl AifmHttpClient {
         }
     }
 
+    /// Route v2 (`ASTRA-030`) — Soumet exactement les octets canoniques persistés d'un `/batch-report`
+    /// avec sa clé d'idempotence d'origine (zéro re-sérialisation, zéro recalcul d'horodatage).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si la taille dépasse 2 Mio, si la clé est invalide, si le
+    /// transport échoue ou si le reçu diverge de `(expected_shard_id, expected_report_sha256)`.
+    pub async fn submit_batch_report_raw_bytes(
+        &self,
+        idempotency_key: &str,
+        expected_shard_id: &str,
+        expected_report_sha256: &str,
+        canonical_request_bytes: Vec<u8>,
+    ) -> Result<WorkerBatchReportReceipt, BootstrapError> {
+        validate_idempotency_key(idempotency_key)?;
+        if canonical_request_bytes.len() > MAX_BATCH_REPORT_REQUEST_BYTES {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "corps /batch-report dépasse {MAX_BATCH_REPORT_REQUEST_BYTES} octets ({})",
+                    canonical_request_bytes.len()
+                ),
+            });
+        }
+        let url = format!("{}{}", self.base_origin, WORKER_BATCH_REPORT_PATH);
+        match self
+            .post_v2_raw_bytes_to_url_with_workspace(
+                "batch-report",
+                (&url, &self.base_origin),
+                idempotency_key,
+                Uuid::new_v4(),
+                canonical_request_bytes,
+                MAX_BATCH_REPORT_REQUEST_BYTES,
+                MAX_RECEIPT_BYTES,
+                false,
+                None,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(reply) => {
+                let receipt = decode_batch_report_receipt_strict(&reply.body)?;
+                if receipt.shard_id != expected_shard_id
+                    || receipt.report_sha256 != expected_report_sha256
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "reçu /batch-report divergent de (shard_id, report_sha256)",
+                        ),
+                    });
+                }
+                Ok(receipt)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/batch-report", status, code)),
+        }
+    }
+
+    /// Route v2 lecture seule (`ASTRA-030`) — Consulte le reçu terminal durable d'une tentative
+    /// de shard via `POST /internal/v1/worker-missions/batch-report/read` sans déclencher aucune
+    /// collecte, clôture ni publication côté `C12`.
+    ///
+    /// Vérifie que la réponse porte exactement le quadruplet d'origine `(tenant_id, mission_id,
+    /// attempt_id, shard_id)` afin de ne jamais substituer une relève ultérieure à la tentative
+    /// initiale.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si le transport échoue, si `C12` est indisponible ou si la
+    /// réponse viole le contrat strict ou diverge des coordonnées d'origine.
+    pub async fn read_batch_report_receipt(
+        &self,
+        idempotency_key: &str,
+        req: &WorkerBatchReportReadRequest,
+    ) -> Result<WorkerBatchReportReadResponse, BootstrapError> {
+        validate_idempotency_key(idempotency_key)?;
+        req.validate()?;
+        match self
+            .post_v2_json(
+                "batch-report-read",
+                WORKER_BATCH_REPORT_READ_PATH,
+                idempotency_key,
+                Uuid::new_v4(),
+                req,
+                MAX_BATCH_REPORT_READ_REQUEST_BYTES,
+                MAX_BATCH_REPORT_READ_RESPONSE_BYTES,
+                false,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(reply) => {
+                let resp = decode_batch_report_read_response_strict(&reply.body)?;
+                if resp.correlation_id != reply.correlation_id
+                    || resp.tenant_id != req.tenant_id
+                    || resp.mission_id != req.mission_id
+                    || resp.attempt_id != req.attempt_id
+                    || resp.shard_id != req.shard_id
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "réponse /batch-report/read divergente des coordonnées d'origine (tenant_id, mission_id, attempt_id, shard_id)",
+                        ),
+                    });
+                }
+                Ok(resp)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error(
+                "/batch-report/read",
+                status,
+                code,
+            )),
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Tentatives internes (utilisées par les boucles de retry 503 de runner.rs)
     // -------------------------------------------------------------------------
@@ -1586,9 +1706,47 @@ impl AifmHttpClient {
         accept_created_201: bool,
         workspace_override: Option<Uuid>,
     ) -> Result<EndpointOutcome<V2HttpReply>, BootstrapError> {
+        let body_bytes = encode_bounded_utf8_request_with_limit(payload, max_request_bytes)?;
+        self.post_v2_raw_bytes_to_url_with_workspace(
+            operation,
+            target,
+            idempotency_key,
+            correlation_id,
+            body_bytes,
+            max_request_bytes,
+            max_success_bytes,
+            accept_created_201,
+            workspace_override,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Envoi HTTP v2 brut préservant au bit près le corps canonique persisté (ASTRA-030)"
+    )]
+    async fn post_v2_raw_bytes_to_url_with_workspace(
+        &self,
+        operation: &'static str,
+        target: (&str, &str),
+        idempotency_key: &str,
+        correlation_id: Uuid,
+        body_bytes: Vec<u8>,
+        max_request_bytes: usize,
+        max_success_bytes: usize,
+        accept_created_201: bool,
+        workspace_override: Option<Uuid>,
+    ) -> Result<EndpointOutcome<V2HttpReply>, BootstrapError> {
         let (url, audit_origin) = target;
         validate_idempotency_key(idempotency_key)?;
-        let body_bytes = encode_bounded_utf8_request_with_limit(payload, max_request_bytes)?;
+        if body_bytes.len() > max_request_bytes {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "corps de requête {operation} dépasse {max_request_bytes} octets ({})",
+                    body_bytes.len()
+                ),
+            });
+        }
         let content_len = body_bytes.len();
         let request_digest = prefixed_sha256(&body_bytes);
         let correlation_str = correlation_id.hyphenated().to_string();
