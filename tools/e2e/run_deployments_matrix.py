@@ -1688,14 +1688,21 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
         # Wait briefly after autonomous backup completes
         time.sleep(0.5)
 
-        def wait_backup_manifest(backup_id: str, want_states: set[str], timeout_s: float = 12.0) -> dict[str, Any]:
+        def wait_backup_manifest(
+            backup_id: str,
+            want_states: set[str],
+            timeout_s: float = 12.0,
+            want_action_state: str | None = None,
+        ) -> dict[str, Any]:
             t0 = time.time()
             last: dict[str, Any] = {}
             while time.time() - t0 < timeout_s:
                 st_m, _, m_res = client.request("POST", "/api/v1/query/GetBackupManifest", {"project_id": None, "payload": {"backup_id": backup_id}}, csrf=csrf)
                 if st_m == 200 and isinstance(m_res, dict):
                     last = m_res.get("result", m_res)
-                    if last.get("state") in want_states:
+                    if last.get("state") in want_states and (
+                        want_action_state is None or last.get("action_state") == want_action_state
+                    ):
                         return last
                 time.sleep(0.2)
             raise AssertionError(f"Backup {backup_id} did not reach {want_states}, last={last}")
@@ -1750,7 +1757,7 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
             csrf=csrf,
         )
         assert st_res == 200 and unwrap_receipt(res_rcpt).get("state") in ("accepted", "completed"), (st_res, res_rcpt)
-        post_appr = wait_backup_manifest(b_appr, {"completed"}, timeout_s=12.0)
+        post_appr = wait_backup_manifest(b_appr, {"completed"}, timeout_s=12.0, want_action_state="observed_success")
         assert post_appr.get("manifest") is not None and post_appr.get("action_state") == "observed_success", post_appr
 
         # (4) Kill-switch: stop GuardPort v1.1 server -> fail-closed (state=blocked, manifest=None)
