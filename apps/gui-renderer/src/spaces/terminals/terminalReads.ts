@@ -157,6 +157,58 @@ export function processSessionOptions(processes: readonly ProcessRow[]) {
   }));
 }
 
+/**
+ * Nettoie les séquences d'échappement ANSI (OSC, CSI, ESC 2 octets) et les
+ * octets de contrôle C0/DEL pour un rendu lisible dans les aperçus texte (`<pre>`),
+ * tout en préservant les octets bruts dans `decodeTerminalLog` pour `xterm.js`.
+ */
+export function formatPlainTerminalLog(lines: readonly string[]): string {
+  const raw = lines.join("\n").replaceAll("\r\n", "\n");
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : -1;
+      if (next === 0x5b) {
+        // CSI: ESC [ params intermediates final (0x40..0x7e)
+        i += 2;
+        while (i < raw.length) {
+          const c = raw.charCodeAt(i);
+          i += 1;
+          if (c >= 0x40 && c <= 0x7e) break;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        // OSC: ESC ] ... BEL (0x07) ou ST (ESC \)
+        i += 2;
+        while (i < raw.length) {
+          const c = raw.charCodeAt(i);
+          if (c === 0x07) {
+            i += 1;
+            break;
+          }
+          if (c === 0x1b && i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x5c) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      // Autre séquence ESC 2 octets
+      i += next >= 0 ? 2 : 1;
+      continue;
+    }
+    if (code === 0x0a || code === 0x09 || (code >= 0x20 && code !== 0x7f)) {
+      out += raw[i] ?? "";
+    }
+    i += 1;
+  }
+  return out;
+}
+
 export function decodeTerminalLog(value: unknown): LogPage {
   const rec = asRecord(value);
   const logObj = asOptionalRecord(rec.log);
