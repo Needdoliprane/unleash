@@ -409,7 +409,13 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
     await user.keyboard("{Enter}");
     const inspector = screen.getByRole("complementary", { name: "Détail de la sélection" });
     expect(within(inspector).getByRole("heading", { name: "Stratège 1" })).toBeVisible();
-    expect(within(inspector).getByText(DESTINATION, { exact: true })).toBeVisible();
+    const agentTechDetails = within(inspector)
+      .getByText("Détails techniques de l’agent")
+      .closest("details");
+    expect(agentTechDetails).not.toBeNull();
+    expect(
+      within(agentTechDetails as HTMLElement).getByText(DESTINATION, { exact: true }),
+    ).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(strategy).toHaveFocus();
     expect(screen.queryByRole("complementary", { name: "Détail de la sélection" })).toBeNull();

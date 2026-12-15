@@ -753,15 +753,24 @@ fn collect_studio_version_items_sql(
         let ver_u32 = u32::try_from(ver_i64).map_err(|_| {
             StoreError::StorageCorrupt(String::from("registry_versions.version hors bornes"))
         })?;
+        let ver_uuid = deterministic_version_uuid(&ver_id);
+        let current_agg_rev_i64: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(aggregate_revision), 1)
+               FROM events
+              WHERE aggregate_type = 'registry_version' AND aggregate_id = ?1",
+            [ver_uuid.to_string()],
+            |r| r.get(0),
+        )?;
+        let current_agg_rev = u64::try_from(current_agg_rev_i64).unwrap_or(1);
         items.push((
             RegistrySearchItem {
                 id: entry_id,
                 draft_id: None,
-                version_id: Some(deterministic_version_uuid(&ver_id).to_string()),
+                version_id: Some(ver_uuid.to_string()),
                 version: ver_u32,
                 namespace: owner,
                 status: pub_state,
-                revision: u64::from(ver_u32),
+                revision: current_agg_rev,
             },
             scope_precedence_rank(sk),
         ));

@@ -283,8 +283,12 @@ export function HierarchyInspector({
           </div>
           {roleVersionId ? (
             <div>
-              <dt>Version du rôle publié</dt>
-              <dd>{roleVersionId}</dd>
+              <dt>Rôle publié</dt>
+              <dd title={roleVersionId}>
+                {policy.roleName
+                  ? `${policy.roleName}${policy.roleVersion !== undefined ? ` v${String(policy.roleVersion)}` : ""}`
+                  : "Rôle publié"}
+              </dd>
             </div>
           ) : null}
           <div>
@@ -447,6 +451,12 @@ export function HierarchyInspector({
               <dt>Session</dt>
               <dd className="mono">{sessionId ?? "Non renseignée"}</dd>
             </div>
+            {roleVersionId ? (
+              <div>
+                <dt>Version du rôle publié</dt>
+                <dd className="mono">{roleVersionId}</dd>
+              </div>
+            ) : null}
             {agent.node.parentId ? (
               <div>
                 <dt>Parent</dt>
