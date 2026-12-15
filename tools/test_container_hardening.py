@@ -215,25 +215,35 @@ class ContainerHardeningTests(unittest.TestCase):
         )
         self.assertLess(text.index("ci-gate:"), text.index("build-and-push:"))
 
+        # ASTRA-120: single attested build staged by digest (index F), verified & scanned on
+        # immutable manifest M before any public diffusion tag is promoted.
+        self.assertEqual(
+            text.count("docker/build-push-action@"),
+            1,
+            "ASTRA-120 forbids a second build-push-action step (single attested build only)",
+        )
+        self.assertNotIn("load: true", text)
+        self.assertIn("push-by-digest=true", text)
         self.assertIn("provenance: mode=max", text)
         self.assertIn("sbom: true", text)
-        self.assertIn("docker scout cves", text)
-        self.assertIn("--platform linux/amd64", text)
-        self.assertIn("--only-severity critical,high", text)
-        self.assertIn("--only-fixed", text)
-        self.assertIn("--exit-code", text)
         self.assertIn("sha256sum -c -", text)
-        self.assertIn("aquasecurity/trivy-action@", text)
-        self.assertIn('exit-code: "1"', text)
-        self.assertIn("ignore-unfixed: true", text)
+        self.assertIn("tools/ci/oci_promote.py verify-and-scan", text)
+        self.assertIn("tools/ci/oci_promote.py promote", text)
+        self.assertIn("DOCKER_CONFIG=", text)
 
-        candidate_idx = text.index("Build local linux/amd64 candidate for Docker Scout CVE gate")
-        scout_idx = text.index("Gate Docker Scout CVEs")
-        trivy_idx = text.index("Gate Trivy CVEs fallback")
-        push_idx = text.index("Build and push linux/amd64 runtime image with SBOM and SLSA provenance")
-        self.assertLess(candidate_idx, scout_idx)
-        self.assertLess(scout_idx, push_idx)
-        self.assertLess(trivy_idx, push_idx)
+        build_idx = text.index(
+            "Build and stage attested linux/amd64 OCI index by digest (single build, ASTRA-120)"
+        )
+        gate_idx = text.index(
+            "Verify staged index F, attestations, and run blocking CVE gate on manifest M"
+        )
+        ghcr_promote_idx = text.index("Promote verified immutable OCI index F to GHCR")
+        hub_promote_idx = text.index(
+            "Promote verified immutable OCI index F to Docker Hub (dolicorp/unleash)"
+        )
+        self.assertLess(build_idx, gate_idx)
+        self.assertLess(gate_idx, ghcr_promote_idx)
+        self.assertLess(ghcr_promote_idx, hub_promote_idx)
 
     def test_stage_script_guards_nativegui_and_matches_dockerfile_digest(self) -> None:
         stage = _load_module("stage_ovtp_ops_stack", STAGE_SCRIPT_PATH)
@@ -315,53 +325,37 @@ class ContainerHardeningTests(unittest.TestCase):
         )
         self.assertIn("branches: [main, dev]", workflow_text)
         self.assertIn("dckr_oat_*", workflow_text)
-        self.assertIn("load: true", workflow_text)
+        self.assertIn("push-by-digest=true", workflow_text)
         self.assertIn("provenance: mode=max", workflow_text)
         self.assertIn("sbom: true", workflow_text)
 
-        candidate_idx = workflow_text.index(
-            "Build local linux/amd64 candidate for Docker Scout CVE gate"
+        build_idx = workflow_text.index(
+            "Build and stage attested linux/amd64 OCI index by digest (single build, ASTRA-120)"
         )
-        login_hub_pre_idx = workflow_text.index(
+        login_hub_idx = workflow_text.index(
             "Login to Docker Hub (optional, after anonymous library/* base pulls)"
         )
-        logout_hub_idx = workflow_text.index(
-            "Logout Docker Hub before GHCR push (prevent OAT 401 on library/* base pulls)"
+        gate_idx = workflow_text.index(
+            "Verify staged index F, attestations, and run blocking CVE gate on manifest M"
         )
-        push_idx = workflow_text.index(
-            "Build and push linux/amd64 runtime image with SBOM and SLSA provenance"
+        promote_ghcr_idx = workflow_text.index("Promote verified immutable OCI index F to GHCR")
+        promote_hub_idx = workflow_text.index(
+            "Promote verified immutable OCI index F to Docker Hub (dolicorp/unleash)"
         )
         ref_idx = workflow_text.index("Record immutable digest references")
-        promote_idx = workflow_text.index(
-            "Promote immutable OCI index from GHCR to Docker Hub (dolicorp/unleash)"
-        )
-        post_scout_idx = workflow_text.index(
-            "Verify pushed Docker Hub immutable image with Docker Scout"
-        )
         summary_idx = workflow_text.index("Write workflow summary")
-        self.assertLess(candidate_idx, login_hub_pre_idx)
-        self.assertLess(login_hub_pre_idx, logout_hub_idx)
-        self.assertLess(logout_hub_idx, push_idx)
-        self.assertLess(push_idx, ref_idx)
-        self.assertLess(ref_idx, promote_idx)
-        self.assertLess(promote_idx, post_scout_idx)
-        self.assertLess(post_scout_idx, summary_idx)
-
-        post_scout_script = _extract_workflow_step_run(
-            workflow_text, "Verify pushed Docker Hub immutable image with Docker Scout"
-        )
-        self.assertIn('docker scout quickview "${DOCKERHUB_REF}"', post_scout_script)
-        self.assertIn("--platform linux/amd64", post_scout_script)
-        self.assertIn("--only-severity critical,high", post_scout_script)
-        self.assertIn("--only-fixed", post_scout_script)
-        self.assertIn("--exit-code", post_scout_script)
-        self.assertIn('"${DOCKERHUB_REF}"', post_scout_script)
+        self.assertLess(build_idx, login_hub_idx)
+        self.assertLess(login_hub_idx, gate_idx)
+        self.assertLess(gate_idx, promote_ghcr_idx)
+        self.assertLess(promote_ghcr_idx, promote_hub_idx)
+        self.assertLess(promote_hub_idx, ref_idx)
+        self.assertLess(ref_idx, summary_idx)
 
         summary_script = _extract_workflow_step_run(workflow_text, "Write workflow summary")
         self.assertIn("DOCKERHUB_REF", summary_script)
         self.assertIn("GHCR_REF", summary_script)
         self.assertIn("mode=max", summary_script)
-        self.assertIn("pre-publish + post-push immutable ref: PASS", summary_script)
+        self.assertIn("0 Critical / 0 High fixable sur M avant tout tag", summary_script)
 
     def test_container_workflow_oat_validation_behavior(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -554,7 +548,8 @@ class ContainerHardeningTests(unittest.TestCase):
             )
             self.assertNotIn("dockerhub_ref", job["outputs"])
             self.assertIn("primary_tag", job["outputs"])
-            self.assertGreaterEqual(len(job["steps"]), 15)
+            self.assertIn("manifest_digest", job["outputs"])
+            self.assertGreaterEqual(len(job["steps"]), 14)
 
         ref_script = _extract_workflow_step_run(workflow_text, "Record immutable digest references")
         summary_script = _extract_workflow_step_run(workflow_text, "Write workflow summary")
@@ -618,10 +613,10 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertEqual(proc_sum.returncode, 0, proc_sum.stderr)
                 summary_text = summary_path.read_text(encoding="utf-8")
                 self.assertIn(ref_kv["ghcr_ref"], summary_text)
-                self.assertIn("SLSA Provenance (mode=max) + SPDX SBOM", summary_text)
+                self.assertIn("Attestation SBOM + SLSA `mode=max`", summary_text)
                 if hub_enabled == "true":
                     self.assertIn(expected_hub_ref, summary_text)
-                    self.assertIn("pre-publish + post-push immutable ref: PASS", summary_text)
+                    self.assertIn("0 Critical / 0 High fixable sur M avant tout tag", summary_text)
                 else:
                     self.assertIn("Trivy fallback", summary_text)
 

@@ -51,6 +51,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      manifest_digest: ${{ steps.gate.outputs.manifest_digest }}
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
       image_ref: ${{ steps.ref.outputs.image_ref }}
       ghcr_ref: ${{ steps.ref.outputs.ghcr_ref }}
@@ -225,15 +226,13 @@ jobs:
             echo "tags=${TAGS_CSV}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Build local linux/amd64 candidate for Docker Scout CVE gate
+      - name: Build and stage attested linux/amd64 OCI index by digest (single build, ASTRA-120)
+        id: build
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
         with:
           context: .
           file: deploy/k8s/Dockerfile
           platforms: linux/amd64
-          load: true
-          push: false
-          tags: unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}
           build-args: |
             VCS_REF=${{ github.sha }}
             IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
@@ -248,10 +247,11 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
           cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
-          # Local `load: true` single-image tarballs cannot carry OCI attestation manifests;
-          # the pushed OCI index step below generates full SLSA mode=max + SPDX SBOM attestations.
-          provenance: false
-          sbom: false
+          provenance: mode=max
+          sbom: true
+          # ASTRA-120: single attested build pushed untagged by digest (index F) to GHCR staging.
+          # Zero public diffusion tags are created until manifest M passes attestation + CVE gates.
+          outputs: type=image,name=${{ steps.meta.outputs.ghcr_image }},push=true,push-by-digest=true,name-canonical=true
 
       - name: Login to Docker Hub (optional, after anonymous library/* base pulls)
         if: steps.dockerhub.outputs.enabled == 'true'
@@ -279,69 +279,81 @@ jobs:
           chmod 0755 "${DOCKER_CONFIG}/cli-plugins/docker-scout"
           docker scout version
 
-      - name: Gate Docker Scout CVEs (0 Critical / 0 High fixable before publish)
-        if: steps.dockerhub.outputs.enabled == 'true'
+      - name: Install pinned Trivy CLI fallback (v0.77.0)
+        if: steps.dockerhub.outputs.enabled != 'true'
         shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not configured; docker scout requires Docker Hub authentication. Enforcing blocking Trivy CVE gate (0 Critical / 0 High fixable) on immutable staged manifest M before any tag promotion."
+          TRIVY_VERSION="0.77.0"
+          TRIVY_TARBALL="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${TRIVY_TARBALL}" \
+            -o "${TMP_DIR}/${TRIVY_TARBALL}"
+          echo "${TRIVY_SHA256}  ${TMP_DIR}/${TRIVY_TARBALL}" | sha256sum -c -
+          install -d -m 0755 "${RUNNER_TEMP}/trivy-bin"
+          tar -xzf "${TMP_DIR}/${TRIVY_TARBALL}" -C "${RUNNER_TEMP}/trivy-bin" trivy
+          chmod 0755 "${RUNNER_TEMP}/trivy-bin/trivy"
+          "${RUNNER_TEMP}/trivy-bin/trivy" --version
+
+      - name: Verify staged index F, attestations, and run blocking CVE gate on manifest M
+        id: gate
+        shell: bash
+        env:
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
           export TMPDIR="${RUNNER_TEMP}/docker-scout-tmp"
           export DOCKER_SCOUT_CACHE_DIR="${RUNNER_TEMP}/docker-scout-cache"
           mkdir -p "${TMPDIR}" "${DOCKER_SCOUT_CACHE_DIR}"
-          docker scout quickview "local://unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}" || true
-          docker scout cves \
-            --platform linux/amd64 \
-            --only-severity critical,high \
-            --only-fixed \
-            --exit-code \
-            "local://unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}"
+          TRIVY_BIN="${RUNNER_TEMP}/trivy-bin/trivy"
+          if [ ! -x "${TRIVY_BIN}" ]; then
+            TRIVY_BIN="trivy"
+          fi
+          python3 tools/ci/oci_promote.py verify-and-scan \
+            --staging-repo "${GHCR_IMAGE}" \
+            --index-digest "${INDEX_DIGEST}" \
+            --source-sha "${GITHUB_SHA}" \
+            --expected-repo "${GITHUB_REPOSITORY}" \
+            --dockerhub-enabled "${DOCKERHUB_ENABLED}" \
+            --trivy-bin "${TRIVY_BIN}" \
+            --receipt "${RUNNER_TEMP}/oci-promotion-receipt.json"
 
-      - name: Notice unauthenticated CVE gate fallback (Docker Hub secrets absent)
-        if: steps.dockerhub.outputs.enabled != 'true'
+      - name: Promote verified immutable OCI index F to GHCR
         shell: bash
-        run: |
-          echo "::notice::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not configured; docker scout requires Docker Hub authentication on GitHub-hosted runners. Enforcing blocking Trivy CVE gate (0 Critical / 0 High fixable) before GHCR publish; Docker Scout gate activates automatically once Docker Hub secrets are set."
-
-      - name: Gate Trivy CVEs fallback (0 Critical / 0 High fixable before GHCR publish)
-        if: steps.dockerhub.outputs.enabled != 'true'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-
-      - name: Logout Docker Hub before GHCR push (prevent OAT 401 on library/* base pulls)
-        if: steps.dockerhub.outputs.enabled == 'true'
-        shell: bash
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.ghcr_tags }}
+          RECEIPT_PATH: ${{ steps.gate.outputs.receipt_path }}
         run: |
           set -euo pipefail
-          docker logout https://index.docker.io/v1/ >/dev/null 2>&1 || docker logout >/dev/null 2>&1 || true
+          python3 tools/ci/oci_promote.py promote \
+            --receipt "${RECEIPT_PATH}" \
+            --destination ghcr \
+            --tags-csv "${GHCR_TAGS}"
 
-      - name: Build and push linux/amd64 runtime image with SBOM and SLSA provenance
-        id: build
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
-        with:
-          context: .
-          file: deploy/k8s/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.ghcr_tags }}
-          build-args: |
-            VCS_REF=${{ github.sha }}
-            IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
-            BUILD_DATE=${{ steps.meta.outputs.build_date }}
-          labels: |
-            org.opencontainers.image.title=OVPT Unleash Runtime
-            org.opencontainers.image.description=OVPT Unleash — Open-source AI agent host (linux/amd64)
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
-            org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
-            org.opencontainers.image.licenses=Apache-2.0
-          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
-          provenance: mode=max
-          sbom: true
+      - name: Promote verified immutable OCI index F to Docker Hub (dolicorp/unleash)
+        if: steps.dockerhub.outputs.enabled == 'true'
+        shell: bash
+        env:
+          DOCKERHUB_TAGS: ${{ steps.meta.outputs.dockerhub_tags }}
+          RECEIPT_PATH: ${{ steps.gate.outputs.receipt_path }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_TAGS}" ]; then
+            echo "::error::Missing DOCKERHUB_TAGS for Docker Hub promotion." >&2
+            exit 1
+          fi
+          python3 tools/ci/oci_promote.py promote \
+            --receipt "${RECEIPT_PATH}" \
+            --destination dockerhub \
+            --tags-csv "${DOCKERHUB_TAGS}"
 
       - name: Record immutable digest references
         id: ref
@@ -375,55 +387,14 @@ jobs:
             echo "DOCKERHUB_REF=${DOCKERHUB_REF}"
           fi
 
-      - name: Login to Docker Hub for immutable OCI promotion
-        if: steps.dockerhub.outputs.enabled == 'true'
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+      - name: Upload OCI promotion receipt (ASTRA-120)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Promote immutable OCI index from GHCR to Docker Hub (dolicorp/unleash)
-        if: steps.dockerhub.outputs.enabled == 'true'
-        shell: bash
-        env:
-          GHCR_REF: ${{ steps.ref.outputs.ghcr_ref }}
-          DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
-          DOCKERHUB_TAGS: ${{ steps.meta.outputs.dockerhub_tags }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GHCR_REF}" ] || [ -z "${DOCKERHUB_REF}" ] || [ -z "${DOCKERHUB_TAGS}" ]; then
-            echo "::error::Missing GHCR_REF, DOCKERHUB_REF, or DOCKERHUB_TAGS for Docker Hub promotion." >&2
-            exit 1
-          fi
-          IFS=',' read -r -a HUB_REFS <<< "${DOCKERHUB_TAGS}"
-          IMAGETOOLS_ARGS=()
-          for ref in "${HUB_REFS[@]}"; do
-            IMAGETOOLS_ARGS+=(-t "${ref}")
-          done
-          docker buildx imagetools create "${IMAGETOOLS_ARGS[@]}" "${GHCR_REF}"
-          docker buildx imagetools inspect "${DOCKERHUB_REF}"
-
-      - name: Verify pushed Docker Hub immutable image with Docker Scout
-        if: steps.dockerhub.outputs.enabled == 'true'
-        shell: bash
-        env:
-          DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
-        run: |
-          set -euo pipefail
-          if [ -z "${DOCKERHUB_REF}" ]; then
-            echo "::error::DOCKERHUB_REF is empty despite Docker Hub publishing being enabled." >&2
-            exit 1
-          fi
-          export TMPDIR="${RUNNER_TEMP}/docker-scout-tmp"
-          export DOCKER_SCOUT_CACHE_DIR="${RUNNER_TEMP}/docker-scout-cache"
-          mkdir -p "${TMPDIR}" "${DOCKER_SCOUT_CACHE_DIR}"
-          docker scout quickview "${DOCKERHUB_REF}" || true
-          docker scout cves \
-            --platform linux/amd64 \
-            --only-severity critical,high \
-            --only-fixed \
-            --exit-code \
-            "${DOCKERHUB_REF}"
+          name: oci-promotion-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oci-promotion-receipt.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Write workflow summary
         shell: bash
@@ -432,24 +403,27 @@ jobs:
           DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
           TAG_NAMES: ${{ steps.meta.outputs.tag_names }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          MANIFEST_DIGEST: ${{ steps.gate.outputs.manifest_digest }}
+          ATTESTATION_DIGEST: ${{ steps.gate.outputs.attestation_digest }}
+          SCANNER: ${{ steps.gate.outputs.scanner }}
           DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
           set -euo pipefail
           {
-            echo "### OVPT Unleash Container Image (\`linux/amd64\`)"
+            echo "### OVPT Unleash Container Image (\`linux/amd64\` · Single-Build ASTRA-120)"
             echo ""
             echo "| Champ | Valeur |"
             echo "| --- | --- |"
             echo "| Architecture | \`linux/amd64\` |"
-            echo "| Runner | \`ubuntu-24.04\` |"
             echo "| Revision | \`${GITHUB_SHA}\` |"
             echo "| Tags immuables | \`${TAG_NAMES}\` |"
-            echo "| Digest | \`${DIGEST}\` |"
-            echo "| Attestations Supply Chain | \`SLSA Provenance (mode=max) + SPDX SBOM\` |"
+            echo "| Index OCI promu (\`F\`) | \`${DIGEST}\` |"
+            echo "| Manifeste \`linux/amd64\` scanné (\`M\`) | \`${MANIFEST_DIGEST:-n/a}\` |"
+            echo "| Attestation SBOM + SLSA \`mode=max\` | \`${ATTESTATION_DIGEST:-n/a}\` |"
             if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
-              echo "| Docker Scout | \`pre-publish + post-push immutable ref: PASS (0 Critical / 0 High fixable)\` |"
+              echo "| Gate CVE pré-promotion (\`M\`) | \`Docker Scout (${SCANNER:-docker-scout}): PASS (0 Critical / 0 High fixable sur M avant tout tag)\` |"
             else
-              echo "| Gate CVE pré-publication | \`Trivy fallback: 0 Critical / 0 High fixable (PASS) — Docker Scout actif dès configuration DOCKERHUB_USERNAME/DOCKERHUB_TOKEN\` |"
+              echo "| Gate CVE pré-promotion (\`M\`) | \`Trivy fallback (${SCANNER:-trivy}): PASS (0 Critical / 0 High fixable sur M avant tout tag)\` |"
             fi
             echo "| \`GHCR_REF\` (immuable) | \`${GHCR_REF}\` |"
             if [ -n "${DOCKERHUB_REF}" ]; then
@@ -458,8 +432,3 @@ jobs:
               echo "| \`DOCKERHUB_REF\` | _ignoré (\`DOCKERHUB_USERNAME\` / \`DOCKERHUB_TOKEN\` non configurés)_ |"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Remove local scan image
-        if: always()
-        shell: bash
-        run: docker image rm -f "unleash-ci-scan:ci-${{ github.run_id }}-${{ github.run_attempt }}" || true
