@@ -55,6 +55,7 @@ import {
   createWebTransportAdapter,
   sanitizeHttpsUrl,
   type WebAuthStatus,
+  type WebLogoutRevocationPropagation,
   type WebTransportAdapter,
 } from "./ipc/webBridge";
 import type {
@@ -250,6 +251,8 @@ export function App({
   const [authProbeNonce, setAuthProbeNonce] = useState(0);
   const [loggingOut, setLoggingOut] = useState(false);
   const [postLogoutEndSessionUrl, setPostLogoutEndSessionUrl] = useState<string | null>(null);
+  const [postLogoutPropagation, setPostLogoutPropagation] =
+    useState<WebLogoutRevocationPropagation | null>(null);
   const webAuthStatusRef = useRef<WebAuthStatus | null>(null);
   const webAuthProbeStateRef = useRef<WebAuthProbeState>(isAutoWebMode ? "pending" : "ready");
   const loggingOutRef = useRef(false);
@@ -592,6 +595,7 @@ export function App({
         setWebAuthProbeState("ready");
         if (status.authenticated) {
           setPostLogoutEndSessionUrl(null);
+          setPostLogoutPropagation(null);
           setTransportDisconnectDetected(false);
           setTransportDisconnectMessage(null);
           setConnectedAttempt((n) => n + 1);
@@ -961,6 +965,7 @@ export function App({
         const safeEndSession =
           result.end_session_url !== null ? sanitizeHttpsUrl(result.end_session_url) : null;
         setPostLogoutEndSessionUrl(safeEndSession);
+        setPostLogoutPropagation(result.revocation_propagation);
         isWebAuthBlockedRef.current = isAutoWebMode;
         setWebAuthStatus((prev) => {
           const next = prev
@@ -969,7 +974,15 @@ export function App({
           webAuthStatusRef.current = next;
           return next;
         });
-        setLiveStatus("Session distante fermée");
+        setLiveStatus(
+          result.revocation_propagation === "confirmed"
+            ? "Session distante fermée et propagée au registre partagé"
+            : result.revocation_propagation === "local_only"
+              ? "Session locale fermée"
+              : result.revocation_propagation === "pending_propagation"
+                ? "Session locale fermée — propagation partagée en attente de confirmation"
+                : "Session locale fermée — propagation partagée non confirmée",
+        );
         setAuthProbeNonce((n) => n + 1);
       })
       .catch((error: unknown) => {
@@ -1084,6 +1097,7 @@ export function App({
           webAuthStatusRef.current = nextStatus;
           webAuthProbeStateRef.current = "ready";
           setPostLogoutEndSessionUrl(null);
+          setPostLogoutPropagation(null);
           setWebAuthStatus(nextStatus);
           setWebAuthProbeState("ready");
           setTransportDisconnectDetected(false);
@@ -1096,6 +1110,7 @@ export function App({
           setAuthProbeNonce((n) => n + 1);
         }}
         postLogoutEndSessionUrl={postLogoutEndSessionUrl}
+        postLogoutPropagation={postLogoutPropagation}
       />
     );
   }

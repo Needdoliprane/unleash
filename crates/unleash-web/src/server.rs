@@ -439,6 +439,9 @@ impl WebServer {
             "Hôte Web unleash-web démarré"
         );
 
+        let mut pending_flush_tick = tokio::time::interval(Duration::from_secs(1));
+        pending_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 biased;
@@ -448,6 +451,15 @@ impl WebServer {
                         "Arrêt propre de unleash-web demandé (unleashd préservé)"
                     );
                     break;
+                }
+                _ = pending_flush_tick.tick(), if self.state.sessions.pending_revocation_count() > 0 => {
+                    let settled = self.state.sessions.flush_pending_revocations();
+                    if settled > 0 {
+                        tracing::info!(
+                            settled,
+                            "Obligations de révocation de session en attente propagées au registre partagé"
+                        );
+                    }
                 }
                 accept_res = self.listener.accept() => {
                     match accept_res {
@@ -1285,13 +1297,27 @@ fn resolve_active_session(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
-) -> Option<(String, SessionSnapshot)> {
+) -> Result<Option<(String, SessionSnapshot)>, HttpApiError> {
     if is_local_none_off_loopback(headers, peer, state) {
-        return None;
+        return Ok(None);
     }
     let cookie_name = session_cookie_name(peer.is_secure);
-    let raw_token = extract_cookie(headers, cookie_name)?;
-    let snapshot = state.sessions.get_and_touch(&raw_token)?;
+    let Some(raw_token) = extract_cookie(headers, cookie_name) else {
+        return Ok(None);
+    };
+    let Some(snapshot) = state
+        .sessions
+        .get_and_touch_checked(&raw_token)
+        .map_err(|_| {
+            tracing::warn!(
+                client_ip = %peer.client_ip,
+                "Registre partagé de sessions indisponible : accès refusé fail-closed"
+            );
+            HttpApiError::service_unavailable("Registre partagé de sessions indisponible.")
+        })?
+    else {
+        return Ok(None);
+    };
     if let AuthRuntime::TrustedProxy(ref tp) = state.auth {
         match tp.authenticate(peer) {
             Ok(current_actor) if current_actor == snapshot.actor_label => {}
@@ -1299,11 +1325,11 @@ fn resolve_active_session(
                 if let Some(revoked) = state.sessions.revoke(&raw_token) {
                     state.core.cancel_session_streams(&revoked.session_id);
                 }
-                return None;
+                return Ok(None);
             }
         }
     }
-    Some((raw_token, snapshot))
+    Ok(Some((raw_token, snapshot)))
 }
 
 fn require_authenticated_session(
@@ -1327,7 +1353,7 @@ fn require_authenticated_session(
                 },
             )
         }
-        _ => resolve_active_session(headers, peer, state)
+        _ => resolve_active_session(headers, peer, state)?
             .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
     };
     if !snapshot.authorized_workspaces.is_empty()
@@ -1394,21 +1420,25 @@ fn handle_auth_status(
         };
     }
 
-    if let Some((_, session)) = resolve_active_session(headers, peer, state) {
-        let requested_ws = headers
-            .get("x-unleash-workspace")
-            .and_then(|v| v.to_str().ok());
-        let status = build_auth_status_with_workspaces(
-            state,
-            true,
-            Some(session.actor_label),
-            session.display_name,
-            session.read_only,
-            Some(session.csrf_token.as_str().to_owned()),
-            session.authorized_workspaces,
-            requested_ws,
-        );
-        return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+    match resolve_active_session(headers, peer, state) {
+        Ok(Some((_, session))) => {
+            let requested_ws = headers
+                .get("x-unleash-workspace")
+                .and_then(|v| v.to_str().ok());
+            let status = build_auth_status_with_workspaces(
+                state,
+                true,
+                Some(session.actor_label),
+                session.display_name,
+                session.read_only,
+                Some(session.csrf_token.as_str().to_owned()),
+                session.authorized_workspaces,
+                requested_ws,
+            );
+            return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+        }
+        Ok(None) => {}
+        Err(err) => return build_error_response(&err, peer.is_secure),
     }
 
     match &state.auth {
@@ -1944,11 +1974,13 @@ fn handle_auth_logout(
         let result = WebLogoutResult {
             logged_out: true,
             end_session_url: None,
+            revocation_propagation: crate::session::RevocationPropagation::LocalOnly,
         };
         return build_json_response(StatusCode::OK, &result, peer.is_secure, &[], false);
     }
 
-    let Some(revoked) = state.sessions.revoke(&raw_token) else {
+    let revoke_outcome = state.sessions.revoke_with_propagation(&raw_token);
+    let Some(revoked) = revoke_outcome.session else {
         return build_error_response(
             &HttpApiError::unauthorized("Session déjà révoquée."),
             peer.is_secure,
@@ -1959,6 +1991,7 @@ fn handle_auth_logout(
     tracing::info!(
         actor = %revoked.actor_label,
         cancelled_streams,
+        revocation_propagation = ?revoke_outcome.propagation,
         client_ip = %peer.client_ip,
         "Déconnexion web effectuée"
     );
@@ -1980,6 +2013,7 @@ fn handle_auth_logout(
     let result = WebLogoutResult {
         logged_out: true,
         end_session_url,
+        revocation_propagation: revoke_outcome.propagation,
     };
     let clear_cookie = format_clear_session_cookie(peer.is_secure);
     build_json_response(

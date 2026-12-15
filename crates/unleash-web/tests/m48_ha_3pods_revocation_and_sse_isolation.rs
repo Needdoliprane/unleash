@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use unleash_domain::StreamId;
 use unleash_web::{
-    AuthMode, LOCAL_SESSION_COOKIE_NAME, PasswordAuthConfig, WebAuthConfig, WebAuthStatus,
-    WebConfig, WebServerOptions,
+    AuthMode, LOCAL_SESSION_COOKIE_NAME, PasswordAuthConfig, RevocationPropagation, WebAuthConfig,
+    WebAuthStatus, WebConfig, WebLogoutResult, WebServerOptions,
 };
 
 use common::{
@@ -184,6 +184,13 @@ async fn t_m48_ext_ha_3_pods_cross_replica_revocation_and_independent_session_co
         .await
         .expect("logout session 1 on pod B");
     assert_eq!(logout_1.status(), 200);
+    let logout_body: WebLogoutResult = recv_json(logout_1).await;
+    assert!(logout_body.logged_out);
+    assert_eq!(
+        logout_body.revocation_propagation,
+        RevocationPropagation::Confirmed,
+        "ASTRA-144 : la déconnexion multi-réplicas réussie doit confirmer explicitement la propagation"
+    );
 
     assert_eq!(
         query_projects(&client, &base_b, &cookie_1, &csrf_1).await,

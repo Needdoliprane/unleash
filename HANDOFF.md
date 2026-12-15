@@ -4,9 +4,9 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-15T23:43:30+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-16T00:20:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `feat/m75-opus-astra-closure-and-full-e2e` depuis `dev@4ed43ece` (`main@4ed43ece`, **Mandat Actif 75 `EN COURS`** — Lot 0 `ffecb1c0` + Lot 1 `52890d47` + Lot 2A `e086b2b6` + Lot 2B `ASTRA-030/028/029` vérifiés `100 % PASS`, prochain : Lot 2C `ASTRA-135/140-144`, Lot 2D `ASTRA-120`, Lot 3 gates+matrice+verifier, Lot 4 53/53 vidéos 1080p, Lot 5 PR+CI+DEV/QA+Tampon V1)
+- **Branche active** : `feat/m75-opus-astra-closure-and-full-e2e` depuis `dev@4ed43ece` (`main@4ed43ece`, **Mandat Actif 75 `EN COURS`** — Lot 0 `ffecb1c0` + Lot 1 `52890d47` + Lot 2A `e086b2b6` + Lot 2B `cae00d50` + Lot 2C `ASTRA-135/140/141/142/143/144` vérifiés `100 % PASS`, prochain : Lot 2D `ASTRA-120`, Lot 3 gates+matrice+verifier, Lot 4 53/53 vidéos 1080p, Lot 5 PR+CI+DEV/QA+Tampon V1)
 - **Worktrees actifs** : `1` worktree actif sous `.claude/worktrees/m75-opus-astra-closure-and-full-e2e` (`feat/m75-opus-astra-closure-and-full-e2e`) ; archive lecture seule `/Volumes/Home/MacStudioData/tmp/opus-55-global-audit/wt-unleash` (non modifiée)
 - **SHA Git de l'image OCI qualifiée & déployée (DEV = QA = prod-ha — prête pour `ovtp-ops` Mandat 71 & `ovpt-aifm` Mandat 70 Vague 3 `OPUS-070 A5`)** :
   - **Commit source** : `2c1faaed96d4a6c7b0f1a36bf16bb03fd455a61f` (incluant M63 + fix Linux `isolation.rs:31` + M58 v5 + M74 + **OPUS-070 U1 & U2**)

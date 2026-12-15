@@ -1225,6 +1225,79 @@ pub struct RefreshResourceResult {
     pub snapshot: ConnectorResourceSnapshotRecord,
 }
 
+/// Changement documentaire observé lors d'une page `list_changes` (`ASTRA-142`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchPageChangeSpec {
+    /// Identifiant interne proposé si la ressource est nouvelle.
+    pub resource_id: String,
+    /// Nature de ressource (`document`, `spreadsheet`, `page`, etc.).
+    pub resource_kind: String,
+    /// Identifiant natif côté fournisseur.
+    pub provider_object_id: String,
+    /// Conteneur éventuel (`drive_id`, etc.).
+    pub container_id: Option<String>,
+    /// Titre observé.
+    pub title: String,
+    /// Type MIME observé.
+    pub mime_type: Option<String>,
+    /// Références vers les parents directs.
+    pub parent_refs: Vec<String>,
+    /// URL affichable éventuelle.
+    pub display_url: Option<String>,
+    /// Capacités observées.
+    pub capabilities: Vec<String>,
+    /// Révision fournisseur exacte (utilisée pour la déduplication idempotente).
+    pub revision_ref: String,
+    /// Empreinte `SHA-256` de l'objet déjà publié `live` dans `object_records`.
+    pub content_hash: Sha256Digest,
+    /// Version d'extracteur appliquée.
+    pub extraction_version: String,
+    /// Cohérence de capture observée.
+    pub capture_consistency: CaptureConsistency,
+    /// Taille exacte en octets de l'objet publié.
+    pub byte_count: u64,
+    /// Horodatage distant d'observation (ms UTC).
+    pub observed_at_ms: TimestampMs,
+}
+
+/// Requête d'engagement transactionnel d'une page de surveillance `list_changes` (`ASTRA-142`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchPollPageCommitRequest {
+    /// Identifiant de la surveillance concernée.
+    pub watch_id: String,
+    /// Révision attendue de `connector_watches` (rejette un passage devenu caduc après pause/modif).
+    pub expected_watch_revision: Revision,
+    /// Changements documentaires de la page.
+    pub changes: Vec<WatchPageChangeSpec>,
+    /// Identifiants natifs supprimés (`tombstones`) explicitement rapportés par le fournisseur.
+    pub tombstone_provider_object_ids: Vec<String>,
+    /// Curseur opaque suivant retourné par le fournisseur.
+    pub next_cursor: Option<String>,
+    /// Indique si le cycle complet est achevé (`!page.has_more`) ; seul un cycle complet avance `last_poll_at_ms`.
+    pub cycle_completed: bool,
+    /// Horodatage d'observation de la page.
+    pub observed_at_ms: Option<TimestampMs>,
+}
+
+/// Résultat d'engagement d'une page de surveillance (`ASTRA-142`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchPollPageCommitResult {
+    /// Identifiant de la surveillance engagée.
+    pub watch_id: String,
+    /// Nouvelle révision monotone de `connector_watches`.
+    pub new_revision: Revision,
+    /// Nombre de changements appliqués (nouvelles révisions uniquement).
+    pub applied_changes: usize,
+    /// Nombre de changements ignorés car déjà acquis (déduplication par révision).
+    pub skipped_duplicates: usize,
+    /// Nombre de suppressions (`tombstones`) appliquées.
+    pub applied_tombstones: usize,
+    /// Nombre de générations d'index dérivé F009 invalidées (`obsolete`).
+    pub invalidated_index_generations: usize,
+    /// Indique si le cycle de surveillance complet s'est terminé.
+    pub cycle_completed: bool,
+}
+
 /// Filtre de navigation hiérarchique (`BrowseResources`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1788,6 +1861,23 @@ impl UnleashStore {
         &self,
         request: RefreshResourceRequest,
     ) -> Result<RefreshResourceResult, StoreError> {
+        self.refresh_resource_with_observed_at(request, None, false)
+    }
+
+    /// Variante de [`Self::refresh_resource`] séparant explicitement l'horodatage d'observation
+    /// distante (`snapshot_observed_at_ms`) de la date de traitement local (`ASTRA-141`).
+    ///
+    /// Lorsque `remote_source_observed` vaut `false`, l'événement indique explicitement une
+    /// revalidation locale sans fabriquer de date distante.
+    ///
+    /// # Errors
+    /// Identiques à [`Self::refresh_resource`].
+    pub fn refresh_resource_with_observed_at(
+        &self,
+        request: RefreshResourceRequest,
+        snapshot_observed_at_ms: Option<TimestampMs>,
+        remote_source_observed: bool,
+    ) -> Result<RefreshResourceResult, StoreError> {
         validate_refresh_resource_request(&request)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -1816,7 +1906,439 @@ impl UnleashStore {
                     snapshot,
                 });
             }
-            tx_refresh_resource(tx, &config, now, &request, digest)
+            tx_refresh_resource(
+                tx,
+                &config,
+                now,
+                &request,
+                digest,
+                snapshot_observed_at_ms,
+                remote_source_observed,
+            )
+        })
+    }
+
+    /// Liste les surveillances documentaires actives dues à l'instant `now_ms` (`ASTRA-142`).
+    ///
+    /// Inclut toute surveillance `active` dont `last_poll_at_ms IS NULL` (premier passage ou reprise
+    /// après activation) ou dont `last_poll_at_ms + poll_interval_s * 1000 <= now_ms`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture `SQLite` échoue.
+    pub fn list_due_connector_watches(
+        &self,
+        now_ms: TimestampMs,
+    ) -> Result<Vec<ConnectorWatchRecord>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT w.watch_id, w.connector_account_id, w.scope_json, w.provider_cursor,
+                        w.poll_interval_s, w.state, w.last_poll_at_ms, w.last_error_code,
+                        w.revision, w.updated_at_ms
+                   FROM connector_watches w
+                   JOIN connector_accounts a ON a.connector_account_id = w.connector_account_id
+                  WHERE w.state = 'active'
+                    AND a.state = 'active'
+                    AND (w.last_poll_at_ms IS NULL
+                         OR (w.last_poll_at_ms + (w.poll_interval_s * 1000)) <= ?1)
+                  ORDER BY COALESCE(w.last_poll_at_ms, 0) ASC, w.watch_id ASC",
+            )?;
+            let rows = stmt.query_map([now_ms.as_i64()], map_watch_row)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Indique si une révision fournisseur exacte est déjà acquise pour une ressource (`ASTRA-142`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture `SQLite` échoue.
+    pub fn has_connector_resource_revision(
+        &self,
+        connector_account_id: &str,
+        provider_object_id: &str,
+        revision_ref: &str,
+    ) -> Result<bool, StoreError> {
+        let acc = connector_account_id.to_owned();
+        let pid = provider_object_id.to_owned();
+        let rev = revision_ref.to_owned();
+        self.read_snapshot(move |conn, _| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                      FROM connector_resource_snapshots s
+                      JOIN connector_resources r ON r.resource_id = s.resource_id
+                     WHERE s.connector_account_id = ?1
+                       AND r.provider_object_id = ?2
+                       AND s.revision_ref = ?3
+                )",
+                params![acc, pid, rev],
+                |r| r.get(0),
+            )?;
+            Ok(exists)
+        })
+    }
+
+    /// Engage atomiquement une page de surveillance `list_changes` (`ASTRA-142`) : vérifie que la
+    /// surveillance reste `active` à la révision attendue (sinon rejette un passage obsolète après
+    /// pause/déconnexion), déduplique les révisions déjà acquises, enregistre les instantanés et
+    /// tombstones, invalide les générations d'index dérivé F009 des projets couverts et avance le
+    /// curseur durable (en distinguant progression de page et fin de cycle complet).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::RevisionConflict`] ou [`StoreError::ContractViolation`] si la
+    /// surveillance a été mise en pause, modifiée ou déconnectée avant commit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Commit transactionnel atomique d'une page watch F013 (changements, tombstones, invalidation F009 et curseur)"
+    )]
+    pub fn apply_connector_watch_page(
+        &self,
+        req: WatchPollPageCommitRequest,
+    ) -> Result<WatchPollPageCommitResult, StoreError> {
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let watch = read_watch_conn(tx, &req.watch_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("watch '{}'", req.watch_id)))?;
+            if watch.state != ConnectorWatchState::Active {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!("surveillance '{}' n'est plus active", req.watch_id),
+                });
+            }
+            if watch.revision != req.expected_watch_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: watch.revision,
+                    expected_revision: req.expected_watch_revision,
+                    command_id: None,
+                });
+            }
+            let account = ensure_active_account_conn(tx, &watch.connector_account_id)?;
+            let effective_now = req.observed_at_ms.unwrap_or(now);
+
+            let mut applied_changes = 0usize;
+            let mut skipped_duplicates = 0usize;
+            let mut applied_tombstones = 0usize;
+            let mut touched_resource_ids: Vec<String> = Vec::new();
+
+            for change in &req.changes {
+                let already_acquired: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1
+                          FROM connector_resource_snapshots s
+                          JOIN connector_resources r ON r.resource_id = s.resource_id
+                         WHERE s.connector_account_id = ?1
+                           AND r.provider_object_id = ?2
+                           AND s.revision_ref = ?3
+                    )",
+                    params![
+                        watch.connector_account_id,
+                        change.provider_object_id,
+                        change.revision_ref
+                    ],
+                    |r| r.get(0),
+                )?;
+                if already_acquired {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+                ensure_live_object_with_size_tx(tx, change.content_hash, change.byte_count)?;
+                let existing_res_id: Option<String> = tx
+                    .query_row(
+                        "SELECT resource_id FROM connector_resources
+                          WHERE connector_account_id = ?1 AND provider_object_id = ?2
+                          ORDER BY resource_id ASC LIMIT 1",
+                        params![watch.connector_account_id, change.provider_object_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let resource_id = existing_res_id.unwrap_or_else(|| change.resource_id.clone());
+                let parent_refs_json = serde_json::to_string(&change.parent_refs)?;
+                let capabilities_json = serde_json::to_string(&change.capabilities)?;
+                let exists_by_id: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM connector_resources WHERE resource_id = ?1)",
+                    [&resource_id],
+                    |r| r.get(0),
+                )?;
+                if exists_by_id {
+                    tx.execute(
+                        "UPDATE connector_resources
+                            SET title = ?1, mime_type = ?2, parent_refs_json = ?3,
+                                display_url = ?4, revision_hint = ?5, capabilities_json = ?6,
+                                access_state = 'accessible', permissions_observed_at_ms = ?7,
+                                updated_at_ms = ?8
+                          WHERE resource_id = ?9",
+                        params![
+                            change.title,
+                            change.mime_type,
+                            parent_refs_json,
+                            change.display_url,
+                            change.revision_ref,
+                            capabilities_json,
+                            change.observed_at_ms.as_i64(),
+                            now.as_i64(),
+                            resource_id
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO connector_resources(
+                            resource_id, connector_account_id, provider_kind, resource_kind,
+                            provider_object_id, container_id, title, mime_type, parent_refs_json,
+                            display_url, revision_hint, capabilities_json, access_state,
+                            permissions_observed_at_ms, updated_at_ms
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'accessible', ?13, ?14)",
+                        params![
+                            resource_id,
+                            watch.connector_account_id,
+                            account.provider_kind.as_str(),
+                            change.resource_kind,
+                            change.provider_object_id,
+                            change.container_id,
+                            change.title,
+                            change.mime_type,
+                            parent_refs_json,
+                            change.display_url,
+                            change.revision_ref,
+                            capabilities_json,
+                            change.observed_at_ms.as_i64(),
+                            now.as_i64(),
+                        ],
+                    )?;
+                }
+                let snap_id = format!("watch-snap-{}", config.id_generator.new_uuid());
+                tx.execute(
+                    "INSERT INTO connector_resource_snapshots(
+                        snapshot_id, resource_id, connector_account_id, auth_generation, revision_ref,
+                        content_hash, extraction_version, capture_consistency, byte_count, evidence_ref,
+                        observed_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                    params![
+                        snap_id,
+                        resource_id,
+                        watch.connector_account_id,
+                        u64_to_i64(account.auth_generation, "auth_generation")?,
+                        change.revision_ref,
+                        change.content_hash.as_prefixed_str(),
+                        change.extraction_version,
+                        change.capture_consistency.as_str(),
+                        u64_to_i64(change.byte_count, "byte_count")?,
+                        change.observed_at_ms.as_i64(),
+                    ],
+                )?;
+                let event_rev =
+                    next_event_aggregate_revision_tx(tx, "connector_resource", &resource_id)?;
+                let daemon = read_daemon_state_tx(tx)?;
+                let _ = append_watch_system_event_tx(
+                    tx,
+                    &config,
+                    &daemon,
+                    now,
+                    "connector_resource",
+                    &resource_id,
+                    event_rev,
+                    "DocumentSnapshotCreated",
+                    &json!({
+                        "resource_id": resource_id,
+                        "snapshot_id": snap_id,
+                        "watch_id": req.watch_id,
+                        "revision_ref": change.revision_ref,
+                        "observation_source": "remote_watch_poll",
+                        "snapshot_observed_at_ms": change.observed_at_ms.as_i64(),
+                        "processed_at_ms": now.as_i64(),
+                    }),
+                )?;
+                touched_resource_ids.push(resource_id);
+                applied_changes += 1;
+            }
+
+            for tomb_pid in &req.tombstone_provider_object_ids {
+                let mut rstmt = tx.prepare(
+                    "SELECT resource_id FROM connector_resources
+                      WHERE connector_account_id = ?1 AND provider_object_id = ?2
+                        AND access_state != 'missing_or_hidden'",
+                )?;
+                let rids: Vec<String> = rstmt
+                    .query_map(params![watch.connector_account_id, tomb_pid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(rstmt);
+                for rid in rids {
+                    tx.execute(
+                        "UPDATE connector_resources
+                            SET access_state = 'missing_or_hidden',
+                                permissions_observed_at_ms = ?1,
+                                updated_at_ms = ?2
+                          WHERE resource_id = ?3",
+                        params![effective_now.as_i64(), now.as_i64(), rid],
+                    )?;
+                    tx.execute(
+                        "UPDATE connector_assignments
+                            SET state = 'access_revoked', revision = revision + 1, updated_at_ms = ?1
+                          WHERE resource_id = ?2 AND state = 'active'",
+                        params![now.as_i64(), rid],
+                    )?;
+                    let event_rev =
+                        next_event_aggregate_revision_tx(tx, "connector_resource", &rid)?;
+                    let daemon = read_daemon_state_tx(tx)?;
+                    let _ = append_watch_system_event_tx(
+                        tx,
+                        &config,
+                        &daemon,
+                        now,
+                        "connector_resource",
+                        &rid,
+                        event_rev,
+                        "DocumentAccessRevoked",
+                        &json!({
+                            "resource_id": rid,
+                            "watch_id": req.watch_id,
+                            "reason": "remote_tombstone",
+                        }),
+                    )?;
+                    touched_resource_ids.push(rid);
+                    applied_tombstones += 1;
+                }
+            }
+
+            let invalidated_index_generations = if touched_resource_ids.is_empty() {
+                0
+            } else {
+                invalidate_derived_indexes_for_connector_account_tx(
+                    tx,
+                    &watch.connector_account_id,
+                    &touched_resource_ids,
+                    now,
+                )?
+            };
+
+            let next_rev = watch.revision.next();
+            let next_last_poll_at = if req.cycle_completed {
+                Some(effective_now.as_i64())
+            } else {
+                watch.last_poll_at_ms.map(|ts| ts.as_i64())
+            };
+            tx.execute(
+                "UPDATE connector_watches
+                    SET provider_cursor = ?1,
+                        last_poll_at_ms = ?2,
+                        last_error_code = NULL,
+                        revision = ?3,
+                        updated_at_ms = ?4
+                  WHERE watch_id = ?5",
+                params![
+                    req.next_cursor,
+                    next_last_poll_at,
+                    rev_to_i64(next_rev)?,
+                    now.as_i64(),
+                    req.watch_id,
+                ],
+            )?;
+
+            Ok(WatchPollPageCommitResult {
+                watch_id: req.watch_id,
+                new_revision: next_rev,
+                applied_changes,
+                skipped_duplicates,
+                applied_tombstones,
+                invalidated_index_generations,
+                cycle_completed: req.cycle_completed,
+            })
+        })
+    }
+
+    /// Bascule une surveillance active vers `resync_required` (curseur effacé) après expiration du
+    /// curseur fournisseur (`ASTRA-142`) sans jamais élargir la portée sélectionnée.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::RevisionConflict`] si la surveillance a été modifiée entre-temps.
+    pub fn mark_connector_watch_resync_required(
+        &self,
+        watch_id: &str,
+        expected_watch_revision: Revision,
+        error_code: &str,
+    ) -> Result<ConnectorWatchRecord, StoreError> {
+        let wid = watch_id.to_owned();
+        let code = error_code.to_owned();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let mut watch = read_watch_conn(tx, &wid)?
+                .ok_or_else(|| StoreError::NotFound(format!("watch '{wid}'")))?;
+            if watch.state != ConnectorWatchState::Active {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!("surveillance '{wid}' n'est plus active"),
+                });
+            }
+            if watch.revision != expected_watch_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: watch.revision,
+                    expected_revision: expected_watch_revision,
+                    command_id: None,
+                });
+            }
+            let next_rev = watch.revision.next();
+            tx.execute(
+                "UPDATE connector_watches
+                    SET state = 'resync_required',
+                        provider_cursor = NULL,
+                        last_error_code = ?1,
+                        revision = ?2,
+                        updated_at_ms = ?3
+                  WHERE watch_id = ?4",
+                params![code, rev_to_i64(next_rev)?, now.as_i64(), wid],
+            )?;
+            watch.state = ConnectorWatchState::ResyncRequired;
+            watch.provider_cursor = None;
+            watch.last_error_code = Some(code);
+            watch.revision = next_rev;
+            watch.updated_at_ms = now;
+            Ok(watch)
+        })
+    }
+
+    /// Journalise une erreur transitoire ou limitation de quota sur une surveillance active tout en
+    /// préservant intégralement son `provider_cursor` antérieur (`ASTRA-142`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::RevisionConflict`] si la surveillance a changé de révision.
+    pub fn record_connector_watch_transient_error(
+        &self,
+        watch_id: &str,
+        expected_watch_revision: Revision,
+        error_code: &str,
+    ) -> Result<ConnectorWatchRecord, StoreError> {
+        let wid = watch_id.to_owned();
+        let code = error_code.to_owned();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let mut watch = read_watch_conn(tx, &wid)?
+                .ok_or_else(|| StoreError::NotFound(format!("watch '{wid}'")))?;
+            if watch.state != ConnectorWatchState::Active {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!("surveillance '{wid}' n'est plus active"),
+                });
+            }
+            if watch.revision != expected_watch_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: watch.revision,
+                    expected_revision: expected_watch_revision,
+                    command_id: None,
+                });
+            }
+            let next_rev = watch.revision.next();
+            tx.execute(
+                "UPDATE connector_watches
+                    SET last_error_code = ?1,
+                        revision = ?2,
+                        updated_at_ms = ?3
+                  WHERE watch_id = ?4",
+                params![code, rev_to_i64(next_rev)?, now.as_i64(), wid],
+            )?;
+            watch.last_error_code = Some(code);
+            watch.revision = next_rev;
+            watch.updated_at_ms = now;
+            Ok(watch)
         })
     }
 
@@ -2515,6 +3037,11 @@ fn tx_disconnect_account(
     )?;
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let next_rev = current.revision.next();
+    let effective_updated_at = if current.state == ConnectorAccountState::Disconnected {
+        current.updated_at_ms
+    } else {
+        now
+    };
     tx.execute(
         "UPDATE connector_accounts
             SET state = 'disconnected',
@@ -2524,14 +3051,14 @@ fn tx_disconnect_account(
           WHERE connector_account_id = ?3",
         params![
             rev_to_i64(next_rev)?,
-            now.as_i64(),
+            effective_updated_at.as_i64(),
             req.connector_account_id
         ],
     )?;
     current.state = ConnectorAccountState::Disconnected;
     current.secret_ref_id = None;
     current.revision = next_rev;
-    current.updated_at_ms = now;
+    current.updated_at_ms = effective_updated_at;
 
     let payload = json!({
         "connector_account_id": req.connector_account_id,
@@ -3737,6 +4264,8 @@ fn tx_refresh_resource(
     now: TimestampMs,
     req: &RefreshResourceRequest,
     digest: Sha256Digest,
+    snapshot_observed_at_ms: Option<TimestampMs>,
+    remote_source_observed: bool,
 ) -> Result<RefreshResourceResult, StoreError> {
     let account = ensure_active_account_conn(tx, &req.connector_account_id)?;
     if account.provider_kind != req.provider_kind {
@@ -3858,6 +4387,7 @@ fn tx_refresh_resource(
         });
     }
 
+    let effective_snap_observed_at = snapshot_observed_at_ms.unwrap_or(now);
     tx.execute(
         "INSERT INTO connector_resource_snapshots(
             snapshot_id, resource_id, connector_account_id, auth_generation, revision_ref,
@@ -3875,7 +4405,7 @@ fn tx_refresh_resource(
             req.capture_consistency.as_str(),
             u64_to_i64(req.byte_count, "byte_count")?,
             req.evidence_ref.map(|id| id.to_string()),
-            now.as_i64(),
+            effective_snap_observed_at.as_i64(),
         ],
     )?;
 
@@ -3908,7 +4438,7 @@ fn tx_refresh_resource(
         capture_consistency: req.capture_consistency,
         byte_count: req.byte_count,
         evidence_ref: req.evidence_ref,
-        observed_at_ms: now,
+        observed_at_ms: effective_snap_observed_at,
     };
 
     let event_rev = next_event_aggregate_revision_tx(tx, "connector_resource", &req.resource_id)?;
@@ -3923,6 +4453,9 @@ fn tx_refresh_resource(
         "connector_account_id": req.connector_account_id,
         "capture_consistency": req.capture_consistency.as_str(),
         "access_state": req.access_state.as_str(),
+        "observation_source": if remote_source_observed { "remote_source" } else { "local_revalidation" },
+        "snapshot_observed_at_ms": effective_snap_observed_at.as_i64(),
+        "processed_at_ms": now.as_i64(),
     });
     let seq = append_event_tx(
         tx,
@@ -4886,6 +5419,105 @@ fn check_replay_tx(
         receipt,
         aggregate_id,
     }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Écriture interne d'événement système F013 (surveillance documentaire ASTRA-142)"
+)]
+fn append_watch_system_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    daemon: &crate::DaemonStateRow,
+    now: TimestampMs,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    aggregate_revision: Revision,
+    event_type: &str,
+    payload: &Value,
+) -> Result<i64, StoreError> {
+    let event_id = config.id_generator.new_uuid();
+    let payload_json = serde_json::to_string(payload)?;
+    let payload_hash = canonical_sha256(payload)?.as_prefixed_str();
+    let agg_rev = rev_to_i64(aggregate_revision)?;
+    let ev_str = event_id.to_string();
+    tx.execute(
+        "INSERT INTO events(
+            event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+            event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+            recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
+            causation_kind, causation_id, correlation_id
+         ) VALUES(
+            ?1, ?2, ?3, ?4, ?5, 0,
+            ?6, 1, NULL, 'system:connector_watch', 'system:connector_watch', ?7,
+            ?7, ?8, 'full', ?9, 'project',
+            'external', ?1, ?1
+         )",
+        params![
+            ev_str,
+            daemon.stream_id.to_string(),
+            aggregate_type,
+            aggregate_uuid(aggregate_id).to_string(),
+            agg_rev,
+            event_type,
+            now.as_i64(),
+            payload_json,
+            payload_hash,
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn invalidate_derived_indexes_for_connector_account_tx(
+    tx: &Transaction<'_>,
+    connector_account_id: &str,
+    touched_resource_ids: &[String],
+    now: TimestampMs,
+) -> Result<usize, StoreError> {
+    let mut projects = std::collections::BTreeSet::<String>::new();
+    let mut stmt = tx.prepare(
+        "SELECT owner_id, target_kind, resource_id
+           FROM connector_assignments
+          WHERE connector_account_id = ?1
+            AND owner_type = 'project'
+            AND state IN ('active', 'access_revoked')",
+    )?;
+    let rows = stmt
+        .query_map([connector_account_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (owner_id, target_kind, res_id) in rows {
+        let relevant = target_kind == "document_scope"
+            || res_id
+                .as_deref()
+                .is_some_and(|rid| touched_resource_ids.iter().any(|t| t == rid));
+        if relevant {
+            projects.insert(owner_id);
+        }
+    }
+    let mut invalidated = 0usize;
+    for pid in projects {
+        let changed = tx.execute(
+            "UPDATE index_generations
+                SET state = 'obsolete', revision = revision + 1, updated_at_ms = ?1
+              WHERE project_id = ?2 AND state = 'active'",
+            params![now.as_i64(), pid],
+        )?;
+        invalidated += changed;
+        let _ = tx.execute(
+            "UPDATE workspaces
+                SET state = 'stale', revision = revision + 1, updated_at_ms = ?1
+              WHERE project_id = ?2 AND kind = 'document_scope' AND state = 'active'",
+            params![now.as_i64(), pid],
+        )?;
+    }
+    Ok(invalidated)
 }
 
 #[expect(

@@ -3051,6 +3051,10 @@ fn upsert_watch_row_tx(
     Ok(next_rev)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "RefreshResource F013 (rejeu, lecture distante DocumentConnector hors transaction SQLite, publication CAS et commit atomique ASTRA-141)"
+)]
 async fn cmd_refresh_resource(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -3073,66 +3077,198 @@ async fn cmd_refresh_resource(
     let actor_id = session.actor_id.clone();
     let allowed = session.allowed_projects.clone();
     let cmd_clone = cmd.clone();
+    let runtime = runtime_for_state(state);
 
-    let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        enum RefreshPrep {
-            Replayed(CommandReceipt),
-            Execute(Box<ResolvedRefreshTarget>),
-        }
-        let prep = store.read_snapshot(|conn, _| {
-            let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
+    let prep_store = Arc::clone(&store);
+    let prep_actor = actor_id.clone();
+    let prep_cmd = cmd_clone.clone();
+    let prep_payload = payload.clone();
+    let prep_allowed = allowed.clone();
+    let prep = tokio::task::spawn_blocking(move || {
+        prep_store.read_snapshot(|conn, _| {
+            let daemon = check_daemon_guard_conn(conn, &prep_cmd, &[])?;
             if let Some(replayed) = check_refresh_resource_replay_conn(
                 conn,
-                &actor_id,
-                &cmd_clone,
-                &payload,
-                allowed.as_ref(),
+                &prep_actor,
+                &prep_cmd,
+                &prep_payload,
+                prep_allowed.as_ref(),
                 daemon.authority_generation,
             )? {
                 return Ok(RefreshPrep::Replayed(replayed));
             }
-            let target = resolve_refresh_target_conn(conn, &payload, &cmd_clone, allowed.as_ref())?;
+            let target =
+                resolve_refresh_target_conn(conn, &prep_payload, &prep_cmd, prep_allowed.as_ref())?;
+            let account = ensure_active_account_sql(conn, &target.resource.connector_account_id)?;
             let _ = check_daemon_guard_conn(
                 conn,
-                &cmd_clone,
+                &prep_cmd,
                 &[
                     target.resource.connector_account_id.as_str(),
                     target.resource.resource_id.as_str(),
                 ],
             )?;
-            Ok(RefreshPrep::Execute(Box::new(target)))
-        })?;
-        let target_res = match prep {
-            RefreshPrep::Replayed(r) => return Ok::<_, StoreError>((r, false)),
-            RefreshPrep::Execute(t) => *t,
+            Ok(RefreshPrep::Execute {
+                target: Box::new(target),
+                account,
+            })
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("RefreshResource interrompu", Some(cmd.command_id)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+    let (mut target_res, account) = match prep {
+        RefreshPrep::Replayed(r) => return Ok(r),
+        RefreshPrep::Execute { target, account } => (*target, account),
+    };
+
+    // ASTRA-141 : si un adaptateur DocumentConnector est enregistré pour ce fournisseur, exécuter
+    // la lecture distante (get_metadata + read_document) HORS transaction SQLite, conserver la
+    // date précédente en cas de panne et séparer l'horodatage distant de la date locale.
+    let mut remote_source_observed = false;
+    let mut effective_revision_ref = format!("refresh:{}", cmd_clone.command_id);
+    if let Some(connector) = runtime.document_connector_for(target_res.resource.provider_kind) {
+        let now_ms = state.store.config().clock.now_ms();
+        let root_id = target_res
+            .resource
+            .parent_refs
+            .first()
+            .cloned()
+            .or_else(|| target_res.resource.container_id.clone())
+            .unwrap_or_else(|| target_res.resource.provider_object_id.clone());
+        let mut allowed_roots = BTreeSet::new();
+        allowed_roots.insert(root_id.clone());
+        allowed_roots.insert(target_res.resource.provider_object_id.clone());
+        if let Some(ref cid) = target_res.resource.container_id {
+            allowed_roots.insert(cid.clone());
+        }
+        let grant = crate::connector_runtime::build_document_read_grant(
+            &account,
+            allowed_roots,
+            &runtime,
+            now_ms,
+        )
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+        let meta_req = unleash_connectors::DocumentTargetRequest {
+            root_id: root_id.clone(),
+            document_id: target_res.resource.provider_object_id.clone(),
+            container_id: target_res.resource.container_id.clone(),
         };
+        let meta = connector
+            .get_metadata(&grant, meta_req)
+            .await
+            .map_err(|err| map_connector_read_err_to_ipc(&err, cmd.command_id))?;
+
+        let read_req = unleash_connectors::ReadDocumentRequest {
+            root_id,
+            document_id: target_res.resource.provider_object_id.clone(),
+            container_id: meta
+                .container_id
+                .clone()
+                .or_else(|| target_res.resource.container_id.clone()),
+            expected_revision: meta.remote_revision_or_etag.clone(),
+            max_bytes: 16 * 1024 * 1024,
+        };
+        let doc_payload = connector
+            .read_document(&grant, read_req)
+            .await
+            .map_err(|err| map_connector_read_err_to_ipc(&err, cmd.command_id))?;
+
+        let media = doc_payload
+            .metadata
+            .mime_type
+            .clone()
+            .or_else(|| target_res.resource.mime_type.clone())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let pub_store = Arc::clone(&store);
+        let content_bytes = doc_payload.content;
+        let res_owner = target_res.resource.resource_id.clone();
+        let (new_hash, new_bytes) = tokio::task::spawn_blocking(move || {
+            crate::connector_runtime::publish_connector_document_object(
+                &pub_store,
+                &content_bytes,
+                &media,
+                &res_owner,
+            )
+        })
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "Publication CAS RefreshResource interrompue",
+                Some(cmd.command_id),
+            )
+        })?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+        target_res.resource.title = doc_payload.metadata.title;
+        target_res.resource.mime_type = doc_payload.metadata.mime_type;
+        if let Some(url) = doc_payload.metadata.source_uri {
+            target_res.resource.display_url = Some(url);
+        }
+        target_res.content_hash = new_hash;
+        target_res.byte_count = new_bytes;
+        target_res.capture_consistency = crate::connector_runtime::map_capture_consistency(
+            doc_payload.provenance.capture_consistency,
+            !doc_payload.partial_capture_warnings.is_empty(),
+        );
+        target_res.extraction_version = if doc_payload.partial_capture_warnings.is_empty() {
+            format!("remote:{}", doc_payload.provenance.provider)
+        } else {
+            format!(
+                "remote_partial:{}:{}",
+                doc_payload.provenance.provider,
+                doc_payload.partial_capture_warnings.len()
+            )
+        };
+        target_res.observed_at_ms = doc_payload.provenance.retrieved_at_ms;
+        effective_revision_ref = doc_payload
+            .metadata
+            .remote_revision_or_etag
+            .or(doc_payload.provenance.remote_revision_or_etag)
+            .or(meta.remote_revision_or_etag)
+            .unwrap_or(effective_revision_ref);
+        remote_source_observed = true;
+    } else if !target_res
+        .extraction_version
+        .starts_with("local_revalidation:")
+    {
+        target_res.extraction_version =
+            format!("local_revalidation:{}", target_res.extraction_version);
+    }
+
+    let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
         let snapshot_id = format!("snap-{}", cmd_clone.command_id);
-        let revision_ref = format!("refresh:{}", cmd_clone.command_id);
         let ctx = connector_ctx(&actor_id, &cmd_clone);
-        let _res = store.refresh_resource(RefreshResourceRequest {
-            command: ctx,
-            resource_id: target_res.resource.resource_id,
-            connector_account_id: target_res.resource.connector_account_id,
-            provider_kind: target_res.resource.provider_kind,
-            resource_kind: target_res.resource.resource_kind,
-            provider_object_id: target_res.resource.provider_object_id,
-            container_id: target_res.resource.container_id,
-            title: target_res.resource.title,
-            mime_type: target_res.resource.mime_type,
-            parent_refs: target_res.resource.parent_refs,
-            display_url: target_res.resource.display_url,
-            revision_hint: Some(revision_ref.clone()),
-            capabilities: target_res.resource.capabilities,
-            access_state: target_res.resource.access_state,
-            permissions_observed_at_ms: target_res.observed_at_ms,
-            snapshot_id,
-            revision_ref,
-            content_hash: target_res.content_hash,
-            extraction_version: target_res.extraction_version,
-            capture_consistency: target_res.capture_consistency,
-            byte_count: target_res.byte_count,
-            evidence_ref: target_res.evidence_ref,
-        })?;
+        let _res = store.refresh_resource_with_observed_at(
+            RefreshResourceRequest {
+                command: ctx,
+                resource_id: target_res.resource.resource_id,
+                connector_account_id: target_res.resource.connector_account_id,
+                provider_kind: target_res.resource.provider_kind,
+                resource_kind: target_res.resource.resource_kind,
+                provider_object_id: target_res.resource.provider_object_id,
+                container_id: target_res.resource.container_id,
+                title: target_res.resource.title,
+                mime_type: target_res.resource.mime_type,
+                parent_refs: target_res.resource.parent_refs,
+                display_url: target_res.resource.display_url,
+                revision_hint: Some(effective_revision_ref.clone()),
+                capabilities: target_res.resource.capabilities,
+                access_state: target_res.resource.access_state,
+                permissions_observed_at_ms: target_res.observed_at_ms,
+                snapshot_id,
+                revision_ref: effective_revision_ref,
+                content_hash: target_res.content_hash,
+                extraction_version: target_res.extraction_version,
+                capture_consistency: target_res.capture_consistency,
+                byte_count: target_res.byte_count,
+                evidence_ref: target_res.evidence_ref,
+            },
+            Some(target_res.observed_at_ms),
+            remote_source_observed,
+        )?;
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
         Ok::<_, StoreError>((receipt, true))
     })
@@ -3156,6 +3292,22 @@ async fn cmd_refresh_resource(
 // ============================================================================
 // Helpers locaux F013
 // ============================================================================
+
+fn map_connector_read_err_to_ipc(
+    err: &unleash_connectors::ConnectorError,
+    command_id: unleash_domain::CommandId,
+) -> IpcError {
+    let (code, reason, retry) = err.to_wire_mapping();
+    IpcError::new(code, Some(reason), err.to_string(), retry).with_command_id(command_id)
+}
+
+enum RefreshPrep {
+    Replayed(CommandReceipt),
+    Execute {
+        target: Box<ResolvedRefreshTarget>,
+        account: StoreAccountRecord,
+    },
+}
 
 struct ResolvedRefreshTarget {
     resource: ConnectorResourceRecord,
@@ -4695,16 +4847,17 @@ fn check_test_account_replay_conn(
     finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)
 }
 
-type CommittedRefreshSnapRow = (
-    i64,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    Option<String>,
-);
+struct CommittedRefreshSnapRow {
+    resource_id: String,
+    account_id: String,
+    revision_ref: String,
+    content_hash: String,
+    extraction_version: String,
+    capture_consistency: String,
+    byte_count: i64,
+    evidence_ref: Option<String>,
+    observed_at_ms: i64,
+}
 
 fn read_refresh_replay_snapshot_conn(
     conn: &Connection,
@@ -4712,22 +4865,24 @@ fn read_refresh_replay_snapshot_conn(
 ) -> Result<CommittedRefreshSnapRow, StoreError> {
     let row: Option<CommittedRefreshSnapRow> = conn
         .query_row(
-            "SELECT rowid, resource_id, connector_account_id, content_hash, extraction_version,
-                    capture_consistency, byte_count, evidence_ref
+            "SELECT resource_id, connector_account_id, revision_ref, content_hash,
+                    extraction_version, capture_consistency, byte_count, evidence_ref,
+                    observed_at_ms
                FROM connector_resource_snapshots
               WHERE snapshot_id = ?1",
             [snap_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
+                Ok(CommittedRefreshSnapRow {
+                    resource_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    revision_ref: r.get(2)?,
+                    content_hash: r.get(3)?,
+                    extraction_version: r.get(4)?,
+                    capture_consistency: r.get(5)?,
+                    byte_count: r.get(6)?,
+                    evidence_ref: r.get(7)?,
+                    observed_at_ms: r.get(8)?,
+                })
             },
         )
         .optional()?;
@@ -4743,47 +4898,23 @@ fn build_refresh_replay_request_conn(
     snap_id: String,
     row: CommittedRefreshSnapRow,
 ) -> Result<RefreshResourceRequest, StoreError> {
-    let (
-        snap_rowid,
-        snap_resource_id,
-        snap_account_id,
-        hash_raw,
-        extraction_version,
-        consistency_str,
-        byte_count_i64,
-        evidence_raw,
-    ) = row;
-    let prior_obs_ms: Option<i64> = conn
-        .query_row(
-            "SELECT observed_at_ms
-               FROM connector_resource_snapshots
-              WHERE resource_id = ?1 AND rowid < ?2
-              ORDER BY rowid DESC
-              LIMIT 1",
-            params![snap_resource_id, snap_rowid],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let observed_at_ms = TimestampMs::new(prior_obs_ms.ok_or_else(|| {
-        StoreError::StorageCorrupt(String::from(
-            "snapshot préalable absent au rejeu RefreshResource",
-        ))
-    })?);
-    let resource = read_resource_sql(conn, &snap_resource_id)?.ok_or_else(|| {
+    let observed_at_ms = TimestampMs::new(row.observed_at_ms);
+    let resource = read_resource_sql(conn, &row.resource_id)?.ok_or_else(|| {
         StoreError::StorageCorrupt(String::from("ressource connecteur absente au rejeu"))
     })?;
-    if resource.connector_account_id != snap_account_id {
+    if resource.connector_account_id != row.account_id {
         return Err(StoreError::StorageCorrupt(String::from(
             "compte connecteur divergent sur ressource au rejeu",
         )));
     }
-    let content_hash: Sha256Digest = hash_raw.parse().map_err(|_| {
+    let content_hash: Sha256Digest = row.content_hash.parse().map_err(|_| {
         StoreError::StorageCorrupt(String::from("snapshot.content_hash invalide au rejeu"))
     })?;
-    let byte_count = u64::try_from(byte_count_i64).map_err(|_| {
+    let byte_count = u64::try_from(row.byte_count).map_err(|_| {
         StoreError::StorageCorrupt(String::from("snapshot.byte_count négatif au rejeu"))
     })?;
-    let evidence_ref = evidence_raw
+    let evidence_ref = row
+        .evidence_ref
         .as_deref()
         .map(|s| {
             s.parse::<unleash_domain::EvidenceId>().map_err(|_| {
@@ -4791,11 +4922,11 @@ fn build_refresh_replay_request_conn(
             })
         })
         .transpose()?;
-    let revision_ref = format!("refresh:{}", cmd.command_id);
+    let revision_ref = row.revision_ref;
     Ok(RefreshResourceRequest {
         command: connector_ctx(actor_id, cmd),
-        resource_id: snap_resource_id,
-        connector_account_id: snap_account_id,
+        resource_id: row.resource_id,
+        connector_account_id: row.account_id,
         provider_kind: resource.provider_kind,
         resource_kind: resource.resource_kind,
         provider_object_id: resource.provider_object_id,
@@ -4811,8 +4942,8 @@ fn build_refresh_replay_request_conn(
         snapshot_id: snap_id,
         revision_ref,
         content_hash,
-        extraction_version,
-        capture_consistency: parse_consistency(&consistency_str)?,
+        extraction_version: row.extraction_version,
+        capture_consistency: parse_consistency(&row.capture_consistency)?,
         byte_count,
         evidence_ref,
     })
@@ -4847,26 +4978,25 @@ fn check_refresh_resource_replay_conn(
     let snap_id = format!("snap-{}", cmd.command_id);
     let expected_ref = format!("connector-snapshot:{snap_id}");
     let row = read_refresh_replay_snapshot_conn(conn, &snap_id)?;
-    let (_, ref snap_resource_id, ref snap_account_id, ..) = row;
-    let agg_ok = meta.stored_aggregate_id == *snap_resource_id;
+    let agg_ok = meta.stored_aggregate_id == row.resource_id;
     let result_ref_matches = meta.result_ref.as_deref() == Some(expected_ref.as_str());
     let resource_matches = payload
         .resource_id
         .as_deref()
-        .is_none_or(|r| r == snap_resource_id);
+        .is_none_or(|r| r == row.resource_id);
     let acc_ok = payload
         .connector_account_id
         .as_deref()
-        .is_none_or(|a| a == snap_account_id);
+        .is_none_or(|a| a == row.account_id);
     let default_acc_ok = !(payload.resource_id.is_none()
         && payload.connector_account_id.is_none()
-        && cmd.aggregate_id.to_string() != *snap_account_id);
+        && cmd.aggregate_id.to_string() != row.account_id);
     if !agg_ok || !result_ref_matches || !resource_matches || !acc_ok || !default_acc_ok {
         return Err(StoreError::IdempotencyConflict {
             command_id: cmd.command_id,
         });
     }
-    let _ = check_daemon_guard_conn(conn, cmd, &[snap_account_id, snap_resource_id])?;
+    let _ = check_daemon_guard_conn(conn, cmd, &[&row.account_id, &row.resource_id])?;
     let req = build_refresh_replay_request_conn(conn, actor_id, cmd, snap_id, row)?;
     let digest = compute_store_request_digest("RefreshResource", &req, true)?;
     finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)

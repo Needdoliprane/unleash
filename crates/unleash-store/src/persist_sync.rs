@@ -254,10 +254,15 @@ pub fn sync_live_snapshot(
         set_path_permissions(&dst_db_path, 0o600)?;
 
         let src_artifacts = local_data_root.join("artifacts");
+        let dst_artifacts = generation_dir.join("artifacts");
         if src_artifacts.is_dir() {
-            let dst_artifacts = generation_dir.join("artifacts");
             copy_dir_durable(&src_artifacts, &dst_artifacts, copy_file_durable)?;
         }
+
+        // ASTRA-135 : qualifier présence, longueur exacte et SHA-256 de chaque objet live/prepared
+        // référencé par la base copiée AVANT l'écriture de `COMPLETE.json` et la bascule de `current`.
+        verify_generation_catalog_objects(&dst_db_path, &dst_artifacts)
+            .map_err(StoreError::StorageCorrupt)?;
 
         let current = resolve_previous_verified_generation(persist_root, &generation_dir)?;
         if let Some(current) = current.as_deref()
@@ -596,8 +601,87 @@ fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
         .ok_or_else(|| {
             format!("{COMPLETE_MARKER_NAME} ou base absent, invalide ou empreinte divergente")
         })?;
-    verify_sqlite_file_integrity(&gen_dir.join(AUTHORITY_DB_FILENAME), true)?;
+    let db_path = gen_dir.join(AUTHORITY_DB_FILENAME);
+    verify_sqlite_file_integrity(&db_path, true)?;
+    verify_generation_catalog_objects(&db_path, &gen_dir.join("artifacts"))?;
     Ok(digest)
+}
+
+/// Qualifie chaque objet `live` ou `prepared` référencé par `object_records` dans la base `db_path` :
+/// présence, fichier régulier non lien symbolique sous `artifacts_root`, longueur exacte et SHA-256
+/// (`ASTRA-135`). Les bases de test synthétiques sans table `object_records` restent admises.
+fn verify_generation_catalog_objects(db_path: &Path, artifacts_root: &Path) -> Result<(), String> {
+    let uri = format!("file:{}?immutable=1", db_path.display());
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| format!("ouverture SQLite catalogue objets impossible ({err})"))?;
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'object_records')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("vérification table object_records impossible ({err})"))?;
+    if !has_table {
+        return Ok(());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT object_hash, relative_path, byte_length
+             FROM object_records
+             WHERE state IN ('live', 'prepared')
+             ORDER BY object_hash ASC",
+        )
+        .map_err(|err| format!("lecture catalogue object_records impossible ({err})"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|err| format!("itération catalogue object_records impossible ({err})"))?;
+
+    for item in rows {
+        let (expected_hash_s, rel_path, expected_len_i64) =
+            item.map_err(|err| format!("ligne object_records illisible ({err})"))?;
+        let expected_len = u64::try_from(expected_len_i64)
+            .map_err(|_| format!("byte_length négatif pour l'objet '{rel_path}'"))?;
+        let expected_digest: unleash_domain::Sha256Digest = expected_hash_s
+            .parse()
+            .map_err(|err| format!("object_hash invalide '{expected_hash_s}' ({err})"))?;
+        let abs_path = crate::objects::safe_artifact_path(artifacts_root, &rel_path)
+            .map_err(|err| format!("chemin d'objet invalide '{rel_path}' ({err})"))?;
+        let meta = fs::symlink_metadata(&abs_path)
+            .map_err(|err| format!("objet référencé absent ou illisible '{rel_path}' ({err})"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "objet référencé '{rel_path}' doit être un fichier régulier (hors lien symbolique)"
+            ));
+        }
+        let (actual_hex, actual_len) = hash_file(&abs_path)
+            .map_err(|err| format!("lecture objet '{rel_path}' impossible ({err})"))?;
+        if actual_len != expected_len {
+            return Err(format!(
+                "taille divergente pour l'objet '{rel_path}' : observé {actual_len}, attendu {expected_len}"
+            ));
+        }
+        let actual_prefixed = format!("sha256:{actual_hex}");
+        if actual_prefixed != expected_digest.as_prefixed_str() {
+            return Err(format!(
+                "empreinte SHA-256 corrompue pour l'objet '{rel_path}' : observé {actual_prefixed}, attendu {}",
+                expected_digest.as_prefixed_str()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn fallback_generation(
@@ -745,6 +829,21 @@ fn restore_dir_into_local(
     let dst_db = local_data_root.join(AUTHORITY_DB_FILENAME);
     let config = crate::StoreConfig::new(local_data_root);
     let install = |src: &Path, dst: &Path| crate::backup::hydrate_snapshot_file(&config, src, dst);
+
+    // ASTRA-135 : installer et qualifier tous les objets référencés AVANT d'installer la base
+    // `unleash-authority.db`, afin qu'une coupure entre deux objets ne laisse jamais une base
+    // pointant vers des artefacts locaux absents ou incomplets.
+    let src_artifacts = src_dir.join("artifacts");
+    let dst_artifacts = local_data_root.join("artifacts");
+    if src_artifacts.is_dir() {
+        copy_dir_durable(&src_artifacts, &dst_artifacts, install)?;
+    } else {
+        fs::create_dir_all(&dst_artifacts)?;
+    }
+    let catalog_db = if retained { &dst_db } else { &src_db };
+    verify_generation_catalog_objects(catalog_db, &dst_artifacts)
+        .map_err(StoreError::RestoreIncomplete)?;
+
     if !retained {
         install(&src_db, &dst_db)?;
     }
@@ -759,13 +858,6 @@ fn restore_dir_into_local(
         }
     }
 
-    let src_artifacts = src_dir.join("artifacts");
-    let dst_artifacts = local_data_root.join("artifacts");
-    if src_artifacts.is_dir() {
-        copy_dir_durable(&src_artifacts, &dst_artifacts, install)?;
-    } else {
-        fs::create_dir_all(&dst_artifacts)?;
-    }
     fs::create_dir_all(local_data_root.join("maintenance"))?;
     set_dir_permissions_0700(local_data_root)?;
     sync_dir(local_data_root)?;

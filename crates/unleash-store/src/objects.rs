@@ -934,6 +934,12 @@ pub(crate) fn execute_unlink_and_finalize_deletion(
                 "incarnation d'objet protégée contre ancien collecteur (gen={r_gen} vs {exp_gen})"
             )));
         }
+        // ASTRA-140 : revalider absence de nouvelle affectation documentaire active avant tout unlink physique.
+        if crate::events::is_connector_object_actively_assigned_tx(tx, &hash_str)? {
+            return Err(StoreError::InvariantViolation(format!(
+                "objet '{hash_str}' réaffecté à un connecteur actif avant retrait physique"
+            )));
+        }
         Ok((r_rel, d_state))
     })?;
 

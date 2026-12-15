@@ -9,6 +9,7 @@ import {
   type WebAuthMode,
   type WebAuthStatus,
   type WebLoginPayload,
+  type WebLogoutRevocationPropagation,
 } from "../ipc/webBridge";
 import { extractErrorDetails } from "../spaces/shared";
 import { Icon } from "./Icons";
@@ -25,6 +26,7 @@ export type RemoteAuthGateProps = {
   readonly oidcLoginUrl?: string;
   readonly onNavigateUrl?: (url: string) => void;
   readonly postLogoutEndSessionUrl?: string | null;
+  readonly postLogoutPropagation?: WebLogoutRevocationPropagation | null;
 };
 
 type InvalidField = "username" | "password" | "code" | null;
@@ -75,6 +77,40 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
   }
 }
 
+function describeLogoutPropagationNotice(
+  propagation: WebLogoutRevocationPropagation | null,
+): { readonly severity: "info" | "warning"; readonly text: string } | null {
+  switch (propagation) {
+    case null:
+      return null;
+    case "local_only":
+      return {
+        severity: "info",
+        text: "Session locale fermée sur cette instance (portée locale seule).",
+      };
+    case "confirmed":
+      return {
+        severity: "info",
+        text: "Déconnexion confirmée et propagée au registre partagé.",
+      };
+    case "pending_propagation":
+      return {
+        severity: "warning",
+        text: "Session locale fermée, mais la propagation vers les autres réplicas est en attente de confirmation (reprise durable enregistrée).",
+      };
+    case "failed":
+      return {
+        severity: "warning",
+        text: "Session locale fermée, mais l’enregistrement de la révocation partagée a échoué — reprise automatique non garantie sur les autres réplicas.",
+      };
+    case "unconfirmed":
+      return {
+        severity: "warning",
+        text: "Session locale fermée, mais le statut de propagation globale n’a pas pu être confirmé par le serveur.",
+      };
+  }
+}
+
 export function RemoteAuthGate({
   authStatus,
   theme,
@@ -85,6 +121,7 @@ export function RemoteAuthGate({
   oidcLoginUrl,
   onNavigateUrl,
   postLogoutEndSessionUrl = null,
+  postLogoutPropagation = null,
 }: RemoteAuthGateProps) {
   const effectiveOidcLoginUrl = oidcLoginUrl ?? `${readWebBasePath()}/api/v1/auth/oidc/login`;
   const [username, setUsername] = useState("");
@@ -102,6 +139,7 @@ export function RemoteAuthGate({
   const heading = describeAuthModeHeading(authStatus.auth_mode);
   const safeEndSessionUrl =
     postLogoutEndSessionUrl !== null ? sanitizeHttpsUrl(postLogoutEndSessionUrl) : null;
+  const logoutPropagationNotice = describeLogoutPropagationNotice(postLogoutPropagation);
 
   const navigateTo = (url: string): void => {
     if (onNavigateUrl) {
@@ -228,6 +266,22 @@ export function RemoteAuthGate({
             </h1>
             <p className="remote-auth-subtitle">{heading.subtitle}</p>
           </div>
+
+          {logoutPropagationNotice !== null ? (
+            <div
+              className={
+                logoutPropagationNotice.severity === "warning"
+                  ? "remote-auth-alert"
+                  : "remote-auth-notice"
+              }
+              role={logoutPropagationNotice.severity === "warning" ? "alert" : "status"}
+              data-testid="logout-propagation-notice"
+              data-propagation={postLogoutPropagation ?? undefined}
+            >
+              {logoutPropagationNotice.severity === "warning" ? <Icon name="alert" /> : null}
+              <span>{logoutPropagationNotice.text}</span>
+            </div>
+          ) : null}
 
           {safeEndSessionUrl !== null ? (
             <div className="remote-auth-notice" role="status" data-testid="oidc-end-session-notice">

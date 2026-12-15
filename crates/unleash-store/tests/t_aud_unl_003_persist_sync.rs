@@ -271,3 +271,156 @@ fn t_aud_unl_003_fresh_empty_persist_root_allows_clean_bootstrap() {
     let outcome = hydrate_from_persist_root(&persist, &restored).expect("fresh empty");
     assert_eq!(outcome, HydrationOutcome::FreshEmpty);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scénario complet ASTRA-135 (publication, suppression, altération même taille, hydratation interrompue)"
+)]
+fn t_astra_135_persist_sync_verifies_catalog_objects_on_publish_fallback_and_interrupted_hydration()
+{
+    use unleash_domain::{DaemonInstanceId, Sha256Digest};
+    use unleash_store::{
+        PrepareObjectRequest, PublishObjectReferenceRequest, StoreConfig, UnleashStore,
+    };
+
+    let tmp = unleash_testkit::local_test_dir("astra-135").unwrap();
+    let local = tmp.path().join("local");
+    let persist = tmp.path().join("persist");
+    let store = UnleashStore::open(StoreConfig::new(&local)).unwrap();
+
+    let payload_a = b"astra-135-live-object-alpha-payload-0001";
+    let payload_b = b"astra-135-live-object-beta-payload-00002";
+    let publish_obj = |bytes: &[u8], owner: &str| -> (Sha256Digest, String) {
+        let hash = Sha256Digest::from_bytes(bytes);
+        let handle = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: hash,
+                byte_length: bytes.len() as u64,
+                media_type: "text/plain".to_owned(),
+                owner_kind: "evidence".to_owned(),
+                owner_id: owner.to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&handle, bytes).unwrap();
+        store
+            .publish_object_reference(PublishObjectReferenceRequest {
+                object_hash: hash,
+                pin_id: handle.pin_id,
+                object_generation: handle.object_generation,
+                owner_kind: "evidence".to_owned(),
+                owner_id: owner.to_owned(),
+                source_field: "body".to_owned(),
+            })
+            .unwrap();
+        (hash, handle.relative_path)
+    };
+    let (hash_a, rel_a) = publish_obj(payload_a, "astra-135-a");
+    let (_hash_b, rel_b) = publish_obj(payload_b, "astra-135-b");
+
+    // 1) Génération 1 intègre, puis génération 2 (époque avancée) contenant les mêmes objets.
+    let g1 = sync_live_snapshot(&local, &persist, 3).expect("sync g1 intègre");
+    let (_, prev, ev) = store
+        .enter_daemon_recovery("boot-astra-135-2", DaemonInstanceId::from_u128(0x1352))
+        .unwrap();
+    store
+        .finish_daemon_recovery(prev, ev.event_id, Vec::new())
+        .unwrap();
+    let g2 = sync_live_snapshot(&local, &persist, 3).expect("sync g2 intègre");
+
+    // 2) Hydratation nominale depuis g2 intègre -> lit les octets exacts des deux objets.
+    let restored_ok = tmp.path().join("restored-ok");
+    let out_ok = hydrate_from_persist_root(&persist, &restored_ok).unwrap();
+    assert!(matches!(
+        out_ok,
+        HydrationOutcome::Restored {
+            source_kind: HydrationSourceKind::CurrentSymlink,
+            ref db_sha256,
+            ..
+        } if db_sha256 == &g2.db_sha256
+    ));
+    assert_eq!(
+        fs::read(restored_ok.join("artifacts").join(&rel_a)).unwrap(),
+        payload_a
+    );
+    assert_eq!(
+        fs::read(restored_ok.join("artifacts").join(&rel_b)).unwrap(),
+        payload_b
+    );
+
+    // 3) Sur g2 (base SQLite + COMPLETE.json intacts), supprimer l'objet A -> repli sur g1.
+    let g2_obj_a = g2.generation_dir.join("artifacts").join(&rel_a);
+    let saved_a = fs::read(&g2_obj_a).unwrap();
+    fs::remove_file(&g2_obj_a).unwrap();
+    let restored_missing = tmp.path().join("restored-missing");
+    let out_missing = hydrate_from_persist_root(&persist, &restored_missing).unwrap();
+    assert!(matches!(
+        out_missing,
+        HydrationOutcome::Restored {
+            source_kind: HydrationSourceKind::CompleteGenerationFallback,
+            ref db_sha256,
+            ..
+        } if db_sha256 == &g1.db_sha256
+    ));
+    assert_eq!(
+        fs::read(restored_missing.join("artifacts").join(&rel_a)).unwrap(),
+        payload_a
+    );
+
+    // 4) Sur g2, remplacer l'objet A par un contenu corrompu de MÊME TAILLE -> repli sur g1.
+    let mut tampered = saved_a.clone();
+    if let Some(first) = tampered.first_mut() {
+        *first ^= 0xFF;
+    }
+    assert_eq!(tampered.len(), saved_a.len());
+    fs::write(&g2_obj_a, &tampered).unwrap();
+    let restored_corrupt = tmp.path().join("restored-corrupt");
+    let out_corrupt = hydrate_from_persist_root(&persist, &restored_corrupt).unwrap();
+    assert!(matches!(
+        out_corrupt,
+        HydrationOutcome::Restored {
+            source_kind: HydrationSourceKind::CompleteGenerationFallback,
+            ref db_sha256,
+            ..
+        } if db_sha256 == &g1.db_sha256
+    ));
+    assert_eq!(
+        fs::read(restored_corrupt.join("artifacts").join(&rel_a)).unwrap(),
+        payload_a
+    );
+
+    // 5) Si g1 est également corrompue -> refus fail-closed, aucune base installée sur le disque local.
+    let g1_obj_a = g1.generation_dir.join("artifacts").join(&rel_a);
+    fs::write(&g1_obj_a, &tampered).unwrap();
+    let restored_none = tmp.path().join("restored-none");
+    assert!(hydrate_from_persist_root(&persist, &restored_none).is_err());
+    assert!(
+        !restored_none.join(AUTHORITY_DB_FILENAME).exists(),
+        "une hydratation refusée ne doit jamais installer unleash-authority.db"
+    );
+
+    // 6) Restaurer g2 intacte et simuler une coupure entre deux objets (seul objet A déjà présent
+    //    sans unleash-authority.db) -> la reprise termine proprement avec les deux objets vérifiés.
+    fs::write(&g2_obj_a, &saved_a).unwrap();
+    let restored_interrupted = tmp.path().join("restored-interrupted");
+    let partial_a = restored_interrupted.join("artifacts").join(&rel_a);
+    fs::create_dir_all(partial_a.parent().unwrap()).unwrap();
+    fs::write(&partial_a, payload_a).unwrap();
+    let out_resume = hydrate_from_persist_root(&persist, &restored_interrupted).unwrap();
+    assert!(matches!(out_resume, HydrationOutcome::Restored { .. }));
+    assert_eq!(
+        fs::read(restored_interrupted.join("artifacts").join(&rel_b)).unwrap(),
+        payload_b
+    );
+
+    // 7) Si un objet local est corrompu avant publication -> sync_live_snapshot refuse avant COMPLETE.json/current.
+    let local_obj_a = local.join("artifacts").join(&rel_a);
+    fs::write(&local_obj_a, &tampered).unwrap();
+    let pub_err = sync_live_snapshot(&local, &persist, 3)
+        .expect_err("la publication doit refuser un objet corrompu avant d'avancer current");
+    assert!(
+        pub_err.to_string().contains("SHA-256")
+            || pub_err.to_string().contains(&hash_a.as_prefixed_str()),
+        "erreur inattendue: {pub_err}"
+    );
+}
