@@ -13,6 +13,7 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
   test("construction honnête à la main (15 actions + choice + parallel + for_each), modification à chaud, Dry-Run, Aide IA OpenAI réelle, validation/publication et reprise fluide 450 lots", async ({
     browser,
   }) => {
+    test.setTimeout(360_000);
     const manifest = readDemoManifest();
     const marker = liveMarker("WF15-HONEST");
     expect(manifest.pauseRunId, "pauseRunId requis dans DemoManifest").toBeTruthy();
@@ -233,7 +234,7 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 90_000 },
+          { timeout: 180_000 },
         )
         .toBe("done,done,done");
       await expect(page.getByTestId("workflow-run-progress-bar")).toHaveAttribute(

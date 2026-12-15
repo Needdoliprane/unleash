@@ -260,16 +260,21 @@ test.describe("Demo 18 — Magie IA Bout-en-Bout (Multi-LLM, Workflow SSE, PTY, 
 
       // 4. Terminal PTY réel (`unleash-process-host`)
       if (manifest.demoControlUrl) {
-        await fetch(`${manifest.demoControlUrl}/terminal/spawn`, { method: "POST" });
+        const spawnResp = await fetch(`${manifest.demoControlUrl}/terminal/spawn`, {
+          method: "POST",
+        });
+        expect(spawnResp.ok, `POST /terminal/spawn failed: ${String(spawnResp.status)}`).toBe(true);
       }
       await demo.goToSpace("activity");
+      const refreshSessionsBtn = page.getByRole("button", { name: "Actualiser les sessions" });
+      if (await refreshSessionsBtn.isVisible().catch(() => false)) {
+        await refreshSessionsBtn.click();
+      }
       const ptyInput = page.getByTestId("terminals-pty-input");
       await expect(ptyInput).toBeVisible({ timeout: 15_000 });
       const acquireBtn = page.getByRole("button", { name: "Prendre le contrôle" });
-      if (await acquireBtn.isVisible().catch(() => false)) {
-        await acquireBtn.click();
-        await expect(ptyInput).toBeEnabled({ timeout: 15_000 });
-      }
+      await expect(acquireBtn).toBeEnabled({ timeout: 15_000 });
+      await acquireBtn.click();
       await expect(ptyInput).toBeEnabled({ timeout: 15_000 });
       const ptySentinel = `UNLEASH_MAGIC_PTY_${marker}`;
       await ptyInput.fill(`echo "${ptySentinel}" && uname -s`);

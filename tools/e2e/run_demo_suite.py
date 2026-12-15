@@ -3988,6 +3988,22 @@ def main() -> int:
         # 8. Spawn d'un terminal PTY vivant via AcquireTerminal
         def spawn_live_pty() -> str:
             tid = str(uuid.uuid4())
+            # Relit la révision courante du projet p1 (peut avoir progressé via Demos précédentes)
+            live_scope_rev = 2
+            projects_res = query_post(client, csrf, "ListProjects", project_id=None, payload={})
+            proj_items = (
+                projects_res
+                if isinstance(projects_res, list)
+                else (projects_res.get("projects") or projects_res.get("items") or [])
+                if isinstance(projects_res, dict)
+                else []
+            )
+            for proj in proj_items:
+                if isinstance(proj, dict) and str(proj.get("id") or proj.get("project_id") or "") == p1:
+                    rev_val = proj.get("revision") or proj.get("scope_revision")
+                    if isinstance(rev_val, int) and rev_val > 0:
+                        live_scope_rev = rev_val
+                    break
             cmd_post(
                 client,
                 csrf,
@@ -3998,10 +4014,10 @@ def main() -> int:
                 payload={
                     "mission_id": m1,
                     "invocation_id": None,
-                    "purpose_key": "demo-shell",
+                    "purpose_key": f"demo-shell-{tid[:8]}",
                     "reuse_policy": "reuse_compatible",
                     "scope_id": p1,
-                    "scope_revision": 2,
+                    "scope_revision": live_scope_rev,
                     "worktree_id": None,
                     "cwd": ".",
                     "program": "/bin/sh",

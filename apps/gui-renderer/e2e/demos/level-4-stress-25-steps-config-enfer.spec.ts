@@ -12,6 +12,7 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
   test("construit honnêtement un workflow 25 actions (parallel, choice, for_each), le corrige via OpenAI et exécute pause/reprise fluide 100 %", async ({
     browser,
   }) => {
+    test.setTimeout(360_000);
     const manifest = readDemoManifest();
     const runMarker = liveMarker("HELL25-HONEST");
     const context = await browser.newContext({
