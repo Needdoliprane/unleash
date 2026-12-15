@@ -150,7 +150,7 @@ pub struct WorkerResumeArgs {
     /// Empreinte `sha256:<64hex>` du checkpoint attendu (surcharge la configuration et le journal local).
     #[arg(long)]
     pub checkpoint_digest: Option<String>,
-    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`) ; doit égaler le connecteur scellé du checkpoint.
     #[arg(long)]
     pub connector_id: Option<String>,
     /// Endpoint HTTPS explicite du Tool Proxy `C15` (défaut : route canonique C12 `/internal/v1/worker-missions/tool-proxy/execute`).

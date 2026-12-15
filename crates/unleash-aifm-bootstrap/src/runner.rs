@@ -2193,7 +2193,7 @@ pub struct WorkerResumeOptions {
     pub pod_uid: Option<String>,
     /// Empreinte `sha256:<64hex>` du checkpoint attendu ; surcharge la configuration / le journal local.
     pub checkpoint_digest: Option<String>,
-    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`) ; surcharge le blob checkpoint.
+    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`) ; doit égaler le connecteur scellé (OPUS-070).
     pub connector_id: Option<String>,
     /// Endpoint HTTPS explicite du Tool Proxy `C15` (défaut : `<aifm_base_origin>/internal/v1/worker-missions/tool-proxy/execute`).
     pub tool_proxy_endpoint: Option<String>,
@@ -2720,7 +2720,8 @@ fn build_checkpoint_request_from_pending(
         pending.action_canonical_digest.clone(),
         pending.guard_approval_digest.clone(),
         pending.approval_expires_at,
-    )?;
+    )?
+    .with_c15_action_display(&blob)?;
     if let Some(scope) = data_workspace_scope {
         ckpt_req = ckpt_req.with_data_workspace_id(scope.data_workspace_id)?;
     }
@@ -3447,17 +3448,11 @@ pub async fn run_worker_resume_with_options(
 
     let action_id = require_canonical_uuid(&action_id_str, "action_id")?;
     let nonce_uuid = require_canonical_uuid(&nonce_str, "tool_proxy_execution_nonce")?;
-    let connector_id = options
-        .connector_id
-        .clone()
-        .or_else(|| blob.connector_id.clone())
-        .or_else(|| saved_ckpt.as_ref().and_then(|c| c.connector_id.clone()))
-        .ok_or_else(|| BootstrapError::ConfigValidation {
-            reason: String::from(
-                "connector_id requis pour /tool-proxy/execute (--connector-id ou champ connector_id du checkpoint)",
-            ),
-        })?;
-    validate_connector_id(&connector_id, "connector_id")?;
+    let connector_id = resolve_sealed_connector_id(
+        options.connector_id.as_deref(),
+        blob.connector_id.as_deref(),
+        saved_ckpt.as_ref().and_then(|c| c.connector_id.as_deref()),
+    )?;
 
     let explicit_proxy_url = cli_proxy_override
         .or_else(|| cfg.tool_proxy_url().map(ToOwned::to_owned))
@@ -4719,4 +4714,54 @@ async fn t_adr25_m16_reopen_after_receipt_before_local_commit() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn opus_070_resume_connector_is_the_sealed_one() {
+    assert_eq!(
+        resolve_sealed_connector_id(None, Some("erp"), None).unwrap(),
+        "erp"
+    );
+    assert_eq!(
+        resolve_sealed_connector_id(Some("erp"), Some("erp"), Some("erp")).unwrap(),
+        "erp"
+    );
+    // Before OPUS-070, --connector-id won over the sealed blob and the blob over the journal.
+    for (cli, sealed, journal) in [
+        (Some("crm"), Some("erp"), None),
+        (None, Some("erp"), Some("crm")),
+        (Some("erp"), None, None),
+        (None, Some("bad connector"), None),
+    ] {
+        assert!(
+            matches!(
+                resolve_sealed_connector_id(cli, sealed, journal),
+                Err(BootstrapError::IntegrityViolation { .. })
+            ),
+            "{cli:?} {sealed:?} {journal:?}"
+        );
+    }
+}
+
+/// OPUS-070 : Pod 2 exécute sur le connecteur scellé dans le checkpoint approuvé ;
+/// `--connector-id` et le journal local peuvent seulement le confirmer.
+fn resolve_sealed_connector_id(
+    cli: Option<&str>,
+    sealed: Option<&str>,
+    journal: Option<&str>,
+) -> Result<String, BootstrapError> {
+    let sealed = sealed.ok_or_else(|| BootstrapError::IntegrityViolation {
+        reason: String::from(
+            "connector_id absent du checkpoint approuvé : approbation C15 non liée",
+        ),
+    })?;
+    if cli.is_some_and(|c| c != sealed) || journal.is_some_and(|j| j != sealed) {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "--connector-id ou journal local diverge du connecteur scellé et approuvé",
+            ),
+        });
+    }
+    validate_connector_id(sealed, "connector_id")?;
+    Ok(sealed.to_owned())
 }

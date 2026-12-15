@@ -2582,6 +2582,10 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     assert_eq!(saved_ckpt["approval_request_id"], approval_req_id);
     assert_eq!(saved_ckpt["previous_evaluation_id"], prev_eval_id);
     assert_eq!(saved_ckpt["guard_approval_digest"], guard_approval_digest);
+    // OPUS-070 U1: Pod 1 emits validated connector_id, tool_name and action_summary to C12.
+    assert_eq!(saved_ckpt["connector_id"], "erp-mail");
+    assert_eq!(saved_ckpt["tool_name"], "connector.send_email");
+    assert_eq!(saved_ckpt["action_summary"], "mail:dest@example.invalid");
     let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
         .as_str()
         .unwrap()
@@ -4950,5 +4954,297 @@ async fn t_m55_worker_v2_enforces_workspace_least_privilege_and_blocks_cross_wor
         server.state.lock().unwrap().tool_proxy_calls,
         proxy_calls_before,
         "cross-workspace resume refusal MUST happen before any Tool Proxy dispatch (0 calls)"
+    );
+}
+
+#[tokio::test]
+async fn t_opus_070_u2_resume_binds_connector_to_sealed_checkpoint_fail_closed() {
+    let pki = PkiBundle::generate();
+    let server = MockAifmV2Server::start(&pki, true).await;
+    let ipc = MockIpcDaemon::start();
+    let dir = local_test_dir("opus-070-u2-sealed-connector").unwrap();
+
+    // 1. Incomplete PendingApprovalSpec (connector_id: None) is rejected fail-closed BEFORE /checkpoint.
+    let bad_mission = next_v4();
+    let bad_attempt = next_v4();
+    let bad_project = next_v4();
+    register_mission(
+        &server,
+        bad_mission,
+        bad_attempt,
+        bad_project,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let bad_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        bad_mission,
+        bad_attempt,
+        dir.path().join("pod1-incomplete.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let bad_digest = unleash_protocol::canonical_sha256(&json!({ "op": "missing-conn" }))
+        .unwrap()
+        .as_prefixed_str();
+    let incomplete_err = run_worker_v2_with_options(
+        &bad_cfg,
+        WorkerV2RunOptions::default(),
+        move |_ctx| async move {
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: format!("appr_v1_{}", next_v4().simple()),
+                    action_id: next_v4(),
+                    previous_evaluation_id: String::from("eval-opus070-incomplete"),
+                    action_canonical_digest: bad_digest,
+                    guard_approval_digest: None,
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: None,
+                    step_id: String::from("step_missing_conn"),
+                    action_verb: String::from("erp.order_calibration"),
+                    target_scope: String::from("project:demo"),
+                    action_payload: json!({ "qty": 1 }),
+                    local_state_cursor: None,
+                },
+            )))
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect_err("incomplete WAITING_HUMAN_APPROVAL without connector_id MUST fail closed");
+    assert!(matches!(
+        incomplete_err,
+        BootstrapError::IntegrityViolation { .. }
+    ));
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .checkpoints
+            .contains_key(&bad_mission.hyphenated().to_string()),
+        "no /checkpoint request must be persisted when connector_id is missing"
+    );
+
+    // 2. Pod 1 suspends with sealed connector_id = "erp".
+    let mission_id = next_v4();
+    let pod1_attempt = next_v4();
+    let project_id = next_v4();
+    let action_id = next_v4();
+    let approval_req_id = format!("appr_v1_{}", next_v4().simple());
+    let prev_eval_id = String::from("eval-opus070-u2-01");
+    let action_digest = unleash_protocol::canonical_sha256(&json!({ "sensor": "H25", "qty": 4 }))
+        .unwrap()
+        .as_prefixed_str();
+    let guard_digest = unleash_protocol::canonical_sha256(&json!({ "guard": "opus070" }))
+        .unwrap()
+        .as_prefixed_str();
+    let receipt_digest = unleash_protocol::canonical_sha256(&json!({ "receipt": "opus070" }))
+        .unwrap()
+        .as_prefixed_str();
+
+    register_mission(
+        &server,
+        mission_id,
+        pod1_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let pod1_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod1_attempt,
+        dir.path().join("pod1-erp.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let req_id_c = approval_req_id.clone();
+    let prev_eval_c = prev_eval_id.clone();
+    let act_dig_c = action_digest.clone();
+    let guard_dig_c = guard_digest.clone();
+    let suspend_out = run_worker_v2_with_options(
+        &pod1_cfg,
+        WorkerV2RunOptions::default(),
+        move |_ctx| async move {
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: req_id_c,
+                    action_id,
+                    previous_evaluation_id: prev_eval_c,
+                    action_canonical_digest: act_dig_c,
+                    guard_approval_digest: Some(guard_dig_c),
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: Some(String::from("erp")),
+                    step_id: String::from("step_erp_write"),
+                    action_verb: String::from("erp.order_calibration"),
+                    target_scope: String::from("project:demo"),
+                    action_payload: json!({ "sensor": "H25", "qty": 4 }),
+                    local_state_cursor: None,
+                },
+            )))
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("Pod 1 suspend with sealed connector_id=erp must succeed");
+    let WorkerV2Outcome::WaitingHumanApproval(suspend) = suspend_out else {
+        panic!("expected WaitingHumanApproval");
+    };
+    let saved_ckpt = server
+        .state
+        .lock()
+        .unwrap()
+        .checkpoints
+        .get(&mission_id.hyphenated().to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(saved_ckpt["connector_id"], "erp");
+    assert_eq!(saved_ckpt["tool_name"], "erp.order_calibration");
+    assert_eq!(saved_ckpt["action_summary"], "project:demo");
+    let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ckpt_digest = suspend.checkpoint_digest.clone();
+
+    let make_ctx = |attempt: Uuid, nonce: Uuid| {
+        json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": attempt.hyphenated().to_string(),
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": ckpt_b64,
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_digest,
+            "approval_receipt_digest": receipt_digest,
+            "approval_resolution": {
+                "approval_id": next_v4().hyphenated().to_string(),
+                "previous_evaluation_id": prev_eval_id,
+                "decision": "approved",
+                "actor_id": "human:approver",
+                "decided_at_ms": 1_767_225_600_500_i64,
+                "approval_digest": guard_digest
+            },
+            "tool_proxy_execution_nonce": nonce.hyphenated().to_string()
+        })
+    };
+
+    // 3. Pod 2 attempting to divert to `--connector-id crm` MUST be refused fail-closed with 0 Tool Proxy calls.
+    let pod2_bad_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        pod2_bad_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!(
+            "{}:{}",
+            mission_id.hyphenated(),
+            pod2_bad_attempt.hyphenated()
+        ),
+        ResumeMockReply::Ok(make_ctx(pod2_bad_attempt, next_v4())),
+    );
+    let pod2_bad_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod2_bad_attempt,
+        dir.path().join("pod2-crm.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let proxy_before = server.state.lock().unwrap().tool_proxy_calls;
+    let swapped_err = run_worker_resume_with_options(
+        &pod2_bad_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-opus070-divert")),
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            connector_id: Some(String::from("crm")),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect_err("divergent --connector-id crm MUST be refused fail-closed against sealed erp");
+    assert!(
+        matches!(swapped_err, BootstrapError::IntegrityViolation { .. }),
+        "expected IntegrityViolation, got: {swapped_err:?}"
+    );
+    assert_eq!(
+        server.state.lock().unwrap().tool_proxy_calls,
+        proxy_before,
+        "divergent --connector-id MUST emit 0 Tool Proxy calls"
+    );
+
+    // 4. Pod 2 confirming the exact sealed `--connector-id erp` succeeds (EXECUTED, 1 Tool Proxy call).
+    let pod2_ok_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        pod2_ok_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!(
+            "{}:{}",
+            mission_id.hyphenated(),
+            pod2_ok_attempt.hyphenated()
+        ),
+        ResumeMockReply::Ok(make_ctx(pod2_ok_attempt, next_v4())),
+    );
+    let pod2_ok_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod2_ok_attempt,
+        dir.path().join("pod2-erp.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let ok_out = run_worker_resume_with_options(
+        &pod2_ok_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-opus070-confirm")),
+            checkpoint_digest: Some(ckpt_digest),
+            connector_id: Some(String::from("erp")),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("matching --connector-id erp MUST succeed");
+    assert_eq!(ok_out.status, "executed");
+    assert_eq!(ok_out.connector_id.as_deref(), Some("erp"));
+    assert_eq!(ok_out.external_effects_executed, 1);
+    assert_eq!(
+        server.state.lock().unwrap().tool_proxy_calls,
+        proxy_before + 1
     );
 }

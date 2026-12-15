@@ -1215,12 +1215,32 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     assert_eq!(pod1_json["external_effects_executed"], 0);
     let ckpt_digest = pod1_json["checkpoint_digest"].as_str().unwrap().to_owned();
 
-    // 4. Pod 2 approved -> executed (exit 0), puis second appel refusé (exit 7)!
+    // 4. Pod 2 : tentative de détournement --connector-id crm refusée fail-closed (exit 6, nonce intact),
+    // puis Pod 2 confirmant --connector-id erp-mail -> executed (exit 0), puis second appel refusé (exit 7)!
     let cfg_pod2_ok = write_cfg("cfg-pod2-ok.json", m_ckpt, a_pod2_ok, "state-pod2-ok.json");
+    let pod2_wrong_conn = Command::new(bin)
+        .args(["--json", "worker", "resume", "--aifm-config"])
+        .arg(&cfg_pod2_ok)
+        .args(["--checkpoint-digest", &ckpt_digest, "--connector-id", "crm"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pod2_wrong_conn.status.code(),
+        Some(6),
+        "divergent --connector-id MUST fail closed with exit 6 (stdout={}, stderr={})",
+        String::from_utf8_lossy(&pod2_wrong_conn.stdout),
+        String::from_utf8_lossy(&pod2_wrong_conn.stderr)
+    );
     let pod2_ok = Command::new(bin)
         .args(["--json", "worker", "resume", "--aifm-config"])
         .arg(&cfg_pod2_ok)
-        .args(["--checkpoint-digest", &ckpt_digest])
+        .args([
+            "--checkpoint-digest",
+            &ckpt_digest,
+            "--connector-id",
+            "erp-mail",
+        ])
         .stdin(Stdio::null())
         .output()
         .unwrap();
