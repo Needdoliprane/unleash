@@ -70,7 +70,7 @@ Le relais C12/C14 compte les octets UTF-8 avant envoi. Le plafond du prompt est 
 
 Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,claim-start,run,resume,pair}`), **aucune clé LLM ni jeton OAuth** ne réside dans le pod worker :
 - les appels modèles passent par le relais mTLS `C14` (`worker-missions.v2`) ;
-- sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
+- sur `require_approval`, le worker dépose un checkpoint durable portant `connector_id`, `tool_name` et `action_summary` scellés et validés (`OPUS-070` U1) et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest` ; `--connector-id` ne peut que confirmer le connecteur scellé, sinon refus fail-closed sortie `6` avant `claim-start` et avant `/tool-proxy/execute`, `OPUS-070` U2).
 
 En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec une progression de 0 %, zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
 
