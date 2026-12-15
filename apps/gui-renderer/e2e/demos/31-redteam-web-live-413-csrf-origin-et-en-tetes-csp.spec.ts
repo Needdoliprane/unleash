@@ -96,7 +96,7 @@ test.describe("Démo 31 — Red-Team HTTP Live : CSP, 403 Origin/CSRF, 413 & Con
     const healthBtn = page.getByRole("button", { name: /Santé/i }).first();
     if (await healthBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
       await healthBtn.click();
-      await humanPause(page, 1000);
+      await humanPause(page, 1800);
     }
     await demo.captureStep(
       1,
@@ -110,7 +110,7 @@ test.describe("Démo 31 — Red-Team HTTP Live : CSP, 403 Origin/CSRF, 413 & Con
     const secTab = page.getByRole("tab", { name: /Sécurité|Garde/i }).first();
     if (await secTab.isVisible({ timeout: 3000 }).catch(() => false)) {
       await secTab.click();
-      await humanPause(page, 900);
+      await humanPause(page, 1800);
     }
     await demo.captureStep(
       2,
@@ -121,6 +121,7 @@ test.describe("Démo 31 — Red-Team HTTP Live : CSP, 403 Origin/CSRF, 413 & Con
     // F5 complet
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.locator("#space-tab-chat")).toBeVisible({ timeout: 20_000 });
+    await humanPause(page, 1800);
     await demo.probeBackend("post-redteam-web", { assertZeroBlockedWorkers: true });
 
     demo.recordCustomProbe(

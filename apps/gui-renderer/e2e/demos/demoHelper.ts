@@ -269,6 +269,18 @@ const LEAK_PATTERNS: readonly RegExp[] = [
   /\beyJ[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\b/,
 ];
 
+export function resolveDemoGitSha(): string {
+  const fromEnv = process.env.UNLEASH_DEMO_GIT_SHA?.trim();
+  if (fromEnv && /^[0-9a-f]{7,40}$/i.test(fromEnv)) {
+    return fromEnv.slice(0, 8);
+  }
+  const res = spawnSync("git", ["rev-parse", "--short=8", "HEAD"], { encoding: "utf8" });
+  if (res.status === 0 && res.stdout.trim()) {
+    return res.stdout.trim();
+  }
+  return "unknown";
+}
+
 export function liveMarker(tag: string): string {
   const now = new Date();
   const stamp = now
@@ -601,12 +613,11 @@ export class DemoSession {
             "align-items:center",
             "gap:10px",
             "padding:10px 16px",
-            "border-radius:12px",
-            "background:rgba(15,23,42,0.88)",
-            "backdrop-filter:blur(10px)",
-            "border:1px solid rgba(148,163,184,0.28)",
-            "box-shadow:0 12px 32px rgba(2,6,23,0.45)",
-            "color:#f8fafc",
+            "border-radius:10px",
+            "background:rgba(22,23,20,0.94)",
+            "border:1px solid rgba(226,244,113,0.35)",
+            "box-shadow:0 8px 24px rgba(17,18,16,0.32)",
+            "color:#fafaf8",
             "font-family:system-ui,-apple-system,Segoe UI,sans-serif",
             "font-size:13px",
             "font-weight:600",
@@ -615,7 +626,7 @@ export class DemoSession {
           const badge = document.createElement("span");
           badge.textContent = String(num).padStart(2, "0");
           badge.style.cssText =
-            "padding:2px 7px;border-radius:6px;background:rgba(56,189,248,0.22);color:#7dd3fc;font-variant-numeric:tabular-nums;font-size:12px;";
+            "padding:2px 7px;border-radius:6px;background:#e2f471;color:#141805;font-variant-numeric:tabular-nums;font-size:12px;font-weight:700;";
           const titleSpan = document.createElement("span");
           titleSpan.textContent = text;
           pill.append(badge, titleSpan);
@@ -837,15 +848,19 @@ export class DemoSession {
     expect(statSync(mp4Dest).size, `demo.mp4 trop petit`).toBeGreaterThan(50 * 1024);
     videoLink = "./demo.mp4";
 
-    // Vérification automatique obligatoire via ffprobe (1920x1080, h264, yuv420p)
+    // Vérification automatique obligatoire via ffprobe (1920x1080, h264, yuv420p, durée > 10 s)
     videoProbe = probeMp4Video(mp4Dest);
     expect(videoProbe.width, `ffprobe width attendu 1920`).toBe(1920);
     expect(videoProbe.height, `ffprobe height attendu 1080`).toBe(1080);
     expect(videoProbe.codec_name, `ffprobe codec attendu h264`).toBe("h264");
     expect(videoProbe.pix_fmt, `ffprobe pix_fmt attendu yuv420p`).toBe("yuv420p");
-    expect(videoProbe.duration_seconds, `ffprobe durée vidéo trop courte`).toBeGreaterThanOrEqual(
-      3,
+    expect(videoProbe.duration_seconds, `ffprobe durée vidéo doit dépasser 10 s`).toBeGreaterThan(
+      10,
     );
+    // Hygiène stricte Mandat 74 : zéro .webm résiduel une fois demo.mp4 validé par ffprobe
+    if (existsSync(webmDest)) {
+      unlinkSync(webmDest);
+    }
 
     // Kit YouTube 1080p : thumbnail.png (1920x1080 nette), chapters.txt, youtube-description.md
     const fullHdSteps = this.steps.filter(
@@ -881,6 +896,9 @@ export class DemoSession {
     }
     writeFileSync(join(this.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
 
+    const recordedAtIso = new Date().toISOString();
+    const gitSha = resolveDemoGitSha();
+
     const ytDescLines = [
       `# ${opts.title}`,
       "",
@@ -890,9 +908,10 @@ export class DemoSession {
       "",
       ...chapterLines,
       "",
-      "## Preuves Techniques Vérifiées (Standard OVPT v2 Quadruple-Oracle)",
+      "## Preuves Techniques Vérifiées (Standard OVPT v3 Quadruple-Oracle)",
       "",
       `- **Qualité vidéo** : Full HD \`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High 4.1, CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`+faststart\`, durée \`${String(videoProbe.duration_seconds)} s\`.`,
+      `- **Traçabilité** : SHA Git \`${gitSha}\` · Date du tournage \`${recordedAtIso}\`.`,
       `- **Mode déployé** : ${opts.deploymentMode} · **Auth** : ${opts.authProfile}.`,
       `- **Modèles IA réels** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Exécution déterministe hors modèle (`model_policy=forbidden`)"}.`,
       `- **Anti-mock & honnêteté** : ${opts.zeroCheatProof ?? opts.antiMockProof ?? "Configuration et exécution réelles à l'écran contre unleashd + unleash-web + SQLite durable (zéro mock API/LLM)."}`,
@@ -908,7 +927,8 @@ export class DemoSession {
     const probesDoc = {
       slug: this.slug,
       title: opts.title,
-      generated_at: new Date().toISOString(),
+      git_sha: gitSha,
+      generated_at: recordedAtIso,
       live_run_marker: markerValue,
       oracle1_ui: {
         http_errors: this.httpErrors.length,
@@ -939,24 +959,24 @@ export class DemoSession {
       /^(?:apps\/gui-renderer\/)?(?:e2e\/demos\/)?/,
       "",
     );
-    const replayCmd =
-      `pnpm --dir /Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer ` +
-      `exec playwright test -c playwright.demos.config.ts e2e/demos/${normalizedSpecFile}`;
+    const replayCmd = `./tools/e2e/run-demo-suite.sh --only ${this.slug.slice(0, 18)}`;
     const finalVideoSize = statSync(mp4Dest).size;
     const sizeKiB = Math.round(finalVideoSize / 1024);
     const mdLines = [
       `# ${opts.title}`,
       "",
       `- **Slug** : \`${this.slug}\``,
-      `- **Statut Quadruple-Oracle** : **${oracle2Pass ? "PASS (Oracles 1 + 2 + 3 + 4)" : "PARTIAL"}**`,
+      `- **SHA Git exact** : \`${gitSha}\``,
+      `- **Date du tournage** : \`${recordedAtIso}\``,
+      `- **Statut** : **${oracle2Pass ? "PASS" : "PARTIAL"}** (Quadruple-Oracle : Oracles 1 + 2 + 3 + 4)`,
       `- **Promesse cliente** : ${opts.promise}`,
       `- **Mode déployé** : ${opts.deploymentMode}`,
       `- **Profil / Auth** : ${opts.authProfile}`,
       `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
-      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`${String(videoProbe.duration_seconds)} s\`, \`${String(sizeKiB)} KiB\`)`,
+      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`+faststart\`, \`${String(videoProbe.duration_seconds)} s\`, \`${String(sizeKiB)} KiB\`)`,
       `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [youtube-description.md](./youtube-description.md)`,
       `- **Sondes Backend / Store / Partenaires (Oracles 2 & 3)** : [backend-probes.json](./backend-probes.json) (\`${String(this.backendProbes.length)}\` sondes vérifiées, \`0\` secret dans les logs)`,
-      `- **Commande de rejeu Playwright** : \`${replayCmd}\``,
+      `- **Commande de rejeu 1-ligne** : \`${replayCmd}\` (\`e2e/demos/${normalizedSpecFile}\`)`,
       `- **Marqueur live horodaté** : \`${markerValue}\``,
       `- **Preuve anti-mock & zéro-triche** : ${opts.zeroCheatProof ?? opts.antiMockProof ?? "Exécution réelle contre unleashd + unleash-web + ledger SQLite durable (aucun page.route mock API/LLM), 0 erreur console JS, 0 erreur HTTP inattendue."}`,
       ...(opts.fluidityProof ? [`- **Fluidité visuelle vérifiée** : ${opts.fluidityProof}`] : []),

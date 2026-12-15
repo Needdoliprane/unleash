@@ -46,6 +46,33 @@ const validatorLabels: Readonly<Record<string, string>> = {
   human_approval: "Approbation humaine",
 };
 
+const dependencyKindLabels: Readonly<Record<string, string>> = {
+  skill: "Compétence",
+  role: "Rôle",
+  contract: "Contrat",
+};
+const dependencyScopeLabels: Readonly<Record<string, string>> = {
+  project: "projet",
+  global: "global",
+  repository: "dépôt",
+};
+
+function formatRegistryDependencyLabel(dependency: string): string {
+  const match = /^(skill|role|contract):(project|global|repository):([^:]+):(.+?)@(\d+)$/u.exec(
+    dependency.trim(),
+  );
+  if (match) {
+    const [, kind = "", scope = "", , name = "", version = ""] = match;
+    const kindLabel = dependencyKindLabels[kind] ?? kind;
+    const scopeLabel = dependencyScopeLabels[scope] ?? scope;
+    return `${kindLabel} · ${name} v${version} (${scopeLabel})`;
+  }
+  return dependency.replace(
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    "projet",
+  );
+}
+
 function stringItems(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
@@ -165,7 +192,7 @@ export function RegistryDocumentPreview({ document }: { document: Record<string,
           <h4>Dépendances déclarées</h4>
           <ul>
             {dependencies.map((dependency) => (
-              <li key={dependency}>{dependency}</li>
+              <li key={dependency}>{formatRegistryDependencyLabel(dependency)}</li>
             ))}
           </ul>
         </>

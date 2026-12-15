@@ -28,6 +28,7 @@ type RegistryEntry = {
   readonly aggregateId: string | null;
   readonly version: number;
   readonly revision: number;
+  readonly scopeKind: string;
   readonly namespace: string;
   readonly status: string;
 };
@@ -41,12 +42,19 @@ function decodeRegistry(value: unknown, kind: "skill" | "role"): RegistryEntry[]
     );
     const aggregateId =
       readOptionalString(record, "draft_id") ?? readOptionalString(record, "version_id") ?? id;
+    const namespace = readString(record, "namespace", "global");
+    const scopeKind = readString(
+      record,
+      "scope_kind",
+      namespace === "global" ? "global" : "project",
+    );
     return {
       id,
       aggregateId: isValidUuid(aggregateId) ? aggregateId : null,
       version: readNumber(record, "version", 1),
       revision: readNumber(record, "revision", 1),
-      namespace: readString(record, "namespace", "global"),
+      scopeKind,
+      namespace,
       status: readString(record, "status", "draft"),
     };
   });
@@ -65,6 +73,34 @@ const roleSuggestions = [
   { value: "role.verifier", label: "Vérificateur" },
   { value: "role.documenter", label: "Documentaliste" },
 ];
+const roleLevelOptions = [
+  { value: "N", label: "N · Exécution" },
+  { value: "N+1", label: "N+1 · Pilotage" },
+  { value: "N+2", label: "N+2 · Stratégie" },
+];
+
+function buildCanonicalRoleDocument(
+  roleId: string,
+  level: string,
+  skillId: string,
+  projectId: string | null,
+): string {
+  const scope = projectId
+    ? { kind: "project", owner_id: projectId }
+    : { kind: "global", owner_id: "global" };
+  const entrySkill = { id: skillId || "skill.default", version: 1, scope };
+  return JSON.stringify({
+    schema_version: "unleash.role.v1",
+    role_id: roleId,
+    version: 1,
+    scope,
+    level,
+    entry_skill: entrySkill,
+    skills: [entrySkill],
+    contracts: [{ id: "contract.default", version: 1, scope }],
+    requested_capabilities: [],
+  });
+}
 
 function scopeLabel(namespace: string, projectId: string | null, projectName: string | null) {
   if (namespace === "global") return "Tous les projets";
@@ -89,6 +125,7 @@ export function StudioSpace({
   const [draftId] = useState(() => newUuid());
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
   const [roleName, setRoleName] = useState("role.verifier");
+  const [roleLevel, setRoleLevel] = useState("N");
   const [roleSkill, setRoleSkill] = useState("");
   const [preview, setPreview] = useState<{ kind: "skill" | "role"; key: string } | null>(null);
 
@@ -343,6 +380,16 @@ export function StudioSpace({
               allowCustomValue
             />
             <SmartField
+              label="Niveau hiérarchique"
+              options={roleLevelOptions}
+              value={roleLevel}
+              onValueChange={(next) => {
+                if (next === "N" || next === "N+1" || next === "N+2") {
+                  setRoleLevel(next);
+                }
+              }}
+            />
+            <SmartField
               label="Compétence associée"
               options={skillOptions}
               value={roleSkill}
@@ -354,11 +401,26 @@ export function StudioSpace({
                 className="control-button"
                 isDisabled={busy || !roleName.trim()}
                 onPress={() => {
+                  const trimmedRole = roleName.trim();
+                  const matchedSkill = skills.find(
+                    (entry) =>
+                      entry.id === roleSkill && entry.status === "published" && entry.version > 0,
+                  );
+                  const skillDepRef = matchedSkill
+                    ? `skill:${matchedSkill.scopeKind}:${matchedSkill.namespace}:${matchedSkill.id}@${String(matchedSkill.version)}`
+                    : roleSkill;
                   void command.submit("CreateRoleDraft", {
                     projectId: activeProject,
                     payload: {
-                      role_id: roleName.trim(),
-                      skills: roleSkill ? [roleSkill] : [],
+                      role_id: trimmedRole,
+                      scope_kind: activeProject ? "project" : "global",
+                      skills: skillDepRef ? [skillDepRef] : [],
+                      content: buildCanonicalRoleDocument(
+                        trimmedRole,
+                        roleLevel,
+                        roleSkill,
+                        activeProject,
+                      ),
                     },
                   });
                 }}
