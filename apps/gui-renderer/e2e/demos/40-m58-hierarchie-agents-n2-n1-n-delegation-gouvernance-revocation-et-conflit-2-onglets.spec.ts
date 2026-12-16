@@ -20,7 +20,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -188,8 +190,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -297,6 +302,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -310,12 +316,15 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken);
 
       // 1. Projet Astérive + 2 Missions + Dépendance valide (m1 -> m2) + Rejet Cycle (m2 -> m1) + Rôle publié
       const projectId = randomUUID();
@@ -523,6 +532,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
           dir: `${process.cwd()}/test-results/demo-40`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -684,7 +694,10 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
         3,
         "Révocation définitive sur Onglet 1 + rejet conflit optimiste (expected_revision) sur Onglet 2",
       );
-      secondCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      secondCtx = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
+      });
       const tab2 = await secondCtx.newPage();
       await tab2.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await tab2.locator("#space-tab-agents").click();

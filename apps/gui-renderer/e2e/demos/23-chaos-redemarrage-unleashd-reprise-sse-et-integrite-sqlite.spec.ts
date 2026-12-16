@@ -19,7 +19,14 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
+import {
+  DemoSession,
+  humanPause,
+  launchTokenHeaders,
+  liveMarker,
+  readDemoManifest,
+  waitForLaunchTokenFile,
+} from "./demoHelper";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -208,9 +215,19 @@ test.describe("Démo 23 — Chaos Kill Brutal unleashd, Reprise SSE & Intégrit�
       const sock1 = await waitForDaemonReady(daemonProc);
       const pidBefore = daemonProc.pid ?? 0;
 
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         bins.unleashBin,
-        ["web", "serve", "--socket", sock1, "--config", webCfgPath],
+        [
+          "web",
+          "serve",
+          "--socket",
+          sock1,
+          "--config",
+          webCfgPath,
+          "--launch-token-file",
+          launchTokenFile,
+        ],
         {
           env: { ...process.env, UNLEASH_LIVE_TESTS: "0" },
           stdio: ["ignore", "pipe", "pipe"],
@@ -218,6 +235,8 @@ test.describe("Démo 23 — Chaos Kill Brutal unleashd, Reprise SSE & Intégrit�
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/api/v1/healthz`, 200);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      await context.setExtraHTTPHeaders(launchTokenHeaders(launchToken));
 
       await demo.openApp(baseUrl);
       await demo.announceChapter(1, "Création manuelle d'un projet durable avant SIGKILL");

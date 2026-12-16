@@ -17,7 +17,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -170,8 +172,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookie = res.headers.get("set-cookie") ?? "";
   const cookie = setCookie.split(";")[0]?.trim() ?? "";
@@ -273,6 +278,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -286,12 +292,15 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken);
 
       // 1. Projet Astérive + Compétence publiée + Reçu découverte
       const projectId = randomUUID();
@@ -418,6 +427,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       context = await browser.newContext({
         viewport: YOUTUBE_1080P_VIEWPORT,
         recordVideo: { dir: join(workDir, "video"), size: YOUTUBE_1080P_VIEWPORT },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         locale: "fr-FR",
       });
       const page = await context.newPage();
@@ -549,7 +559,11 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
 
       // Contrôle 2e session navigateur (Session 2)
-      secondCtx = await browser.newContext({ viewport: YOUTUBE_1080P_VIEWPORT, locale: "fr-FR" });
+      secondCtx = await browser.newContext({
+        viewport: YOUTUBE_1080P_VIEWPORT,
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
+        locale: "fr-FR",
+      });
       const secondPage = await secondCtx.newPage();
       await secondPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await expect(secondPage.locator("#space-tab-agents")).toBeVisible({ timeout: 15_000 });

@@ -1719,15 +1719,24 @@ def verify_live_chat_message(client: WebClient, csrf: str, *, project_id: str, p
 def export_oidc_storage_state(tmp_root: Path) -> tuple[Path | None, Path | None, Path | None, str | None, Any]:
     handoff_path = OVPT_OPS_ROOT / ".state" / "clients" / "unleash" / "handoff.json"
     ca_path = OVPT_OPS_ROOT / ".state" / "public" / "ca.crt"
-    if not handoff_path.is_file() or not ca_path.is_file() or not DEFAULT_CERT_EXPORT.is_file():
+    if not handoff_path.is_file() or not ca_path.is_file():
         return None, None, None, None, None
+    proxy_cert_path = DEFAULT_CERT_EXPORT
+    if not proxy_cert_path.is_file():
+        # Si `/tmp` a été purgé (redémarrage hôte), récupérer le certificat feuille actif du proxy local.
+        try:
+            pem = ssl.get_server_certificate(("127.0.0.1", 17434), timeout=5)
+            proxy_cert_path = tmp_root / "unleash-proxy.crt"
+            proxy_cert_path.write_text(pem, encoding="utf-8")
+        except OSError:
+            return None, None, None, None, None
 
     users = {
         u["username"]: u
         for u in json.loads(handoff_path.read_text(encoding="utf-8")).get("test_users", [])
         if isinstance(u, dict) and u.get("username") and u.get("password")
     }
-    ssl_ctx = make_strict_ssl_context(ca_path, DEFAULT_CERT_EXPORT)
+    ssl_ctx = make_strict_ssl_context(ca_path, proxy_cert_path)
     host_ip_map = {
         "unleash.ovpt.localhost": "127.0.0.1",
         "unleash-a.ovpt.localhost": "127.0.0.1",

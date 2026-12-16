@@ -18,7 +18,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -165,8 +167,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrf(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrf(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   expect(res.status).toBe(200);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -310,6 +315,7 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
 
       const webPort = await getFreePort();
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -323,6 +329,8 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
           socketPath,
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env, RUST_LOG: "info" },
@@ -330,8 +338,9 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
         },
       );
       await waitHealthz(`${baseUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
-      const csrf = await fetchCsrf(baseUrl);
+      const csrf = await fetchCsrf(baseUrl, launchToken);
 
       // Amorçage : projet + objectif + 2 missions + dépendance (prouvant UX-M58-10 "État · En attente")
       const projectId = randomUUID();
@@ -507,6 +516,7 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
           dir: `${process.cwd()}/test-results/demo-46`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });

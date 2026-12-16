@@ -28,7 +28,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -475,8 +477,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -628,6 +633,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile1 = join(workDir, "unleash-web-1.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -641,12 +647,15 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile1,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken1 = await waitForLaunchTokenFile(launchTokenFile1);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken1);
 
       // 2. Amorçage domaine authentique : Projet + Dépôt Git + Politique + Rôle + Workflow + Run opérationnel actif
       const projectId = randomUUID();
@@ -726,6 +735,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
         { env: { ...process.env, UNLEASH_LIVE_TESTS: "0" }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const socketPath2 = await waitForDaemonReady(daemonProc);
+      const launchTokenFile2 = join(workDir, "unleash-web-2.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -739,11 +749,14 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile2,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf2 = await fetchCsrfToken(baseUrl);
+      const launchToken2 = await waitForLaunchTokenFile(launchTokenFile2);
+      const csrf2 = await fetchCsrfToken(baseUrl, launchToken2);
 
       const runId = randomUUID();
       const createRun = await webCommand(baseUrl, csrf2, "CreateRun", {
@@ -783,6 +796,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           dir: `${process.cwd()}/test-results/demo-39`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken2),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });

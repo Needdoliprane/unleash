@@ -21,7 +21,14 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
-import { DemoSession, humanPause, liveMarker, readDemoManifest } from "./demoHelper";
+import {
+  DemoSession,
+  humanPause,
+  launchTokenHeaders,
+  liveMarker,
+  readDemoManifest,
+  waitForLaunchTokenFile,
+} from "./demoHelper";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -200,12 +207,28 @@ test.describe("Démo 26 — Multi-Onglets SSE, Plafond 429 & Libération de Slot
 
     try {
       const sock = await waitForDaemonReady(daemonProc);
-      webProc = spawn(bins.unleashBin, ["web", "serve", "--socket", sock, "--config", webCfgPath], {
-        env: { ...process.env, UNLEASH_LIVE_TESTS: "0" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
+      webProc = spawn(
+        bins.unleashBin,
+        [
+          "web",
+          "serve",
+          "--socket",
+          sock,
+          "--config",
+          webCfgPath,
+          "--launch-token-file",
+          launchTokenFile,
+        ],
+        {
+          env: { ...process.env, UNLEASH_LIVE_TESTS: "0" },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/api/v1/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      await context.setExtraHTTPHeaders(launchTokenHeaders(launchToken));
 
       // Le plafond volontaire max_concurrent_sse_per_session=2 déclenche HTTP 429 sur tout 3e flux SSE
       demo.allowHttpError({ urlPattern: /\/api\/v1\/events/, status: 429 });

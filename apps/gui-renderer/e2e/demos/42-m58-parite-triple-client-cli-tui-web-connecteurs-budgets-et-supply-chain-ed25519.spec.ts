@@ -22,7 +22,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -240,8 +242,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -526,6 +531,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -539,12 +545,15 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken);
 
       // Client 1 (CLI)
       const cliCreate = await runCli(unleashBin, [
@@ -731,6 +740,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
           dir: `${process.cwd()}/test-results/demo-42`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });

@@ -37,7 +37,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -309,6 +311,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -322,6 +325,8 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env },
@@ -330,6 +335,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       );
       const webUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${webUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
       context = await browser.newContext({
         viewport: YOUTUBE_1080P_VIEWPORT,
@@ -337,6 +343,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
           dir: `${process.cwd()}/test-results/demo-37`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -709,15 +716,29 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       expect(skSearchResp.status(), `SearchKnowledge Studio: ${skSearchBody}`).toBe(200);
       const validateBtn = page.getByRole("button", { name: "Vérifier le brouillon" });
       await expect(validateBtn).toBeEnabled({ timeout: 15_000 });
-      await validateBtn.click();
-      await humanPause(page, 800);
+      await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().includes("/api/v1/command/ValidateSkill") &&
+            res.request().method() === "POST",
+          { timeout: 15_000 },
+        ),
+        validateBtn.click(),
+      ]);
+      await humanPause(page, 900);
 
       const receiptCombo = page.getByRole("combobox", { name: "Reçu de découverte" });
       await expect(receiptCombo).toBeVisible({ timeout: 15_000 });
-      await receiptCombo.locator("..").getByRole("button", { name: "Afficher les choix" }).click();
+      const receiptToggle = receiptCombo
+        .locator("..")
+        .getByRole("button", { name: "Afficher les choix" });
       const receiptOpt = page
         .getByRole("option", { name: /Création consignée|Décision de découverte/i })
         .first();
+      await receiptToggle.click();
+      if (!(await receiptOpt.isVisible({ timeout: 4_000 }).catch(() => false))) {
+        await receiptToggle.click();
+      }
       await expect(receiptOpt, `SearchKnowledge body=${skSearchBody}`).toBeVisible({
         timeout: 15_000,
       });

@@ -18,7 +18,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -189,8 +191,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrf(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrf(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   expect(res.status).toBe(200);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -349,6 +354,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
 
       const webPort = await getFreePort();
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -362,6 +368,8 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
           socketPath,
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env, RUST_LOG: "info" },
@@ -369,8 +377,9 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
         },
       );
       await waitHealthz(`${baseUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
-      const csrf = await fetchCsrf(baseUrl);
+      const csrf = await fetchCsrf(baseUrl, launchToken);
 
       // Configure le profil `terminal_runtime` (F010) dans les paramètres utilisateur du daemon
       const userSettings = await webQuery(baseUrl, csrf, "ReadSettings", null, {
@@ -527,6 +536,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
           dir: `${process.cwd()}/test-results/demo-43`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -617,6 +627,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
 
       context2 = await browser.newContext({
         viewport: YOUTUBE_1080P_VIEWPORT,
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -720,6 +731,8 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
         4,
         "Arrêt contrôlé du PTY (StopProcess SIGTERM UI → escalade SIGKILL) + persistance F5 + SQLite v36",
       );
+      // Fenêtre transitoire de qq ms entre fermeture socket process-host sur SIGKILL et commit SQLite `retired`
+      demo.allowHttpError({ status: 404, urlPattern: /\/api\/v1\/query\/ReadTerminalLog/ });
       await actPanel1.getByRole("button", { name: "Arrêter le processus" }).click();
       await expect(actPanel1.getByTestId("terminals-command-feedback")).toContainText(
         /Action (terminée|acceptée)/i,

@@ -27,7 +27,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -204,8 +206,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrf(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrf(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   expect(res.status).toBe(200);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -389,6 +394,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
 
       const webPort = await getFreePort();
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -402,6 +408,8 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
           socketPath,
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env, RUST_LOG: "info" },
@@ -409,8 +417,9 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
         },
       );
       await waitHealthz(`${baseUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
-      const csrf = await fetchCsrf(baseUrl);
+      const csrf = await fetchCsrf(baseUrl, launchToken);
 
       // Amorçage : projet avec dépôt Git + 2 missions + rôle N+2 + agent N+2 + skill v1 & v2
       const projectId = randomUUID();
@@ -794,6 +803,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
           dir: `${process.cwd()}/test-results/demo-45`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });

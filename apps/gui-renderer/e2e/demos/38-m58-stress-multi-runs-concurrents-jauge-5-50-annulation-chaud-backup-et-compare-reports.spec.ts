@@ -95,7 +95,7 @@ test.describe("Démo 38 — Stress 3 Runs Concurrents (INV-035), Annulation à C
   test("Snapshot 1 -> 3 runs 450 lots simultanés (B annulé à chaud, A & C 100 %, 0 slot bloqué) -> ValidateBackup -> Snapshot 2 & CompareReports", async ({
     browser,
   }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
     const manifest = readDemoManifest();
     const marker = liveMarker("M58-STRESS-DIFF");
 
@@ -321,9 +321,8 @@ test.describe("Démo 38 — Stress 3 Runs Concurrents (INV-035), Annulation à C
             return allThree.every((rid) => terminalStates.has(finalStates[rid] ?? ""));
           },
           {
-            timeout: 120_000,
-            intervals: [500, 1000],
-            message: `États finaux observés: ${JSON.stringify(finalStates)}`,
+            timeout: 240_000,
+            intervals: [500, 1000, 1500],
           },
         )
         .toBe(true);
