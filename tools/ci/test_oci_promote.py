@@ -384,6 +384,179 @@ class OciPromoteAstra120Tests(unittest.TestCase):
             # Only Docker Hub was promoted on resume (GHCR already confirmed as F).
             self.assertEqual(reg.create_calls[-1], (f"{STAGING_REPO}@{DIGEST_F}", [hub_tag_1]))
 
+    def test_local_oci_layout_verification_tamper_detection_and_skopeo_promotion(self) -> None:
+        import hashlib
+        import json
+        import subprocess
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            oci_dir = Path(tmp) / "oci-dir"
+            blobs = oci_dir / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+            (oci_dir / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n', encoding="utf-8")
+
+            def put_blob(obj: dict) -> tuple[str, int]:
+                raw = json.dumps(obj, sort_keys=True).encode("utf-8")
+                h = hashlib.sha256(raw).hexdigest()
+                (blobs / h).write_bytes(raw)
+                return f"sha256:{h}", len(raw)
+
+            cfg_d, cfg_sz = put_blob(
+                {"config": {"Labels": {"org.opencontainers.image.revision": SHA_GOOD}}}
+            )
+            m_d, m_sz = put_blob(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "config": {"digest": cfg_d, "size": cfg_sz},
+                    "layers": [],
+                }
+            )
+            spdx_d, spdx_sz = put_blob({"_type": "https://in-toto.io/Statement/v1", "predicate": {}})
+            slsa_d, slsa_sz = put_blob(
+                {
+                    "_type": "https://in-toto.io/Statement/v1",
+                    "predicateType": "https://slsa.dev/provenance/v1",
+                    "predicate": {
+                        "buildDefinition": {
+                            "externalParameters": {
+                                "request": {"args": {"build-arg:VCS_REF": SHA_GOOD}}
+                            }
+                        }
+                    },
+                }
+            )
+            att_d, att_sz = put_blob(
+                {
+                    "schemaVersion": 2,
+                    "subject": {"digest": m_d},
+                    "layers": [
+                        {
+                            "mediaType": "application/vnd.in-toto+json",
+                            "digest": spdx_d,
+                            "size": spdx_sz,
+                            "annotations": {"in-toto.io/predicate-type": mod.SPDX_PREDICATE_TYPE},
+                        },
+                        {
+                            "mediaType": "application/vnd.in-toto+json",
+                            "digest": slsa_d,
+                            "size": slsa_sz,
+                            "annotations": {
+                                "in-toto.io/predicate-type": "https://slsa.dev/provenance/v1"
+                            },
+                        },
+                    ],
+                }
+            )
+            f_d, f_sz = put_blob(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": m_d,
+                            "size": m_sz,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": att_d,
+                            "size": att_sz,
+                            "annotations": {
+                                "vnd.docker.reference.type": "attestation-manifest",
+                                "vnd.docker.reference.digest": m_d,
+                            },
+                        },
+                    ],
+                }
+            )
+            (oci_dir / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 2,
+                        "manifests": [
+                            {
+                                "mediaType": "application/vnd.oci.image.index.v1+json",
+                                "digest": f_d,
+                                "size": f_sz,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            authfile = Path(tmp) / "config.json"
+            authfile.write_text('{"auths":{}}', encoding="utf-8")
+            self.assertEqual(mod.resolve_oci_layout_index_digest(oci_dir), f_d)
+
+            reg = mod.OciLayoutRegistry(oci_dir, authfile=authfile)
+            staged = mod.inspect_staged_index(reg, STAGING_REPO, f_d, SHA_GOOD)
+            self.assertEqual(staged.index_digest, f_d)
+            self.assertEqual(staged.manifest_digest, m_d)
+            self.assertEqual(staged.attestation_manifest_digest, att_d)
+            self.assertEqual(staged.provenance_revision, SHA_GOOD)
+
+            # Verify both Docker Scout (oci-dir://) and Trivy (single-manifest M view) commands.
+            seen_cmds: list[list[str]] = []
+
+            def fake_scan_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                if cmd[0] == "trivy":
+                    view_dir = Path(cmd[cmd.index("--input") + 1])
+                    view_idx = json.loads((view_dir / "index.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(view_idx["manifests"]), 1)
+                    self.assertEqual(view_idx["manifests"][0]["digest"], m_d)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            scanner = mod.OciLayoutCveScanner(oci_dir, trivy_bin="trivy")
+            with patch.object(mod.subprocess, "run", side_effect=fake_scan_run):
+                scout_rec = mod.run_cve_gate(scanner, staged, dockerhub_enabled=True)
+                trivy_rec = mod.run_cve_gate(scanner, staged, dockerhub_enabled=False)
+            self.assertEqual(scout_rec.scanner, "docker-scout")
+            self.assertEqual(trivy_rec.scanner, "trivy")
+            self.assertTrue(any(c[:3] == ["docker", "scout", "cves"] and f"oci-dir://{oci_dir.resolve()}" in c for c in seen_cmds))
+            self.assertTrue(any(c[:2] == ["trivy", "image"] and "--input" in c for c in seen_cmds))
+
+            # Verify skopeo zero-rebuild promotion + post-push raw index digest parity.
+            f_raw = (blobs / f_d.split(":", 1)[1]).read_bytes()
+            remote_tags: dict[str, bytes] = {}
+            skopeo_calls: list[list[str]] = []
+
+            def fake_skopeo_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[object]:
+                skopeo_calls.append(list(cmd))
+                if cmd[1] == "inspect":
+                    ref = cmd[-1].removeprefix("docker://")
+                    if ref in remote_tags:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=remote_tags[ref], stderr=b"")
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"manifest unknown")
+                if cmd[1] == "copy":
+                    self.assertIn("--all", cmd)
+                    self.assertIn("--preserve-digests", cmd)
+                    self.assertIn("--authfile", cmd)
+                    ref = cmd[-1].removeprefix("docker://")
+                    remote_tags[ref] = f_raw
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected skopeo cmd: {cmd}")
+
+            with patch.object(mod.subprocess, "run", side_effect=fake_skopeo_run):
+                rec = mod.promote_staged_index(
+                    reg,
+                    staged,
+                    scout_rec,
+                    {"ghcr": [f"{STAGING_REPO}:sha-aaaaaaaa"]},
+                    receipt_path=Path(tmp) / "receipt.json",
+                )
+            self.assertEqual(rec.destinations["ghcr"][f"{STAGING_REPO}:sha-aaaaaaaa"]["status"], "confirmed")
+            self.assertEqual(rec.destinations["ghcr"][f"{STAGING_REPO}:sha-aaaaaaaa"]["observed_digest"], f_d)
+
+            # 1-byte corruption of index blob must fail closed.
+            (blobs / f_d.split(":", 1)[1]).write_bytes(f_raw + b" ")
+            with self.assertRaises(mod.StagingVerificationError):
+                mod.resolve_oci_layout_index_digest(oci_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

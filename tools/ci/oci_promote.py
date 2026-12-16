@@ -17,11 +17,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -195,6 +199,12 @@ def _extract_provenance_revision(
         raise StagingVerificationError("Empty or missing structured SLSA provenance payload")
 
     cur: Any = prov_doc
+    if (
+        isinstance(cur, dict)
+        and str(cur.get("_type", "")).startswith("https://in-toto.io/Statement/")
+        and isinstance(cur.get("predicate"), dict)
+    ):
+        cur = cur["predicate"]
     if isinstance(cur, dict) and "linux/amd64" in cur and isinstance(cur["linux/amd64"], dict):
         cur = cur["linux/amd64"]
     if isinstance(cur, dict) and "SLSA" in cur and isinstance(cur["SLSA"], dict):
@@ -208,13 +218,16 @@ def _extract_provenance_revision(
         if isinstance(build_def.get("externalParameters"), dict)
         else {}
     )
-    req_args = (
-        ext_params.get("request", {}).get("root", {}).get("request", {}).get("args", {})
-        if isinstance(ext_params.get("request"), dict)
+    req_obj = ext_params.get("request") if isinstance(ext_params.get("request"), dict) else {}
+    root_req_args = (
+        req_obj.get("root", {}).get("request", {}).get("args", {})
+        if isinstance(req_obj.get("root"), dict)
         else {}
     )
-    if not isinstance(req_args, dict):
-        req_args = {}
+    if not isinstance(root_req_args, dict):
+        root_req_args = {}
+    direct_req_args = req_obj.get("args", {}) if isinstance(req_obj.get("args"), dict) else {}
+    req_args = {**direct_req_args, **root_req_args}
     int_params = (
         build_def.get("internalParameters")
         if isinstance(build_def.get("internalParameters"), dict)
@@ -240,11 +253,13 @@ def _extract_provenance_revision(
                 f"SLSA provenance github_repository mismatch: {gh_repo!r} != {expected_repo!r}"
             )
         vcs_src = req_args.get("vcs:source") or vcs.get("source")
-        expected_source = f"https://github.com/{expected_repo}"
-        if isinstance(vcs_src, str) and vcs_src and vcs_src != expected_source:
-            raise StagingVerificationError(
-                f"SLSA provenance vcs.source mismatch: {vcs_src!r} != {expected_source!r}"
-            )
+        expected_source = f"https://github.com/{expected_repo}".rstrip("/").removesuffix(".git").lower()
+        if isinstance(vcs_src, str) and vcs_src:
+            norm_src = vcs_src.rstrip("/").removesuffix(".git").lower()
+            if norm_src != expected_source:
+                raise StagingVerificationError(
+                    f"SLSA provenance vcs.source mismatch: {vcs_src!r} != {expected_source!r}"
+                )
 
     candidates = [
         vcs.get("revision"),
@@ -761,6 +776,267 @@ class CliCveScanner:
         raise CveGateError(f"Unsupported scanner {scanner!r}")
 
 
+def resolve_oci_layout_index_digest(oci_dir: Path) -> str:
+    """Resolve and SHA-256-verify the single OCI image index digest F in a local OCI layout."""
+    index_path = oci_dir / "index.json"
+    if not index_path.is_file():
+        raise StagingVerificationError(f"Missing OCI layout index.json at {index_path}")
+    try:
+        top = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise StagingVerificationError(f"Invalid JSON in {index_path}") from exc
+    manifests = top.get("manifests") if isinstance(top, dict) else None
+    if not isinstance(manifests, list) or len(manifests) != 1 or not isinstance(manifests[0], dict):
+        raise StagingVerificationError(
+            f"Expected exactly 1 root index descriptor in {index_path}, found {len(manifests) if isinstance(manifests, list) else 0}"
+        )
+    digest = _require_digest(str(manifests[0].get("digest", "")), "root OCI index")
+    blob_path = oci_dir / "blobs" / "sha256" / digest.split(":", 1)[1]
+    if not blob_path.is_file():
+        raise StagingVerificationError(f"Missing OCI index blob {blob_path}")
+    actual = "sha256:" + hashlib.sha256(blob_path.read_bytes()).hexdigest()
+    if actual != digest:
+        raise StagingVerificationError(
+            f"OCI index blob digest mismatch: expected {digest}, computed {actual}"
+        )
+    return digest
+
+
+class OciLayoutRegistry:
+    """Local OCI layout inspector + skopeo zero-rebuild exact-digest promoter (ASTRA-120)."""
+
+    def __init__(self, oci_dir: Path, *, authfile: Path | None = None, skopeo_bin: str = "skopeo") -> None:
+        self._oci_dir = oci_dir.resolve()
+        self._authfile = authfile
+        self._skopeo_bin = skopeo_bin
+
+    def _effective_authfile(self) -> Path | None:
+        if self._authfile is not None:
+            return self._authfile if self._authfile.is_file() else None
+        docker_cfg = os.environ.get("DOCKER_CONFIG")
+        if docker_cfg:
+            candidate = Path(docker_cfg) / "config.json"
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _skopeo_auth_args(self) -> list[str]:
+        auth = self._effective_authfile()
+        return ["--authfile", str(auth)] if auth is not None else []
+
+    def _read_verified_blob(self, digest: str) -> bytes:
+        _require_digest(digest, "OCI blob")
+        blob_path = self._oci_dir / "blobs" / "sha256" / digest.split(":", 1)[1]
+        if not blob_path.is_file():
+            raise StagingVerificationError(f"Missing OCI blob {digest} in {self._oci_dir}")
+        raw = blob_path.read_bytes()
+        actual = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if actual != digest:
+            raise StagingVerificationError(
+                f"Corrupted OCI blob {digest}: computed {actual}"
+            )
+        return raw
+
+    def _read_verified_json(self, digest: str) -> dict[str, Any]:
+        raw = self._read_verified_blob(digest)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StagingVerificationError(f"Invalid JSON in OCI blob {digest}") from exc
+        if not isinstance(doc, dict):
+            raise StagingVerificationError(f"Expected JSON object in OCI blob {digest}")
+        return doc
+
+    @staticmethod
+    def _extract_ref_digest(ref: str) -> str:
+        if "@" not in ref:
+            raise StagingVerificationError(f"Expected immutable @sha256 ref, got {ref!r}")
+        return _require_digest(ref.rsplit("@", 1)[1], "OCI ref")
+
+    def inspect_raw(self, ref: str) -> dict[str, Any]:
+        return self._read_verified_json(self._extract_ref_digest(ref))
+
+    def inspect_provenance(self, ref: str) -> dict[str, Any]:
+        index_doc = self.inspect_raw(ref)
+        manifests = index_doc.get("manifests")
+        if not isinstance(manifests, list):
+            raise StagingVerificationError(f"OCI index {ref} has no manifests list")
+        att_digest: str | None = None
+        for entry in manifests:
+            if not isinstance(entry, dict):
+                continue
+            ann = entry.get("annotations") if isinstance(entry.get("annotations"), dict) else {}
+            if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                att_digest = _require_digest(str(entry.get("digest", "")), "attestation manifest")
+                break
+        if att_digest is None:
+            raise StagingVerificationError(f"No attestation-manifest found in local OCI index {ref}")
+        att_doc = self._read_verified_json(att_digest)
+        for layer in att_doc.get("layers", []):
+            if not isinstance(layer, dict):
+                continue
+            if layer.get("mediaType") != "application/vnd.in-toto+json":
+                continue
+            ann = layer.get("annotations") if isinstance(layer.get("annotations"), dict) else {}
+            pred = ann.get("in-toto.io/predicate-type")
+            if isinstance(pred, str) and pred.startswith(SLSA_PREDICATE_PREFIX):
+                layer_digest = _require_digest(str(layer.get("digest", "")), "SLSA provenance layer")
+                return self._read_verified_json(layer_digest)
+        raise StagingVerificationError(f"No SLSA provenance layer found in attestation {att_digest}")
+
+    def inspect_image_config(self, ref: str) -> dict[str, Any] | None:
+        manifest_doc = self.inspect_raw(ref)
+        cfg = manifest_doc.get("config")
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("digest"), str):
+            return None
+        return self._read_verified_json(cfg["digest"])
+
+    def lookup_tag_digest(self, ref: str) -> TagLookupResult:
+        cmd = [self._skopeo_bin, "inspect", "--raw", *self._skopeo_auth_args(), f"docker://{ref}"]
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+        if proc.returncode == 0:
+            if not proc.stdout:
+                return TagLookupResult(status="error", detail=f"Empty raw manifest returned for {ref}")
+            digest = "sha256:" + hashlib.sha256(proc.stdout).hexdigest()
+            return TagLookupResult(status="found", digest=digest)
+        err_text = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        if NOT_FOUND_RE.search(err_text):
+            return TagLookupResult(status="not_found", detail=err_text)
+        return TagLookupResult(status="error", detail=err_text)
+
+    def create_index_tags(self, source_ref: str, target_refs: list[str]) -> None:
+        del source_ref  # Local OCI layout directory is the immutable source of truth.
+        for ref in target_refs:
+            cmd = [
+                self._skopeo_bin,
+                "copy",
+                "--all",
+                "--preserve-digests",
+                *self._skopeo_auth_args(),
+                f"oci:{self._oci_dir}",
+                f"docker://{ref}",
+            ]
+            last_err = ""
+            for attempt in range(1, 4):
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode == 0:
+                    last_err = ""
+                    break
+                last_err = (proc.stderr or proc.stdout or "").strip()
+                if attempt < 3:
+                    time.sleep(3)
+            if last_err:
+                raise OciPromotionError(
+                    f"skopeo copy --all --preserve-digests failed for {ref}: {last_err}"
+                )
+
+
+class OciLayoutCveScanner:
+    """Real CVE scanner targeting the verified local OCI layout (Docker Scout or Trivy)."""
+
+    def __init__(self, oci_dir: Path, trivy_bin: str = "trivy") -> None:
+        self._oci_dir = oci_dir.resolve()
+        self._trivy_bin = trivy_bin
+
+    def _find_verified_amd64_descriptor(self, expected_manifest_digest: str) -> dict[str, Any]:
+        index_digest = resolve_oci_layout_index_digest(self._oci_dir)
+        idx_path = self._oci_dir / "blobs" / "sha256" / index_digest.split(":", 1)[1]
+        idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+        for entry in idx_doc.get("manifests", []):
+            if not isinstance(entry, dict):
+                continue
+            ann = entry.get("annotations") if isinstance(entry.get("annotations"), dict) else {}
+            if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                continue
+            plat = entry.get("platform") if isinstance(entry.get("platform"), dict) else {}
+            if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
+                if entry.get("digest") != expected_manifest_digest:
+                    raise CveGateError(
+                        f"Local OCI layout manifest drifted: {entry.get('digest')!r} != {expected_manifest_digest!r}"
+                    )
+                return entry
+        raise CveGateError(f"Expected linux/amd64 manifest {expected_manifest_digest} not found in {self._oci_dir}")
+
+    def _build_single_manifest_oci_view(self, descriptor: dict[str, Any], view_dir: Path) -> None:
+        view_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self._oci_dir / "oci-layout", view_dir / "oci-layout")
+        os.symlink(self._oci_dir / "blobs", view_dir / "blobs")
+        single_index = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [descriptor],
+        }
+        (view_dir / "index.json").write_text(json.dumps(single_index, indent=2) + "\n", encoding="utf-8")
+
+    def scan(
+        self,
+        scanner: str,
+        target_ref: str,
+        *,
+        expected_manifest_digest: str,
+        platform: str,
+    ) -> ScanReceipt:
+        del target_ref
+        descriptor = self._find_verified_amd64_descriptor(expected_manifest_digest)
+        pinned_target = f"oci-dir://{self._oci_dir}@{expected_manifest_digest}"
+        if scanner == "docker-scout":
+            oci_ref = f"oci-dir://{self._oci_dir}"
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "scout",
+                    "cves",
+                    "--platform",
+                    platform,
+                    "--only-severity",
+                    "critical,high",
+                    "--only-fixed",
+                    "--exit-code",
+                    oci_ref,
+                ],
+                check=False,
+            )
+            verdict = "PASS" if proc.returncode == 0 else "FAIL"
+            return ScanReceipt(
+                scanner="docker-scout",
+                target_ref=pinned_target,
+                scanned_manifest_digest=expected_manifest_digest,
+                platform=platform,
+                verdict=verdict,
+                exit_code=proc.returncode,
+                detail="docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code oci-dir",
+            )
+        if scanner == "trivy":
+            with tempfile.TemporaryDirectory(prefix="unleash-trivy-oci-") as tmp:
+                view_dir = Path(tmp) / "oci"
+                self._build_single_manifest_oci_view(descriptor, view_dir)
+                proc = subprocess.run(
+                    [
+                        self._trivy_bin,
+                        "image",
+                        "--input",
+                        str(view_dir),
+                        "--severity",
+                        "CRITICAL,HIGH",
+                        "--ignore-unfixed",
+                        "--exit-code",
+                        "1",
+                    ],
+                    check=False,
+                )
+            verdict = "PASS" if proc.returncode == 0 else "FAIL"
+            return ScanReceipt(
+                scanner="trivy",
+                target_ref=pinned_target,
+                scanned_manifest_digest=expected_manifest_digest,
+                platform=platform,
+                verdict=verdict,
+                exit_code=proc.returncode,
+                detail="trivy image --input <manifest-M-oci-view> --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1",
+            )
+        raise CveGateError(f"Unsupported scanner {scanner!r}")
+
+
 def _write_github_outputs(values: dict[str, str]) -> None:
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if not gh_out:
@@ -780,7 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_verify = sub.add_parser("verify-and-scan", help="Verify staged index F and scan manifest M")
     p_verify.add_argument("--staging-repo", required=True)
-    p_verify.add_argument("--index-digest", required=True)
+    p_verify.add_argument("--index-digest", default=None)
+    p_verify.add_argument("--oci-layout", default=None)
     p_verify.add_argument("--source-sha", required=True)
     p_verify.add_argument("--expected-repo", default=None)
     p_verify.add_argument("--dockerhub-enabled", choices=["true", "false"], required=True)
@@ -791,25 +1068,44 @@ def main(argv: list[str] | None = None) -> int:
     p_promote.add_argument("--receipt", required=True)
     p_promote.add_argument("--destination", required=True)
     p_promote.add_argument("--tags-csv", required=True)
+    p_promote.add_argument("--oci-layout", default=None)
 
     p_resume = sub.add_parser("resume", help="Resume partial promotion from a saved receipt without rebuild")
     p_resume.add_argument("--receipt", required=True)
     p_resume.add_argument("--expected-sha", default=None)
     p_resume.add_argument("--expected-repo", default=None)
+    p_resume.add_argument("--oci-layout", default=None)
 
     args = parser.parse_args(argv)
-    registry = DockerBuildxRegistry()
+    oci_layout_path = Path(args.oci_layout) if getattr(args, "oci_layout", None) else None
+    registry: RegistryPort = (
+        OciLayoutRegistry(oci_layout_path) if oci_layout_path is not None else DockerBuildxRegistry()
+    )
 
     try:
         if args.cmd == "verify-and-scan":
+            if oci_layout_path is not None:
+                index_digest = resolve_oci_layout_index_digest(oci_layout_path)
+                if args.index_digest and args.index_digest != index_digest:
+                    raise StagingVerificationError(
+                        f"Provided --index-digest {args.index_digest!r} != local OCI layout index {index_digest!r}"
+                    )
+            else:
+                if not args.index_digest:
+                    raise StagingVerificationError("Missing --index-digest (or provide --oci-layout)")
+                index_digest = args.index_digest
             staged = inspect_staged_index(
                 registry,
                 args.staging_repo,
-                args.index_digest,
+                index_digest,
                 args.source_sha,
                 expected_repo=args.expected_repo,
             )
-            scanner = CliCveScanner(trivy_bin=args.trivy_bin)
+            scanner: ScannerPort = (
+                OciLayoutCveScanner(oci_layout_path, trivy_bin=args.trivy_bin)
+                if oci_layout_path is not None
+                else CliCveScanner(trivy_bin=args.trivy_bin)
+            )
             scan = run_cve_gate(
                 scanner,
                 staged,

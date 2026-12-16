@@ -16,6 +16,7 @@ on:
       - "rust-toolchain.toml"
       - "crates/**"
       - "apps/gui-renderer/**"
+      - "tools/ci/oci_promote.py"
       - ".github/workflows/ci.yml"
       - ".github/workflows/container-image.yml"
   release:
@@ -50,7 +51,7 @@ jobs:
       packages: write
     runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.gate.outputs.index_digest }}
       manifest_digest: ${{ steps.gate.outputs.manifest_digest }}
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
       image_ref: ${{ steps.ref.outputs.image_ref }}
@@ -67,7 +68,20 @@ jobs:
           set -euo pipefail
           umask 077
           config_dir="$(mktemp -d "${RUNNER_TEMP}/docker-config.XXXXXXXX")"
+          mkdir -p "${RUNNER_TEMP}/oci" "${RUNNER_TEMP}/oci-dir/unleash"
           printf 'DOCKER_CONFIG=%s\n' "${config_dir}" >> "${GITHUB_ENV}"
+
+      - name: Ensure skopeo for zero-rebuild OCI promotion
+        shell: bash
+        env:
+          ON_GITHUB: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          set -euo pipefail
+          if [[ "${ON_GITHUB}" == "true" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+          fi
+          skopeo --version
 
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
         with:
@@ -104,13 +118,6 @@ jobs:
               echo "Docker Hub secrets not configured; publishing to GHCR only."
             fi
           fi
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Compute immutable tags and OCI metadata
         id: meta
@@ -247,11 +254,21 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
           cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
+          push: false
           provenance: mode=max
           sbom: true
-          # ASTRA-120: single attested build pushed untagged by digest (index F) to GHCR staging.
-          # Zero public diffusion tags are created until manifest M passes attestation + CVE gates.
-          outputs: type=image,name=${{ steps.meta.outputs.ghcr_image }},push=true,push-by-digest=true,name-canonical=true
+          # ASTRA-120: single attested build exported locally as an OCI layout archive (works
+          # identically on NAS docker driver and GitHub-hosted docker-container driver).
+          # Zero public diffusion tags or registry blobs are pushed until manifest M passes
+          # attestation + CVE gates.
+          outputs: type=oci,dest=${{ runner.temp }}/oci/unleash.tar
+
+      - name: Unpack local OCI layout for ASTRA-120 verification & zero-rebuild promotion
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/oci-dir/unleash"
+          tar -xf "${RUNNER_TEMP}/oci/unleash.tar" -C "${RUNNER_TEMP}/oci-dir/unleash"
 
       - name: Login to Docker Hub (optional, after anonymous library/* base pulls)
         if: steps.dockerhub.outputs.enabled == 'true'
@@ -304,7 +321,6 @@ jobs:
         shell: bash
         env:
           GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
-          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
           DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
           DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -319,12 +335,19 @@ jobs:
           fi
           python3 tools/ci/oci_promote.py verify-and-scan \
             --staging-repo "${GHCR_IMAGE}" \
-            --index-digest "${INDEX_DIGEST}" \
+            --oci-layout "${RUNNER_TEMP}/oci-dir/unleash" \
             --source-sha "${GITHUB_SHA}" \
             --expected-repo "${GITHUB_REPOSITORY}" \
             --dockerhub-enabled "${DOCKERHUB_ENABLED}" \
             --trivy-bin "${TRIVY_BIN}" \
             --receipt "${RUNNER_TEMP}/oci-promotion-receipt.json"
+
+      - name: Login to GitHub Container Registry (post-CVE gate)
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Promote verified immutable OCI index F to GHCR
         shell: bash
@@ -334,6 +357,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ci/oci_promote.py promote \
+            --oci-layout "${RUNNER_TEMP}/oci-dir/unleash" \
             --receipt "${RECEIPT_PATH}" \
             --destination ghcr \
             --tags-csv "${GHCR_TAGS}"
@@ -351,6 +375,7 @@ jobs:
             exit 1
           fi
           python3 tools/ci/oci_promote.py promote \
+            --oci-layout "${RUNNER_TEMP}/oci-dir/unleash" \
             --receipt "${RECEIPT_PATH}" \
             --destination dockerhub \
             --tags-csv "${DOCKERHUB_TAGS}"
@@ -362,7 +387,7 @@ jobs:
           GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
           DOCKERHUB_IMAGE: ${{ steps.meta.outputs.dockerhub_image }}
           PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.gate.outputs.index_digest }}
           DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
           set -euo pipefail
@@ -402,7 +427,7 @@ jobs:
           GHCR_REF: ${{ steps.ref.outputs.ghcr_ref }}
           DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
           TAG_NAMES: ${{ steps.meta.outputs.tag_names }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.gate.outputs.index_digest }}
           MANIFEST_DIGEST: ${{ steps.gate.outputs.manifest_digest }}
           ATTESTATION_DIGEST: ${{ steps.gate.outputs.attestation_digest }}
           SCANNER: ${{ steps.gate.outputs.scanner }}

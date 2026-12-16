@@ -223,7 +223,9 @@ class ContainerHardeningTests(unittest.TestCase):
             "ASTRA-120 forbids a second build-push-action step (single attested build only)",
         )
         self.assertNotIn("load: true", text)
-        self.assertIn("push-by-digest=true", text)
+        self.assertIn("type=oci,dest=${{ runner.temp }}/oci/unleash.tar", text)
+        self.assertIn("--oci-layout", text)
+        self.assertIn("skopeo --version", text)
         self.assertIn("provenance: mode=max", text)
         self.assertIn("sbom: true", text)
         self.assertIn("sha256sum -c -", text)
@@ -325,7 +327,7 @@ class ContainerHardeningTests(unittest.TestCase):
         )
         self.assertIn("branches: [main, dev]", workflow_text)
         self.assertIn("dckr_oat_*", workflow_text)
-        self.assertIn("push-by-digest=true", workflow_text)
+        self.assertIn("type=oci,dest=${{ runner.temp }}/oci/unleash.tar", workflow_text)
         self.assertIn("provenance: mode=max", workflow_text)
         self.assertIn("sbom: true", workflow_text)
 
