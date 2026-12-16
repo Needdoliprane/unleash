@@ -57,8 +57,8 @@ pub use authority::{
     authority_lock_held,
 };
 pub use egress::{
-    EgressAuditEvent, EgressError, EgressPolicy, EgressProxy, EgressProxyBinding, normalize_origin,
-    redact_url_for_audit,
+    EgressAuditEvent, EgressError, EgressPolicy, EgressProxy, EgressProxyBinding,
+    UpstreamProxyConfig, normalize_origin, redact_url_for_audit,
 };
 pub use errors::PlatformError;
 pub use fs_qualify::{
