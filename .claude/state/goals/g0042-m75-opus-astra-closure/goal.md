@@ -1,9 +1,10 @@
 # g0042-m75-opus-astra-closure — Mandat Actif 75 : Vérification & Clôture Croisée Audits Opus 5.5 + Astra 6.3 (M69), Qualification Chaos/HA/Live & Retournage Intégral 1080p
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-15T21:14:48+01:00 par l'utilisateur ; outil : Antigravity
-- Branche : `feat/m75-opus-astra-closure-and-full-e2e` ; base : `dev@4ed43ece` (`main@4ed43ece`)
-- Worktree unique : `.claude/worktrees/m75-opus-astra-closure-and-full-e2e`
+- Terminé : 2026-12-16T09:05:00+01:00
+- Branche : `feat/m75-opus-astra-closure-and-full-e2e` (mergée PR #11 `bdc70f19` et supprimée locale + distante ; `ASTRA-120` layout OCI local `786e1505`) ; base : `dev@4ed43ece`
+- Worktree unique : `.claude/worktrees/m75-opus-astra-closure-and-full-e2e` (désenregistré `git worktree prune`)
 - Options : merge=oui (sur `dev` si 100 % tests locaux + CI NAS + vidéos ffprobe + DEV PASS ; promotion `dev → main` uniquement si CI verte + Docker Scout 0C/0H fixable sur le même index OCI + QA PASS GAP=0 ; 0 tag `v*` sans accord explicite de Louis), dry-run=non
 
 ## Objectif reformulé
@@ -20,7 +21,7 @@ Clôturer à 100 % sur le dépôt Unleash les constats des deux audits croisés 
 - [x] **Lot 2D** : Plan Groupe 11 publication OCI par digest exact (`ASTRA-120` build unique attesté + staging digest + scan exact `M` + promotion index `F` + tests unitaires `tools/ci/test_oci_promote.py` + 8 invariants CI NAS préservés) (`d260fce2`).
 - [x] **Lot 3** : Portes locales complètes (fmt, clippy `-D warnings`, doc `-D warnings`, cargo deny, `cargo test --workspace --all-features --locked` + `--doc` + fixtures, Frontend prettier/tsc/eslint/vitest/build, Python `unittest`, SPDX/SBOM, `regen.py`/`validate.py` `0 errors`, `kubectl kustomize`) + revue indépendante `verifier` PASS (`870b1f01`).
 - [x] **Lot 4** : Pilier 3 — Retournage 100 % frais de toute la campagne vidéo 1080p (`53/53` vidéos dont Demo 48 M75 sur `e02ba5dc`, `BUG-M75-01`/`02` corrigés `RED → GREEN`, 0 recyclée, 0 `.webm`, 0 dossier horodaté, 0 `test.skip`, 0 mock `page.route`, `ffprobe` PASS, revue photo `read_file`, 10 fichiers maîtres à jour dont `docs/audit-closure-matrix.md` & `/Volumes/Home/MacStudioData/demo/unleash/audit-closure-matrix.md`).
-- [ ] **Lot 5** : PR → CI NAS verte → merge `dev` → image OCI `ASTRA-120` Scout `0C/0H` fixable → miroir Harbor DEV → Compose local `10/10` → déploiement & qualification live DEV & QA (`verify_k8s_unleash.py`, `verify-k8s-ha.py`, `verify-k8s-logs.py`, `verify-k8s-interconnect.py`) + re-tournage `Demo 20` sur digest `F` → verdict Tampon V1 honnête → promotion conditionnelle `dev → main` (`0` tag `v*`) → nettoyage Git/worktree complet.
+- [x] **Lot 5** : PR #11 (`ci` `49707522064` `5/5`) → merge `dev@bdc70f19` → fix `ASTRA-120` layout OCI local + `skopeo` (`786e1505`, `ci` `49726429044` `5/5`, `container-image` `49726429128` `6/6` Scout `0C/0H` fixable sur `@M`, index `F = sha256:e1cc48fa…`) → miroir Harbor DEV bit-à-bit → Compose local `23/23` & matrice `10/10 PASS` → déploiement & qualification live DEV (`10/10+10b`) & QA (`11/11+10b`, `DEV == QA`), HA (`GAP=0`, `--pod-kill` `conn_err=0`), Logs (`ns=unleash` `invalid=0, leaks=0`), Interconnect DEV/QA `PASS` → re-tournage `Demo 20` sur digest `F` (`53/53 PASS`) → verdict Tampon V1 honnête (`Global REFUSÉ`) → promotion `dev → main` (`0` tag `v*`) → nettoyage Git/worktree complet.
 
 ## Plan
 
@@ -34,4 +35,4 @@ Clôturer à 100 % sur le dépôt Unleash les constats des deux audits croisés 
 | T2D | Plan Groupe 11 (`ASTRA-120`) publication OCI par digest exact | `.github/workflows/container-image.yml`, `tools/ci/`, `tools/test_container_hardening.py` | T1 | `systems-implementer` | `frontier` | `unittest` + 8 invariants NAS | done |
 | T3 | Portes locales complètes + `docs/audit-closure-matrix.md` + revue indépendante | Worktree M75 | T2A..T2D | `verifier` | `frontier` | 100 % PASS local + revue `verifier` PASS | done |
 | T4 | Campagne vidéo 1080p 100 % fraîche (53/53) + `BUG-M75-01`/`02` + revue visuelle | `/Volumes/Home/MacStudioData/demo/unleash/`, `apps/gui-renderer/e2e/`, `tools/e2e/` | T3 | `test-engineer` | `frontier` | `verify_demo_campaign.py` PASS + `read_file` PNG | done |
-| T5 | PR, CI NAS, OCI Scout `0C/0H`, Compose `10/10`, K8s DEV & QA live, HA/Logs/Interconnect, Tampon V1, nettoyage Git | `deploy/k8s/overlays/`, `HANDOFF.md`, Git | T4 | `integrator` | `frontier` | CI verte + DEV/QA PASS + worktree/branches retirés | in_progress |
+| T5 | PR, CI NAS, OCI Scout `0C/0H`, Compose `10/10`, K8s DEV & QA live, HA/Logs/Interconnect, Tampon V1, nettoyage Git | `deploy/k8s/overlays/`, `HANDOFF.md`, Git | T4 | `integrator` | `frontier` | CI verte + DEV/QA PASS + worktree/branches retirés | done |

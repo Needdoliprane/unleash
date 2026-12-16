@@ -31,5 +31,5 @@ configMapGenerator:
 images:
   - name: ghcr.io/needdoliprane/unleash
     newName: docker.io/dolicorp/unleash
-    newTag: sha-2c1faaed
-    digest: sha256:e6cb252d43bf814c05c2b632c4ef2052e8784ece9307439292df0af3ca1d3697
+    newTag: sha-786e1505
+    digest: sha256:e1cc48fa054c525d334abdfa423c0ecd39cdb59580e5465f96254255701e50bf
