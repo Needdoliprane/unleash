@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0045-m83-v1-final — Mandat Actif 83 : Clôture Finale & Tampon V1 (`PREC-003/013/014`, `OPUS-031` U1/U2, `ASTRA-030` P1 & Promotion `dev → main`) — En cours
+
+[Fiche](goals/g0045-m83-v1-final/goal.md) · [Journal](goals/g0045-m83-v1-final/journal.md)
+
 ## Travaux à venir
