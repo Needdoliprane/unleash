@@ -85,6 +85,8 @@ Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worke
 
 Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
 
+Les faits du scénario peuvent arriver en plusieurs fois. Si une garde `exists` attend un fait encore absent, le simulateur laisse le choix en suspens, même si d’autres faits sont fournis. Une clé présente avec la valeur `null` compte comme observée.
+
 La simulation d’un bloc `parallel` s’arrête dès que le seuil de jointure est atteint ou que les branches restantes et indéterminées ne suffisent plus à l’atteindre. Elle conserve le premier code d’échec quand la jointure échoue.
 
 En rejeu, une branche suspendue sur une garde peut encore réussir. Tant que les réussites acquises et les branches en attente peuvent atteindre le seuil, la jointure incomplète demande les faits manquants. Si le seuil devient impossible, le premier échec définitif est conservé.

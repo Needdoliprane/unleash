@@ -1654,13 +1654,19 @@ fn evaluate_projected_guard(
 
     let truth = evaluate_guard(guard, &|path| {
         let raw = path.as_str();
+        if path.root() == unleash_harness::values::Root::Facts {
+            return fixtures
+                .get("facts")
+                .and_then(Value::as_object)
+                .filter(|facts| !facts.is_empty())
+                .and_then(|_| resolve_pointer_value(fixtures, raw))
+                .map_or(ProjectionRead::Unknown, ProjectionRead::Present);
+        }
         let projected = raw
             .strip_prefix("/results")
             .and_then(|path| resolve_pointer_value(loop_results, path));
         if let Some(value) = projected.or_else(|| resolve_pointer_value(fixtures, raw)) {
             ProjectionRead::Present(value)
-        } else if raw.starts_with("/facts/") && !fixtures.contains_key("facts") {
-            ProjectionRead::Unknown
         } else {
             ProjectionRead::Absent
         }
@@ -2736,4 +2742,26 @@ fn t_f006_008_inner_counts_expire_between_rows() {
     let out = simulate_ast_paths(&def, &fixtures, 0, 16);
     assert_eq!(out.status, StoreSimStatus::BoundedPartial);
     assert!(out.trace.get("failure_code").is_none());
+}
+
+#[test]
+fn t_f006_008_partial_facts_do_not_select_an_unobserved_fallback() {
+    let action = m16_batch_body().get("body").unwrap().clone();
+    let body = json!({"id":"route","kind":"choice","cases":[{
+        "when":{"op":"exists","path":"/facts/review/decision"},
+        "then":{"kind":"fail","id":"manual","code":"STOP","message":"manual"}
+    }],"otherwise":action});
+    let def = m16_definition(&body, &json!({"op":"exists","path":"/input/ok"}));
+    let mut fixtures = Map::from_iter([
+        ("input".into(), json!({"ok":true})),
+        ("facts".into(), json!({"review":{"started":true}})),
+    ]);
+    let out = simulate_ast_paths(&def, &fixtures, 0, 8);
+    assert_eq!(out.status, StoreSimStatus::BoundedPartial);
+    assert_eq!(out.trace.get("steps"), Some(&json!([])));
+    fixtures.insert("facts".into(), json!({"review":{"decision":null}}));
+    assert_eq!(
+        simulate_ast_paths(&def, &fixtures, 0, 8).status,
+        StoreSimStatus::Failed
+    );
 }
