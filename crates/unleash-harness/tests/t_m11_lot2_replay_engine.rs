@@ -334,3 +334,41 @@ fn t_m11_2_3_item_results_digest_commits_to_observed_action_outputs() {
         "item_results_digest MUST change when observed action outputs differ for the same input"
     );
 }
+
+#[test]
+fn t_f005_parallel_pending_guard_depends_on_reachable_threshold() {
+    let stop = |id| json!({"id":id,"kind":"fail","code":"STOP","message":"no result"});
+    let pending = json!({"id":"wait","kind":"choice","cases":[{
+        "when":{"op":"eq","path":"/facts/go","value":true},"then":action_node("go")
+    }],"otherwise":stop("declined")});
+    for (join, code) in [
+        ("any_success", "NEED_EVIDENCE"),
+        ("quorum", "NEED_EVIDENCE"),
+        ("all", "CONTRACT_REJECTED"),
+    ] {
+        for pending_first in [false, true] {
+            let mut branches = vec![stop("failed"), pending.clone()];
+            if pending_first {
+                branches.reverse();
+            }
+            let body = if join == "quorum" {
+                branches.push(action_node("backup"));
+                json!({"id":"join","kind":"parallel","join":join,
+                    "required_successes":2,"branches":branches})
+            } else {
+                json!({"id":"join","kind":"parallel","join":join,"branches":branches})
+            };
+            let def = base_workflow(
+                "wf.join.pending",
+                body,
+                json!({"op":"exists","path":"/results/join/status"}),
+            );
+            let err = run_replay_err(&def, "pending");
+            assert_eq!(
+                err.reason_code(),
+                code,
+                "{join} pending_first={pending_first}"
+            );
+        }
+    }
+}

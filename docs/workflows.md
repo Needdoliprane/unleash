@@ -87,6 +87,8 @@ Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empr
 
 La simulation d’un bloc `parallel` s’arrête dès que le seuil de jointure est atteint ou que les branches restantes et indéterminées ne suffisent plus à l’atteindre. Elle conserve le premier code d’échec quand la jointure échoue.
 
+En rejeu, une branche suspendue sur une garde peut encore réussir. Tant que les réussites acquises et les branches en attente peuvent atteindre le seuil, la jointure incomplète demande les faits manquants. Si le seuil devient impossible, le premier échec définitif est conservé.
+
 Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration dans la transaction qui refuse une admission, un démarrage, une observation ou une clôture tardive. Sans effet en attente, le run échoue avec `DEADLINE_EXCEEDED`. Un effet incertain bloque le run et conserve sa place et son bail jusqu’à réconciliation.
 
 Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.

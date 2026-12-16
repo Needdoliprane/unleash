@@ -1605,6 +1605,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let mut branch_outputs = serde_json::Map::new();
         let mut successes = 0_usize;
         let mut first_err: Option<AutomationError> = None;
+        let mut waiting = 0_usize;
+        let mut first_wait = None;
 
         for (idx, branch) in par.branches().enumerate() {
             // Isolation par branche parallèle : chaque branche lit l'instantané pré-parallel.
@@ -1642,11 +1644,14 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                         self.results = pre_results;
                         return Err(err);
                     }
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    if matches!(err, AutomationError::IntermediateGuardUnknown { .. }) {
+                        waiting += 1;
+                        first_wait.get_or_insert(err);
+                    } else {
+                        first_err.get_or_insert(err);
                     }
                     let remaining = total_branches.saturating_sub(idx + 1);
-                    if successes.saturating_add(remaining) < threshold {
+                    if successes + waiting + remaining < threshold {
                         break;
                     }
                 }
@@ -1662,6 +1667,11 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             return Err(AutomationError::UnresolvedEffect { effect_key });
         }
         if successes < threshold {
+            if successes + waiting >= threshold
+                && let Some(pending) = first_wait
+            {
+                return Err(pending);
+            }
             return Err(
                 first_err.unwrap_or_else(|| AutomationError::ContractViolation {
                     reason: format!("jointure parallèle non satisfaite pour `{node_id}`"),
