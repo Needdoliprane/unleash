@@ -9,10 +9,10 @@
  *    pour le MÊME utilisateur W (`Élodie Martin`) :
  *    - Session 1 (Contexte 1) : Workspace B (`ws-rh`, « Ressources Humaines », `allow_public_workspace_read=true`)
  *      -> Badge humain clair (`0` UUID brut), création projet UTF-8 lourd `Élodie 🚀 — « Audit Paie RH »`,
- *      rechargement `F5` + sonde SQLite v35 (`PRAGMA user_version == 35`, `events_total` en hausse).
+ *      rechargement `F5` + sonde SQLite v36 (`PRAGMA user_version == 36`, `events_total` en hausse).
  *    - Session 2 (Contexte 2) : Workspace D (`ws-rd`, « Recherche & Développement »)
  *      -> Badge humain clair (`0` UUID brut), étanchéité totale (0 fuite du projet B),
- *      création projet UTF-8 `Élodie 🚀 — « Prototype R&D IA »`, `F5` + sonde SQLite v35.
+ *      création projet UTF-8 `Élodie 🚀 — « Prototype R&D IA »`, `F5` + sonde SQLite v36.
  * 2. Attaques cross-workspace sur B :
  *    - Ticket signé HMAC v2 pour D rejoué sur B -> HTTP 403 (`0` mutation SQLite B) ;
  *    - En-tête `X-AIGuard-Data-Workspace-Id` altéré vers C -> HTTP 401 (`0` mutation SQLite B).
@@ -626,7 +626,7 @@ test.describe("Demo 34 (Mandat 58) — Boucle Complète B ≠ D, Kill-Switch Chi
       await expect(pageB.locator("body")).not.toContainText(DATA_WS_B);
 
       const dbB0 = probeSqliteStateDir(stateDirB);
-      expect(dbB0.user_version).toBe(35);
+      expect(dbB0.user_version).toBe(36);
       expect(dbB0.integrity_ok).toBe(true);
 
       const projBName = `Élodie 🚀 — « Audit Paie RH ${marker.slice(-4)} »`;
@@ -646,7 +646,7 @@ test.describe("Demo 34 (Mandat 58) — Boucle Complète B ≠ D, Kill-Switch Chi
       await demo.captureStep(
         1,
         "session1-atelier-b-rh-f5-sqlite",
-        "Session 1 (Atelier B · Ressources Humaines) — Badge confiné, projet UTF-8 & F5 vérifié SQLite v35",
+        "Session 1 (Atelier B · Ressources Humaines) — Badge confiné, projet UTF-8 & F5 vérifié SQLite v36",
         { isThumbnail: true },
       );
 
@@ -1123,7 +1123,7 @@ test.describe("Demo 34 (Mandat 58) — Boucle Complète B ≠ D, Kill-Switch Chi
         title:
           "34 — Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 Scopé (Mandat 58)",
         promise:
-          "Preuve E2E 2 sessions parallèles (ws-rh B vs ws-rd D, même utilisateur W) : étanchéité SQLite v35 + F5, Kill-Switch chirurgical coupant B en live (SSE+403) tout en laissant D vivant (+1 projet F5), et sonde réelle `unleash worker llm-relay` mTLS C14 (X-OVPT-Workspace-Id + rejet pré-réseau D/absent).",
+          "Preuve E2E 2 sessions parallèles (ws-rh B vs ws-rd D, même utilisateur W) : étanchéité SQLite v36 + F5, Kill-Switch chirurgical coupant B en live (SSE+403) tout en laissant D vivant (+1 projet F5), et sonde réelle `unleash worker llm-relay` mTLS C14 (X-OVPT-Workspace-Id + rejet pré-réseau D/absent).",
         deploymentMode:
           "Local réel multi-ateliers (2x unleash auto-entrypoint + proxy HMAC v2 Kill-Switch + serveur HTTPS mTLS C14)",
         authProfile: "PersistentConfinedUi HMAC v2 + mTLS C14 Zero-Secret",
@@ -1132,7 +1132,7 @@ test.describe("Demo 34 (Mandat 58) — Boucle Complète B ≠ D, Kill-Switch Chi
         liveRunMarker: marker,
         skipErrorCheck: true,
         zeroCheatProof:
-          "2 vrais binaires unleash auto-entrypoint + 2 SQLite v35 indépendants + vrai serveur mTLS C14 + vrai binaire unleash worker llm-relay (0 mock). 0 mutation sur B lors des rejets 403/401/Kill-Switch, 0 hit TCP C14 sur tentative cross-workspace.",
+          "2 vrais binaires unleash auto-entrypoint + 2 SQLite v36 indépendants + vrai serveur mTLS C14 + vrai binaire unleash worker llm-relay (0 mock). 0 mutation sur B lors des rejets 403/401/Kill-Switch, 0 hit TCP C14 sur tentative cross-workspace.",
       });
     } finally {
       await contextD.close().catch(() => undefined);

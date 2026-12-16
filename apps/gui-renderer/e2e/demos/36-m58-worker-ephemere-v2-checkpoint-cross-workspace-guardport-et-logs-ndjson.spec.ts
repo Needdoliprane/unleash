@@ -26,7 +26,7 @@
  *    - Bascule GuardPort en `require_approval` -> `Créer une sauvegarde` pause en `Approbation requise` ;
  *    - Examen de la demande dans `Sécurité & Garde` : vérification visuelle du badge `Workspace : Ressources Humaines`
  *      à la fois sur la carte et dans le panneau d'examen (`UX-M58-06`, `Effet externe` en français, `0` UUID brut),
- *      approbation humaine avec motif explicite -> Phase 2 GuardPort `allow` -> `Validée`, `F5`, SQLite v35 (`completed >= 1`,
+ *      approbation humaine avec motif explicite -> Phase 2 GuardPort `allow` -> `Validée`, `F5`, SQLite v36 (`completed >= 1`,
  *      `0` worker/réservation orphelin, `0` fuite de secret).
  */
 
@@ -1730,10 +1730,10 @@ test.describe("Démo 36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) 
         { isThumbnail: true },
       );
 
-      // Chapitre 4 : Approbation humaine -> Phase 2 GuardPort Allow -> Sauvegarde Validée + F5 + SQLite v35
+      // Chapitre 4 : Approbation humaine -> Phase 2 GuardPort Allow -> Sauvegarde Validée + F5 + SQLite v36
       await demo.announceChapter(
         4,
-        "Décision Humaine Approuver -> Phase 2 GuardPort & F5 SQLite v35",
+        "Décision Humaine Approuver -> Phase 2 GuardPort & F5 SQLite v36",
       );
       await page.getByRole("button", { name: "Approuver" }).click();
       await expect
@@ -1757,11 +1757,11 @@ test.describe("Démo 36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) 
       await demo.captureStep(
         4,
         "guardport-approved-persisted-f5",
-        "Sauvegarde approuvée en Phase 2 GuardPort v1.1 et vérifiée après F5 dans SQLite v35",
+        "Sauvegarde approuvée en Phase 2 GuardPort v1.1 et vérifiée après F5 dans SQLite v36",
       );
 
       const dbMetrics = probeSqliteStateDir(atelierStateDir);
-      expect(dbMetrics.user_version).toBe(35);
+      expect(dbMetrics.user_version).toBe(36);
       expect(dbMetrics.integrity_ok).toBe(true);
       expect(dbMetrics.backups_completed).toBeGreaterThanOrEqual(1);
       expect(dbMetrics.replay_workers_active).toBe(0);
@@ -1805,7 +1805,7 @@ test.describe("Démo 36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) 
           "36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson.spec.ts",
         liveRunMarker: marker,
         zeroCheatProof:
-          "Aucun mock HTTP : vrai serveur mTLS C12/C15 vérifiant X-Request-Digest RFC 8785, vrais binaires `unleash worker`, vrai serveur GuardPort v1.1 Phase 1/Phase 2 et sonde SQLite v35.",
+          "Aucun mock HTTP : vrai serveur mTLS C12/C15 vérifiant X-Request-Digest RFC 8785, vrais binaires `unleash worker`, vrai serveur GuardPort v1.1 Phase 1/Phase 2 et sonde SQLite v36.",
       });
     } finally {
       if (context) {

@@ -1540,5 +1540,360 @@ fn t_f003_004_sigkill_worker_preserves_durable_counts_and_blocks_unproven_releas
     assert_eq!(durable_counts(&reopened), (1, 1, 1));
 }
 
+#[derive(Default)]
+struct ControlledCheckpointPort {
+    boundaries: std::sync::Mutex<Vec<unleash_daemon::execution_scheduler::ObservedSafeBoundary>>,
+    elapsed: std::sync::Mutex<
+        std::collections::BTreeMap<(InvocationId, ReservationId), std::time::Duration>,
+    >,
+    delivered: std::sync::Mutex<Vec<CheckpointRequest>>,
+}
+
+impl unleash_daemon::execution_scheduler::CheckpointExecutorPort for ControlledCheckpointPort {
+    fn observe_safe_boundaries(
+        &self,
+    ) -> Vec<unleash_daemon::execution_scheduler::ObservedSafeBoundary> {
+        self.boundaries.lock().unwrap().clone()
+    }
+
+    fn observed_request_elapsed(
+        &self,
+        waiting_control: InvocationId,
+        target: ReservationId,
+        requested_authority: unleash_domain::AuthorityGeneration,
+        requested_epoch: unleash_domain::DaemonEpoch,
+        current_authority: unleash_domain::AuthorityGeneration,
+        current_epoch: unleash_domain::DaemonEpoch,
+    ) -> Option<std::time::Duration> {
+        if requested_authority != current_authority || requested_epoch != current_epoch {
+            return None;
+        }
+        self.elapsed
+            .lock()
+            .unwrap()
+            .get(&(waiting_control, target))
+            .copied()
+    }
+
+    fn deliver_checkpoint_request(
+        &self,
+        request: CheckpointRequest,
+        _continuation: &unleash_store::ExecutionContinuation,
+    ) {
+        self.delivered.lock().unwrap().push(request);
+    }
+}
+
+fn empty_budgets(
+    store: &UnleashStore,
+) -> std::collections::BTreeMap<
+    unleash_store::AdmissionUnit,
+    Vec<unleash_store::BudgetReservationRequest>,
+> {
+    store
+        .execution_admission_snapshot(POOL)
+        .unwrap()
+        .queued
+        .into_iter()
+        .map(|candidate| (candidate.unit, vec![]))
+        .collect()
+}
+
+fn make_boundary(
+    store: &UnleashStore,
+    commit: &AdmissionCommit,
+    eligibility: CheckpointEligibility,
+) -> unleash_daemon::execution_scheduler::ObservedSafeBoundary {
+    let cont = store
+        .active_execution_continuation(commit.reservation_id)
+        .unwrap()
+        .unwrap();
+    unleash_daemon::execution_scheduler::ObservedSafeBoundary {
+        reservation_id: commit.reservation_id,
+        authority_generation: cont.authority_generation,
+        daemon_epoch: cont.daemon_epoch,
+        fence: cont.fence,
+        eligibility,
+    }
+}
+
+// ASTRA-033 — Tour automatique relié aux observations d'exécuteur et escalade monotone.
+#[test]
+fn t_astra_033_automatic_checkpoint_turn_and_monotonic_escalation() {
+    use std::time::Duration;
+    use unleash_daemon::execution_scheduler::schedule_turn_with_checkpoint_port;
+
+    let directory = local_test_dir("astra-033-checkpoint-turn").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    let object = seed(&store, false);
+    set_fixture_order(&store);
+
+    // 1) Saturer le pool (5/5) + enfiler un contrôle urgent (invocation 7).
+    let mut seats = Vec::new();
+    for _ in 0..5 {
+        seats.push(schedule_admit_one(&store, object));
+    }
+    assert_eq!(pool_occ(&store), 5);
+    let daemon = store.daemon_state().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            seed_invocation(tx, 7, OTHER_PROJECT, true, object, &daemon, now)
+        })
+        .unwrap();
+    observe(&store, object);
+    let control_id = InvocationId::from_u128(7);
+
+    // 2) Aucun exécuteur préemptible -> 0 demande de checkpoint.
+    let port = ControlledCheckpointPort::default();
+    let t0 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(t0.checkpoint_cursor.is_none());
+    assert!(port.delivered.lock().unwrap().is_empty());
+
+    // 3) Deux cibles à SafeBoundary -> 1er tour persiste & remet la 1re cible uniquement.
+    let target_a = seats.first().unwrap().clone();
+    let target_b = seats.get(1).unwrap().clone();
+    *port.boundaries.lock().unwrap() = vec![
+        make_boundary(&store, &target_a, CheckpointEligibility::SafeBoundary),
+        make_boundary(&store, &target_b, CheckpointEligibility::SafeBoundary),
+    ];
+    let t1 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(t1.checkpoint_cursor.is_some());
+    assert_eq!(
+        pool_occ(&store),
+        5,
+        "la demande seule ne libère jamais de place"
+    );
+    let first_req = *port.delivered.lock().unwrap().first().unwrap();
+    assert_eq!(first_req.waiting_control, control_id);
+
+    // 4) Juste avant le seuil d'escalade (59 s < 60 s) -> aucune 2e demande malgré éligibilité fraîche.
+    observe(&store, object);
+    port.elapsed
+        .lock()
+        .unwrap()
+        .insert((control_id, first_req.target), Duration::from_secs(59));
+    let t2 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(
+        matches!(
+            t2.decision,
+            unleash_scheduler::Decision::Wait {
+                checkpoint: None,
+                ..
+            }
+        ),
+        "t2 doit rester en Wait sans escalade à 59 s: {:?}",
+        t2.decision
+    );
+    assert!(t2.checkpoint_cursor.is_none());
+    assert_eq!(port.delivered.lock().unwrap().len(), 1);
+
+    // 5) Au seuil exact (60 s) -> escalade unique vers une seconde cible distincte.
+    port.elapsed
+        .lock()
+        .unwrap()
+        .insert((control_id, first_req.target), Duration::from_secs(60));
+    let t3 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(t3.checkpoint_cursor.is_some());
+    assert_eq!(port.delivered.lock().unwrap().len(), 2);
+    let second_req = *port.delivered.lock().unwrap().get(1).unwrap();
+    assert_ne!(second_req.target, first_req.target);
+    assert_eq!(pool_occ(&store), 5);
+
+    // 6) Répétition au seuil avec mêmes cibles et éligibilité fraîche -> 0 doublon.
+    observe(&store, object);
+    let t4 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(matches!(
+        t4.decision,
+        unleash_scheduler::Decision::Wait {
+            checkpoint: None,
+            ..
+        }
+    ));
+    assert!(t4.checkpoint_cursor.is_none());
+    assert_eq!(port.delivered.lock().unwrap().len(), 2);
+
+    // 7) Preuve de checkpoint 4 pièces + neutralisation sur target_a -> libère 1 place,
+    //    puis le tour suivant admet le contrôle urgent UNE SEULE fois (occupation <= 5).
+    checkpoint_release_scheduled_unit(&store, &target_a, object);
+    assert_eq!(pool_occ(&store), 4);
+    observe(&store, object);
+    let t5 =
+        schedule_turn_with_checkpoint_port(&store, POOL, empty_budgets(&store), &port).unwrap();
+    assert!(
+        matches!(t5.admission, AdmissionOutcome::Admitted(ref c) if c.unit == unleash_store::AdmissionUnit::Invocation(control_id))
+    );
+    assert_eq!(pool_occ(&store), 5);
+
+    // 8) Changement d'époque interdit l'escalade depuis une durée mesurée dans l'époque précédente.
+}
+
+fn observe_single_unit(
+    store: &UnleashStore,
+    obj: unleash_domain::Sha256Digest,
+    unit: unleash_store::AdmissionUnit,
+    urgency: unleash_store::AdmissionUrgency,
+) {
+    let snap = store.execution_admission_snapshot(POOL).unwrap();
+    let cand = snap.queued.iter().find(|c| c.unit == unit).unwrap();
+    store
+        .record_admission_eligibility(unleash_store::AdmissionEligibilityObservation {
+            evidence_id: next_evidence(),
+            observer_principal_id: "admission-bench".to_owned(),
+            object_hash: obj,
+            unit,
+            unit_revision: cand.revision,
+            urgency,
+            source_revision: snap.source_revision,
+            authority_generation: snap.authority_generation,
+            daemon_epoch: snap.daemon_epoch,
+            valid_until: unleash_domain::TimestampMs::new(i64::MAX),
+        })
+        .unwrap();
+}
+
+fn fill_epoch2_work_seats(
+    store_ep: &UnleashStore,
+    obj_ep: unleash_domain::Sha256Digest,
+) -> Vec<AdmissionCommit> {
+    let d_ep2 = store_ep.daemon_state().unwrap();
+    let mut next_work_id: u128 = 80;
+    let mut seats = Vec::new();
+    while pool_occ(store_ep) < 5 {
+        let id = next_work_id;
+        next_work_id += 1;
+        let d_copy = d_ep2.clone();
+        store_ep
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                seed_invocation(tx, id, PROJECT, false, obj_ep, &d_copy, now)
+            })
+            .unwrap();
+        let unit = unleash_store::AdmissionUnit::Invocation(InvocationId::from_u128(id));
+        observe_single_unit(
+            store_ep,
+            obj_ep,
+            unit,
+            unleash_store::AdmissionUrgency::Ordinary,
+        );
+        let snap_fill2 = store_ep.execution_admission_snapshot(POOL).unwrap();
+        let mut fill_inputs = ExecutionSchedulingInputs::default();
+        fill_inputs.budgets.insert(unit, vec![]);
+        let (out, _) = schedule_execution(store_ep, POOL, snap_fill2.token, fill_inputs).unwrap();
+        let AdmissionOutcome::Admitted(commit) = out else {
+            panic!("attendu admission travail époque 2");
+        };
+        seats.push(*commit);
+    }
+    seats
+}
+
+#[test]
+fn t_astra_033_epoch_change_forbids_cross_epoch_checkpoint_escalation() {
+    use std::time::Duration;
+    use unleash_daemon::execution_scheduler::schedule_turn_with_checkpoint_port;
+
+    let control_id = InvocationId::from_u128(7);
+    let dir_ep = local_test_dir("astra-033-epoch-change").unwrap();
+    let store_ep = UnleashStore::open(StoreConfig::new(dir_ep.path())).unwrap();
+    let (_, prev0, ev0) = enter_recovering_and_emit_event(
+        &store_ep,
+        "boot-033-1",
+        DaemonInstanceId::from_u128(0x00D0_0331),
+    )
+    .unwrap();
+    classify_and_finish_recovery(&store_ep, prev0, ev0.event_id).unwrap();
+    let obj_ep = seed(&store_ep, false);
+    set_fixture_order(&store_ep);
+    let seats_ep: Vec<_> = (0..5)
+        .map(|_| schedule_admit_one(&store_ep, obj_ep))
+        .collect();
+    let d_ep = store_ep.daemon_state().unwrap();
+    store_ep
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            seed_invocation(tx, 7, OTHER_PROJECT, true, obj_ep, &d_ep, now)
+        })
+        .unwrap();
+    observe(&store_ep, obj_ep);
+    let port_ep = ControlledCheckpointPort::default();
+    let replay_seats: Vec<_> = seats_ep
+        .iter()
+        .filter(|c| matches!(c.unit, unleash_store::AdmissionUnit::Replay(_)))
+        .cloned()
+        .collect();
+    assert!(replay_seats.len() >= 2);
+    *port_ep.boundaries.lock().unwrap() = replay_seats
+        .iter()
+        .map(|c| make_boundary(&store_ep, c, CheckpointEligibility::SafeBoundary))
+        .collect();
+    let first_ep =
+        schedule_turn_with_checkpoint_port(&store_ep, POOL, empty_budgets(&store_ep), &port_ep)
+            .unwrap();
+    assert!(first_ep.checkpoint_cursor.is_some());
+    let first_ep_target = port_ep.delivered.lock().unwrap().first().unwrap().target;
+    port_ep
+        .elapsed
+        .lock()
+        .unwrap()
+        .insert((control_id, first_ep_target), Duration::from_secs(120));
+    let (_, prev, ev) = enter_recovering_and_emit_event(
+        &store_ep,
+        "boot-033-2",
+        DaemonInstanceId::from_u128(0x00D0_0332),
+    )
+    .unwrap();
+    classify_and_finish_recovery(&store_ep, prev, ev.event_id).unwrap();
+    assert_eq!(
+        store_ep.daemon_state().unwrap().daemon_epoch,
+        unleash_domain::DaemonEpoch::new(2)
+    );
+    let epoch2_work_seats = fill_epoch2_work_seats(&store_ep, obj_ep);
+    assert_eq!(pool_occ(&store_ep), 5);
+    *port_ep.boundaries.lock().unwrap() = epoch2_work_seats
+        .iter()
+        .map(|c| make_boundary(&store_ep, c, CheckpointEligibility::SafeBoundary))
+        .collect();
+    assert_eq!(
+        store_ep
+            .execution_admission_snapshot(POOL)
+            .unwrap()
+            .checkpoints
+            .len(),
+        1
+    );
+    observe_single_unit(
+        &store_ep,
+        obj_ep,
+        unleash_store::AdmissionUnit::Invocation(control_id),
+        unleash_store::AdmissionUrgency::UrgentControl,
+    );
+    let after_ep =
+        schedule_turn_with_checkpoint_port(&store_ep, POOL, empty_budgets(&store_ep), &port_ep)
+            .unwrap();
+    assert!(matches!(
+        after_ep.decision,
+        unleash_scheduler::Decision::Wait {
+            checkpoint: None,
+            ..
+        }
+    ));
+    assert!(after_ep.checkpoint_cursor.is_none());
+    assert_eq!(port_ep.delivered.lock().unwrap().len(), 1);
+
+    let epoch2_cont = store_ep
+        .active_execution_continuation(epoch2_work_seats.first().unwrap().reservation_id)
+        .unwrap()
+        .unwrap();
+    let mut forged = std::collections::BTreeMap::new();
+    forged.insert(first_ep_target, Duration::from_secs(120));
+    let writer_err = store_ep
+        .request_execution_checkpoint_with_elapsed(control_id, epoch2_cont, forged)
+        .unwrap_err();
+    assert!(matches!(writer_err, StoreError::InvalidArgument { .. }));
+}
+
 #[path = "support/worker_interruption_scenarios.rs"]
 mod worker_interruption_scenarios;

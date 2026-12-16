@@ -513,6 +513,9 @@ pub const READ_ONLY_RECOVERY_CAPABILITY: &str = "read_only_recovery_v1";
 /// [`IpcTraceContextFrame`] immédiatement avant une requête, commande ou souscription.
 pub const TRACE_CONTEXT_CAPABILITY: &str = "trace_context_v1";
 
+/// Extension optionnelle de la trame de corrélation pour le workspace métier.
+pub const TRACE_CONTEXT_WORKSPACE_CAPABILITY: &str = "trace_context_workspace_v1";
+
 /// Contexte de corrélation bout-en-bout (`X-Request-ID` + W3C `traceparent`) transmis sur le socket Unix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -529,6 +532,9 @@ pub struct IpcTraceContext {
     /// Identifiant tenant non-PII (UUID ou slug), le cas échéant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Contexte de télémétrie du workspace métier, transmis après négociation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// Trame IPC opt-in propagée en pipeline avant `QueryEnvelope`, `CommandEnvelope` ou

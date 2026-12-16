@@ -1067,6 +1067,13 @@ impl UnleashDaemon {
         let wal_maintenance_handle =
             spawn_wal_maintenance_scheduler(Arc::downgrade(&state), wal_stop_rx);
 
+        let (connector_watch_stop_tx, connector_watch_stop_rx) = watch::channel(false);
+        let connector_watch_handle =
+            crate::connector_runtime::ConnectorWatchRunner::spawn_watch_scheduler(
+                Arc::downgrade(&state),
+                connector_watch_stop_rx,
+            );
+
         let started_event_id = started_ev.event_id;
         let has_recovery_gate = config.recovery_gate.is_some();
         let mut backup_start_tx = Some(backup_start_tx);
@@ -1118,6 +1125,8 @@ impl UnleashDaemon {
             backup_scheduler_handle: Some(backup_scheduler_handle),
             wal_stop_tx,
             wal_maintenance_handle: Some(wal_maintenance_handle),
+            connector_watch_stop_tx,
+            connector_watch_handle: Some(connector_watch_handle),
         });
 
         let handle = DaemonHandle {
@@ -1368,6 +1377,8 @@ struct DrainCoordinatorParams {
     backup_scheduler_handle: Option<tokio::task::JoinHandle<()>>,
     wal_stop_tx: watch::Sender<bool>,
     wal_maintenance_handle: Option<tokio::task::JoinHandle<()>>,
+    connector_watch_stop_tx: watch::Sender<bool>,
+    connector_watch_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -1659,6 +1670,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         let mut recovery_opt = params.recovery_handle;
         let mut backup_scheduler_opt = params.backup_scheduler_handle;
         let mut wal_maintenance_opt = params.wal_maintenance_handle;
+        let mut connector_watch_opt = params.connector_watch_handle;
         let mut stopped_report = None;
         let mut cleanup_failure: Option<String> = None;
 
@@ -1686,8 +1698,12 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                 .await;
                 let _ = params.backup_stop_tx.send(true);
                 let _ = params.wal_stop_tx.send(true);
+                let _ = params.connector_watch_stop_tx.send(true);
                 if let Some(wal_handle) = wal_maintenance_opt.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), wal_handle).await;
+                }
+                if let Some(watch_handle) = connector_watch_opt.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
                 }
                 if let Some(recovery_handle) = recovery_opt.take()
                     && let Err(error) = recovery_handle.await
@@ -1859,6 +1875,9 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         }
         if let Some(wal_handle) = wal_maintenance_opt.take() {
             wal_handle.abort();
+        }
+        if let Some(watch_handle) = connector_watch_opt.take() {
+            watch_handle.abort();
         }
         if let Some(state) = &resources.state {
             state.mark_draining();

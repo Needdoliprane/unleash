@@ -136,7 +136,7 @@ CATALOGUE_DEMOS = [
     ("22-workspaces-metier-moindre-privilege-m55", "22 — Moindre Privilège Workspaces Métier (Mandat 55 : Proxy AI-Guard v2 & OIDC `affectation`)", "22-workspaces-metier-moindre-privilege-m55.spec.ts", "Confinement par workspace métier (`ovpt.workspaces.v1`) : badge humain `Direction Financière` (0 UUID), rejet `403` cross-workspace & `401` HMAC v2 altéré + OIDC PKCE/JWKS via `affectation` sans `groups` bloquant `403` mutation et SSE"),
     ("23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite", "23 — Chaos Live : `SIGKILL` `unleashd`, Reprise SSE Automatique & Intégrité SQLite", "23-chaos-redemarrage-unleashd-reprise-sse-et-integrite-sqlite.spec.ts", "Kill brutal `SIGKILL` d'`unleashd` en plein affichage Web (`/healthz` `200 → 503 → 200`), zéro crash React, redémarrage sur le même socket `0600`, `F5` intact & sonde SQLite `PRAGMA integrity_check == ok`"),
     ("24-souverainete-local-pro-et-politique-forbidden-sans-nuage", "24 — Souveraineté Locale (`local_only`), `model_policy=forbidden` & Sentinelle TCP `0` Hit Cloud", "24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts", "Garde-fou anti-fuite `?key=` Google Gemini (`INV-052`), profils `local_only` sans repli cloud, exécution déterministe `model_policy=forbidden` (`model_calls_delta = 0`) & sentinelle TCP prouvant `0` connexion cloud sortante"),
-    ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports & CLI M55 Fail-Closed", "25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu.spec.ts", "Navigation 100 % clavier alignée TUI (`1..0`, `⌘K`, `Escape`), révision inline `ReviseProject` + `F5`, `CreateReportSnapshot` + `CompareReports`, audit DOM WCAG (`0` bouton sans nom, Sombre + Zoom `125 %` `0 px` overflow), refus CLI binaires Mandat 55 & SQLite v35"),
+    ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports & CLI M55 Fail-Closed", "25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu.spec.ts", "Navigation 100 % clavier alignée TUI (`1..0`, `⌘K`, `Escape`), révision inline `ReviseProject` + `F5`, `CreateReportSnapshot` + `CompareReports`, audit DOM WCAG (`0` bouton sans nom, Sombre + Zoom `125 %` `0 px` overflow), refus CLI binaires Mandat 55 & SQLite v36"),
     ("25-chat-xss-sanitization-export-markdown-et-palette-cmdk", "25b — Sécurité Chat Anti-XSS Markdown, Palette `⌘K` & Export Propre", "25-chat-xss-sanitization-export-markdown-et-palette-cmdk.spec.ts", "Charges XSS (`<script>`, `onerror`, `javascript:`) neutralisées dans un vrai dialogue OpenAI (`0` exécution), navigation clavier `⌘K`, export Markdown & `F5`"),
     ("26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre", "26 — Stress Multi-Onglets SSE : Sync Temps Réel, Plafond `429` & Libération", "26-multi-onglets-sse-plafond-concurrence-et-deconnexion-propre.spec.ts", "2 vrais onglets Chromium synchronisés temps réel via SSE sans `F5`, rejet propre `HTTP 429` au 3e flux (`max_concurrent_sse=2`), puis libération immédiate du slot (`200 OK`) à la fermeture"),
     ("27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation", "27 — Cycle Ingénieur Workflow : Création Manuelle, Duplication & Édition à Chaud", "27-workflow-edition-chaude-clonage-diff-et-assistant-ia-reparation.spec.ts", "Création manuelle d'un brouillon *Astérive* dans l'éditeur visuel (zéro import JSON), ajout/duplication d'étape à chaud, sauvegarde & persistance `F5` SQLite"),
@@ -146,7 +146,7 @@ CATALOGUE_DEMOS = [
     ("31-redteam-web-live-413-csrf-origin-et-en-tetes-csp", "31 — Red-Team HTTP Live : CSP, `403` Origin/CSRF, `413` & Continuité", "31-redteam-web-live-413-csrf-origin-et-en-tetes-csp.spec.ts", "Vraies requêtes adversaires contre `unleash-web` : CSP/XFO/nosniff, `401` anonyme, `403` Origin forgé & CSRF manquant, `413` sans TCP RST et panneau Santé/Sécurité intact"),
     ("32-orchestration-objectifs-missions-hierarchie-agents-et-jauge", "32 — Orchestration Complète : Objectifs, Missions, Hiérarchie `N+2/N+1/N` & Jauge `5/50`", "32-orchestration-objectifs-missions-hierarchie-agents-et-jauge.spec.ts", "Parcours complet Vue d'ensemble Recharts, jauge d'admission `5/50`, Missions & Échanges, arbre hiérarchique `N+2/N+1/N` et persistance `F5` SQLite"),
     ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "33 — Sauvegarde Durable SHA-256, Maintenance & Rapports d'Audit", "33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports.spec.ts", "Opérations Jour-2 live : déclenchement sauvegarde durable SHA-256, instantané d'audit Rapports structuré, persistance `F5` et contrôle intégrité SQLite WAL"),
-    ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "34 — Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 Scopé (M58)", "34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14.spec.ts", "2 Ateliers persistants parallèles (ws-rh B vs ws-rd D, même utilisateur W), étanchéité SQLite v35 + `F5`, Kill-Switch chirurgical coupant B (SSE+403) tout en laissant D vivant (+1 projet `F5`) & sonde réelle `unleash worker llm-relay` mTLS C14 (`X-OVPT-Workspace-Id` + 0 hit TCP sur override D)"),
+    ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "34 — Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 Scopé (M58)", "34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14.spec.ts", "2 Ateliers persistants parallèles (ws-rh B vs ws-rd D, même utilisateur W), étanchéité SQLite v36 + `F5`, Kill-Switch chirurgical coupant B (SSE+403) tout en laissant D vivant (+1 projet `F5`) & sonde réelle `unleash worker llm-relay` mTLS C14 (`X-OVPT-Workspace-Id` + 0 hit TCP sur override D)"),
     ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "35 — OIDC Multi-Entreprises (`groups` vs `affectation`), Viewer & Révocation Live Deny-Wins (M58)", "35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts", "3 contextes OIDC PKCE/JWKS parallèles : Entreprise A (`groups` + filtre anti-bruit `VPN_*`), Entreprise B (`affectation`, 0 `groups`), Auditrice `unleash-viewer` (retour front Session 1 + `403`, 0 mutation) & révocation immédiate Deny-Wins (`session_revocation_file` -> `401` instantané)"),
     ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) & Approbation GuardPort v1.1 Scopée `ws-rh` (M58)", "36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson.spec.ts", "Cycle complet `unleash worker {pair,run,resume}` mTLS C12/C15 (Pod 1 `ws-rh` B, double refus fail-closed Pod 2 `ws-rd` D, Pod 2 B `Allow`/`exit 7`/`Deny`) + Atelier confiné `ws-rh` affichant le badge Workspace sur carte & panneau d'examen GuardPort v1.1 (`UX-M58-06`)"),
     ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle Missions & Publication Studio (M58)", "37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts", "Preuve de l'autorité unique : `unleash` CLI -> GUI SSE live sans `F5`, adoption vrai dépôt Git (`WorkspaceAddForm`) + diff CodeMirror dynamique, cycle Missions (`Assign`/`Pause`/`Resume` + échange UTF-8) & chaîne complète Découverte -> `PublishSkillVersion`"),
@@ -155,11 +155,12 @@ CATALOGUE_DEMOS = [
     ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "40 — Hiérarchie Agents `N+2 → N+1 → N`, Gouvernance Live, Conflit 2 Onglets `409` & `MissionDependencies` (M58 v4)", "40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts", "Rôle publié + création manuelle `N+2`/`N+1`/`N` dans `Agents`, `SuspendSubject` -> `F5` -> `ResumeSubject` -> `RevokeSubject`, conflit optimiste 2 onglets (`expected_revision` -> `409 REVISION_CONFLICT`, 0 résurrection) & `MissionDependencies` (`m1 → m2` + rejet cycle `DependencyCycle`)"),
     ("41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live", "41 — Shards `ADR-26` (`unleash worker batch` mTLS C12 : `DLQ`, Circuit-Breaker, Reprise, Fencing) & Atelier `ws-rh` (M58 v4)", "41-m58-worker-batch-adr26-dlq-circuit-breaker-et-confinement-workspace-live.spec.ts", "Pipeline mTLS C12 `/shard-context` -> `/item-commit` -> `/batch-report` avec `X-Request-Digest` RFC 8785 : isolation `DLQ` + `outcome_unknown`, ouverture réelle du circuit-breaker (`0` item exécuté après bascule), reprise `--resume-after-index`, fencing `409`, rejet cross-tenant & Atelier confiné `ws-rh` Budgets/Capacité"),
     ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "42 — Parité Triple-Client (`CLI` + `TUI` PTY + `Web`), Supply-Chain Ed25519 (`ADR-14`), Connecteurs & Budgets USD (M58 v4)", "42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts", "Preuve `INV-002` (CLI + TUI Ratatui en PTY réel + Web UI sur le même `unleashd`), `unleash update check` Ed25519 RFC 8785 (valide/tamper 1-bit/downgrade/canal), `Connecteurs`, plafond USD global Recharts & cycle `DeprecateSkillVersion` -> `RevokeSkillVersion` -> `CreateRoleDraft` + `F5`"),
-    ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "43 — Terminal PTY Multi-Clients, Lease Fencing (`1→2`), `ResizeTerminal` & `StopProcess` (F010 · M58 v5)", "43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts", "Vrai PTY `unleash-process-host` (`/bin/sh -i`) : bail Session 1 (`fence1`), `ResizeTerminal` `36×120`, `SendTerminalInput` Unicode, reprise de bail Session 2 (`fence2 > fence1`) rejetant `409 STALE_FENCE` sur le bail périmé (`0` injection), `ReleaseTerminal` & `StopProcess` persisté après `F5` SQLite v35"),
-    ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "44 — Intention → Normalisation RFC 8785 → `ExportBundle` → `ExportReport` & `RepairAutomation` (`BUG-M58-07` · M58 v5)", "44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation.spec.ts", "`DraftWorkflowFromIntent` + `NormalizeWorkflowDraft` RFC 8785, `ExportBundle` + `ReadArtifact` (`0` fuite canari `INV-052`), `ExportReport` Markdown & JSON, et `RepairAutomation` live depuis `Rapports` prouvant **`BUG-M58-07`** corrigé (`source_automation_version_id`) + `F5` SQLite v35"),
+    ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "43 — Terminal PTY Multi-Clients, Lease Fencing (`1→2`), `ResizeTerminal` & `StopProcess` (F010 · M58 v5)", "43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts", "Vrai PTY `unleash-process-host` (`/bin/sh -i`) : bail Session 1 (`fence1`), `ResizeTerminal` `36×120`, `SendTerminalInput` Unicode, reprise de bail Session 2 (`fence2 > fence1`) rejetant `409 STALE_FENCE` sur le bail périmé (`0` injection), `ReleaseTerminal` & `StopProcess` persisté après `F5` SQLite v36"),
+    ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "44 — Intention → Normalisation RFC 8785 → `ExportBundle` → `ExportReport` & `RepairAutomation` (`BUG-M58-07` · M58 v5)", "44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation.spec.ts", "`DraftWorkflowFromIntent` + `NormalizeWorkflowDraft` RFC 8785, `ExportBundle` + `ReadArtifact` (`0` fuite canari `INV-052`), `ExportReport` Markdown & JSON, et `RepairAutomation` live depuis `Rapports` prouvant **`BUG-M58-07`** corrigé (`source_automation_version_id`) + `F5` SQLite v36"),
     ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "45 — Réaffectation Agent, `GetVersionDiff`/`Usages`, `RetireWorktree`, `PurgeHistory` & `StopDaemon` (M58 v5)", "45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop.spec.ts", "`ReviseGoal` + `RequestAgentReassignment` (`Mission 1 → Mission 2`, `UX-M58-09`), `GetVersionDiff` `v1 → v2` + `ListVersionUsages`, vrai `RetireWorktree` supprimant le worktree sur disque (`existsSync == false`), `PurgeHistory` + `StopDaemon` gracieux (`exitCode === 0`) et redémarrage zéro-perte `F5`"),
-    ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "46 — Décisions Gouvernées, Déclassification, Garde Épistémique `INV-029` & Parité (`UX-M58-10` · M58 v5)", "46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees.spec.ts", "Garde épistémique `INV-029` (`403 FORBIDDEN_GUI_OPERATIONS` sur `RecordClaim`/`RecordObservation`/`RecordJudgment`), `RecordDeclassificationDecision` (F012), `UX-M58-10` (`État · En attente`), `ReviseMission` + `RecordMissionDecision` confirmé en UI + `Commandes avancées` (`ParityOperationDrawer`) + `F5` SQLite v35"),
+    ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "46 — Décisions Gouvernées, Déclassification, Garde Épistémique `INV-029` & Parité (`UX-M58-10` · M58 v5)", "46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees.spec.ts", "Garde épistémique `INV-029` (`403 FORBIDDEN_GUI_OPERATIONS` sur `RecordClaim`/`RecordObservation`/`RecordJudgment`), `RecordDeclassificationDecision` (F012), `UX-M58-10` (`État · En attente`), `ReviseMission` + `RecordMissionDecision` confirmé en UI + `Commandes avancées` (`ParityOperationDrawer`) + `F5` SQLite v36"),
     ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "47 — Studio Rôle Canonique Guidé (`N+2`), Zéro UUID & Délégation Directe (`UX-M74-01..03` · M74)", "47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts", "Fermeture `UX-M58-08` (`UX-M74-02`) : création guidée `N+2` `unleash.role.v1` dans `Atelier Compétences`, aperçu sans UUID brut (`UX-M74-01`), délégation directe d'agent `N+2` + `F5` + 2e session & sauvegarde affichant `Lignée : Courante` (`UX-M74-03`)"),
+    ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "48 — Clôture M75 Opus 5.5 + Astra 6.3 : SQLite v36, HA Sessions v2, Révocation Confirmée/Dégradée & Persist-Sync", "48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts", "Preuve E2E Mandat 75 : SQLite v36 (`ASTRA-023`/`035` PK composite `for_each_cursors(step_id, loop_id)` + `data_revision_ref`/`item_results_ref`), `persist-sync` `COMPLETE.json` (`ASTRA-135`), registre partagé v2 `last_activity` entre Pod A & Pod B (`ASTRA-143`), déconnexion confirmée (`401` Pod B) vs panne registre dégradée avec notice UI honnête & vidange auto (`ASTRA-144`) + `SIGTERM` gracieux (`ASTRA-134`)"),
 ]
 
 
@@ -1718,15 +1719,24 @@ def verify_live_chat_message(client: WebClient, csrf: str, *, project_id: str, p
 def export_oidc_storage_state(tmp_root: Path) -> tuple[Path | None, Path | None, Path | None, str | None, Any]:
     handoff_path = OVPT_OPS_ROOT / ".state" / "clients" / "unleash" / "handoff.json"
     ca_path = OVPT_OPS_ROOT / ".state" / "public" / "ca.crt"
-    if not handoff_path.is_file() or not ca_path.is_file() or not DEFAULT_CERT_EXPORT.is_file():
+    if not handoff_path.is_file() or not ca_path.is_file():
         return None, None, None, None, None
+    proxy_cert_path = DEFAULT_CERT_EXPORT
+    if not proxy_cert_path.is_file():
+        # Si `/tmp` a été purgé (redémarrage hôte), récupérer le certificat feuille actif du proxy local.
+        try:
+            pem = ssl.get_server_certificate(("127.0.0.1", 17434), timeout=5)
+            proxy_cert_path = tmp_root / "unleash-proxy.crt"
+            proxy_cert_path.write_text(pem, encoding="utf-8")
+        except OSError:
+            return None, None, None, None, None
 
     users = {
         u["username"]: u
         for u in json.loads(handoff_path.read_text(encoding="utf-8")).get("test_users", [])
         if isinstance(u, dict) and u.get("username") and u.get("password")
     }
-    ssl_ctx = make_strict_ssl_context(ca_path, DEFAULT_CERT_EXPORT)
+    ssl_ctx = make_strict_ssl_context(ca_path, proxy_cert_path)
     host_ip_map = {
         "unleash.ovpt.localhost": "127.0.0.1",
         "unleash-a.ovpt.localhost": "127.0.0.1",
@@ -2180,7 +2190,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Création projet + ReviseProject inline (nom & mandat) + relecture après F5"),
             "B3": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Refus fail-closed CLI binaires M55 (aifm_workflow sans WS + divergence AIGUARD/AIFM)"),
             "B4": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "Audit DOM WCAG réel (0 bouton sans nom accessible) + Mode Sombre & Zoom 125 % 0 px overflow"),
-            "B5": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "CreateReportSnapshot + CompareReports structuré & intégrité SQLite v35 (0 worker bloqué)"),
+            "B5": ("25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu", "CreateReportSnapshot + CompareReports structuré & intégrité SQLite v36 (0 worker bloqué)"),
             "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Audit multi-sessions OIDC (opérateur A/B + auditrice viewer lecture seule) avec 0 secret loggé"),
         },
     },
@@ -2289,14 +2299,14 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("17-sauvegardes-maintenance-missions-et-accessibilite", "Garde-fous d'intégrité SHA-256 et validation avant restauration"),
             "B4": ("10-ledger-audit-et-isolation-web", "Zéro secret exposé dans les instantanés d'audit & isolation viewer 403"),
             "B5": ("33-sauvegarde-sha256-validation-maintenance-et-comparaison-rapports", "Rechargement F5 & contrôle intégrité SQLite WAL (events_total > 0)"),
-            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Sondes SQLite v35 indépendantes par Atelier (B vs D) + 0 secret dans les journaux"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Sondes SQLite v36 indépendantes par Atelier (B vs D) + 0 secret dans les journaux"),
         },
     },
     {
         "feature_id": "F-M58-KILLSWITCH-C14",
         "feature": "Boucle Complète B ≠ D, Kill-Switch Chirurgical AI-Guard & Relais C14 mTLS (M58)",
         "branches": {
-            "B1": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "2 Ateliers parallèles (ws-rh B & ws-rd D, même utilisateur W) + projets UTF-8 + F5 SQLite v35"),
+            "B1": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "2 Ateliers parallèles (ws-rh B & ws-rd D, même utilisateur W) + projets UTF-8 + F5 SQLite v36"),
             "B2": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Poursuite des mutations sur Atelier D après coupure chirurgicale de B (+1 projet persisté F5)"),
             "B3": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Rejet pré-réseau unleash worker llm-relay sur divergence D ou mode aifm_workflow sans WS (0 hit TCP)"),
             "B4": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Rejeu ticket signé D sur B -> 403 & HMAC altéré C -> 401 (0 mutation SQLite B)"),
@@ -2308,7 +2318,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
         "feature_id": "F-M58-OIDC-DENY-WINS",
         "feature": "OIDC Multi-Entreprises (groups vs affectation), Viewer & Révocation Deny-Wins (M58)",
         "branches": {
-            "B1": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 1 Entreprise A via groups + filtre VPN_* -> création projet UTF-8 + F5 SQLite v35"),
+            "B1": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 1 Entreprise A via groups + filtre VPN_* -> création projet UTF-8 + F5 SQLite v36"),
             "B2": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 2 Entreprise B via affectation (0 groups) -> bascule ws-ops-beryl 200 OK"),
             "B3": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Filtres anti-bruit workspace_deny_patterns (VPN_*, offline_access) vérifiés sur claims OIDC réels"),
             "B4": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Session 3 viewer lecture seule (retour front Session 1 + bandeau + 403 mutation, 0 écriture)"),
@@ -2324,7 +2334,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Reprise Pod 2 légitime sur ws-rh (1 seul effet) & variante refusée HTTP 403 (0 effet externe)"),
             "B3": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Validation RFC 8785 X-Request-Digest mTLS C12/C15, 0 secret dans stdout & Effet externe traduit en français"),
             "B4": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Double refus fail-closed reprise cross-workspace Pod 2 ws-rd D (avec & sans journal local, 0 hit Tool Proxy)"),
-            "B5": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Rejeu dupliqué Pod 2 bloqué exit 7 (0 deuxième effet) & sauvegarde approuvée persistée après F5 SQLite v35"),
+            "B5": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Rejeu dupliqué Pod 2 bloqué exit 7 (0 deuxième effet) & sauvegarde approuvée persistée après F5 SQLite v36"),
             "B6": ("36-m58-worker-ephemere-v2-checkpoint-cross-workspace-guardport-et-logs-ndjson", "Badge Workspace : Ressources Humaines vérifié sur carte & panneau d'examen GuardPort v1.1 (UX-M58-06, 0 UUID brut)"),
         },
     },
@@ -2337,7 +2347,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Validation brouillon compétence & reçu de découverte obligatoire avant publication (0 contournement)"),
             "B4": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Autorité unique socket Unix 0600 partagée par CLI + unleash-web & STRICT_CSP sur CodeMirror MergeView"),
             "B5": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Diff CodeMirror rafraîchi à chaud après modification disque & persistance complète F5 + CLI status/recovery"),
-            "B6": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Garde workspace_guard.rs ws-rh/ALLOW_PUBLIC_READ auditée en diff live & 0 worker/réservation orphelin SQLite v35"),
+            "B6": ("37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet", "Garde workspace_guard.rs ws-rh/ALLOW_PUBLIC_READ auditée en diff live & 0 worker/réservation orphelin SQLite v36"),
         },
     },
     {
@@ -2348,7 +2358,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Annulation à chaud du Run B en vol pendant que Runs A & C complètent 100 % sans erreur"),
             "B3": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Validation cryptographique SHA-256 du manifeste de sauvegarde & delta CompareReports sans UUID/JSON brut"),
             "B4": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Respect strict des bornes d'admission globale INV-035 (5/50) sans sixième place cachée"),
-            "B5": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "0 worker actif et 0 réservation d'admission bloquée dans SQLite v35 après stress 3 runs + hot-cancel + F5"),
+            "B5": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "0 worker actif et 0 réservation d'admission bloquée dans SQLite v36 après stress 3 runs + hot-cancel + F5"),
             "B6": ("38-m58-stress-multi-runs-concurrents-jauge-5-50-annulation-chaud-backup-et-compare-reports", "Comparaison structurée Avant/Après auditable sur les exécutions et sauvegardes du ledger d'autorité"),
         },
     },
@@ -2360,7 +2370,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Cycle complet Actions à réconcilier : ReconcileAction (unknown) -> ResolveActionOutcome (abandon_effect) -> 0 en attente après F5"),
             "B3": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Verrou .git/refs/heads/integration.lock provoquant un GitOutcomeUnknown authentique sans corruption du dépôt"),
             "B4": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "INV-026/INV-027 : refus fail-closed de tout retry aveugle sur issue inconnue + confirmation explicite avant ResolveActionOutcome & RestoreBackup"),
-            "B5": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "RestoreBackup -> remise exclusive sûre (read_only_recovery) sans écrasement silencieux + SQLite v35 0 worker orphelin"),
+            "B5": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "RestoreBackup -> remise exclusive sûre (read_only_recovery) sans écrasement silencieux + SQLite v36 0 worker orphelin"),
             "B6": ("39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover", "Traçabilité complète des actions externes, candidats Git et sauvegardes dans le ledger SQLite d'autorité"),
         },
     },
@@ -2373,7 +2383,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "RequestDependency valide (m1 -> m2) inspecté dans MissionDependencies + rejet cycle inverse m2 -> m1 (DependencyCycle)"),
             "B4": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Révocation irréversible d'un agent N (0 résurrection possible sur révision périmée)"),
             "B5": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Conflit optimiste réel entre 2 onglets concurrents (expected_revision périmée -> HTTP 409 REVISION_CONFLICT)"),
-            "B6": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Cloisonnement hiérarchique par projet et rôle publié gouverné dans le ledger SQLite v35"),
+            "B6": ("40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets", "Cloisonnement hiérarchique par projet et rôle publié gouverné dans le ledger SQLite v36"),
         },
     },
     {
@@ -2396,7 +2406,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Cycle complet Studio : DeprecateSkillVersion -> RevokeSkillVersion -> CreateRoleDraft + plafond USD global 25,00 $US + F5"),
             "B3": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "ADR-14 / Q-16 : unleash update check Ed25519 valide PASS, rejet 1-bit tamper, rejet downgrade 0.9.0 & rejet canal beta sur stable"),
             "B4": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Connecteurs documentaires (scopes lisibles FR, 0 secret en clair) & TUI q quitte sans arrêter le daemon"),
-            "B5": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Persistance F5 confirmée sur compétence révoquée, brouillon de rôle et budget USD global (SQLite v35 0 orphelin)"),
+            "B5": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Persistance F5 confirmée sur compétence révoquée, brouillon de rôle et budget USD global (SQLite v36 0 orphelin)"),
             "B6": ("42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519", "Unicité du ledger d'autorité partagé entre 3 interfaces indépendantes sans divergence d'état"),
         },
     },
@@ -2408,7 +2418,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Cycle de vie complet bail & processus : ReleaseTerminal verrouillant la saisie puis StopProcess propre"),
             "B3": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Entrées Unicode lourdes (Élodie / ASTERIVE-FENCE-1) rendues sur stdout PTY sans corruption + UX-M58-11 traduit"),
             "B4": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Défense fail-closed F010 : ancien bail (lease1, fence1) rejeté HTTP 409 STALE_FENCE après reprise Session 2 (0 injection)"),
-            "B5": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "2 contextes navigateur concurrents sur le même PTY (fence2 > fence1) + persistance journaux F5 & SQLite v35 0 orphelin"),
+            "B5": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "2 contextes navigateur concurrents sur le même PTY (fence2 > fence1) + persistance journaux F5 & SQLite v36 0 orphelin"),
             "B6": ("43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation", "Traçabilité complète du terminal, des baux et de l'arrêt processus dans le ledger SQLite d'autorité"),
         },
     },
@@ -2420,7 +2430,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "RepairAutomation live dans Rapports avec sélecteur Automatisation à réparer (BUG-M58-07 corrigé) & F5"),
             "B3": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Vérification stricte source_automation_version_id non vide + zéro UUID brut exposé dans le sélecteur Rapports"),
             "B4": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Contrôle anti-fuite INV-052 : 0 canari secret dans le bundle exporté, les artefacts ReadArtifact et les rapports MD/JSON"),
-            "B5": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Persistance F5 confirmée sur brouillon normalisé, instantané de rapport et brouillon de réparation SQLite v35"),
+            "B5": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Persistance F5 confirmée sur brouillon normalisé, instantané de rapport et brouillon de réparation SQLite v36"),
             "B6": ("44-m58-workflow-intent-normalisation-export-bundle-et-repair-automation", "Intégrité SHA-256 des artefacts exportés & cohérence ledger entre Registre, Workflows et Rapports"),
         },
     },
@@ -2433,7 +2443,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B3": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "UX-M58-09 sans UUID brut dans le sélecteur de réaffectation + validation des transitions de cycle de vie"),
             "B4": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "Confirmations explicites obligatoires avant PurgeHistory et StopDaemon gracieux (0 action destructrice accidentelle)"),
             "B5": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "StopDaemon gracieux vérifié (exitCode === 0) puis redémarrage unleashd sur même dataDir -> 100 % données intactes après F5"),
-            "B6": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "Cohérence totale disque Git + SQLite v35 avant et après arrêt/relance complet du daemon d'autorité"),
+            "B6": ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", "Cohérence totale disque Git + SQLite v36 avant et après arrêt/relance complet du daemon d'autorité"),
         },
     },
     {
@@ -2444,7 +2454,7 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B2": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Cycle de révision de mission et d'enregistrement décisionnel persisté en base domain_decisions & declassification_decisions"),
             "B3": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "UX-M58-10 : dépendance de mission affichée en français (« État · En attente » au lieu du brut « pending ») + Unicode"),
             "B4": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Garde épistémique INV-029 fail-closed : HTTP 403 FORBIDDEN_GUI_OPERATIONS sur RecordClaim, RecordObservation & RecordJudgment"),
-            "B5": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Persistance F5 vérifiée dans SQLite v35 (domain_decisions + declassification_decisions, 0 worker orphelin) + 0 erreur console"),
+            "B5": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Persistance F5 vérifiée dans SQLite v36 (domain_decisions + declassification_decisions, 0 worker orphelin) + 0 erreur console"),
             "B6": ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "Parité 200+ opérations gouvernées : exécution contrôlée via tiroir Commandes avancées sans contournement d'autorité"),
         },
     },
@@ -2455,9 +2465,21 @@ FUNCTIONAL_MATRIX_SPEC: list[dict[str, Any]] = [
             "B1": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Création manuelle d'un rôle canonique unleash.role.v1 N+2 dans Atelier Compétences + délégation directe d'agent N+2 + F5"),
             "B2": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Validation, publication et sauvegarde validée affichant Lignée « Courante » en français (UX-M74-03)"),
             "B3": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Aperçu du rôle publié masquant tout UUID projet brut dans Dépendances déclarées (UX-M74-01)"),
-            "B4": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Vérification multi-session navigateur (Session 2 relit l'agent N+2 créé avec le rôle Studio) + SQLite v35"),
+            "B4": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Vérification multi-session navigateur (Session 2 relit l'agent N+2 créé avec le rôle Studio) + SQLite v36"),
             "B5": ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "Persistance F5 de l'agent délégué, 0 worker bloqué, 0 réservation orpheline, 0 erreur console JS"),
             "B6": ("35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live", "Respect strict des droits OIDC viewer/opérateur et confinement workspace sur la création de rôles et d'agents"),
+        },
+    },
+    {
+        "feature_id": "F-M75-OPUS-ASTRA-CLOSURE",
+        "feature": "Clôture M75 Opus 5.5 + Astra 6.3 : SQLite v36, HA Sessions v2, Révocation Confirmée/Dégradée & Persist-Sync (M75)",
+        "branches": {
+            "B1": ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "Connexion opérateur Pod A, création projet Astérive persistée après F5 sur unleashd SQLite v36 + persist-sync COMPLETE.json (ASTRA-135)"),
+            "B2": ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "2e session navigateur sur Pod B validant le partage last_activity du registre v2 sans donnée d'identité supplémentaire (ASTRA-143)"),
+            "B3": ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "Déconnexion Pod A affichant la notice confirmée (ASTRA-144) et rejetant immédiatement Pod B en 401 + F5"),
+            "B4": ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "Panne réelle d'écriture du registre partagé (chmod 0500) sur Pod C : notice UI honnête pending_propagation/failed, 0 faux vert & vidange auto au rétablissement"),
+            "B5": ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "Sonde SQLite v36 vérifiant PK composite for_each_cursors(step_id, loop_id), data_revision_ref, item_results_ref (ASTRA-023/035), 0 worker/slot bloqué & SIGTERM gracieux (ASTRA-134)"),
+            "B6": ("34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14", "Étanchéité inter-workspaces (B ≠ D), HMAC v2 strict (ASTRA-075) et fail-closed allow_external (OPUS-180)"),
         },
     },
 ]
@@ -2571,7 +2593,7 @@ def generate_index_md() -> None:
         "",
         f"- **Date de génération** : `{now_iso}` · **SHA Git courant** : `{git_sha}`",
         "- **Format vidéo YouTube** : **`1920×1080` Full HD**, H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié, `durée > 10 s`, `0` `.webm` résiduel), rythme humain `slowMo=580ms`, halo curseur, kit complet (`demo.mp4`, `thumbnail.png`, `chapters.txt`, `youtube-description.md`, `steps/*.png`, `backend-probes.json`, `summary.md`), zéro secret (`INV-052`).",
-        "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5` + Multi-Sessions) + Oracle 2 (Sondes Store SQLite v35/GuardPort/C14/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Chasse aux Frictions UX 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
+        "- **Standard Quadruple-Oracle & Zéro-Triche** : Oracle 1 (UI Playwright + `F5` + Multi-Sessions) + Oracle 2 (Sondes Store SQLite v36/GuardPort/C14/NDJSON `backend-probes.json`) + Oracle 3 (Partenaires live `AI-Guard`/`AIFM`/`Scribe`/`Keycloak`) + Oracle 4 (Audit Photo & Chasse aux Frictions UX 1080p). Workflows construits en direct à la main & via IA (zéro import JSON triché).",
         "- **Audit exhaustif des trous & comblement 100 % (Mandat 74)** : [gaps-audit.md](./gaps-audit.md)",
         "- **Galerie vidéo interactive 100 % offline (charte OVPT, lecteur HTML5 + chapitres cliquables)** : [gallery.html](./gallery.html)",
         "- **Playlist YouTube prête à publier (titres, durées `ffprobe`, chapitres)** : [YOUTUBE_PLAYLIST.md](./YOUTUBE_PLAYLIST.md)",

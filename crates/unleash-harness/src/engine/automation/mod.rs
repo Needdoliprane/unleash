@@ -260,6 +260,21 @@ pub enum AutomationError {
         /// Détail du fait manquant ou inaccessible.
         reason: String,
     },
+    /// Garde intermédiaire (`choice` ou `repeat`) suspendue faute de fait/preuve observable
+    /// (`ASTRA-034`, `RunEvent::NeedEvidence`) sans clôturer prématurément le corps.
+    #[error(
+        "garde intermédiaire {node_kind} `{node_id}` suspendue faute de preuve (`NEED_EVIDENCE`) : {reason}"
+    )]
+    IntermediateGuardUnknown {
+        /// Identifiant du nœud AST (`choice` ou `repeat`) suspendu.
+        node_id: String,
+        /// Nature du nœud suspendu (`"choice"` ou `"repeat"`).
+        node_kind: &'static str,
+        /// Portée d'activation courante (ex. `"root"` ou `"@parent:..."`).
+        activation_scope: String,
+        /// Détail structuré de la preuve manquante.
+        reason: String,
+    },
     /// Pool global d'admission ou sous-plafond navigateur saturé.
     #[error("capacité d'admission saturée : {reason}")]
     PoolExhausted {
@@ -307,7 +322,9 @@ impl AutomationError {
             Self::SupervisionBudgetExhausted { .. } | Self::ActivationBudgetExhausted { .. } => {
                 ErrorClass::BudgetExceeded
             }
-            Self::UnresolvedEffect { .. } | Self::GuardUnknown { .. } => ErrorClass::OutcomeUnknown,
+            Self::UnresolvedEffect { .. }
+            | Self::GuardUnknown { .. }
+            | Self::IntermediateGuardUnknown { .. } => ErrorClass::OutcomeUnknown,
             Self::HumanStepRequired { .. } | Self::PoolExhausted { .. } => ErrorClass::ResourceBusy,
             Self::IsolationUnavailable { .. } => ErrorClass::IsolationUnavailable,
         }
@@ -336,6 +353,7 @@ impl AutomationError {
             Self::PermissionDenied { .. } => "PERMISSION_EXPANSION_DENIED",
             Self::DoneNotMet { .. } => "DONE_NOT_MET",
             Self::GuardUnknown { .. } => "GUARD_UNKNOWN",
+            Self::IntermediateGuardUnknown { .. } => "NEED_EVIDENCE",
             Self::LoopExhausted { .. } => "LOOP_EXHAUSTED",
             Self::PoolExhausted { .. } => "BACKPRESSURE",
             Self::ContractViolation { .. } => "CONTRACT_REJECTED",
@@ -353,9 +371,9 @@ impl AutomationError {
             | Self::VersionRevokedOrDeprecated { .. }
             | Self::PermissionDenied { .. } => RetryClass::Never,
             Self::PoolExhausted { .. } => RetryClass::AfterBackoff,
-            Self::UnresolvedEffect { .. } | Self::GuardUnknown { .. } => {
-                RetryClass::AfterReconciliation
-            }
+            Self::UnresolvedEffect { .. }
+            | Self::GuardUnknown { .. }
+            | Self::IntermediateGuardUnknown { .. } => RetryClass::AfterReconciliation,
             Self::StaleEvidence { .. } => RetryClass::AfterRefresh,
             Self::SupervisionBudgetExhausted { .. }
             | Self::ActivationBudgetExhausted { .. }

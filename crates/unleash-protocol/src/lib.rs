@@ -58,7 +58,8 @@ pub use envelopes::{
     IpcTraceContextFrame, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1,
     PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
     READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
-    SubscribeEventsRequest, TRACE_CONTEXT_CAPABILITY, encode_base64_standard,
+    SubscribeEventsRequest, TRACE_CONTEXT_CAPABILITY, TRACE_CONTEXT_WORKSPACE_CAPABILITY,
+    encode_base64_standard,
 };
 pub use errors::{
     ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass, UnknownReasonCodeError,

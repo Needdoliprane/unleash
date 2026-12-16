@@ -47,6 +47,71 @@ fn make_env(
 }
 
 #[test]
+fn astra_139_purge_discloses_no_wall_clock_limit_on_old_backups() {
+    let dir = local_test_dir("astra-139").unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = clock.clone();
+    let store = UnleashStore::open(cfg).unwrap();
+    store
+        .register_principal("test-operator", "user", "user:test-operator")
+        .unwrap();
+    let backups = dir.path().join("backups");
+    let daily = backups.join("daily-old");
+    let manual = backups.join("manual-old");
+    let prepare = |path, retention_tier| {
+        store
+            .prepare_backup(PrepareBackupRequest {
+                destination_dir: path,
+                retention_tier,
+                coverage: "db_and_objects".to_owned(),
+            })
+            .unwrap();
+    };
+    prepare(daily.clone(), BackupRetentionTier::Daily);
+    prepare(manual.clone(), BackupRetentionTier::Manual);
+    clock.advance(Duration::from_secs(40 * 86_400));
+
+    for another_daily in [false, true] {
+        if another_daily {
+            prepare(backups.join("daily-new"), BackupRetentionTier::Daily);
+        }
+        let report = store
+            .execute_retention_purge(RetentionPurgeRequest {
+                scope_kind: "user".to_owned(),
+                scope_id: "default".to_owned(),
+                requested_by_actor: "user:test-operator".to_owned(),
+                reason: "synthetic backup retention proof".to_owned(),
+                older_than_override_ms: None,
+                is_automatic_sweep: false,
+            })
+            .unwrap();
+        for path in [&daily, &manual] {
+            assert!(
+                path.is_dir(),
+                "purging history must preserve retained backups"
+            );
+            let entry = report
+                .affected_backups
+                .iter()
+                .find(|entry| entry.destination_path.as_deref() == path.to_str())
+                .unwrap();
+            let wire = serde_json::to_value(entry).unwrap();
+            assert_eq!(
+                wire.get("max_residual_days"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|text| text.contains("7 quotidiennes et 4 hebdomadaires"))
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "Couvre Q-12 complet : défauts, raccourcissement 24h, protections run/action/preuve/version/pin, backup impact, WAL TRUNCATE et clock_uncertain"
@@ -526,11 +591,9 @@ fn test_t_f018_010_retention_q12_delayed_shortening_protections_and_wal_truncate
     assert!(rep1.events_tombstoned_count >= 1);
     assert!(rep1.protected_skipped_count >= 8);
     assert!(!rep1.affected_backups.is_empty());
-    assert!(
-        rep1.affected_backups
-            .iter()
-            .all(|b| b.max_residual_days <= 35)
-    );
+    assert!(rep1.affected_backups.iter().all(|b| {
+        serde_json::to_value(b).unwrap().get("max_residual_days") == Some(&serde_json::Value::Null)
+    }));
     assert!(!rep1.limitations.is_empty());
 
     // Vérifier états objets
@@ -605,4 +668,228 @@ fn test_t_f018_010_retention_q12_delayed_shortening_protections_and_wal_truncate
         .unwrap();
     assert!(rep_uncertain.suspended_clock_uncertain);
     assert_eq!(rep_uncertain.objects_purged_count, 0);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Couvre ASTRA-140 : objet partagé 90j sur 2 ressources, retrait échelonné, échéance 30j exacte, pin, racine dynamique, rejeu et redémarrage après préparation"
+)]
+fn t_astra_140_connected_document_retention_starts_at_latest_detachment_not_creation() {
+    let dir = local_test_dir("astra-140").unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let ids = Arc::new(DeterministicIdGenerator::new(0xA140_0001));
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = clock.clone();
+    cfg.id_generator = ids;
+
+    let store = UnleashStore::open(cfg.clone()).unwrap();
+    store
+        .register_principal("p-louis", "user", "user:louis")
+        .unwrap();
+
+    let state_of = |s: &UnleashStore, h: Sha256Digest| -> String {
+        s.read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT state FROM object_records WHERE object_hash = ?1",
+                [h.as_prefixed_str()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    };
+
+    let run_purge = |s: &UnleashStore, reason: &str| {
+        s.execute_retention_purge(RetentionPurgeRequest {
+            scope_kind: "user".to_owned(),
+            scope_id: "default".to_owned(),
+            requested_by_actor: "user:louis".to_owned(),
+            reason: reason.to_owned(),
+            older_than_override_ms: None,
+            is_automatic_sweep: false,
+        })
+        .unwrap()
+    };
+
+    // 1) Créer un objet documentaire partagé (h_shared) et un objet sous racine dynamique (h_scope).
+    let publish_doc = |bytes: &[u8], owner: &str| -> Sha256Digest {
+        let h = Sha256Digest::from_bytes(bytes);
+        let handle = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: h,
+                byte_length: bytes.len() as u64,
+                media_type: "text/markdown".to_owned(),
+                owner_kind: "connector_snapshot".to_owned(),
+                owner_id: owner.to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&handle, bytes).unwrap();
+        store
+            .publish_object_reference(PublishObjectReferenceRequest {
+                object_hash: h,
+                pin_id: handle.pin_id,
+                object_generation: handle.object_generation,
+                owner_kind: "connector_snapshot".to_owned(),
+                owner_id: owner.to_owned(),
+                source_field: "content_hash".to_owned(),
+            })
+            .unwrap();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                tx.execute(
+                    "UPDATE object_records SET retention_class = 'document_copies' WHERE object_hash = ?1",
+                    [h.as_prefixed_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        h
+    };
+    let h_shared = publish_doc(b"shared connected document body astra-140", "snap-r1");
+    let h_scope = publish_doc(b"dynamic scope root document body astra-140", "snap-scope");
+
+    // 2) Insérer compte actif, 3 ressources (r1 & r2 partageant h_shared ; r3 sous folder-dyn-1),
+    //    instantanés et affectations actives (2 directes + 1 document_scope dynamique).
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            let t = now.as_i64();
+            tx.execute(
+                "INSERT INTO connector_accounts(
+                    connector_account_id, provider_kind, client_profile, principal_issuer,
+                    principal_subject_type, principal_subject_id, binding_digest, auth_generation,
+                    consented_scopes_json, state, revision, created_at_ms, updated_at_ms
+                 ) VALUES('acc-140', 'google_drive', 'ovpt_official', 'https://accounts.google.com',
+                          'user', 'sub-140', 'sha256:0000000000000000000000000000000000000000000000000000000000000140',
+                          1, '[\"drive.readonly\"]', 'active', 1, ?1, ?1)",
+                [t],
+            )?;
+            for (rid, pid, cid) in [
+                ("res-r1", "gd-r1", None::<&str>),
+                ("res-r2", "gd-r2", None::<&str>),
+                ("res-r3", "gd-r3", Some("folder-dyn-1")),
+            ] {
+                tx.execute(
+                    "INSERT INTO connector_resources(
+                        resource_id, connector_account_id, provider_kind, resource_kind,
+                        provider_object_id, container_id, title, parent_refs_json, capabilities_json,
+                        access_state, permissions_observed_at_ms, updated_at_ms
+                     ) VALUES(?1, 'acc-140', 'google_drive', 'document', ?2, ?3, ?1, '[]', '[\"read\"]',
+                              'accessible', ?4, ?4)",
+                    rusqlite::params![rid, pid, cid, t],
+                )?;
+            }
+            for (sid, rid, hash) in [
+                ("snap-r1", "res-r1", h_shared),
+                ("snap-r2", "res-r2", h_shared),
+                ("snap-r3", "res-r3", h_scope),
+            ] {
+                tx.execute(
+                    "INSERT INTO connector_resource_snapshots(
+                        snapshot_id, resource_id, connector_account_id, auth_generation, revision_ref,
+                        content_hash, extraction_version, capture_consistency, byte_count, observed_at_ms
+                     ) VALUES(?1, ?2, 'acc-140', 1, 'rev-1', ?3, 'v1', 'immutable_version_coherent', 40, ?4)",
+                    rusqlite::params![sid, rid, hash.as_prefixed_str(), t],
+                )?;
+            }
+            for (aid, rid) in [("assign-r1", "res-r1"), ("assign-r2", "res-r2")] {
+                tx.execute(
+                    "INSERT INTO connector_assignments(
+                        assignment_id, connector_account_id, target_kind, resource_id, owner_type,
+                        owner_id, access_mode, revision_policy, state, revision, created_at_ms, updated_at_ms
+                     ) VALUES(?1, 'acc-140', 'resource', ?2, 'project', 'proj-140', 'read_only',
+                              'latest_at_activation', 'active', 1, ?3, ?3)",
+                    rusqlite::params![aid, rid, t],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO connector_assignments(
+                    assignment_id, connector_account_id, target_kind, scope_descriptor_json, owner_type,
+                    owner_id, access_mode, revision_policy, state, revision, created_at_ms, updated_at_ms
+                 ) VALUES('assign-scope', 'acc-140', 'document_scope', '{\"root_id\":\"folder-dyn-1\"}',
+                          'project', 'proj-140', 'read_only', 'latest_at_activation', 'active', 1, ?1, ?1)",
+                [t],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 3) Avancer de 90 jours : les objets créés il y a 90j mais toujours affectés ne doivent JAMAIS être purgés !
+    clock.advance(Duration::from_secs(90 * 86_400));
+    let rep_90 = run_purge(&store, "purge-at-90d-still-assigned");
+    assert_eq!(state_of(&store, h_shared), "live");
+    assert_eq!(state_of(&store, h_scope), "live");
+    assert!(rep_90.protected_skipped_count >= 2);
+
+    // 4) Retirer R1 à J+90 ; R2 reste actif -> toujours protégé même 40 jours plus tard (J+130) !
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, |tx, now| {
+            tx.execute(
+                "UPDATE connector_assignments SET state = 'removed', revision = 2, updated_at_ms = ?1
+                 WHERE assignment_id = 'assign-r1'",
+                [now.as_i64()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    clock.advance(Duration::from_secs(40 * 86_400));
+    let _ = run_purge(&store, "purge-at-130d-r2-still-active");
+    assert_eq!(
+        state_of(&store, h_shared),
+        "live",
+        "h_shared partagé avec R2 encore actif ne peut pas être purgé"
+    );
+
+    // 5) Retirer R2 et la racine dynamique à J+130 (t_detach), puis vérifier :
+    //    - à J+130 + 29j 23h -> 0 purge (échéance 30j non atteinte depuis le dernier retrait !)
+    //    - à J+130 + 30j avec un pin de lecture actif -> 0 purge (protection indépendante conservée !)
+    //    - sans pin à J+130 + 30j -> purgé UNE SEULE fois.
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, |tx, now| {
+            tx.execute(
+                "UPDATE connector_assignments SET state = 'removed', revision = 2, updated_at_ms = ?1
+                 WHERE assignment_id IN ('assign-r2', 'assign-scope')",
+                [now.as_i64()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    clock.advance(Duration::from_secs(29 * 86_400 + 23 * 3600));
+    let rep_before = run_purge(&store, "purge-just-before-30d");
+    assert_eq!(rep_before.objects_purged_count, 0);
+    assert_eq!(state_of(&store, h_shared), "live");
+    assert_eq!(state_of(&store, h_scope), "live");
+
+    // Poser un pin de lecture sur h_shared au moment de franchir la borne 30j -> protégé.
+    let pin_id = store
+        .acquire_read_pin(h_shared, "test", "astra-140-pin")
+        .unwrap();
+    clock.advance(Duration::from_secs(2 * 3600)); // Maintenant t_detach + 30j + 1h
+    let rep_pinned = run_purge(&store, "purge-at-30d-with-pin");
+    assert_eq!(
+        state_of(&store, h_shared),
+        "live",
+        "le pin indépendant doit empêcher la purge même au terme des 30j"
+    );
+    assert_eq!(
+        state_of(&store, h_scope),
+        "tombstone",
+        "la racine dynamique détachée depuis >= 30j sans pin doit être purgée"
+    );
+    assert_eq!(rep_pinned.objects_purged_count, 1);
+
+    // Libérer le pin, puis prouver qu'une suppression préparée (simulant crash avant unlink)
+    // est reprise proprement au redémarrage du Store UNE SEULE fois.
+    store.release_pin(&pin_id).unwrap();
+    let rep_final = run_purge(&store, "purge-after-pin-release");
+    assert_eq!(rep_final.objects_purged_count, 1);
+    assert_eq!(state_of(&store, h_shared), "tombstone");
+    let rep_replay = run_purge(&store, "purge-idempotent-repeat");
+    assert_eq!(rep_replay.objects_purged_count, 0);
+
+    // Vérifier aussi la reprise après redémarrage d'une intention de suppression interrompue.
+    store.shutdown().unwrap();
+    let reopened = UnleashStore::open(cfg).unwrap();
+    let rec_report = reopened.reconcile_objects_and_deletions().unwrap();
+    assert_eq!(rec_report.deletions_finalized, 0);
+    assert_eq!(state_of(&reopened, h_shared), "tombstone");
 }

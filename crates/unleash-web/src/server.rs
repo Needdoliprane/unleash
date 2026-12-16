@@ -26,7 +26,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -81,6 +81,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Délai maximal pour la lecture des en-têtes HTTP d'une requête.
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Délai maximal par défaut pour la lecture du corps HTTP d'une requête (anti Slow POST).
 const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -171,7 +172,7 @@ struct WebAppState {
     is_native_tls: bool,
     bound_addr: SocketAddr,
     auth: AuthRuntime,
-    sessions: SessionStore,
+    sessions: Arc<SessionStore>,
     rate_limiter: AuthRateLimiter,
     oidc_login_limiter: IpWindowRateLimiter,
     auto_session_limiter: IpWindowRateLimiter,
@@ -292,13 +293,13 @@ impl WebServer {
             CommandCorrelationQueue::in_memory(),
             stream_limits,
         ));
-        let sessions = SessionStore::with_capacity_signing_and_revocation(
+        let sessions = Arc::new(SessionStore::with_capacity_signing_and_revocation(
             Duration::from_secs(validated.config.session_ttl_secs),
             Duration::from_secs(validated.config.session_idle_timeout_secs),
             options.max_active_sessions,
             validated.session_signing_key,
             validated.config.session_revocation_file.clone(),
-        );
+        ));
         let rate_limiter = AuthRateLimiter::new(
             options.rate_limit_max_failures,
             options.rate_limit_base_lockout_secs,
@@ -438,6 +439,37 @@ impl WebServer {
             "Hôte Web unleash-web démarré"
         );
 
+        let flush_sessions = Arc::clone(&self.state.sessions);
+        let mut flush_shutdown_rx = self.state.shutdown_rx.clone();
+        let pending_flush_handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = flush_shutdown_rx.changed() => {
+                        if changed.is_err() || *flush_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if flush_sessions.pending_revocation_count() == 0 {
+                            continue;
+                        }
+                        let sessions_for_blocking = Arc::clone(&flush_sessions);
+                        if let Ok(settled) = tokio::task::spawn_blocking(move || {
+                            sessions_for_blocking.flush_pending_revocations()
+                        }).await && settled > 0 {
+                            tracing::info!(
+                                settled,
+                                "Obligations de révocation de session en attente propagées au registre partagé"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
         loop {
             tokio::select! {
                 biased;
@@ -476,10 +508,19 @@ impl WebServer {
             }
         }
 
+        drop(self.listener);
         let _ = self.shutdown_tx.send(true);
+        pending_flush_handle.abort();
+        let _ = pending_flush_handle.await;
         self.state.core.stop_all_streams();
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        if tokio::time::timeout(HTTP_DRAIN_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            connections.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -517,10 +558,11 @@ async fn serve_single_connection(
     state: Arc<WebAppState>,
 ) {
     let _ = tcp.set_nodelay(true);
-    let mut http_builder = http1::Builder::new();
-    http_builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+    let shutdown = state.shutdown_rx.clone();
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
+    });
 
     if let Some(acceptor) = tls_acceptor {
         let Ok(Ok(tls_stream)) =
@@ -528,20 +570,31 @@ async fn serve_single_connection(
         else {
             return;
         };
-        let io = TokioIo::new(tls_stream);
-        let svc = service_fn(move |req: Request<Incoming>| {
-            let st = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
-        });
-        let _ = http_builder.serve_connection(io, svc).await;
+        serve_http1(tls_stream, svc, shutdown).await;
     } else {
-        let io = TokioIo::new(tcp);
-        let svc = service_fn(move |req: Request<Incoming>| {
-            let st = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, st).await) }
-        });
-        let _ = http_builder.serve_connection(io, svc).await;
+        serve_http1(tcp, svc, shutdown).await;
     }
+}
+
+async fn serve_http1<I, S, B>(stream: I, svc: S, mut shutdown: watch::Receiver<bool>)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = std::convert::Infallible>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+    let connection = builder.serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => connection.as_mut().graceful_shutdown(),
+        _ = &mut connection => return,
+    }
+    let _ = connection.await;
 }
 
 const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -919,14 +972,20 @@ async fn route_request(
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     match (method, path) {
         (Method::GET, "/api/v1/healthz") => handle_healthz(state, peer.is_secure).await,
-        (Method::GET, "/api/v1/auth/status") => handle_auth_status(req.headers(), peer, state),
+        (Method::GET, "/api/v1/auth/status") => {
+            handle_auth_status(req.headers(), peer, state).await
+        }
         (Method::POST, "/api/v1/auth/login") => handle_auth_login(req, peer, state).await,
         (Method::GET, "/api/v1/auth/oidc/login") => handle_oidc_login(peer, state).await,
         (Method::GET, "/api/v1/auth/oidc/callback") => {
             handle_oidc_callback(req.uri().query(), req.headers(), peer, state).await
         }
-        (Method::POST, "/api/v1/auth/logout") => handle_auth_logout(req.headers(), peer, state),
-        (Method::GET, "/api/v1/operations") => handle_list_operations(req.headers(), peer, state),
+        (Method::POST, "/api/v1/auth/logout") => {
+            handle_auth_logout(req.headers(), peer, state).await
+        }
+        (Method::GET, "/api/v1/operations") => {
+            handle_list_operations(req.headers(), peer, state).await
+        }
         (Method::POST, "/api/v1/markdown") => handle_markdown(req, peer, state).await,
         (Method::GET, "/api/v1/events") => handle_sse_events(req, peer, state).await,
         (Method::POST, "/api/v1/secrets/import-write-only") => {
@@ -1261,55 +1320,112 @@ fn effective_origin_for_request(state: &WebAppState, is_secure: bool) -> String 
     format!("{scheme}://{}", state.bound_addr)
 }
 
-fn resolve_active_session(
+async fn run_sessions_blocking<T, F>(sessions: &Arc<SessionStore>, op: F) -> Result<T, HttpApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&SessionStore) -> T + Send + 'static,
+{
+    let sessions_owned = Arc::clone(sessions);
+    tokio::task::spawn_blocking(move || op(&sessions_owned))
+        .await
+        .map_err(|_| HttpApiError::internal("Tâche de registre de sessions interrompue."))
+}
+
+async fn resolve_active_session(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
-) -> Option<(String, SessionSnapshot)> {
+) -> Result<Option<(String, SessionSnapshot)>, HttpApiError> {
     if is_local_none_off_loopback(headers, peer, state) {
-        return None;
+        return Ok(None);
     }
     let cookie_name = session_cookie_name(peer.is_secure);
-    let raw_token = extract_cookie(headers, cookie_name)?;
-    let snapshot = state.sessions.get_and_touch(&raw_token)?;
+    let Some(raw_token) = extract_cookie(headers, cookie_name) else {
+        return Ok(None);
+    };
+    let lookup_token = raw_token.clone();
+    let Some(snapshot) = run_sessions_blocking(&state.sessions, move |s| {
+        s.get_and_touch_checked(&lookup_token)
+    })
+    .await?
+    .map_err(|_| {
+        tracing::warn!(
+            client_ip = %peer.client_ip,
+            "Registre partagé de sessions indisponible : accès refusé fail-closed"
+        );
+        HttpApiError::service_unavailable("Registre partagé de sessions indisponible.")
+    })?
+    else {
+        return Ok(None);
+    };
     if let AuthRuntime::TrustedProxy(ref tp) = state.auth {
         match tp.authenticate(peer) {
             Ok(current_actor) if current_actor == snapshot.actor_label => {}
             _ => {
-                if let Some(revoked) = state.sessions.revoke(&raw_token) {
+                let revoke_token = raw_token.clone();
+                if let Some(revoked) =
+                    run_sessions_blocking(&state.sessions, move |s| s.revoke(&revoke_token)).await?
+                {
                     state.core.cancel_session_streams(&revoked.session_id);
                 }
-                return None;
+                return Ok(None);
             }
         }
     }
-    Some((raw_token, snapshot))
+    Ok(Some((raw_token, snapshot)))
 }
 
-fn require_authenticated_session(
+async fn resolve_session_for_logout(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
-    require_csrf: bool,
-) -> Result<(String, SessionSnapshot), HttpApiError> {
-    let (raw_token, snapshot) = match &state.auth {
-        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
-            let verified = proxy_auth.verify_headers(headers)?;
-            (
-                String::new(),
-                SessionSnapshot {
-                    session_id: verified.session_id,
-                    actor_label: verified.actor_label,
-                    display_name: verified.display_name,
-                    read_only: false,
-                    csrf_token: verified.csrf_token,
-                    authorized_workspaces: Vec::new(),
-                },
-            )
-        }
-        _ => resolve_active_session(headers, peer, state)
-            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+) -> Result<Option<(String, SessionSnapshot)>, HttpApiError> {
+    if is_local_none_off_loopback(headers, peer, state) {
+        return Ok(None);
+    }
+    let cookie_name = session_cookie_name(peer.is_secure);
+    let Some(raw_token) = extract_cookie(headers, cookie_name) else {
+        return Ok(None);
     };
+    let lookup_token = raw_token.clone();
+    let Some(snapshot) = run_sessions_blocking(&state.sessions, move |s| {
+        match s.get_and_touch_checked(&lookup_token) {
+            Ok(found) => found,
+            Err(_) => {
+                // Registre partagé temporairement indisponible (`ASTRA-144`) : autorise la
+                // résolution locale/signée en lecture seule afin que `POST /api/v1/auth/logout`
+                // puisse révoquer localement et journaliser l'obligation durable au lieu de 503.
+                s.resolve_for_logout(&lookup_token)
+            }
+        }
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    if let AuthRuntime::TrustedProxy(ref tp) = state.auth {
+        match tp.authenticate(peer) {
+            Ok(current_actor) if current_actor == snapshot.actor_label => {}
+            _ => {
+                let revoke_token = raw_token.clone();
+                if let Some(revoked) =
+                    run_sessions_blocking(&state.sessions, move |s| s.revoke(&revoke_token)).await?
+                {
+                    state.core.cancel_session_streams(&revoked.session_id);
+                }
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((raw_token, snapshot)))
+}
+
+fn verify_session_workspace_and_csrf(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    snapshot: &SessionSnapshot,
+    require_csrf: bool,
+) -> Result<(), HttpApiError> {
     if !snapshot.authorized_workspaces.is_empty()
         && let Some(raw_ws) = headers
             .get("x-unleash-workspace")
@@ -1350,10 +1466,68 @@ fn require_authenticated_session(
             return Err(HttpApiError::forbidden("Jeton X-Unleash-CSRF invalide."));
         }
     }
+    Ok(())
+}
+
+async fn require_authenticated_session(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    state: &WebAppState,
+    require_csrf: bool,
+) -> Result<(String, SessionSnapshot), HttpApiError> {
+    let (raw_token, snapshot) = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let verified = proxy_auth.verify_headers(headers)?;
+            (
+                String::new(),
+                SessionSnapshot {
+                    session_id: verified.session_id,
+                    actor_label: verified.actor_label,
+                    display_name: verified.display_name,
+                    read_only: false,
+                    csrf_token: verified.csrf_token,
+                    authorized_workspaces: Vec::new(),
+                },
+            )
+        }
+        _ => resolve_active_session(headers, peer, state)
+            .await?
+            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+    };
+    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
     Ok((raw_token, snapshot))
 }
 
-fn handle_auth_status(
+async fn require_authenticated_session_for_logout(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    state: &WebAppState,
+    require_csrf: bool,
+) -> Result<(String, SessionSnapshot), HttpApiError> {
+    let (raw_token, snapshot) = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let verified = proxy_auth.verify_headers(headers)?;
+            (
+                String::new(),
+                SessionSnapshot {
+                    session_id: verified.session_id,
+                    actor_label: verified.actor_label,
+                    display_name: verified.display_name,
+                    read_only: false,
+                    csrf_token: verified.csrf_token,
+                    authorized_workspaces: Vec::new(),
+                },
+            )
+        }
+        _ => resolve_session_for_logout(headers, peer, state)
+            .await?
+            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+    };
+    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
+    Ok((raw_token, snapshot))
+}
+
+async fn handle_auth_status(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
@@ -1374,21 +1548,25 @@ fn handle_auth_status(
         };
     }
 
-    if let Some((_, session)) = resolve_active_session(headers, peer, state) {
-        let requested_ws = headers
-            .get("x-unleash-workspace")
-            .and_then(|v| v.to_str().ok());
-        let status = build_auth_status_with_workspaces(
-            state,
-            true,
-            Some(session.actor_label),
-            session.display_name,
-            session.read_only,
-            Some(session.csrf_token.as_str().to_owned()),
-            session.authorized_workspaces,
-            requested_ws,
-        );
-        return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+    match resolve_active_session(headers, peer, state).await {
+        Ok(Some((_, session))) => {
+            let requested_ws = headers
+                .get("x-unleash-workspace")
+                .and_then(|v| v.to_str().ok());
+            let status = build_auth_status_with_workspaces(
+                state,
+                true,
+                Some(session.actor_label),
+                session.display_name,
+                session.read_only,
+                Some(session.csrf_token.as_str().to_owned()),
+                session.authorized_workspaces,
+                requested_ws,
+            );
+            return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
+        }
+        Ok(None) => {}
+        Err(err) => return build_error_response(&err, peer.is_secure),
     }
 
     match &state.auth {
@@ -1407,7 +1585,7 @@ fn handle_auth_status(
             } else {
                 "local:none"
             };
-            issue_auto_session_status(state, peer, actor, None)
+            issue_auto_session_status(state, peer, actor, None).await
         }
         AuthRuntime::TrustedProxy(tp) => match tp.authenticate(peer) {
             Ok(actor) => {
@@ -1415,7 +1593,7 @@ fn handle_auth_status(
                     .trusted_proxy_user
                     .as_deref()
                     .and_then(sanitize_human_display_name);
-                let response = issue_auto_session_status(state, peer, &actor, display_name);
+                let response = issue_auto_session_status(state, peer, &actor, display_name).await;
                 if response.status() == StatusCode::OK {
                     tracing::info!(
                         actor = %actor,
@@ -1446,7 +1624,7 @@ fn handle_auth_status(
     }
 }
 
-fn issue_auto_session_status(
+async fn issue_auto_session_status(
     state: &WebAppState,
     peer: &PeerContext,
     actor: &str,
@@ -1466,13 +1644,13 @@ fn issue_auto_session_status(
             peer.is_secure,
         );
     }
-    match state.sessions.create_or_rotate_with_display_name(
-        None,
-        actor.to_owned(),
-        display_name,
-        None,
-    ) {
-        Ok(outcome) => {
+    let actor_owned = actor.to_owned();
+    match run_sessions_blocking(&state.sessions, move |s| {
+        s.create_or_rotate_with_display_name(None, actor_owned, display_name, None)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => {
             cancel_session_outcome_streams(state, &outcome);
             let created = outcome.created;
             let cookie = format_session_set_cookie(
@@ -1489,7 +1667,7 @@ fn issue_auto_session_status(
             );
             build_json_response(StatusCode::OK, &status, peer.is_secure, &[cookie], false)
         }
-        Err(_) => build_error_response(
+        Ok(Err(_)) | Err(_) => build_error_response(
             &HttpApiError::internal("Création de session impossible."),
             peer.is_secure,
         ),
@@ -1583,6 +1761,7 @@ async fn handle_auth_login(
                 peer,
                 state,
             )
+            .await
         }
         _ => build_error_response(
             &HttpApiError::bad_request(
@@ -1668,6 +1847,7 @@ async fn handle_password_login(
                 &actor_label,
                 human_username,
             )
+            .await
         }
         Ok(None) => {
             let locked = state
@@ -1702,7 +1882,7 @@ async fn handle_password_login(
     }
 }
 
-fn handle_otp_login(
+async fn handle_otp_login(
     otp_auth: &crate::auth::otp::OtpAuthenticator,
     otp_in: crate::auth::OtpLoginPayload,
     previous_session_cookie: Option<&str>,
@@ -1733,7 +1913,7 @@ fn handle_otp_login(
             state
                 .rate_limiter
                 .record_success(peer.client_ip, account_key);
-            finish_interactive_login(state, peer, previous_session_cookie, &actor_label, None)
+            finish_interactive_login(state, peer, previous_session_cookie, &actor_label, None).await
         }
         Err(reason) => {
             let locked = state
@@ -1760,20 +1940,21 @@ fn handle_otp_login(
     }
 }
 
-fn finish_interactive_login(
+async fn finish_interactive_login(
     state: &WebAppState,
     peer: &PeerContext,
     previous_cookie: Option<&str>,
     actor_label: &str,
     display_name: Option<String>,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    match state.sessions.create_or_rotate_with_display_name(
-        previous_cookie,
-        actor_label.to_owned(),
-        display_name,
-        None,
-    ) {
-        Ok(outcome) => {
+    let prev_owned = previous_cookie.map(str::to_owned);
+    let actor_owned = actor_label.to_owned();
+    match run_sessions_blocking(&state.sessions, move |s| {
+        s.create_or_rotate_with_display_name(prev_owned.as_deref(), actor_owned, display_name, None)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => {
             cancel_session_outcome_streams(state, &outcome);
             let created = outcome.created;
             tracing::info!(
@@ -1799,7 +1980,7 @@ fn finish_interactive_login(
             );
             build_json_response(StatusCode::OK, &status, peer.is_secure, &cookies, false)
         }
-        Err(_) => build_error_response(
+        Ok(Err(_)) | Err(_) => build_error_response(
             &HttpApiError::internal("Impossible de créer la session authentifiée."),
             peer.is_secure,
         ),
@@ -1866,21 +2047,28 @@ async fn handle_oidc_callback(
         .await
     {
         Ok(user) => {
-            match state.sessions.create_or_rotate_with_access_and_workspaces(
-                previous_session_cookie.as_deref(),
-                user.actor_label.clone(),
-                user.display_name,
-                user.read_only,
-                user.end_session_endpoint,
-                user.authorized_workspaces,
-            ) {
-                Ok(outcome) => {
+            let actor_label_for_log = user.actor_label.clone();
+            let read_only_for_log = user.read_only;
+            let prev_owned = previous_session_cookie.clone();
+            match run_sessions_blocking(&state.sessions, move |s| {
+                s.create_or_rotate_with_access_and_workspaces(
+                    prev_owned.as_deref(),
+                    user.actor_label,
+                    user.display_name,
+                    user.read_only,
+                    user.end_session_endpoint,
+                    user.authorized_workspaces,
+                )
+            })
+            .await
+            {
+                Ok(Ok(outcome)) => {
                     cancel_session_outcome_streams(state, &outcome);
                     let created = outcome.created;
                     tracing::info!(
-                        actor = %user.actor_label,
+                        actor = %actor_label_for_log,
                         auth_mode = "oidc",
-                        read_only = user.read_only,
+                        read_only = read_only_for_log,
                         client_ip = %peer.client_ip,
                         "Authentification SSO OIDC réussie"
                     );
@@ -1891,7 +2079,7 @@ async fn handle_oidc_callback(
                     );
                     build_redirect_response("/", peer.is_secure, &[session_cookie, clear_tx_cookie])
                 }
-                Err(_) => build_oidc_callback_error_response(
+                Ok(Err(_)) | Err(_) => build_oidc_callback_error_response(
                     headers,
                     &HttpApiError::internal("Impossible de créer la session OIDC."),
                     peer.is_secure,
@@ -1910,25 +2098,35 @@ async fn handle_oidc_callback(
     }
 }
 
-fn handle_auth_logout(
+async fn handle_auth_logout(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (raw_token, snapshot) = match require_authenticated_session(headers, peer, state, true) {
-        Ok(pair) => pair,
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let (raw_token, snapshot) =
+        match require_authenticated_session_for_logout(headers, peer, state, true).await {
+            Ok(pair) => pair,
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     if matches!(state.auth, AuthRuntime::PersistentConfinedUi(_)) {
         state.core.cancel_session_streams(&snapshot.session_id);
         let result = WebLogoutResult {
             logged_out: true,
             end_session_url: None,
+            revocation_propagation: crate::session::RevocationPropagation::LocalOnly,
         };
         return build_json_response(StatusCode::OK, &result, peer.is_secure, &[], false);
     }
 
-    let Some(revoked) = state.sessions.revoke(&raw_token) else {
+    let revoke_outcome = match run_sessions_blocking(&state.sessions, move |s| {
+        s.revoke_with_propagation(&raw_token)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => return build_error_response(&err, peer.is_secure),
+    };
+    let Some(revoked) = revoke_outcome.session else {
         return build_error_response(
             &HttpApiError::unauthorized("Session déjà révoquée."),
             peer.is_secure,
@@ -1939,6 +2137,7 @@ fn handle_auth_logout(
     tracing::info!(
         actor = %revoked.actor_label,
         cancelled_streams,
+        revocation_propagation = ?revoke_outcome.propagation,
         client_ip = %peer.client_ip,
         "Déconnexion web effectuée"
     );
@@ -1960,6 +2159,7 @@ fn handle_auth_logout(
     let result = WebLogoutResult {
         logged_out: true,
         end_session_url,
+        revocation_propagation: revoke_outcome.propagation,
     };
     let clear_cookie = format_clear_session_cookie(peer.is_secure);
     build_json_response(
@@ -1971,12 +2171,12 @@ fn handle_auth_logout(
     )
 }
 
-fn handle_list_operations(
+async fn handle_list_operations(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if let Err(err) = require_authenticated_session(headers, peer, state, false) {
+    if let Err(err) = require_authenticated_session(headers, peer, state, false).await {
         return build_error_response(&err, peer.is_secure);
     }
     let ops: Vec<&'static str> = exposed_gui_operations()
@@ -1992,7 +2192,7 @@ async fn handle_query_operation(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if let Err(err) = require_authenticated_session(req.headers(), peer, state, true) {
+    if let Err(err) = require_authenticated_session(req.headers(), peer, state, true).await {
         return build_error_response(&err, peer.is_secure);
     }
     let op = match resolve_web_operation(&op_name, OperationKind::Query) {
@@ -2050,7 +2250,7 @@ async fn handle_command_operation(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true) {
+    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -2126,7 +2326,7 @@ async fn handle_markdown(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if let Err(err) = require_authenticated_session(req.headers(), peer, state, true) {
+    if let Err(err) = require_authenticated_session(req.headers(), peer, state, true).await {
         return build_error_response(&err, peer.is_secure);
     }
     let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES, state.body_read_timeout).await {
@@ -2153,7 +2353,7 @@ async fn handle_sse_events(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true) {
+    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -2231,7 +2431,7 @@ async fn handle_secret_import_write_only(
             false,
         );
     }
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true) {
+    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -2554,5 +2754,120 @@ fn append_set_cookies(headers: &mut HeaderMap, cookies: &[String]) {
         if let Ok(val) = HeaderValue::from_str(cookie) {
             headers.append(SET_COOKIE, val);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn astra_134_serve_http1_drains_inflight_response_on_shutdown() {
+        let (mut client, server_stream) = tokio::io::duplex(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let server_task = tokio::spawn(async move {
+            let svc = service_fn(move |_req: Request<Incoming>| {
+                let entered_slot = Arc::clone(&entered_slot);
+                let release_slot = Arc::clone(&release_slot);
+                async move {
+                    let entered_tx = entered_slot.lock().expect("entered lock").take();
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    let release_rx = release_slot.lock().expect("release lock").take();
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from_static(
+                        b"drained-ok",
+                    ))))
+                }
+            });
+            serve_http1(server_stream, svc, shutdown_rx).await;
+        });
+
+        client
+            .write_all(b"GET /api/v1/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .expect("write request");
+
+        // Wait until the handler is actively processing the request, then trigger shutdown.
+        entered_rx.await.expect("handler entered");
+        shutdown_tx.send(true).expect("signal shutdown");
+        tokio::task::yield_now().await;
+        assert!(
+            !server_task.is_finished(),
+            "serve_http1 must not abort while an HTTP response is still in flight"
+        );
+
+        // Release the handler and verify the complete HTTP response is delivered before close.
+        release_tx.send(()).expect("release handler");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .expect("client must observe response + clean EOF")
+            .expect("read response");
+        let response_text = String::from_utf8(response).expect("utf8 response");
+        assert!(
+            response_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected status line: {response_text}"
+        );
+        assert!(
+            response_text.ends_with("drained-ok"),
+            "in-flight body must be fully drained: {response_text}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task finishes cleanly")
+            .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn astra_134_serve_http1_closes_idle_keepalive_on_shutdown() {
+        let (mut client, server_stream) = tokio::io::duplex(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from_static(
+                    b"pong",
+                ))))
+            });
+            serve_http1(server_stream, svc, shutdown_rx).await;
+        });
+
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .expect("write ping");
+        let mut buf = [0_u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("read ping response")
+            .expect("read ok");
+        assert!(
+            String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).ends_with("pong"),
+            "keep-alive response expected"
+        );
+
+        // Connection is now idle keep-alive: signaling shutdown must close it immediately.
+        shutdown_tx.send(true).expect("signal shutdown");
+        let mut tail = Vec::new();
+        let eof = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut tail))
+            .await
+            .expect("idle keep-alive must close promptly on shutdown")
+            .expect("eof");
+        assert_eq!(eof, 0);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task exits")
+            .expect("no panic");
     }
 }

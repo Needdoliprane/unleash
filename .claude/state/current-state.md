@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0042-m75-opus-astra-closure — Mandat Actif 75 : Vérification & Clôture Croisée Audits Opus 5.5 + Astra 6.3 (M69), Qualification Chaos/HA/Live & Retournage Intégral 1080p — En cours
+
+[Fiche](goals/g0042-m75-opus-astra-closure/goal.md) · [Journal](goals/g0042-m75-opus-astra-closure/journal.md)
+
 ## Travaux à venir

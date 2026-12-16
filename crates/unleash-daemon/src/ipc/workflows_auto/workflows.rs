@@ -1377,22 +1377,26 @@ impl SimExplorer {
                         .map_or(1, |n| usize::try_from(n.get()).unwrap_or(1)),
                 };
                 let (mut successes, mut unknown) = (0, 0);
-                for branch in par.branches() {
+                let mut first_failure = None;
+                for (index, branch) in par.branches().enumerate() {
                     self.failed = false;
+                    self.failure_code = None;
                     let before = self.unexplored_branches.len();
                     self.visit_child(branch, depth + 1);
-                    if !self.failed {
-                        if self.unexplored_branches.len() == before {
-                            successes += 1;
-                        } else {
-                            unknown += 1;
-                        }
+                    if self.failed {
+                        first_failure = first_failure.or_else(|| self.failure_code.take());
+                    } else if self.unexplored_branches.len() == before {
+                        successes += 1;
+                    } else {
+                        unknown += 1;
                     }
-                    if successes >= required {
+                    let remaining = par.branches().len() - index - 1;
+                    if successes >= required || successes + unknown + remaining < required {
                         break;
                     }
                 }
                 self.failed = successes + unknown < required;
+                self.failure_code = if self.failed { first_failure } else { None };
             }
             NodeKind::Choice(choice) => self.visit_choice(node.id().as_str(), choice, depth),
             NodeKind::Repeat(rep) => self.visit_repeat(node.id().as_str(), rep, depth),
@@ -1905,12 +1909,57 @@ async fn cmd_accept_step(
         }),
         advance_to: None,
     };
+    let wakeup_mechanical_run = step_ctx.mechanical_need_evidence.is_some();
+    let run_id_for_wake = step_ctx.run_id;
+    let commit = commit_accept_step_blocking(
+        state,
+        session,
+        cmd,
+        req,
+        step_ctx.owner_proj,
+        wire_digest,
+        step_ctx.mechanical_need_evidence,
+    )
+    .await?;
+    publish_step_decision_events(
+        state,
+        &commit.receipt,
+        &commit.extra_event_cursors,
+        !commit.replayed,
+    )
+    .await;
+    if wakeup_mechanical_run && !commit.replayed {
+        super::spawn_mechanical_replay_for_run(state, run_id_for_wake);
+    }
+    Ok(commit.receipt)
+}
+
+async fn commit_accept_step_blocking(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    req: AcceptStepRequest,
+    owner_proj: ProjectId,
+    wire_digest: Sha256Digest,
+    mechanical_need_evidence: Option<(Sha256Digest, serde_json::Map<String, Value>)>,
+) -> Result<unleash_store::workflow_simulations::StepDecisionCommit, IpcError> {
+    let cid = cmd.command_id;
     let store = Arc::clone(&state.store);
     let actor_for_wire = session.actor_id.clone();
     let cmd_clone = cmd.clone();
-    let owner_proj = step_ctx.owner_proj;
-    let commit = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-        let res = store.accept_step_with(req, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY)?;
+    let daemon_epoch = state.daemon_epoch;
+    tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let res = if let Some((expected_def_hash, admitted_facts)) = mechanical_need_evidence {
+            store.accept_step_and_resolve_mechanical_need_evidence(
+                req,
+                expected_def_hash,
+                daemon_epoch,
+                admitted_facts,
+                &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+            )?
+        } else {
+            store.accept_step_with(req, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY)?
+        };
         if !res.replayed {
             persist_wire_record_blocking(
                 &store,
@@ -1924,15 +1973,7 @@ async fn cmd_accept_step(
     })
     .await
     .map_err(|_| internal_ipc_error("Acceptation étape interrompue", Some(cid)))?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-    publish_step_decision_events(
-        state,
-        &commit.receipt,
-        &commit.extra_event_cursors,
-        !commit.replayed,
-    )
-    .await;
-    Ok(commit.receipt)
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
 }
 
 async fn publish_step_decision_events(
@@ -1980,6 +2021,131 @@ struct StepAcceptContext {
     owner_proj: ProjectId,
     run_id: RunId,
     attempt: i64,
+    mechanical_need_evidence: Option<(Sha256Digest, serde_json::Map<String, Value>)>,
+}
+
+struct StepAcceptSnapshotRow {
+    proj_str: String,
+    run_str: String,
+    attempt: i64,
+    step_state: String,
+    run_state: String,
+    has_waiting_durable_replay: bool,
+    def_hash_str: String,
+}
+
+struct StepAcceptSnapshotOutcome {
+    owner_proj: ProjectId,
+    run_id: RunId,
+    attempt: i64,
+    need_ev_meta: Option<(Sha256Digest, Vec<Sha256Digest>)>,
+}
+
+struct StepAcceptSnapshotQuery {
+    step_str: String,
+    allowed: Option<HashSet<ProjectId>>,
+    cmd_proj: Option<ProjectId>,
+    payload_run_id: Option<RunId>,
+    payload_attempt: Option<u32>,
+    ev_ids: Vec<String>,
+}
+
+fn read_step_accept_snapshot(
+    conn: &Connection,
+    q: &StepAcceptSnapshotQuery,
+) -> Result<StepAcceptSnapshotOutcome, StoreError> {
+    let row: Option<StepAcceptSnapshotRow> = conn
+        .query_row(
+            "SELECT m.project_id, s.run_id, s.step_attempt, s.state,
+                    r.state,
+                    EXISTS(
+                        SELECT 1 FROM replay_workers w
+                        WHERE w.run_id = r.run_id AND w.state = 'waiting_durable'
+                    ),
+                    v.content_hash
+             FROM step_instances s
+             JOIN workflow_runs r ON r.run_id = s.run_id
+             JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE s.step_id = ?1",
+            [&q.step_str],
+            |r| {
+                Ok(StepAcceptSnapshotRow {
+                    proj_str: r.get(0)?,
+                    run_str: r.get(1)?,
+                    attempt: r.get(2)?,
+                    step_state: r.get(3)?,
+                    run_state: r.get(4)?,
+                    has_waiting_durable_replay: r.get(5)?,
+                    def_hash_str: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Err(hidden_resource_store());
+    };
+    let owner_proj: ProjectId = row.proj_str.parse()?;
+    if q.allowed
+        .as_ref()
+        .is_some_and(|set| !set.contains(&owner_proj))
+    {
+        return Err(hidden_resource_store());
+    }
+    if q.cmd_proj.is_some_and(|p| p != owner_proj) {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: "Étape rattachée à un autre projet".to_owned(),
+        });
+    }
+    let step_run_id: RunId = row.run_str.parse()?;
+    if q.payload_run_id.is_some_and(|r| r != step_run_id) {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: "step_id n'appartient pas au run_id indiqué".to_owned(),
+        });
+    }
+    if q.payload_attempt
+        .is_some_and(|att| i64::from(att) != row.attempt)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: "step_attempt diffère de la tentative courante de l'étape".to_owned(),
+        });
+    }
+    let is_mechanical_need_evidence = row.run_state == "blocked"
+        && row.step_state == "waiting_evidence"
+        && row.has_waiting_durable_replay;
+    check_run_safety_before_accept(conn, &row.run_str, is_mechanical_need_evidence)?;
+    let (has_obs_or_judgment, evidence_hashes) = check_accept_step_evidences(
+        conn,
+        &q.ev_ids,
+        owner_proj,
+        &row.run_str,
+        q.allowed.as_ref(),
+    )?;
+    if row.step_state == "waiting_evidence" && !has_obs_or_judgment {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AutomationHumanStepRequired),
+            message: "Une étape waiting_evidence exige au moins une preuve d'observation ou de jugement disponible".to_owned(),
+        });
+    }
+    let need_ev_meta = if is_mechanical_need_evidence {
+        let def_hash = row.def_hash_str.parse::<Sha256Digest>().map_err(|e| {
+            StoreError::InvariantViolation(format!(
+                "empreinte de définition invalide pour AcceptStep : {e}"
+            ))
+        })?;
+        Some((def_hash, evidence_hashes))
+    } else {
+        None
+    };
+    Ok(StepAcceptSnapshotOutcome {
+        owner_proj,
+        run_id: step_run_id,
+        attempt: row.attempt,
+        need_ev_meta,
+    })
 }
 
 async fn verify_step_context_and_evidence(
@@ -2003,77 +2169,33 @@ async fn verify_step_context_and_evidence(
         }
     }
     let store_check = Arc::clone(store);
-    let step_str = step_id.to_string();
-    let allowed = session.allowed_projects.clone();
-    let cmd_proj = cmd.project_id;
-    let payload_run_id = payload.run_id;
-    let payload_attempt = payload.step_attempt;
-    let ev_ids: Vec<String> = payload
-        .evidence_ids
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let query = StepAcceptSnapshotQuery {
+        step_str: step_id.to_string(),
+        allowed: session.allowed_projects.clone(),
+        cmd_proj: cmd.project_id,
+        payload_run_id: payload.run_id,
+        payload_attempt: payload.step_attempt,
+        ev_ids: payload
+            .evidence_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    };
 
     tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-        store_check.read_snapshot(move |conn, _| {
-            let row: Option<(String, String, i64, String)> = conn
-                .query_row(
-                    "SELECT m.project_id, s.run_id, s.step_attempt, s.state
-                     FROM step_instances s
-                     JOIN workflow_runs r ON r.run_id = s.run_id
-                     JOIN missions m ON m.mission_id = r.mission_id
-                     WHERE s.step_id = ?1",
-                    [&step_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((proj_str, run_str, attempt, step_state)) = row else {
-                return Err(hidden_resource_store());
-            };
-            let owner_proj: ProjectId = proj_str.parse()?;
-            if allowed.as_ref().is_some_and(|set| !set.contains(&owner_proj)) {
-                return Err(hidden_resource_store());
-            }
-            if cmd_proj.is_some_and(|p| p != owner_proj) {
-                return Err(StoreError::ScopeDenied {
-                    reason: Some(ReasonCode::AccessDenied),
-                    message: "Étape rattachée à un autre projet".to_owned(),
-                });
-            }
-            let step_run_id: RunId = run_str.parse()?;
-            if payload_run_id.is_some_and(|r| r != step_run_id) {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::ContractRejected),
-                    message: "step_id n'appartient pas au run_id indiqué".to_owned(),
-                });
-            }
-            if payload_attempt.is_some_and(|att| i64::from(att) != attempt) {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::ContractRejected),
-                    message: "step_attempt diffère de la tentative courante de l'étape".to_owned(),
-                });
-            }
-
-            check_run_safety_before_accept(conn, &run_str)?;
-            let has_obs_or_judgment = check_accept_step_evidences(
-                conn,
-                &ev_ids,
-                owner_proj,
-                &run_str,
-                allowed.as_ref(),
-            )?;
-            if step_state == "waiting_evidence" && !has_obs_or_judgment {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::AutomationHumanStepRequired),
-                    message: "Une étape waiting_evidence exige au moins une preuve d'observation ou de jugement disponible".to_owned(),
-                });
-            }
-
-            Ok(StepAcceptContext {
-                owner_proj,
-                run_id: step_run_id,
-                attempt,
-            })
+        let out =
+            store_check.read_snapshot(move |conn, _| read_step_accept_snapshot(conn, &query))?;
+        let mechanical_need_evidence = out.need_ev_meta.map(|(def_hash, evidence_hashes)| {
+            (
+                def_hash,
+                load_admitted_facts_from_evidence_hashes(&store_check, evidence_hashes),
+            )
+        });
+        Ok(StepAcceptContext {
+            owner_proj: out.owner_proj,
+            run_id: out.run_id,
+            attempt: out.attempt,
+            mechanical_need_evidence,
         })
     })
     .await
@@ -2081,7 +2203,34 @@ async fn verify_step_context_and_evidence(
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
 }
 
-fn check_run_safety_before_accept(conn: &Connection, run_str: &str) -> Result<(), StoreError> {
+fn load_admitted_facts_from_evidence_hashes(
+    store: &UnleashStore,
+    evidence_hashes: Vec<Sha256Digest>,
+) -> serde_json::Map<String, Value> {
+    let mut admitted_facts = serde_json::Map::new();
+    for obj_hash in evidence_hashes {
+        if let Ok(bytes) = store.read_verified_object_bytes(obj_hash)
+            && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes)
+        {
+            if let Some(Value::Object(facts)) = obj.get("admitted_facts") {
+                for (k, v) in facts {
+                    let _ = admitted_facts.insert(k.clone(), v.clone());
+                }
+            } else {
+                for (k, v) in obj {
+                    let _ = admitted_facts.insert(k, v);
+                }
+            }
+        }
+    }
+    admitted_facts
+}
+
+fn check_run_safety_before_accept(
+    conn: &Connection,
+    run_str: &str,
+    allow_waiting_durable_replay: bool,
+) -> Result<(), StoreError> {
     let has_unknown_action: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM actions WHERE run_id = ?1 AND state = 'outcome_unknown'
@@ -2128,15 +2277,32 @@ fn check_run_safety_before_accept(conn: &Connection, run_str: &str) -> Result<()
         });
     }
 
-    let has_active_worker: bool = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM replay_workers
-             WHERE run_id = ?1
-               AND state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling')
-         )",
-        [run_str],
-        |r| r.get(0),
-    )?;
+    let has_active_worker: bool = if allow_waiting_durable_replay {
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM replay_workers w
+                 LEFT JOIN execution_reservation_owners ero ON ero.replay_worker_id = w.replay_worker_id
+                 LEFT JOIN capacity_reservations cr ON cr.reservation_id = ero.reservation_id
+                 WHERE w.run_id = ?1
+                   AND (
+                       w.state IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling')
+                       OR (w.state = 'waiting_durable' AND cr.state = 'held')
+                   )
+             )",
+            [run_str],
+            |r| r.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM replay_workers
+                 WHERE run_id = ?1
+                   AND state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling')
+             )",
+            [run_str],
+            |r| r.get(0),
+        )?
+    };
     if has_active_worker {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::PredecessorNotTerminal),
@@ -2146,28 +2312,55 @@ fn check_run_safety_before_accept(conn: &Connection, run_str: &str) -> Result<()
     Ok(())
 }
 
+struct EvidenceAcceptRow {
+    kind: String,
+    availability: String,
+    e_run: Option<String>,
+    a_run: Option<String>,
+    proj_opt: Option<String>,
+    obj_hash_s: String,
+}
+
 fn check_accept_step_evidences(
     conn: &Connection,
     evidence_ids: &[String],
     target_proj: ProjectId,
     target_run_str: &str,
     allowed: Option<&HashSet<ProjectId>>,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Vec<Sha256Digest>), StoreError> {
     let mut has_obs_or_judgment = false;
+    let mut verified_hashes = Vec::new();
     for ev_id in evidence_ids {
-        let row: Option<(String, String, Option<String>, Option<String>, Option<String>)> = conn
+        let row: Option<EvidenceAcceptRow> = conn
             .query_row(
-                "SELECT e.kind, e.availability, e.run_id, a.run_id, COALESCE(m.project_id, a.project_id)
+                "SELECT e.kind, e.availability, e.run_id, a.run_id, COALESCE(m.project_id, a.project_id), e.object_hash
                  FROM evidence e
                  LEFT JOIN workflow_runs r ON r.run_id = e.run_id
                  LEFT JOIN missions m ON m.mission_id = r.mission_id
                  LEFT JOIN actions a ON a.action_id = e.action_id
                  WHERE e.evidence_id = ?1",
                 [ev_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(EvidenceAcceptRow {
+                        kind: r.get(0)?,
+                        availability: r.get(1)?,
+                        e_run: r.get(2)?,
+                        a_run: r.get(3)?,
+                        proj_opt: r.get(4)?,
+                        obj_hash_s: r.get(5)?,
+                    })
+                },
             )
             .optional()?;
-        let Some((kind, availability, e_run, a_run, proj_opt)) = row else {
+        let Some(EvidenceAcceptRow {
+            kind,
+            availability,
+            e_run,
+            a_run,
+            proj_opt,
+            obj_hash_s,
+        }) = row
+        else {
             return Err(hidden_resource_store());
         };
         let Some(proj_s) = proj_opt else {
@@ -2190,9 +2383,12 @@ fn check_accept_step_evidences(
         }
         if kind == "observation" || kind == "judgment" {
             has_obs_or_judgment = true;
+            if let Ok(digest) = obj_hash_s.parse::<Sha256Digest>() {
+                verified_hashes.push(digest);
+            }
         }
     }
-    Ok(has_obs_or_judgment)
+    Ok((has_obs_or_judgment, verified_hashes))
 }
 
 #[cfg(test)]
@@ -2289,6 +2485,41 @@ fn t_f006_008_m16_choice_sees_each_row() {
     assert_eq!(out.trace.pointer("/steps/0/node_id").unwrap(), "left");
     assert_eq!(out.trace.pointer("/steps/1/node_id").unwrap(), "right");
     assert_eq!(out.status, StoreSimStatus::Completed);
+}
+
+#[test]
+fn t_f006_008_astra_025_simulation_stops_at_impossible_parallel_join() {
+    let fail = |id: &str, code: &str| json!({"kind":"fail","id":id,"code":code,"message":"stop"});
+    let fixtures = Map::from_iter([("input".to_owned(), json!({"ok":true}))]);
+    let completion = json!({"op":"exists","path":"/input/ok"});
+    for (body, expected_steps) in [
+        (
+            json!({"id":"p","kind":"parallel","join":"all","branches":[
+                fail("first", "FIRST"), fail("unreachable", "LATE")]}),
+            vec!["first"],
+        ),
+        (
+            json!({"id":"p","kind":"parallel","join":"quorum","required_successes":2,"branches":[
+                fail("first", "FIRST"), fail("second", "SECOND"), fail("unreachable", "LATE")]}),
+            vec!["first", "second"],
+        ),
+    ] {
+        let out = simulate_ast_paths(&m16_definition(&body, &completion), &fixtures, 0, 8);
+        let steps: Vec<_> = out
+            .trace
+            .get("steps")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|step| step.get("node_id").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(steps, expected_steps);
+        assert_eq!(out.status, StoreSimStatus::Failed);
+        assert_eq!(
+            out.trace.get("failure_code").and_then(Value::as_str),
+            Some("FIRST")
+        );
+    }
 }
 
 #[test]

@@ -2,9 +2,9 @@
 //! Real bounded local CSV reconciliation for the durable replay driver.
 
 use super::{
-    ActionInvocationOutcome, AutomationError, BeginMechanicalActionOutcome, DurableReplayPort,
-    EffectStatus, FinishMechanicalItemActionRequest, ModelDispatchGate, NullModelPort,
-    TargetObservation, Value, map_store_err_to_automation,
+    ActionInvocationOutcome, AutomationError, BatchSummary, BeginMechanicalActionOutcome,
+    DurableReplayPort, EffectStatus, FinishMechanicalItemActionRequest, ModelDispatchGate,
+    NullModelPort, TargetObservation, Value, map_store_err_to_automation,
 };
 use unleash_domain::{ActionId, CommandId, Sha256Digest};
 use unleash_harness::ast::{ActionInput, ActionNode};
@@ -24,6 +24,7 @@ impl DurableReplayPort<'_> {
         &mut self,
         leaf_id: &str,
         effect_key: &str,
+        batch: Option<&BatchSummary>,
     ) -> Result<ActionInvocationOutcome, AutomationError> {
         if let Some(outputs) = self.observed_outputs.get(effect_key) {
             return reconciliation_outcome(outputs);
@@ -35,6 +36,24 @@ impl DurableReplayPort<'_> {
             .ok_or_else(|| {
                 input_error("action de rapprochement absente de la définition engagée")
             })?;
+        let store = &self.runtime.store;
+        if node.retry_policy() == unleash_harness::ast::RetryPolicy::Never
+            && let Some((code, bounds)) = store
+                .replay_reconciliation_failure(self.run_id, effect_key)
+                .map_err(map_store_err_to_automation)?
+        {
+            let reason = format!("échec du rapprochement `{leaf_id}` observé avant reprise");
+            return Err(match (code.as_str(), bounds) {
+                (_, Some((actual, limit))) => AutomationError::BoundExceeded {
+                    resource: "rapprochement CSV",
+                    actual: u64::from(actual),
+                    limit: u64::from(limit),
+                },
+                ("STALE_EVIDENCE", _) => AutomationError::StaleEvidence { reason },
+                ("AUTOMATION_INPUT_INVALID", _) => input_error(reason),
+                _ => AutomationError::ContractViolation { reason },
+            });
+        }
         let (project, expected_right) = self.authorize_reconciliation(leaf_id, &node)?;
         let action_id = match self.begin_action(leaf_id, node.scope_key().as_str(), effect_key)? {
             BeginMechanicalActionOutcome::Dispatched { action_id, .. } => action_id,
@@ -67,18 +86,35 @@ impl DurableReplayPort<'_> {
             outcome_state: "observed_success".to_owned(),
             advance_item: None,
         };
-        let (outputs, report) =
+        let (mut outputs, report) =
             match self.produce_reconciliation(&node, action_id, &project, expected_right) {
                 Ok(result) => result,
                 Err(error) => {
                     let mut failed = request;
                     "observed_failure".clone_into(&mut failed.outcome_state);
-                    let result = self.runtime.store.finish_mechanical_item_action(failed);
+                    let mut cause = serde_json::Map::new();
+                    cause.insert("failure_code".into(), error.reason_code().into());
+                    if let AutomationError::BoundExceeded { actual, limit, .. } = error {
+                        cause.insert("actual".into(), actual.into());
+                        cause.insert("limit".into(), limit.into());
+                    }
+                    let result =
+                        store.finish_mechanical_item_action_with_outputs(failed, cause.into());
                     let cursor = self.handle_finish_action_result(action_id, result)?;
                     let _ = self.ev_tx.blocking_send(cursor);
                     return Err(error);
                 }
             };
+        if let Some(batch) = batch {
+            let fields =
+                outputs
+                    .as_object_mut()
+                    .ok_or_else(|| AutomationError::ContractViolation {
+                        reason: "sorties de rapprochement non objet".to_owned(),
+                    })?;
+            fields.insert("batch_start".to_owned(), batch.start_index.into());
+            fields.insert("batch_end".to_owned(), batch.end_exclusive.into());
+        }
         let result = self
             .runtime
             .store

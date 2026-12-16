@@ -6,7 +6,7 @@
  * `Actions à réconcilier` (`ReconcileAction` + `ResolveActionOutcome`) & Remise de restauration
  * (`RestoreBackup` -> `read_only_recovery`, `F016`).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`, vrai dépôt Git
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`, vrai dépôt Git
  * local + worktrees réels sur disque, 0 `page.route(...)`, 0 secret.
  */
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -28,7 +28,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -475,8 +477,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -628,6 +633,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile1 = join(workDir, "unleash-web-1.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -641,12 +647,15 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile1,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken1 = await waitForLaunchTokenFile(launchTokenFile1);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken1);
 
       // 2. Amorçage domaine authentique : Projet + Dépôt Git + Politique + Rôle + Workflow + Run opérationnel actif
       const projectId = randomUUID();
@@ -726,6 +735,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
         { env: { ...process.env, UNLEASH_LIVE_TESTS: "0" }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const socketPath2 = await waitForDaemonReady(daemonProc);
+      const launchTokenFile2 = join(workDir, "unleash-web-2.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -739,11 +749,14 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile2,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf2 = await fetchCsrfToken(baseUrl);
+      const launchToken2 = await waitForLaunchTokenFile(launchTokenFile2);
+      const csrf2 = await fetchCsrfToken(baseUrl, launchToken2);
 
       const runId = randomUUID();
       const createRun = await webCommand(baseUrl, csrf2, "CreateRun", {
@@ -783,6 +796,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
           dir: `${process.cwd()}/test-results/demo-39`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken2),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -1058,7 +1072,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -1089,7 +1103,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai dépôt Git créé avec `git init` et worktrees réels, vrai CAS `git update-ref`, vrai verrou `.lock`, vraies commandes `ReconcileAction`/`ResolveActionOutcome`/`RestoreBackup` via UI et sonde SQLite v35.",
+          "Vrai dépôt Git créé avec `git init` et worktrees réels, vrai CAS `git update-ref`, vrai verrou `.lock`, vraies commandes `ReconcileAction`/`ResolveActionOutcome`/`RestoreBackup` via UI et sonde SQLite v36.",
       });
     } finally {
       if (existsSync(lockFilePath)) {

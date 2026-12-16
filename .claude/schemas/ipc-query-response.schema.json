@@ -2247,7 +2247,14 @@
                 "type": "string",
                 "format": "uuid"
               },
+              "loop_id": {
+                "type": "string"
+              },
               "data_digest": {
+                "type": "string",
+                "minLength": 1
+              },
+              "data_revision_ref": {
                 "type": "string",
                 "minLength": 1
               },

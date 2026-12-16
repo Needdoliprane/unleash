@@ -8,7 +8,7 @@
  * 1. Session 1 — Entreprise A (Astérive · opérateur via `groups` avec bruit `VPN_CORP_PARIS` & `offline_access`) :
  *    - `workspace_claim_paths = ["groups", "affectation"]`, `workspace_deny_patterns = ["VPN_*", "offline_access"]` ;
  *    - Résolution propre `["ws-rh", "ws-rd"]` (bruit filtré), création projet UTF-8 lourd dans l'UI
- *      (`Astérive 🚀 — « Dossier RH Entreprise A »`), persistance `F5`, sonde SQLite v35 ;
+ *      (`Astérive 🚀 — « Dossier RH Entreprise A »`), persistance `F5`, sonde SQLite v36 ;
  *    - `X-Unleash-Workspace: ws-rd` -> `200 OK` ; `ws-finance` (C) -> `403` sur mutation & SSE (`0` mutation SQLite).
  * 2. Session 2 — Entreprise B (Béryl Conseil · opérateur via `affectation`, ZERO `groups`, avec bruit `VPN_BERYL_REMOTE`) :
  *    - Résolution propre `["ws-rh-beryl", "ws-ops-beryl"]`, badge clair (`0` UUID brut),
@@ -562,7 +562,7 @@ test.describe("Demo 35 (Mandat 58) — OIDC Entreprise A (groups) vs B (affectat
       );
 
       const db0 = probeSqliteDataDir(dataRoot);
-      expect(db0.user_version).toBe(35);
+      expect(db0.user_version).toBe(36);
       expect(db0.integrity_ok).toBe(true);
 
       const entACheck = await pageA.evaluate(async () => {
@@ -873,7 +873,7 @@ test.describe("Demo 35 (Mandat 58) — OIDC Entreprise A (groups) vs B (affectat
         promise:
           "3 contextes OIDC PKCE/JWKS réels : Entreprise A (`groups` + filtre `VPN_*`), Entreprise B (`affectation`, 0 `groups`), Auditrice `unleash-viewer` lecture seule (`403`, 0 mutation) et révocation immédiate Deny-Wins (`session_revocation_file` -> `401` instantané sans attendre l'expiration du JWT).",
         deploymentMode:
-          "Local réel (unleashd SQLite v35 + unleash-web OIDC TLS + IdP HTTPS PKCE/JWKS multi-personas)",
+          "Local réel (unleashd SQLite v36 + unleash-web OIDC TLS + IdP HTTPS PKCE/JWKS multi-personas)",
         authProfile:
           "OIDC PKCE S256 / RS256 JWKS (`groups` + `affectation` + `VPN_*` + `session_revocation_file`)",
         modelsUsed: [],
@@ -882,7 +882,7 @@ test.describe("Demo 35 (Mandat 58) — OIDC Entreprise A (groups) vs B (affectat
         liveRunMarker: marker,
         skipErrorCheck: true,
         zeroCheatProof:
-          "Vrai unleashd SQLite v35 + vrai unleash-web OIDC + vrai IdP PKCE/RS256 sur 3 contextes navigateurs indépendants (0 mock). 0 mutation SQLite sur refus 403/401, 0 worker/réservation orphelin.",
+          "Vrai unleashd SQLite v36 + vrai unleash-web OIDC + vrai IdP PKCE/RS256 sur 3 contextes navigateurs indépendants (0 mock). 0 mutation SQLite sur refus 403/401, 0 worker/réservation orphelin.",
       });
     } finally {
       await ctxViewer.close().catch(() => undefined);

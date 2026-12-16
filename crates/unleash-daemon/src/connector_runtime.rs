@@ -203,6 +203,9 @@ pub struct ConnectorRuntimeConfig {
     pub clock_skew_secs: u64,
     /// Port injectable de vérification distante des comptes (`TestConnectorAccount`).
     pub verification_port: Option<Arc<dyn ConnectorVerificationPort>>,
+    /// Adaptateurs documentaires injectables par fournisseur (`ASTRA-141`, `ASTRA-142`).
+    pub document_connectors:
+        BTreeMap<ConnectorProvider, Arc<dyn unleash_connectors::DocumentConnector>>,
 }
 
 impl fmt::Debug for ConnectorRuntimeConfig {
@@ -217,6 +220,7 @@ impl fmt::Debug for ConnectorRuntimeConfig {
             .field("has_mcp_probe", &self.mcp_probe.is_some())
             .field("oauth_session_ttl", &self.oauth_session_ttl)
             .field("clock_skew_secs", &self.clock_skew_secs)
+            .field("document_connectors_count", &self.document_connectors.len())
             .finish_non_exhaustive()
     }
 }
@@ -236,6 +240,7 @@ impl Default for ConnectorRuntimeConfig {
             ),
             clock_skew_secs: 60,
             verification_port: None,
+            document_connectors: BTreeMap::new(),
         }
     }
 }
@@ -329,6 +334,8 @@ pub(crate) struct ConnectorRuntimeRegistry {
     pub(crate) config: ConnectorRuntimeConfig,
     in_flight_pkce: AsyncMutex<HashMap<String, InFlightPkceEntry>>,
     access_tokens: StdMutex<HashMap<(String, u64), CachedAccessToken>>,
+    watch_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    account_rate_limit_until_ms: StdMutex<HashMap<String, i64>>,
 }
 
 impl ConnectorRuntimeRegistry {
@@ -337,6 +344,8 @@ impl ConnectorRuntimeRegistry {
             config,
             in_flight_pkce: AsyncMutex::new(HashMap::new()),
             access_tokens: StdMutex::new(HashMap::new()),
+            watch_locks: StdMutex::new(HashMap::new()),
+            account_rate_limit_until_ms: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -345,6 +354,46 @@ impl ConnectorRuntimeRegistry {
             .verification_port
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultConnectorVerificationPort))
+    }
+
+    pub(crate) fn document_connector_for(
+        &self,
+        kind: StoreProviderKind,
+    ) -> Option<Arc<dyn unleash_connectors::DocumentConnector>> {
+        let provider = store_provider_to_connector_provider(kind)?;
+        self.config.document_connectors.get(&provider).cloned()
+    }
+
+    fn watch_lock(&self, watch_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self
+            .watch_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entry(watch_id.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn is_account_rate_limited(&self, account_id: &str, now_ms: TimestampMs) -> bool {
+        let guard = self
+            .account_rate_limit_until_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(account_id)
+            .is_some_and(|until| now_ms.as_i64() < *until)
+    }
+
+    fn set_account_rate_limit(&self, account_id: &str, until_ms: i64) {
+        let mut guard = self
+            .account_rate_limit_until_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entry(account_id.to_owned())
+            .and_modify(|cur| *cur = (*cur).max(until_ms))
+            .or_insert(until_ms);
     }
 
     fn cache_access_token(
@@ -2316,4 +2365,508 @@ async fn verify_mcp_account(
         }
         Err(err) => map_connector_verify_error(acc.state, &err),
     }
+}
+
+/// Convertit le fournisseur du Store F013 vers l'adaptateur documentaire `unleash-connectors`.
+#[must_use]
+pub const fn store_provider_to_connector_provider(
+    kind: StoreProviderKind,
+) -> Option<ConnectorProvider> {
+    match kind {
+        StoreProviderKind::GoogleDrive => Some(ConnectorProvider::GoogleDrive),
+        StoreProviderKind::MicrosoftGraph => Some(ConnectorProvider::OneDrive),
+        StoreProviderKind::Notion => Some(ConnectorProvider::Notion),
+        StoreProviderKind::Mcp => None,
+    }
+}
+
+/// Construit un mandat borné de lecture documentaire pour `DocumentConnector` (`ASTRA-141`, `ASTRA-142`).
+///
+/// # Errors
+/// Retourne [`StoreError`] si la construction du mandat échoue.
+pub(crate) fn build_document_read_grant(
+    account: &ConnectorAccountRecord,
+    allowed_roots: std::collections::BTreeSet<String>,
+    runtime: &ConnectorRuntimeRegistry,
+    now_ms: TimestampMs,
+) -> Result<ConnectorGrant, StoreError> {
+    let provider =
+        store_provider_to_connector_provider(account.provider_kind).ok_or_else(|| {
+            StoreError::InvalidArgument {
+                reason: None,
+                message: "fournisseur sans adaptateur DocumentConnector".to_owned(),
+            }
+        })?;
+    let token = if let Some((secret, _, _)) = runtime.get_valid_cached_token(
+        &account.connector_account_id,
+        account.auth_generation,
+        now_ms,
+    ) {
+        secret
+    } else if runtime.config.document_connectors.contains_key(&provider) {
+        // Double injectable explicite configuré sur le runtime sans jeton OAuth mis en cache.
+        ConnectorSecret::new("injected-document-connector-grant")
+    } else {
+        return Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::ConnectorAuthRequired),
+            message: "aucun jeton OAuth valide en cache pour ce compte connecteur".to_owned(),
+        });
+    };
+    let scopes: std::collections::BTreeSet<String> =
+        account.consented_scopes.iter().cloned().collect();
+    let mut grant = ConnectorGrant::new(
+        account.connector_account_id.clone(),
+        provider,
+        scopes,
+        allowed_roots,
+        true,
+        token,
+    )
+    .map_err(|err| StoreError::InvalidArgument {
+        reason: None,
+        message: err.to_string(),
+    })?
+    .with_auth_generation(account.auth_generation);
+    if let Ok(digest) = account.binding_digest.parse::<Sha256Digest>() {
+        grant = grant.with_binding_digest(digest);
+    }
+    Ok(grant)
+}
+
+/// Convertit la cohérence de capture connecteur (et les avertissements partiels) vers le Store.
+#[must_use]
+pub(crate) fn map_capture_consistency(
+    consistency: unleash_connectors::CaptureConsistency,
+    has_partial_warnings: bool,
+) -> unleash_store::connectors::CaptureConsistency {
+    if has_partial_warnings {
+        return unleash_store::connectors::CaptureConsistency::Unverified;
+    }
+    match consistency {
+        unleash_connectors::CaptureConsistency::ImmutableVersionCoherent => {
+            unleash_store::connectors::CaptureConsistency::ImmutableVersionCoherent
+        }
+        unleash_connectors::CaptureConsistency::BestEffortMultiRequest
+        | unleash_connectors::CaptureConsistency::Unverified => {
+            unleash_store::connectors::CaptureConsistency::Unverified
+        }
+        unleash_connectors::CaptureConsistency::Inconsistent => {
+            unleash_store::connectors::CaptureConsistency::Inconsistent
+        }
+    }
+}
+
+/// Publie un contenu documentaire observé dans le CAS local du Store avec classe `document_copies`.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la préparation, l'écriture ou la publication de l'objet échoue.
+pub(crate) fn publish_connector_document_object(
+    store: &UnleashStore,
+    bytes: &[u8],
+    media_type: &str,
+    owner_id: &str,
+) -> Result<(Sha256Digest, u64), StoreError> {
+    let hash = Sha256Digest::from_bytes(bytes);
+    let byte_count = u64::try_from(bytes.len()).unwrap_or(0);
+    let handle = store.prepare_object(unleash_store::PrepareObjectRequest {
+        object_hash: hash,
+        byte_length: byte_count,
+        media_type: media_type.to_owned(),
+        owner_kind: "connector_snapshot".to_owned(),
+        owner_id: owner_id.to_owned(),
+    })?;
+    store.write_prepared_object_bytes(&handle, bytes)?;
+    store.publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+        object_hash: hash,
+        pin_id: handle.pin_id,
+        object_generation: handle.object_generation,
+        owner_kind: "connector_snapshot".to_owned(),
+        owner_id: owner_id.to_owned(),
+        source_field: "content_hash".to_owned(),
+    })?;
+    store.execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, _| {
+        tx.execute(
+            "UPDATE object_records SET retention_class = 'document_copies' WHERE object_hash = ?1",
+            [hash.as_prefixed_str()],
+        )?;
+        Ok(())
+    })?;
+    Ok((hash, byte_count))
+}
+
+/// Pilote réutilisable de surveillance documentaire périodique / reprise F013 (`ASTRA-142`).
+///
+/// Conserve les verrous par surveillance et les délais de repli (`RateLimited`) communs par compte
+/// entre les cycles, tout en délégant l'état durable (`provider_cursor`, `last_poll_at_ms`,
+/// `state`, invalidation d'index F009) au Store `SQLite`.
+pub struct ConnectorWatchRunner {
+    registry: Arc<ConnectorRuntimeRegistry>,
+}
+
+impl ConnectorWatchRunner {
+    /// Crée un pilote de surveillance à partir de la configuration runtime connecteurs.
+    #[must_use]
+    pub fn new(config: ConnectorRuntimeConfig) -> Self {
+        Self {
+            registry: ConnectorRuntimeRegistry::new(config),
+        }
+    }
+
+    /// Démarre la boucle périodique de surveillance documentaire liée au cycle de vie du daemon (`ASTRA-142`).
+    ///
+    /// Partage le `ConnectorRuntimeRegistry` (et son cache OAuth) de `state` et s'arrête proprement
+    /// dès réception de `stop_rx` ou sortie du mode `Ready`.
+    pub(crate) fn spawn_watch_scheduler(
+        state: std::sync::Weak<DaemonRuntimeState>,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let Some(runtime_state) = state.upgrade() else {
+                            break;
+                        };
+                        if runtime_state.current_mode() != unleash_domain::DaemonMode::Ready {
+                            continue;
+                        }
+                        let registry = runtime_for_state(&runtime_state);
+                        let now_ms = TimestampMs::new(chrono::Utc::now().timestamp_millis());
+                        if let Err(err) =
+                            poll_due_watches_with_registry(&runtime_state.store, &registry, now_ms)
+                                .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "Passe périodique de surveillance documentaire F013 en échec transitoire"
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Exécute une passe bornée sur toutes les surveillances actives dues à `now_ms` (`ASTRA-142`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture initiale des surveillances dues échoue.
+    pub async fn poll_due_watches_once(
+        &self,
+        store: &Arc<UnleashStore>,
+        now_ms: TimestampMs,
+    ) -> Result<WatchPollBatchSummary, StoreError> {
+        poll_due_watches_with_registry(store, &self.registry, now_ms).await
+    }
+}
+
+/// Résumé d'une passe de surveillance documentaire (`ASTRA-142`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WatchPollBatchSummary {
+    /// Nombre de surveillances dues évaluées.
+    pub watches_polled: usize,
+    /// Nombre de surveillances sautées car le compte est en délai de repli (`RateLimited`).
+    pub watches_skipped_rate_limited: usize,
+    /// Nombre total de pages `list_changes` engagées dans `SQLite`.
+    pub pages_committed: usize,
+    /// Nombre total de nouvelles révisions documentaires appliquées.
+    pub changes_applied: usize,
+    /// Nombre total de révisions déjà connues dédupliquées sans doublon.
+    pub duplicates_skipped: usize,
+    /// Nombre total de suppressions (`tombstones`) appliquées.
+    pub tombstones_applied: usize,
+    /// Nombre total de générations d'index dérivé F009 invalidées (`obsolete`).
+    pub index_generations_invalidated: usize,
+    /// Nombre de surveillances basculées en `resync_required` après expiration de curseur.
+    pub watches_marked_resync_required: usize,
+    /// Nombre d'erreurs de quota (`RateLimited`) observées.
+    pub rate_limits_observed: usize,
+}
+
+const MAX_WATCH_PAGES_PER_CYCLE: usize = 32;
+const MAX_WATCH_READ_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_RATE_LIMIT_BACKOFF_MS: i64 = 60_000;
+
+fn extract_watch_root(scope: &serde_json::Value) -> (String, Option<String>) {
+    let root_id = scope
+        .get("root_id")
+        .or_else(|| scope.get("folder_id"))
+        .or_else(|| scope.get("container_id"))
+        .or_else(|| scope.get("database_id"))
+        .or_else(|| scope.get("space_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("root")
+        .to_owned();
+    let container_id = scope
+        .get("container_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    (root_id, container_id)
+}
+
+async fn run_store_blocking<T, F>(store: &Arc<UnleashStore>, f: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<UnleashStore>) -> Result<T, StoreError> + Send + 'static,
+{
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || f(store))
+        .await
+        .map_err(|_| {
+            StoreError::InvariantViolation("tâche SQLite connecteur interrompue".to_owned())
+        })?
+}
+
+async fn poll_due_watches_with_registry(
+    store: &Arc<UnleashStore>,
+    registry: &ConnectorRuntimeRegistry,
+    now_ms: TimestampMs,
+) -> Result<WatchPollBatchSummary, StoreError> {
+    let due = run_store_blocking(store, move |s| s.list_due_connector_watches(now_ms)).await?;
+    let mut summary = WatchPollBatchSummary::default();
+    for watch in due {
+        if registry.is_account_rate_limited(&watch.connector_account_id, now_ms) {
+            summary.watches_skipped_rate_limited += 1;
+            continue;
+        }
+        let lock = registry.watch_lock(&watch.watch_id);
+        let _guard = lock.lock().await;
+        poll_single_watch(store, registry, watch, now_ms, &mut summary).await?;
+    }
+    Ok(summary)
+}
+
+async fn handle_watch_list_changes_error(
+    store: &Arc<UnleashStore>,
+    registry: &ConnectorRuntimeRegistry,
+    watch: &unleash_store::connectors::ConnectorWatchRecord,
+    now_ms: TimestampMs,
+    err: &ConnectorError,
+    summary: &mut WatchPollBatchSummary,
+) {
+    let wid = watch.watch_id.clone();
+    let wrev = watch.revision;
+    match err {
+        ConnectorError::CursorExpired { .. } => {
+            let _ = run_store_blocking(store, move |s| {
+                s.mark_connector_watch_resync_required(&wid, wrev, "CURSOR_EXPIRED")
+            })
+            .await;
+            summary.watches_marked_resync_required += 1;
+        }
+        ConnectorError::RateLimited { retry_after_ms } => {
+            let backoff = i64::try_from(retry_after_ms.unwrap_or(60_000))
+                .unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF_MS)
+                .max(1_000);
+            registry.set_account_rate_limit(
+                &watch.connector_account_id,
+                now_ms.as_i64().saturating_add(backoff),
+            );
+            let _ = run_store_blocking(store, move |s| {
+                s.record_connector_watch_transient_error(&wid, wrev, "RATE_LIMITED")
+            })
+            .await;
+            summary.rate_limits_observed += 1;
+        }
+        other => {
+            let err_code = other.reason_code().as_str().to_owned();
+            let _ = run_store_blocking(store, move |s| {
+                s.record_connector_watch_transient_error(&wid, wrev, &err_code)
+            })
+            .await;
+        }
+    }
+}
+
+async fn poll_single_watch(
+    store: &Arc<UnleashStore>,
+    registry: &ConnectorRuntimeRegistry,
+    mut watch: unleash_store::connectors::ConnectorWatchRecord,
+    now_ms: TimestampMs,
+    summary: &mut WatchPollBatchSummary,
+) -> Result<(), StoreError> {
+    let acc_id = watch.connector_account_id.clone();
+    let account = match run_store_blocking(store, move |s| s.get_connector_account(&acc_id)).await {
+        Ok(account) => account,
+        Err(StoreError::NotFound { .. }) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if account.state != StoreAccountState::Active {
+        return Ok(());
+    }
+    let Some(connector) = registry.document_connector_for(account.provider_kind) else {
+        return Ok(());
+    };
+    summary.watches_polled += 1;
+    let (root_id, container_id) = extract_watch_root(&watch.scope);
+    let mut allowed_roots = std::collections::BTreeSet::new();
+    allowed_roots.insert(root_id.clone());
+    if let Some(ref cid) = container_id {
+        allowed_roots.insert(cid.clone());
+    }
+    let grant = build_document_read_grant(&account, allowed_roots, registry, now_ms)?;
+
+    for _ in 0..MAX_WATCH_PAGES_PER_CYCLE {
+        let req = unleash_connectors::ListChangesRequest {
+            root_id: root_id.clone(),
+            container_id: container_id.clone(),
+            cursor: watch.provider_cursor.clone(),
+            page_size: 100,
+        };
+        let page = match connector.list_changes(&grant, req).await {
+            Ok(page) => page,
+            Err(err) => {
+                handle_watch_list_changes_error(store, registry, &watch, now_ms, &err, summary)
+                    .await;
+                return Ok(());
+            }
+        };
+
+        let changes = match collect_watch_page_changes(
+            store,
+            &*connector,
+            &grant,
+            &watch.connector_account_id,
+            &root_id,
+            container_id.as_deref(),
+            &page,
+        )
+        .await
+        {
+            Ok(changes) => changes,
+            Err(WatchPageReadError::Connector(err)) => {
+                handle_watch_list_changes_error(store, registry, &watch, now_ms, &err, summary)
+                    .await;
+                return Ok(());
+            }
+            Err(WatchPageReadError::Store(err)) => return Err(err),
+        };
+        let cycle_completed = !page.has_more;
+        let next_cursor = page.next_cursor.or_else(|| watch.provider_cursor.clone());
+        let page_commit = unleash_store::connectors::WatchPollPageCommitRequest {
+            watch_id: watch.watch_id.clone(),
+            expected_watch_revision: watch.revision,
+            changes,
+            tombstone_provider_object_ids: page.tombstones,
+            next_cursor: next_cursor.clone(),
+            cycle_completed,
+            observed_at_ms: Some(now_ms),
+        };
+        match run_store_blocking(store, move |s| s.apply_connector_watch_page(page_commit)).await {
+            Ok(outcome) => {
+                summary.pages_committed += 1;
+                summary.changes_applied += outcome.applied_changes;
+                summary.duplicates_skipped += outcome.skipped_duplicates;
+                summary.tombstones_applied += outcome.applied_tombstones;
+                summary.index_generations_invalidated += outcome.invalidated_index_generations;
+                watch.revision = outcome.new_revision;
+                watch.provider_cursor = next_cursor;
+                if cycle_completed {
+                    break;
+                }
+            }
+            Err(StoreError::RevisionConflict { .. } | StoreError::ContractViolation { .. }) => {
+                return Ok(());
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(())
+}
+
+enum WatchPageReadError {
+    Connector(ConnectorError),
+    Store(StoreError),
+}
+
+async fn collect_watch_page_changes(
+    store: &Arc<UnleashStore>,
+    connector: &dyn unleash_connectors::DocumentConnector,
+    grant: &ConnectorGrant,
+    account_id: &str,
+    root_id: &str,
+    container_id: Option<&str>,
+    page: &unleash_connectors::DocumentChangesPage,
+) -> Result<Vec<unleash_store::connectors::WatchPageChangeSpec>, WatchPageReadError> {
+    let mut specs = Vec::new();
+    for meta in &page.changes {
+        let rev_ref = meta
+            .remote_revision_or_etag
+            .clone()
+            .unwrap_or_else(|| format!("obs:{}", page.observed_at_ms.as_i64()));
+        let acc_owned = account_id.to_owned();
+        let obj_owned = meta.remote_id.clone();
+        let rev_owned = rev_ref.clone();
+        if run_store_blocking(store, move |s| {
+            s.has_connector_resource_revision(&acc_owned, &obj_owned, &rev_owned)
+        })
+        .await
+        .map_err(WatchPageReadError::Store)?
+        {
+            continue;
+        }
+        let read_req = unleash_connectors::ReadDocumentRequest {
+            root_id: root_id.to_owned(),
+            document_id: meta.remote_id.clone(),
+            container_id: meta
+                .container_id
+                .clone()
+                .or_else(|| container_id.map(ToOwned::to_owned)),
+            expected_revision: meta.remote_revision_or_etag.clone(),
+            max_bytes: MAX_WATCH_READ_BYTES,
+        };
+        let payload = connector
+            .read_document(grant, read_req)
+            .await
+            .map_err(WatchPageReadError::Connector)?;
+        let media = payload
+            .metadata
+            .mime_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let content_bytes = payload.content;
+        let owner_id = payload.metadata.remote_id.clone();
+        let (content_hash, byte_count) = run_store_blocking(store, move |s| {
+            publish_connector_document_object(&s, &content_bytes, &media, &owner_id)
+        })
+        .await
+        .map_err(WatchPageReadError::Store)?;
+        let cap_consistency = map_capture_consistency(
+            payload.provenance.capture_consistency,
+            !payload.partial_capture_warnings.is_empty(),
+        );
+        let effective_rev = payload
+            .metadata
+            .remote_revision_or_etag
+            .clone()
+            .or_else(|| payload.provenance.remote_revision_or_etag.clone())
+            .unwrap_or(rev_ref);
+        specs.push(unleash_store::connectors::WatchPageChangeSpec {
+            resource_id: format!("res-watch-{}", payload.metadata.remote_id),
+            resource_kind: "document".to_owned(),
+            provider_object_id: payload.metadata.remote_id,
+            container_id: payload.metadata.container_id,
+            title: payload.metadata.title,
+            mime_type: payload.metadata.mime_type,
+            parent_refs: payload.metadata.parent_ids,
+            display_url: payload.metadata.source_uri,
+            capabilities: vec!["read".to_owned()],
+            revision_ref: effective_rev,
+            content_hash,
+            extraction_version: format!("remote_watch:{}", payload.provenance.provider),
+            capture_consistency: cap_consistency,
+            byte_count,
+            observed_at_ms: payload.provenance.retrieved_at_ms,
+        });
+    }
+    Ok(specs)
 }

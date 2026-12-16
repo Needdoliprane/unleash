@@ -2275,6 +2275,46 @@ impl UnleashStore {
         })
     }
 
+    /// Journalise une demande coopérative ou une escalade vers une cible distincte après
+    /// observation monotone dans la même époque (`ASTRA-033`) ; ne rend aucune capacité.
+    ///
+    /// # Errors
+    /// Refuse contrôle, cible, époque divergente ou délai d'escalade non prouvé.
+    pub fn request_execution_checkpoint_with_elapsed(
+        &self,
+        waiting: unleash_domain::InvocationId,
+        target: crate::ExecutionContinuation,
+        prior_elapsed: std::collections::BTreeMap<
+            unleash_domain::ReservationId,
+            std::time::Duration,
+        >,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::request_checkpoint_with_elapsed(
+                tx,
+                &config,
+                now,
+                waiting,
+                &target,
+                &prior_elapsed,
+            )
+        })
+    }
+
+    /// Lit la continuation active exacte d'une réservation (`ASTRA-033`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture `SQLite` échoue.
+    pub fn active_execution_continuation(
+        &self,
+        reservation_id: unleash_domain::ReservationId,
+    ) -> Result<Option<crate::ExecutionContinuation>, StoreError> {
+        self.read_snapshot(move |conn, _| {
+            crate::admission::active_continuation_conn(conn, reservation_id)
+        })
+    }
+
     /// Lie quatre observations durables à une continuation exacte, sans la libérer.
     /// Le producteur interne doit réellement observer le host et le canal modèle.
     /// # Errors

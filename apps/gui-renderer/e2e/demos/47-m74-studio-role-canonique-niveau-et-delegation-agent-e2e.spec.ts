@@ -4,7 +4,7 @@
  * Dépendances Sans UUID Brut (`UX-M74-01`), Délégation Directe d'Agent `N+2` + 2e Session,
  * et Sauvegarde Validée avec Lignée Française (`UX-M74-03`).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`,
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`,
  * 2 contextes navigateurs, 0 `page.route(...)`, 0 secret.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -17,7 +17,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -170,8 +172,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookie = res.headers.get("set-cookie") ?? "";
   const cookie = setCookie.split(";")[0]?.trim() ?? "";
@@ -273,6 +278,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -286,12 +292,15 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken);
 
       // 1. Projet Astérive + Compétence publiée + Reçu découverte
       const projectId = randomUUID();
@@ -418,6 +427,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       context = await browser.newContext({
         viewport: YOUTUBE_1080P_VIEWPORT,
         recordVideo: { dir: join(workDir, "video"), size: YOUTUBE_1080P_VIEWPORT },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         locale: "fr-FR",
       });
       const page = await context.newPage();
@@ -549,7 +559,11 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
 
       // Contrôle 2e session navigateur (Session 2)
-      secondCtx = await browser.newContext({ viewport: YOUTUBE_1080P_VIEWPORT, locale: "fr-FR" });
+      secondCtx = await browser.newContext({
+        viewport: YOUTUBE_1080P_VIEWPORT,
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
+        locale: "fr-FR",
+      });
       const secondPage = await secondCtx.newPage();
       await secondPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await expect(secondPage.locator("#space-tab-agents")).toBeVisible({ timeout: 15_000 });
@@ -580,7 +594,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
 
       const metrics = probeSqlite(dataDir);
-      expect(metrics.user_version).toBe(35);
+      expect(metrics.user_version).toBe(36);
       expect(metrics.integrity_ok).toBe(true);
       expect(metrics.agents_total).toBeGreaterThanOrEqual(1);
       expect(metrics.replay_workers_active).toBe(0);
@@ -596,20 +610,20 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
           backup_lineage_french: "Courante",
         },
         true,
-        "UX-M74-01 (0 UUID), UX-M74-02 (rôle canonique N+2 -> délégation UI + Session 2 + F5) & UX-M74-03 (Lignée Courante) vérifiés sur SQLite v35",
+        "UX-M74-01 (0 UUID), UX-M74-02 (rôle canonique N+2 -> délégation UI + Session 2 + F5) & UX-M74-03 (Lignée Courante) vérifiés sur SQLite v36",
       );
 
       await demo.finalize(context, {
         title: "47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & Délégation Directe Agent (M74)",
         promise:
           "Fermeture de UX-M58-08 (UX-M74-02) : création guidée d'un rôle canonique unleash.role.v1 N+2 dans Atelier Compétences, aperçu sans UUID brut (UX-M74-01), délégation directe d'agent N+2 vérifiée après F5 et en 2e session, et sauvegarde affichant Lignée « Courante » en français (UX-M74-03).",
-        deploymentMode: "Local réel (unleashd SQLite v35 + unleash-web)",
+        deploymentMode: "Local réel (unleashd SQLite v36 + unleash-web)",
         authProfile: "none (loopback)",
         modelsUsed: [],
         specFile: "47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts",
         liveRunMarker: marker,
         zeroCheatProof:
-          "Création manuelle du rôle N+2 et de l'agent directement dans les formulaires UI contre unleashd + SQLite v35 (0 page.route mock, 2e session navigateur).",
+          "Création manuelle du rôle N+2 et de l'agent directement dans les formulaires UI contre unleashd + SQLite v36 (0 page.route mock, 2e session navigateur).",
         bugsFixed: [
           "BUG-M74-01 (StudioSpace : résolution de la clé canonique skill:<scope>:<namespace>:<id>@<v> pour ValidateRole/PublishRoleVersion)",
           "UX-M74-01 (RegistryPreview : formatage humain des dépendances, 0 UUID brut)",

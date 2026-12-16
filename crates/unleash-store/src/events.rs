@@ -857,7 +857,7 @@ pub(crate) fn read_retention_purge_statuses_conn(
     }
     Ok(records)
 }
-/// Sauvegarde gérée impactée contenant encore des octets antérieurs à la purge (rotation <= 35 j).
+/// Sauvegarde gérée impactée pouvant conserver des octets antérieurs à la purge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedBackupEntry {
     /// Identifiant de la sauvegarde gérée.
@@ -868,8 +868,8 @@ pub struct AffectedBackupEntry {
     pub destination_path: Option<String>,
     /// Date de création de la sauvegarde.
     pub created_at_ms: TimestampMs,
-    /// Durée maximale de rétention résiduelle dans la rotation (au plus 35 j).
-    pub max_residual_days: u32,
+    /// Échéance maximale en jours, inconnue pour une rotation par nombre de copies.
+    pub max_residual_days: Option<u32>,
 }
 
 /// Rapport complet d'audit retourné par `execute_retention_purge` (`PurgeHistory` Q-12).
@@ -889,7 +889,7 @@ pub struct RetentionPurgeReport {
     pub objects_purged_count: usize,
     /// Objets/événements âgés épargnés car requis par un run/action/preuve/version/pin actif.
     pub protected_skipped_count: usize,
-    /// Sauvegardes locales gérées impactées pouvant encore contenir ces octets (<= 35 j).
+    /// Sauvegardes locales susceptibles de conserver ces octets. Leur durée résiduelle est indéterminée.
     pub affected_backups: Vec<AffectedBackupEntry>,
     /// Limites explicites affichées (`APFS`/Time Machine, exports remis, copies distantes, manuelles).
     pub limitations: Vec<String>,
@@ -903,7 +903,7 @@ pub struct RetentionPurgeReport {
 
 fn retention_limitations() -> Vec<String> {
     vec![
-        "Les sauvegardes gérées listées ci-contre peuvent conserver les octets purgés au plus 35 jours selon leur rotation (7 quotidiennes + 4 hebdomadaires), sauf suppression explicite.".to_owned(),
+        "Les sauvegardes gérées suivent une rotation par nombre lors des sauvegardes suivantes (7 quotidiennes et 4 hebdomadaires). La durée résiduelle est indéterminée.".to_owned(),
         "Unleash n'efface ni les sauvegardes manuelles ou externes, ni les snapshots APFS / Time Machine, ni les exports déjà remis, ni les copies conservées chez les fournisseurs distants.".to_owned(),
     ]
 }
@@ -940,6 +940,246 @@ fn is_event_protected_tx(
     Ok(protected > 0)
 }
 
+/// Résultat d'évaluation Q-12 pour les copies de documents connectés (`ASTRA-140`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectorObjectRetention {
+    /// Aucun instantané connecteur ne référence cet objet.
+    NotConnectorObject,
+    /// Au moins une affectation active ou une portée dynamique incertaine protège cet objet.
+    ProtectedActiveOrUncertain,
+    /// Toutes les affectations/sources sont détachées/révoquées ; la rétention Q-12 part de cette
+    /// date maximale (ms Unix).
+    EligibleSinceMs(i64),
+}
+
+fn scope_descriptor_covers_resource(
+    scope_json: Option<&str>,
+    resource_id: &str,
+    provider_object_id: &str,
+    container_id: Option<&str>,
+    parent_refs_json: &str,
+) -> bool {
+    let Some(raw) = scope_json else {
+        return true;
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        // Couverture incertaine -> fail-closed (ASTRA-140).
+        return true;
+    };
+    if map.is_empty() {
+        return true;
+    }
+    let parents: Vec<String> =
+        serde_json::from_str::<Vec<String>>(parent_refs_json).unwrap_or_default();
+    let matches_id = |candidate: &str| -> bool {
+        candidate == "*"
+            || candidate == resource_id
+            || candidate == provider_object_id
+            || container_id.is_some_and(|c| c == candidate)
+            || parents.iter().any(|p| p == candidate)
+    };
+    let mut saw_known_filter = false;
+    for key in [
+        "resource_ids",
+        "root_ids",
+        "folder_ids",
+        "parent_ids",
+        "container_ids",
+    ] {
+        if let Some(serde_json::Value::Array(arr)) = map.get(key) {
+            saw_known_filter = true;
+            if arr.iter().any(|v| v.as_str().is_some_and(matches_id)) {
+                return true;
+            }
+        }
+    }
+    for key in [
+        "root_id",
+        "folder_id",
+        "container_id",
+        "parent_id",
+        "database_id",
+        "space_id",
+        "resource_id",
+        "provider_object_id",
+    ] {
+        if let Some(serde_json::Value::String(val)) = map.get(key) {
+            saw_known_filter = true;
+            if matches_id(val) {
+                return true;
+            }
+        }
+    }
+    if let Some(serde_json::Value::String(kind)) = map.get("scope_kind")
+        && matches!(kind.as_str(), "account" | "all" | "workspace" | "drive")
+    {
+        return true;
+    }
+    // Si aucun filtre connu ne permet de prouver l'exclusion -> fail-closed (couverture incertaine).
+    !saw_known_filter
+}
+
+struct ConnectorSnapshotRetentionRow {
+    snapshot_id: String,
+    resource_id: String,
+    account_id: String,
+    observed_at_ms: i64,
+    provider_object_id: String,
+    container_id: Option<String>,
+    parent_refs_json: String,
+    res_access_state: String,
+    res_updated_at_ms: i64,
+    acc_state: String,
+    acc_updated_at_ms: i64,
+}
+
+fn load_connector_snapshots_for_hash_tx(
+    tx: &Transaction<'_>,
+    object_hash: &str,
+) -> Result<Vec<ConnectorSnapshotRetentionRow>, StoreError> {
+    let mut snap_stmt = tx
+        .prepare(
+            "SELECT s.snapshot_id, s.resource_id, s.connector_account_id, s.observed_at_ms,
+                    r.provider_object_id, r.container_id, r.parent_refs_json,
+                    r.access_state, r.updated_at_ms,
+                    a.state, a.updated_at_ms
+             FROM connector_resource_snapshots s
+             JOIN connector_resources r ON r.resource_id = s.resource_id
+             JOIN connector_accounts a ON a.connector_account_id = s.connector_account_id
+             WHERE s.content_hash = ?1",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    snap_stmt
+        .query_map([object_hash], |r| {
+            Ok(ConnectorSnapshotRetentionRow {
+                snapshot_id: r.get(0)?,
+                resource_id: r.get(1)?,
+                account_id: r.get(2)?,
+                observed_at_ms: r.get(3)?,
+                provider_object_id: r.get(4)?,
+                container_id: r.get(5)?,
+                parent_refs_json: r.get(6)?,
+                res_access_state: r.get(7)?,
+                res_updated_at_ms: r.get(8)?,
+                acc_state: r.get(9)?,
+                acc_updated_at_ms: r.get(10)?,
+            })
+        })
+        .map_err(StoreError::from_rusqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from_rusqlite)
+}
+
+struct ConnectorAssignmentRetentionRow {
+    target_kind: String,
+    resource_id: Option<String>,
+    scope_json: Option<String>,
+    pinned_snap: Option<String>,
+    state: String,
+    updated_at_ms: i64,
+}
+
+/// Évalue la protection et la date de départ de rétention Q-12 d'un objet référencé par des
+/// instantanés F013 (`ASTRA-140`).
+///
+/// - Protège l'objet tant qu'une affectation directe, épinglée ou dynamique (`document_scope`) reste
+///   active sur un compte/ressource non révoqué, ou lorsque la couverture de portée est incertaine.
+/// - Pour un contenu partagé entre plusieurs ressources/affectations, attend la plus tardive des
+///   dates effectives de retrait, déconnexion ou révocation observée.
+pub(crate) fn evaluate_connector_object_retention_tx(
+    tx: &Transaction<'_>,
+    object_hash: &str,
+) -> Result<ConnectorObjectRetention, StoreError> {
+    let snaps = load_connector_snapshots_for_hash_tx(tx, object_hash)?;
+    if snaps.is_empty() {
+        return Ok(ConnectorObjectRetention::NotConnectorObject);
+    }
+
+    let mut latest_end_ms: Option<i64> = None;
+    let mut assign_stmt = tx
+        .prepare(
+            "SELECT target_kind, resource_id, scope_descriptor_json, pinned_snapshot_id, state, updated_at_ms
+             FROM connector_assignments
+             WHERE connector_account_id = ?1",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+
+    for snap in &snaps {
+        let acc_ended = matches!(snap.acc_state.as_str(), "disconnected" | "access_revoked");
+        let res_revoked = snap.res_access_state == "revoked";
+        let rows: Vec<ConnectorAssignmentRetentionRow> = assign_stmt
+            .query_map([snap.account_id.as_str()], |r| {
+                Ok(ConnectorAssignmentRetentionRow {
+                    target_kind: r.get(0)?,
+                    resource_id: r.get(1)?,
+                    scope_json: r.get(2)?,
+                    pinned_snap: r.get(3)?,
+                    state: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                })
+            })
+            .map_err(StoreError::from_rusqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from_rusqlite)?;
+
+        let mut matched_any = false;
+        for row in rows {
+            let covers = row.pinned_snap.as_deref() == Some(snap.snapshot_id.as_str())
+                || (row.target_kind == "resource"
+                    && row.resource_id.as_deref() == Some(snap.resource_id.as_str()))
+                || (row.target_kind == "document_scope"
+                    && scope_descriptor_covers_resource(
+                        row.scope_json.as_deref(),
+                        &snap.resource_id,
+                        &snap.provider_object_id,
+                        snap.container_id.as_deref(),
+                        &snap.parent_refs_json,
+                    ));
+            if !covers {
+                continue;
+            }
+            matched_any = true;
+            if row.state == "active" && !acc_ended && !res_revoked {
+                return Ok(ConnectorObjectRetention::ProtectedActiveOrUncertain);
+            }
+            let effective_end = if row.state != "active" {
+                row.updated_at_ms
+            } else if res_revoked {
+                snap.res_updated_at_ms
+            } else {
+                snap.acc_updated_at_ms
+            };
+            latest_end_ms = Some(latest_end_ms.map_or(effective_end, |cur| cur.max(effective_end)));
+        }
+
+        if !matched_any {
+            let fallback_end = if acc_ended {
+                snap.acc_updated_at_ms
+            } else if res_revoked {
+                snap.res_updated_at_ms
+            } else {
+                snap.observed_at_ms
+            };
+            latest_end_ms = Some(latest_end_ms.map_or(fallback_end, |cur| cur.max(fallback_end)));
+        }
+    }
+
+    Ok(match latest_end_ms {
+        Some(ts) => ConnectorObjectRetention::EligibleSinceMs(ts),
+        None => ConnectorObjectRetention::ProtectedActiveOrUncertain,
+    })
+}
+
+pub(crate) fn is_connector_object_actively_assigned_tx(
+    tx: &Transaction<'_>,
+    object_hash: &str,
+) -> Result<bool, StoreError> {
+    Ok(matches!(
+        evaluate_connector_object_retention_tx(tx, object_hash)?,
+        ConnectorObjectRetention::ProtectedActiveOrUncertain
+    ))
+}
+
 fn is_object_protected_tx(
     tx: &Transaction<'_>,
     object_hash: &str,
@@ -961,6 +1201,9 @@ fn is_object_protected_tx(
            AND (av.content_hash = ?1 OR av.parameter_schema_hash = ?1)",
     ];
     if keep_by_policy {
+        return Ok(true);
+    }
+    if is_connector_object_actively_assigned_tx(tx, object_hash)? {
         return Ok(true);
     }
     for sql in PROTECTION_QUERIES {
@@ -1180,8 +1423,29 @@ pub(crate) fn tx_execute_retention_purge(
             let class_cutoff = now_ms
                 .as_i64()
                 .saturating_sub(days.saturating_mul(86_400_000));
-            if created_at_ms > class_cutoff {
-                continue;
+            match evaluate_connector_object_retention_tx(tx, &obj_hash)? {
+                ConnectorObjectRetention::ProtectedActiveOrUncertain => {
+                    protected_skipped_count += 1;
+                    continue;
+                }
+                ConnectorObjectRetention::EligibleSinceMs(detached_at_ms) => {
+                    let doc_days = i64::from(
+                        policy
+                            .document_copies_days
+                            .max(policy.days_for_class(class)),
+                    );
+                    let doc_cutoff = now_ms
+                        .as_i64()
+                        .saturating_sub(doc_days.saturating_mul(86_400_000));
+                    if detached_at_ms > doc_cutoff {
+                        continue;
+                    }
+                }
+                ConnectorObjectRetention::NotConnectorObject => {
+                    if created_at_ms > class_cutoff {
+                        continue;
+                    }
+                }
             }
             if is_object_protected_tx(tx, &obj_hash, keep_i64 != 0)? {
                 protected_skipped_count += 1;
@@ -1209,7 +1473,7 @@ pub(crate) fn tx_execute_retention_purge(
         }
     }
 
-    // 4. Sauvegardes gérées contenant encore potentiellement ces octets (<= 35 j rotation)
+    // 4. Sauvegardes susceptibles de contenir encore ces octets.
     let mut affected_backups = Vec::new();
     {
         let mut bkp_stmt = tx
@@ -1230,7 +1494,6 @@ pub(crate) fn tx_execute_retention_purge(
                 ))
             })
             .map_err(StoreError::from_rusqlite)?;
-        let residual = policy.max_backup_rotation_days.min(35);
         for item in rows {
             let (bid_s, tier_s, dst, cr) = item.map_err(StoreError::from_rusqlite)?;
             let tier = match tier_s.as_str() {
@@ -1243,7 +1506,7 @@ pub(crate) fn tx_execute_retention_purge(
                 retention_tier: tier,
                 destination_path: dst,
                 created_at_ms: TimestampMs::new(cr),
-                max_residual_days: residual,
+                max_residual_days: None,
             });
         }
     }

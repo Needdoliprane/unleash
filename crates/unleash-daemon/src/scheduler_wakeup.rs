@@ -30,10 +30,14 @@ use unleash_store::{AdmissionUnit, StoreError, UnleashStore};
 use uuid::Uuid;
 
 use crate::broker_activity::{BrokerActivity, BrokerActivityGuard};
-use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_prepared_invocations};
+use crate::execution_scheduler::{
+    CheckpointExecutorPort, ExecutionSchedulingInputs, consume_checkpoint_proposal,
+    populate_checkpoint_inputs, schedule_prepared_invocations,
+};
 use crate::ipc::DaemonRuntimeState;
 use crate::managed_workers::{ManagedWorkers, ScheduledTurn};
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
+use unleash_scheduler::Decision;
 
 /// Nombre maximal d'admissions d'un même tour : la borne dure du pool.
 const MAX_ADMISSIONS_PER_TURN: usize = 50;
@@ -525,6 +529,7 @@ struct SchedulerTask {
     subscriptions: Arc<crate::subscriptions::SubscriptionHub>,
     last_published_seq: Arc<tokio::sync::Mutex<Option<(unleash_domain::StreamId, u64)>>>,
     activity: Arc<BrokerActivity>,
+    checkpoint_port: Arc<dyn CheckpointExecutorPort>,
     draining: watch::Receiver<bool>,
     mode: Arc<RwLock<DaemonMode>>,
     /// Chemin inutilisable déjà journalisé afin d'éviter un journal par réveil.
@@ -603,6 +608,7 @@ impl DaemonRuntimeState {
                 subscriptions: Arc::clone(&self.subscriptions),
                 last_published_seq: Arc::clone(&self.last_published_seq),
                 activity: Arc::clone(&self.broker_activity),
+                checkpoint_port: self.invocation_workers.checkpoint_port(),
                 draining: self.drain_started_tx.subscribe(),
                 mode: Arc::clone(&self.mode),
                 unusable_reported: None,
@@ -754,9 +760,10 @@ async fn fetch_prepared_turn(
     let store = Arc::clone(&task.store);
     let guard = Arc::clone(activity);
     let broker = Arc::clone(&task.activity);
+    let checkpoint_port = Arc::clone(&task.checkpoint_port);
     let prepared = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        prepare_turn(&store, &broker)
+        prepare_turn(&store, &broker, checkpoint_port.as_ref())
     })
     .await;
     match prepared {
@@ -851,6 +858,7 @@ async fn execute_turn_loop(
             .copied()
             .map(AdmissionUnit::id)
             .collect();
+        let prepared_pool = prepared.pool;
         let step = workers
             .schedule_with(
                 prepared,
@@ -877,7 +885,22 @@ async fn execute_turn_loop(
                     "Tour automatique : worker démarré"
                 );
             }
-            Ok(InvocationWorkerStep::Deferred(_)) => {
+            Ok(InvocationWorkerStep::Deferred(decision)) => {
+                if let Decision::Wait {
+                    checkpoint: Some(req),
+                    ..
+                } = decision
+                {
+                    let cp_store = Arc::clone(&task.store);
+                    let cp_port = Arc::clone(&task.checkpoint_port);
+                    if let Ok(Ok(Some(cp_cursor))) = tokio::task::spawn_blocking(move || {
+                        consume_checkpoint_proposal(&cp_store, prepared_pool, req, cp_port.as_ref())
+                    })
+                    .await
+                    {
+                        publish_latest_store_cursor(task, cp_cursor, 2).await;
+                    }
+                }
                 // Une tentative de réservation contrôle peut avoir émis `DecisionStalled`
                 // tout en retournant `AdmissionOutcome::Unchanged`.
                 let latest_store = Arc::clone(&task.store);
@@ -999,6 +1022,7 @@ fn observe_turn_candidate(
 fn prepare_turn(
     store: &UnleashStore,
     activity: &BrokerActivity,
+    checkpoint_port: &dyn CheckpointExecutorPort,
 ) -> Result<PreparedTurn, StoreError> {
     ensure_harness_progress_policy_registered();
     let wakeup_batch = store.consume_pending_manager_wakeups_with(&HARNESS_PROGRESS_POLICY)?;
@@ -1056,6 +1080,7 @@ fn prepare_turn(
             .budgets
             .insert(AdmissionUnit::Invocation(invocation), Vec::new());
     }
+    populate_checkpoint_inputs(store, &snapshot, checkpoint_port, &mut inputs)?;
     Ok(PreparedTurn {
         turn: Some(ScheduledTurn {
             turn: schedule_prepared_invocations,
@@ -1312,6 +1337,9 @@ mod tests {
             draining,
             mode: Arc::new(RwLock::new(DaemonMode::Ready)),
             unusable_reported: None,
+            checkpoint_port: Arc::new(
+                crate::execution_scheduler::DefaultCheckpointExecutorPort::default(),
+            ),
         };
 
         verify_continuation_unknown_case(&store, &task, &mut sub, &last_published_seq, admission_1)

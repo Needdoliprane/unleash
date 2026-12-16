@@ -33,25 +33,29 @@ use crate::config::{
 use crate::error::BootstrapError;
 use crate::journal::{
     BootstrapStage, CheckpointJournalStage, PersistedBootstrapState, PersistedCheckpointState,
-    PersistedResumeDispatchState, PersistedReviewState, ResumeDispatchStage, ReviewStage,
-    SCHEMA_CHECKPOINT_JOURNAL_V2, SCHEMA_RESUME_JOURNAL_V2, SCHEMA_REVIEW_JOURNAL_V1,
-    acquire_lock_blocking, default_checkpoint_journal_path, default_resume_journal_path,
-    default_review_journal_path, load_bootstrap_state, load_checkpoint_state,
-    load_resume_dispatch_state, load_review_state, save_bootstrap_state, save_checkpoint_state,
-    save_resume_dispatch_state, save_review_state,
+    PersistedPendingBatchReportEnvelope, PersistedResumeDispatchState, PersistedReviewState,
+    ResumeDispatchStage, ReviewStage, SCHEMA_CHECKPOINT_JOURNAL_V2, SCHEMA_RESUME_JOURNAL_V2,
+    SCHEMA_REVIEW_JOURNAL_V1, acquire_lock_blocking, default_checkpoint_journal_path,
+    default_resume_journal_path, default_review_journal_path, load_bootstrap_state,
+    load_checkpoint_state, load_pending_batch_report_envelope, load_resume_dispatch_state,
+    load_review_state, remove_pending_batch_report_envelope, save_bootstrap_state,
+    save_checkpoint_state, save_pending_batch_report_envelope, save_resume_dispatch_state,
+    save_review_state,
 };
 use crate::v2::{
-    BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition, WorkerBatchReportReceipt,
-    WorkerBatchReportRequest, WorkerItemCommitReceipt, WorkerItemCommitRequest,
-    WorkerShardContextRequest,
+    BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition,
+    MAX_BATCH_REPORT_REQUEST_BYTES, WorkerBatchAttemptStatus, WorkerBatchReportReadRequest,
+    WorkerBatchReportReceipt, WorkerBatchReportRequest, WorkerItemCommitReceipt,
+    WorkerItemCommitRequest, WorkerShardContextRequest,
 };
 use crate::wire::{
     AppliedWorkflowReport, ERR_REVIEW_REPORT_CONFLICT, ERR_REVIEW_REPORT_NOT_RECORDED, MissionKind,
     SCHEMA_REVIEW_REPORT_V1, STATUS_WORKER_REVIEW_RECORDED, StartClaimDisposition,
     WorkerMissionManifest, WorkerModelPolicy, WorkerReviewContext, WorkerReviewContextRequest,
     WorkerReviewReportReadRequest, WorkerReviewReportReceipt, WorkerReviewReportRequest,
-    WorkerStartClaim, WorkerStartClaimRequest, canonical_ascii_json_bytes, parse_canonical_uuid,
-    prefixed_sha256, validate_git_revision_40, validate_report_markdown,
+    WorkerStartClaim, WorkerStartClaimRequest, canonical_ascii_json_bytes,
+    encode_bounded_utf8_request_with_limit, parse_canonical_uuid, prefixed_sha256,
+    validate_git_revision_40, validate_report_markdown,
 };
 use crate::wire_v2::{
     ApprovalResolutionV1_1, ArtifactKind, ArtifactProvenance,
@@ -346,12 +350,11 @@ async fn run_worker_claim_start_internal(
         .or_else(|| validated.trust.egress_profile.clone());
     let effective_model_policy =
         merge_model_policy(validated.trust.model_policy, manifest_model_policy);
-    let effective_allow_external = validated.trust.allow_external
-        && manifest_allow_external.unwrap_or(true)
-        && !matches!(
-            effective_model_policy,
-            Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
-        );
+    let effective_allow_external = resolve_effective_allow_external(
+        validated.trust.allow_external,
+        manifest_allow_external,
+        effective_model_policy,
+    );
     let effective_data_workspace_scope = if let Some(ref manifest) = fetched_manifest {
         resolve_manifest_workspace_scope(manifest, &validated)?
     } else if let Some(ref locked) = validated.trust.data_workspace_scope {
@@ -3878,6 +3881,31 @@ pub async fn run_worker_llm_relay(
     }
     validate_step_identifier(&options.step_id, "step_id")?;
     let (validated, material) = cfg.validate_and_load()?;
+    // OPUS-180 : si un état bootstrap persisté existe déjà pour cette tentative, honorer la
+    // politique du manifeste (fail-closed si `allow_external` omis ou `false`, ou `local_only`/`forbidden`).
+    if let Some(state_path) = cfg.state_file_path()
+        && let Some(persisted) = load_bootstrap_state(
+            state_path,
+            validated.mission.mission_id,
+            validated.mission.attempt_id,
+        )?
+    {
+        let merged_policy = merge_model_policy(
+            validated.trust.model_policy,
+            persisted.manifest_model_policy,
+        );
+        if !resolve_effective_allow_external(
+            validated.trust.allow_external,
+            persisted.manifest_allow_external,
+            merged_policy,
+        ) {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "relais LLM externe /llm-relay interdit par le manifeste persisté (allow_external absent/false ou local_only/forbidden)",
+                ),
+            });
+        }
+    }
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
     let idem_key = derive_v2_idempotency_key(
@@ -4275,6 +4303,50 @@ where
 
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
+
+    let batch_state_dir = cfg
+        .state_file_path()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| cfg.rendezvous_dir());
+    let envelope_path = batch_state_dir.join(format!(
+        "shard-report-envelope-{}-{}-{}.json",
+        validated.mission.mission_id.hyphenated(),
+        validated.mission.attempt_id.hyphenated(),
+        options.shard_id.hyphenated()
+    ));
+
+    // ASTRA-030 (reprise avec disque) : si une enveloppe canonique exacte a déjà été persistée
+    // avant l'envoi /batch-report pour cette (mission_id, attempt_id, shard_id), ne jamais
+    // réexécuter d'items ni recalculer les horodatages : resoumettre exactement les mêmes octets
+    // et la même clé d'idempotence, puis supprimer l'enveloppe seulement après vérification du reçu.
+    if let Some((envelope, canonical_bytes, persisted_req)) = load_pending_batch_report_envelope(
+        &envelope_path,
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        options.shard_id,
+    )? {
+        let receipt = http_client
+            .submit_batch_report_raw_bytes(
+                &envelope.idempotency_key,
+                &envelope.shard_id,
+                &envelope.report_sha256,
+                canonical_bytes,
+            )
+            .await?;
+        remove_pending_batch_report_envelope(&envelope_path)?;
+        return Ok(WorkerBatchOutcome {
+            schema_version: String::from(SCHEMA_WORKER_BATCH_OUTCOME_V2),
+            mission_id: validated.mission.mission_id,
+            attempt_id: validated.mission.attempt_id,
+            shard_id: options.shard_id,
+            pod_uid,
+            effective_resume_after_index: envelope.effective_resume_after_index,
+            committed_items: envelope.committed_items,
+            report: persisted_req.report,
+            receipt,
+        });
+    }
+
     let shard_req = WorkerShardContextRequest::new(
         validated.mission.mission_id,
         validated.mission.attempt_id,
@@ -4309,15 +4381,11 @@ where
         });
     }
 
-    let cb_state_path = cfg
-        .state_file_path()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| cfg.rendezvous_dir())
-        .join(format!(
-            "shard-cb-{}-{}.json",
-            validated.mission.mission_id.hyphenated(),
-            options.shard_id.hyphenated()
-        ));
+    let cb_state_path = batch_state_dir.join(format!(
+        "shard-cb-{}-{}.json",
+        validated.mission.mission_id.hyphenated(),
+        options.shard_id.hyphenated()
+    ));
     let mut cb_state = resolve_shard_breaker(
         &cb_state_path,
         effective_resume,
@@ -4348,6 +4416,7 @@ where
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = item_executor(item)?;
+            disp.validate_executor_outcome()?;
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);
@@ -4361,9 +4430,7 @@ where
                 ItemDisposition::OutcomeUnknown { .. } => {
                     outcome_unknown_count = outcome_unknown_count.saturating_add(1);
                 }
-                ItemDisposition::SkippedCircuitOpen => {
-                    skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
-                }
+                ItemDisposition::SkippedCircuitOpen => {}
             }
             cb_state.record_executed(&disp, spec);
             disp
@@ -4418,15 +4485,37 @@ where
         items: outcomes,
     };
     let report_req = WorkerBatchReportRequest::from_report(report.clone())?;
+    report_req.validate()?;
     let report_idem = derive_v2_idempotency_key(
         "batch-report",
         validated.mission.mission_id,
         validated.mission.attempt_id,
         &[options.shard_id.as_bytes()],
     );
+    let canonical_bytes =
+        encode_bounded_utf8_request_with_limit(&report_req, MAX_BATCH_REPORT_REQUEST_BYTES)?;
+    // ASTRA-030 : persister atomiquement la clé et les octets canoniques exacts AVANT tout envoi
+    // (supporte jusqu'à 2 Mio, au-delà du plafond 256 Kio des journaux standards).
+    let envelope = PersistedPendingBatchReportEnvelope::from_canonical_bytes(
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        options.shard_id,
+        &report_idem,
+        &report_req.report_sha256,
+        effective_resume,
+        committed_items,
+        &canonical_bytes,
+    )?;
+    save_pending_batch_report_envelope(&envelope_path, &envelope)?;
     let receipt = http_client
-        .submit_batch_report(&report_idem, &report_req)
+        .submit_batch_report_raw_bytes(
+            &report_idem,
+            &report.shard_id,
+            &report_req.report_sha256,
+            canonical_bytes,
+        )
         .await?;
+    remove_pending_batch_report_envelope(&envelope_path)?;
 
     Ok(WorkerBatchOutcome {
         schema_version: String::from(SCHEMA_WORKER_BATCH_OUTCOME_V2),
@@ -4439,6 +4528,198 @@ where
         report,
         receipt,
     })
+}
+
+/// Message canonique retourné lorsque `C12` confirme la clôture terminale après perte du disque local
+/// mais que le corps complet du rapport n'est plus disponible (`ASTRA-030`).
+pub const BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE: &str =
+    "clôture confirmée, rapport indisponible";
+
+/// Issue de la consultation lecture seule `/batch-report/read` après perte de réponse ou perte de
+/// disque local (`ASTRA-030`).
+///
+/// Ne fabrique jamais un [`BatchShardReport`] à partir du seul reçu et ne conclut jamais à
+/// l'absence d'effet lorsque `C12` est indisponible ou sans preuve terminale concordante.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BatchReportReconciliationOutcome {
+    /// Clôture terminale confirmée (`COMPLETED` + reçu conforme) ; seul le reçu est restitué
+    /// tant que le corps complet du rapport est absent du disque local.
+    ConfirmedReceiptOnly {
+        /// UUID canonique du tenant.
+        tenant_id: Uuid,
+        /// UUID canonique de la mission d'origine.
+        mission_id: Uuid,
+        /// UUID canonique de la tentative d'origine (jamais substituée).
+        attempt_id: Uuid,
+        /// UUID canonique du shard.
+        shard_id: Uuid,
+        /// Empreinte `sha256:...` du rapport clôturé.
+        report_sha256: String,
+        /// Reçu durable confirmé côté `C12`.
+        receipt: WorkerBatchReportReceipt,
+        /// Libellé opérateur canonique (`clôture confirmée, rapport indisponible`).
+        notice: String,
+    },
+    /// Aucune preuve terminale vérifiée : conserver l'état **en attente de rapprochement**, sans
+    /// réexécution d'item ni nouvelle soumission sans enveloppe exacte.
+    PendingReconciliation {
+        /// UUID canonique du tenant.
+        tenant_id: Uuid,
+        /// UUID canonique de la mission d'origine.
+        mission_id: Uuid,
+        /// UUID canonique de la tentative d'origine.
+        attempt_id: Uuid,
+        /// UUID canonique du shard.
+        shard_id: Uuid,
+        /// Code machine explicatif (`C12_UNAVAILABLE`, `ATTEMPT_ACTIVE`, `ATTEMPT_REPLACED`,
+        /// `ATTEMPT_EXPIRED`, `ATTEMPT_FAILED`, `RECEIPT_INTEGRITY_MISMATCH`, `RECEIPT_DIGEST_MISMATCH`).
+        reason_code: String,
+        /// Message explicatif lisible par l'opérateur (zéro secret).
+        reason: String,
+    },
+}
+
+fn classify_batch_report_read_response(
+    resp: crate::v2::WorkerBatchReportReadResponse,
+    tenant_id: Uuid,
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    shard_id: Uuid,
+    expected_report_sha256: Option<&str>,
+) -> BatchReportReconciliationOutcome {
+    let pending = |reason_code: &str, reason: String| {
+        BatchReportReconciliationOutcome::PendingReconciliation {
+            tenant_id,
+            mission_id,
+            attempt_id,
+            shard_id,
+            reason_code: reason_code.to_owned(),
+            reason,
+        }
+    };
+    match resp.attempt_status {
+        WorkerBatchAttemptStatus::Completed => {
+            let (Some(report_sha256), Some(receipt)) = (resp.report_sha256, resp.receipt) else {
+                return pending(
+                    "RECEIPT_INTEGRITY_MISMATCH",
+                    String::from("statut Completed sans report_sha256 ni reçu terminal"),
+                );
+            };
+            if let Some(expected) = expected_report_sha256
+                && expected != report_sha256
+            {
+                return pending(
+                    "RECEIPT_DIGEST_MISMATCH",
+                    format!(
+                        "empreinte C12 ({report_sha256}) divergente de l'intention locale ({expected})"
+                    ),
+                );
+            }
+            BatchReportReconciliationOutcome::ConfirmedReceiptOnly {
+                tenant_id,
+                mission_id,
+                attempt_id,
+                shard_id,
+                report_sha256,
+                receipt,
+                notice: String::from(BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE),
+            }
+        }
+        WorkerBatchAttemptStatus::Active => pending(
+            "ATTEMPT_ACTIVE",
+            String::from(
+                "tentative encore active sans clôture confirmée : en attente de rapprochement",
+            ),
+        ),
+        WorkerBatchAttemptStatus::Replaced => pending(
+            "ATTEMPT_REPLACED",
+            String::from(
+                "tentative d'origine remplacée sans substitution autorisée : en attente de rapprochement",
+            ),
+        ),
+        WorkerBatchAttemptStatus::Expired => pending(
+            "ATTEMPT_EXPIRED",
+            String::from(
+                "tentative d'origine expirée sans clôture confirmée : en attente de rapprochement",
+            ),
+        ),
+        WorkerBatchAttemptStatus::Failed => pending(
+            "ATTEMPT_FAILED",
+            String::from("tentative d'origine en échec sans reçu de clôture confirmé"),
+        ),
+    }
+}
+
+/// Rapproche en lecture seule l'état terminal d'une tentative de shard côté `C12` après perte de
+/// réponse ou perte de disque (`ASTRA-030`).
+///
+/// - Ne déclenche ni collecte, ni clôture, ni publication côté `C12`.
+/// - Ne réexécute aucun item et ne fabrique jamais de [`BatchShardReport`] synthétique.
+/// - Restitue [`BatchReportReconciliationOutcome::ConfirmedReceiptOnly`] uniquement lorsque `C12`
+///   atteste `COMPLETED` avec un reçu conforme à `(tenant_id, mission_id, attempt_id, shard_id)`
+///   et à l'éventuelle empreinte locale attendue `expected_report_sha256`.
+/// - Maintient [`BatchReportReconciliationOutcome::PendingReconciliation`] dans tous les autres cas
+///   (C12 indisponible, tentative active/remplacée/expirée/échouée, reçu absent ou incohérent).
+///
+/// # Errors
+/// Retourne [`BootstrapError`] uniquement si la configuration locale ou le chargement TLS/mTLS échoue.
+pub async fn reconcile_worker_batch_receipt(
+    cfg: &WorkerBootstrapConfig,
+    tenant_id: Uuid,
+    shard_id: Uuid,
+    expected_report_sha256: Option<&str>,
+) -> Result<BatchReportReconciliationOutcome, BootstrapError> {
+    let (validated, material) = cfg.validate_and_load()?;
+    let mission_id = validated.mission.mission_id;
+    let attempt_id = validated.mission.attempt_id;
+    let http_client = AifmHttpClient::new(&validated.trust, &material)?;
+    drop(material);
+
+    let req = WorkerBatchReportReadRequest::new(tenant_id, mission_id, attempt_id, shard_id)?;
+    let idem = derive_v2_idempotency_key(
+        "batch-report-read",
+        mission_id,
+        attempt_id,
+        &[shard_id.as_bytes()],
+    );
+    let pending = |reason_code: &str, reason: String| {
+        Ok(BatchReportReconciliationOutcome::PendingReconciliation {
+            tenant_id,
+            mission_id,
+            attempt_id,
+            shard_id,
+            reason_code: reason_code.to_owned(),
+            reason,
+        })
+    };
+
+    match http_client.read_batch_report_receipt(&idem, &req).await {
+        Ok(resp) => Ok(classify_batch_report_read_response(
+            resp,
+            tenant_id,
+            mission_id,
+            attempt_id,
+            shard_id,
+            expected_report_sha256,
+        )),
+        Err(
+            BootstrapError::HttpTransport { reason, .. }
+            | BootstrapError::AifmUnavailable { reason, .. },
+        ) => pending(
+            "C12_UNAVAILABLE",
+            format!("C12 indisponible lors du rapprochement lecture seule : {reason}"),
+        ),
+        Err(BootstrapError::IntegrityViolation { reason }) => pending(
+            "RECEIPT_INTEGRITY_MISMATCH",
+            format!("reçu C12 incohérent ou hors contrat : {reason}"),
+        ),
+        Err(BootstrapError::AifmRejected { status, code, .. }) => pending(
+            "C12_REJECTED",
+            format!("consultation C12 refusée (HTTP {status} {code})"),
+        ),
+        Err(other) => Err(other),
+    }
 }
 
 /// Formate un résumé humain concis pour `unleash worker batch` (zéro secret affiché).
@@ -4714,6 +4995,58 @@ async fn t_adr25_m16_reopen_after_receipt_before_local_commit() {
             .is_err()
         );
     }
+}
+
+/// OPUS-180 : résolution fail-closed de l'autorisation d'egress externe d'une mission.
+///
+/// Un manifeste omettant `allow_external` (`None`) ne peut jamais lever le refus d'egress.
+const fn resolve_effective_allow_external(
+    trust_allow_external: bool,
+    manifest_allow_external: Option<bool>,
+    effective_model_policy: Option<WorkerModelPolicy>,
+) -> bool {
+    trust_allow_external
+        && matches!(manifest_allow_external, Some(true))
+        && !matches!(
+            effective_model_policy,
+            Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
+        )
+}
+
+#[test]
+fn opus_180_missing_manifest_allow_external_fails_closed() {
+    assert!(!resolve_effective_allow_external(true, None, None));
+    assert!(!resolve_effective_allow_external(
+        true,
+        None,
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(false),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        false,
+        Some(true),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::LocalOnly)
+    ));
+    assert!(!resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::Forbidden)
+    ));
+    assert!(resolve_effective_allow_external(
+        true,
+        Some(true),
+        Some(WorkerModelPolicy::AllowedBounded)
+    ));
+    assert!(resolve_effective_allow_external(true, Some(true), None));
 }
 
 #[test]

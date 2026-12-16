@@ -172,11 +172,33 @@ fn t_m11_2_1_sequence_and_repeat_outputs_not_double_wrapped() {
     .expect("repeat /results/rep_root/outputs/last_outputs/mutation_count must resolve directly");
 }
 
+fn run_replay_err(
+    def: &unleash_harness::ast::Definition,
+    marker: &str,
+) -> unleash_harness::engine::automation::AutomationError {
+    let caps = builtin_replay_capabilities();
+    let mut port = OutputRecordingPort {
+        marker: marker.to_owned(),
+        counter: 0,
+    };
+    let mut null = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null);
+    let mut barrier = EffectBarrierRegistry::default();
+    execute_mechanical_replay_with_capabilities(
+        def,
+        &[],
+        &replay_budget(),
+        &mut port,
+        &mut gate,
+        &mut barrier,
+        &caps,
+    )
+    .expect_err("expected replay error")
+}
+
 #[test]
 fn t_m11_2_1_unknown_guards_return_guard_unknown_and_exhausted_repeat_returns_loop_exhausted() {
-    let caps = builtin_replay_capabilities();
-
-    // 1. Choice with unknown guard -> GUARD_UNKNOWN (not CONTRACT_REJECTED)
+    // 1. Choice with unknown guard -> NEED_EVIDENCE (ASTRA-034)
     let choice_def = base_workflow(
         "wf.m11.choice.unknown",
         json!({
@@ -190,26 +212,18 @@ fn t_m11_2_1_unknown_guards_return_guard_unknown_and_exhausted_repeat_returns_lo
         }),
         json!({ "op": "eq", "path": "/results/ch_unknown/status", "value": "succeeded" }),
     );
-    let mut port = OutputRecordingPort {
-        marker: "ch".to_owned(),
-        counter: 0,
-    };
-    let mut null = NullModelPort;
-    let mut gate = ModelDispatchGate::forbidden(&mut null);
-    let mut barrier = EffectBarrierRegistry::default();
-    let err = execute_mechanical_replay_with_capabilities(
-        &choice_def,
-        &[],
-        &replay_budget(),
-        &mut port,
-        &mut gate,
-        &mut barrier,
-        &caps,
-    )
-    .expect_err("unknown choice guard must return GuardUnknown");
-    assert_eq!(err.reason_code(), "GUARD_UNKNOWN", "got: {err}");
+    let err = run_replay_err(&choice_def, "ch");
+    assert_eq!(err.reason_code(), "NEED_EVIDENCE", "got: {err}");
+    assert!(matches!(
+        err,
+        unleash_harness::engine::automation::AutomationError::IntermediateGuardUnknown {
+            ref node_id,
+            node_kind: "choice",
+            ..
+        } if node_id == "ch_unknown"
+    ));
 
-    // 2. Repeat with unknown until guard -> GUARD_UNKNOWN
+    // 2. Repeat with unknown until guard -> NEED_EVIDENCE (ASTRA-034)
     let rep_unknown = base_workflow(
         "wf.m11.rep.unknown",
         json!({
@@ -221,26 +235,18 @@ fn t_m11_2_1_unknown_guards_return_guard_unknown_and_exhausted_repeat_returns_lo
         }),
         json!({ "op": "eq", "path": "/results/rep_unknown/status", "value": "succeeded" }),
     );
-    let mut port2 = OutputRecordingPort {
-        marker: "ru".to_owned(),
-        counter: 0,
-    };
-    let mut null2 = NullModelPort;
-    let mut gate2 = ModelDispatchGate::forbidden(&mut null2);
-    let mut barrier2 = EffectBarrierRegistry::default();
-    let err2 = execute_mechanical_replay_with_capabilities(
-        &rep_unknown,
-        &[],
-        &replay_budget(),
-        &mut port2,
-        &mut gate2,
-        &mut barrier2,
-        &caps,
-    )
-    .expect_err("unknown repeat guard must return GuardUnknown");
-    assert_eq!(err2.reason_code(), "GUARD_UNKNOWN", "got: {err2}");
+    let err2 = run_replay_err(&rep_unknown, "ru");
+    assert_eq!(err2.reason_code(), "NEED_EVIDENCE", "got: {err2}");
+    assert!(matches!(
+        err2,
+        unleash_harness::engine::automation::AutomationError::IntermediateGuardUnknown {
+            ref node_id,
+            node_kind: "repeat",
+            ..
+        } if node_id == "rep_unknown"
+    ));
 
-    // 3. Repeat exhausting max_iterations -> LOOP_EXHAUSTED (not AUTOMATION_INPUT_INVALID)
+    // 3. Repeat exhausting max_iterations -> LOOP_EXHAUSTED
     let rep_exhaust = base_workflow(
         "wf.m11.rep.exhaust",
         json!({
@@ -252,24 +258,19 @@ fn t_m11_2_1_unknown_guards_return_guard_unknown_and_exhausted_repeat_returns_lo
         }),
         json!({ "op": "eq", "path": "/results/rep_ex/status", "value": "succeeded" }),
     );
-    let mut port3 = OutputRecordingPort {
-        marker: "rx".to_owned(),
-        counter: 0,
-    };
-    let mut null3 = NullModelPort;
-    let mut gate3 = ModelDispatchGate::forbidden(&mut null3);
-    let mut barrier3 = EffectBarrierRegistry::default();
-    let err3 = execute_mechanical_replay_with_capabilities(
-        &rep_exhaust,
-        &[],
-        &replay_budget(),
-        &mut port3,
-        &mut gate3,
-        &mut barrier3,
-        &caps,
-    )
-    .expect_err("exhausted repeat must return LoopExhausted");
+    let err3 = run_replay_err(&rep_exhaust, "rx");
     assert_eq!(err3.reason_code(), "LOOP_EXHAUSTED", "got: {err3}");
+}
+
+#[test]
+fn t_m11_2_1_terminal_unknown_completion_guard_returns_guard_unknown() {
+    let done_unknown = base_workflow(
+        "wf.m11.done.unknown",
+        action_node("step_done"),
+        json!({ "op": "eq", "path": "/facts/final_verdict", "value": true }),
+    );
+    let err = run_replay_err(&done_unknown, "du");
+    assert_eq!(err.reason_code(), "GUARD_UNKNOWN", "got: {err}");
 }
 
 #[test]

@@ -64,9 +64,13 @@ export type WebAuthStatus = {
   readonly data_workspace_scope?: DataWorkspaceScopeStatus | null;
 };
 
+export type WebLogoutRevocationPropagation =
+  "local_only" | "confirmed" | "pending_propagation" | "failed" | "unconfirmed";
+
 export type WebLogoutResult = {
   readonly logged_out: boolean;
   readonly end_session_url: string | null;
+  readonly revocation_propagation: WebLogoutRevocationPropagation;
 };
 
 export type WebLoginPayload =
@@ -441,15 +445,29 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   };
 }
 
+const VALID_LOGOUT_PROPAGATION: ReadonlySet<string> = new Set<
+  Exclude<WebLogoutRevocationPropagation, "unconfirmed">
+>(["local_only", "confirmed", "pending_propagation", "failed"]);
+
 export function parseWebLogoutResult(value: unknown): WebLogoutResult {
   const rec = asPlainObject(value);
   if (!rec) {
-    return { logged_out: true, end_session_url: null };
+    return {
+      logged_out: true,
+      end_session_url: null,
+      revocation_propagation: "unconfirmed",
+    };
   }
+  const rawPropagation = rec.revocation_propagation;
+  const revocationPropagation: WebLogoutRevocationPropagation =
+    typeof rawPropagation === "string" && VALID_LOGOUT_PROPAGATION.has(rawPropagation)
+      ? (rawPropagation as Exclude<WebLogoutRevocationPropagation, "unconfirmed">)
+      : "unconfirmed";
   return {
     logged_out: rec.logged_out !== false,
     end_session_url:
       typeof rec.end_session_url === "string" ? sanitizeHttpsUrl(rec.end_session_url) : null,
+    revocation_propagation: revocationPropagation,
   };
 }
 

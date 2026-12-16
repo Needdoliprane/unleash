@@ -7,6 +7,7 @@
 //! prétend pas observer lui-même un processus ou un canal modèle.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -187,6 +188,10 @@ pub struct ExecutionCheckpointRequestRecord {
     pub waiting_control: InvocationId,
     /// Horodatage de journal, pas preuve d'un délai monotone.
     pub requested_at: TimestampMs,
+    /// Lignée d'autorité dans laquelle cette demande a été journalisée (`ASTRA-033`).
+    pub authority_generation: AuthorityGeneration,
+    /// Époque daemon dans laquelle cette demande a été journalisée (`ASTRA-033`).
+    pub daemon_epoch: DaemonEpoch,
 }
 
 /// Observation privilégiée de toutes les préconditions hors de la politique Q-15.
@@ -731,19 +736,29 @@ fn read_queue_snapshot(
         .unwrap_or(0),
     )?;
     let mut checkpoints = Vec::new();
-    let mut statement=conn.prepare("SELECT r.reservation_id,r.waiting_control,r.requested_at_ms FROM execution_checkpoint_requests r JOIN capacity_reservations c ON c.reservation_id=r.reservation_id WHERE c.pool_id=?1 AND c.state IN ('held','reconciling') ORDER BY r.requested_at_ms,r.reservation_id")?;
+    let mut statement = conn.prepare(
+        "SELECT r.reservation_id,r.waiting_control,r.requested_at_ms,r.authority_generation,r.daemon_epoch
+         FROM execution_checkpoint_requests r
+         JOIN capacity_reservations c ON c.reservation_id=r.reservation_id
+         WHERE c.pool_id=?1 AND c.state IN ('held','reconciling')
+         ORDER BY r.requested_at_ms,r.reservation_id",
+    )?;
     for row in statement.query_map([pool_id.to_string()], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
         ))
     })? {
-        let (reservation, waiting, time) = row?;
+        let (reservation, waiting, time, auth_gen, epoch) = row?;
         checkpoints.push(ExecutionCheckpointRequestRecord {
             reservation_id: ReservationId::from_uuid(uuid(&reservation)?),
             waiting_control: InvocationId::from_uuid(uuid(&waiting)?),
             requested_at: TimestampMs::new(time),
+            authority_generation: AuthorityGeneration::from_uuid(uuid(&auth_gen)?),
+            daemon_epoch: DaemonEpoch::new(unsigned(epoch)?),
         });
     }
     Ok(ExecutionAdmissionSnapshot {
@@ -1309,6 +1324,12 @@ where
     } else {
         now
     };
+    if let AdmissionUnit::Replay(worker) = unit
+        && crate::mechanical_replay::tx_expire_replay_worker_if_due(tx, config, now, worker)?
+            .is_some()
+    {
+        return Ok((AdmissionOutcome::Unchanged, report));
+    }
     if let AdmissionUnit::Invocation(inv_id) = unit
         && candidate.class == AdmissionClass::Control
         && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(stalled_chain)) =
@@ -1791,6 +1812,62 @@ pub(crate) fn request_checkpoint(
     waiting: InvocationId,
     observation: &ExecutionContinuation,
 ) -> Result<EventCursor, StoreError> {
+    let empty_elapsed = BTreeMap::new();
+    request_checkpoint_with_elapsed(tx, config, now, waiting, observation, &empty_elapsed)
+}
+
+fn ensure_escalation_delay_proven(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    waiting: InvocationId,
+    escalation_delay: Duration,
+    prior_elapsed: &BTreeMap<ReservationId, Duration>,
+) -> Result<(), StoreError> {
+    let mut existing_stmt = tx.prepare(
+        "SELECT r.reservation_id, r.authority_generation, r.daemon_epoch
+         FROM execution_checkpoint_requests r
+         JOIN capacity_reservations c ON c.reservation_id=r.reservation_id
+         WHERE r.waiting_control=?1 AND c.state IN ('held','reconciling')",
+    )?;
+    let existing_rows: Vec<(String, String, i64)> = existing_stmt
+        .query_map([waiting.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(existing_stmt);
+    for (prior_res_s, prior_auth_s, prior_epoch_i64) in existing_rows {
+        let prior_res = ReservationId::from_uuid(uuid(&prior_res_s)?);
+        let prior_auth = AuthorityGeneration::from_uuid(uuid(&prior_auth_s)?);
+        let prior_epoch = DaemonEpoch::new(unsigned(prior_epoch_i64)?);
+        if prior_auth != daemon.authority_generation || prior_epoch != daemon.daemon_epoch {
+            return Err(invalid(
+                "checkpoint déjà demandé dans une autre époque ; escalade sans observation monotone interdite",
+            ));
+        }
+        let Some(elapsed) = prior_elapsed.get(&prior_res).copied() else {
+            return Err(invalid(
+                "checkpoint déjà demandé ; escalade sans observation monotone interdite",
+            ));
+        };
+        if elapsed < escalation_delay {
+            return Err(invalid(
+                "checkpoint déjà demandé ; délai monotone d'escalade non atteint",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Journalise une première demande de checkpoint ou une escalade vers une **autre** cible
+/// après observation monotone dans la **même** lignée/époque (`ASTRA-033`).
+pub(crate) fn request_checkpoint_with_elapsed(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    waiting: InvocationId,
+    observation: &ExecutionContinuation,
+    prior_elapsed: &BTreeMap<ReservationId, Duration>,
+) -> Result<EventCursor, StoreError> {
     if config
         .clock_uncertain
         .load(std::sync::atomic::Ordering::Acquire)
@@ -1800,7 +1877,11 @@ pub(crate) fn request_checkpoint(
         ));
     }
     let daemon = checkpoint_lease(tx, observation)?;
-    let control:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations i JOIN agents a ON a.agent_id=i.agent_id WHERE i.invocation_id=?1 AND i.state='queued' AND i.admission_class='control' AND a.level IN ('N+1','N+2'))",[waiting.to_string()],|row|row.get(0))?;
+    let control: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocations i JOIN agents a ON a.agent_id=i.agent_id WHERE i.invocation_id=?1 AND i.state='queued' AND i.admission_class='control' AND a.level IN ('N+1','N+2'))",
+        [waiting.to_string()],
+        |row| row.get(0),
+    )?;
     if !control {
         return Err(invalid("contrôle en attente non prouvé"));
     }
@@ -1821,12 +1902,19 @@ pub(crate) fn request_checkpoint(
             "contrôle non admissible ou absence de pression capacité",
         ));
     }
-    let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_checkpoint_requests r JOIN capacity_reservations c ON c.reservation_id=r.reservation_id WHERE r.waiting_control=?1 AND c.state IN ('held','reconciling'))",[waiting.to_string()],|row|row.get(0))?;
-    if pending {
+    let already_targeted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_checkpoint_requests WHERE reservation_id=?1)",
+        [observation.reservation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if already_targeted {
         return Err(invalid(
-            "checkpoint déjà demandé ; escalade sans observation monotone interdite",
+            "checkpoint déjà demandé sur cette réservation ; répétition interdite",
         ));
     }
+    let escalation_delay =
+        Duration::from_secs(unsigned(snapshot.settings.checkpoint_escalation_s)?);
+    ensure_escalation_delay_proven(tx, &daemon, waiting, escalation_delay, prior_elapsed)?;
     let work: bool = tx.query_row(
         "SELECT admission_class='work' FROM capacity_reservations WHERE reservation_id=?1",
         [observation.reservation_id.to_string()],
@@ -1835,7 +1923,16 @@ pub(crate) fn request_checkpoint(
     if !work {
         return Err(invalid("un contrôle ne préempte pas un autre contrôle"));
     }
-    tx.execute("INSERT INTO execution_checkpoint_requests(reservation_id,waiting_control,requested_at_ms,authority_generation,daemon_epoch) VALUES(?1,?2,?3,?4,?5)",params![observation.reservation_id.to_string(),waiting.to_string(),now.as_i64(),daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?])?;
+    tx.execute(
+        "INSERT INTO execution_checkpoint_requests(reservation_id,waiting_control,requested_at_ms,authority_generation,daemon_epoch) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            observation.reservation_id.to_string(),
+            waiting.to_string(),
+            now.as_i64(),
+            daemon.authority_generation.to_string(),
+            integer(daemon.daemon_epoch.as_u64())?
+        ],
+    )?;
     append_event(
         tx,
         config,
@@ -1851,6 +1948,66 @@ pub(crate) fn request_checkpoint(
         },
         &json!({"reservation_id":observation.reservation_id,"waiting_control":waiting}),
     )
+}
+
+/// Lit la continuation exacte (bail, révision, lignée, époque, fence, boot) d'une réservation active.
+pub(crate) fn active_continuation_conn(
+    conn: &Connection,
+    reservation_id: ReservationId,
+) -> Result<Option<ExecutionContinuation>, StoreError> {
+    let row: Option<(String, String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT c.owner_type, c.owner_id, o.invocation_id, o.replay_worker_id, o.provider_probe_id
+             FROM capacity_reservations c
+             JOIN execution_reservation_owners o ON o.reservation_id = c.reservation_id
+             WHERE c.reservation_id = ?1 AND c.state IN ('held', 'reconciling')",
+            [reservation_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((owner_type, owner_id, inv, rep, probe)) = row else {
+        return Ok(None);
+    };
+    let unit = match (inv, rep, probe) {
+        (Some(id), None, None) => AdmissionUnit::Invocation(InvocationId::from_uuid(uuid(&id)?)),
+        (None, Some(id), None) => AdmissionUnit::Replay(ReplayWorkerId::from_uuid(uuid(&id)?)),
+        (None, None, Some(id)) => AdmissionUnit::Probe(ProviderProbeId::from_uuid(uuid(&id)?)),
+        _ => {
+            return Err(StoreError::InvariantViolation(
+                "propriétaire de réservation ambigu".to_owned(),
+            ));
+        }
+    };
+    let (table, key_col) = unit.table();
+    let unit_rev: i64 = conn.query_row(
+        &format!("SELECT revision FROM {table} WHERE {key_col} = ?1"),
+        [unit.id().to_string()],
+        |r| r.get(0),
+    )?;
+    let lease_row: Option<(String, String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT lease_id, authority_generation, daemon_epoch, fence, boot_identity
+             FROM resource_leases
+             WHERE resource_kind = 'execution' AND owner_type = ?1 AND owner_id = ?2
+               AND state IN ('held', 'suspect', 'reconciling')
+             ORDER BY rowid DESC LIMIT 1",
+            params![owner_type, owner_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((lease_id, auth_gen, epoch, fence, boot_identity)) = lease_row else {
+        return Ok(None);
+    };
+    Ok(Some(ExecutionContinuation {
+        reservation_id,
+        unit,
+        unit_revision: Revision::new(unsigned(unit_rev)?),
+        lease_id: LeaseId::from_uuid(uuid(&lease_id)?),
+        authority_generation: AuthorityGeneration::from_uuid(uuid(&auth_gen)?),
+        daemon_epoch: DaemonEpoch::new(unsigned(epoch)?),
+        fence: Fence::new(unsigned(fence)?),
+        boot_identity,
+    }))
 }
 
 /// Refuse le checkpoint ou la libération de place tant qu'un appel modèle est encore

@@ -172,10 +172,12 @@ pub fn sanitize_scribe_public_url(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebLogoutResult {
-    /// Toujours `true` après révocation de la session serveur.
+    /// Toujours `true` après révocation de la session locale serveur.
     pub logged_out: bool,
     /// URL HTTPS optionnelle de fin de session OIDC (`end_session_endpoint`).
     pub end_session_url: Option<String>,
+    /// Confirmation explicite de portée locale ou de propagation au registre partagé (`ASTRA-144`).
+    pub revocation_propagation: crate::session::RevocationPropagation,
 }
 
 /// Champ secret zéroïsé dans les requêtes de login (jamais affiché en `Debug`).

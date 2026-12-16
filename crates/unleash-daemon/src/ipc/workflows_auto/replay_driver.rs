@@ -6,7 +6,7 @@
 //! exécute l'AST v1.1/v1.2 (`for_each`, séquences, choix, actions) sur un `EffectBarrierRegistry`
 //! réhydraté depuis `SQLite` et réagit aux pauses, annulations, redémarrages et drainages.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
@@ -22,8 +22,8 @@ use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
-    ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
-    execute_mechanical_replay_with_inputs,
+    ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, ReplayExecutionContext,
+    TargetObservation, execute_mechanical_replay_with_context,
 };
 use unleash_harness::engine::automation::{
     AutomationError, ModelDispatchGate, NullModelPort, builtin_replay_capabilities,
@@ -33,7 +33,8 @@ use unleash_store::{
     BeginMechanicalActionOutcome, BeginMechanicalActionRequest, FinishMechanicalAfterBatchRequest,
     FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalAutomationInputs,
     MechanicalReplayState, NeutralizeAdmittedReplayBeforeStartRequest,
-    PauseAdmittedReplayBeforeStartRequest, StoreError, UnleashStore,
+    PauseAdmittedReplayBeforeStartRequest, StoreError, SuspendReplayForEvidenceRequest,
+    UnleashStore,
 };
 
 use super::data::parse_profile_for_hash;
@@ -327,6 +328,10 @@ async fn load_replay_state(
     let store = Arc::clone(&runtime.store);
     match tokio::task::spawn_blocking(move || store.inspect_mechanical_replay_state(run_id)).await {
         Ok(Ok(state)) => Some(state),
+        Ok(Err(err @ (StoreError::EvidenceUnavailable(_) | StoreError::StorageCorrupt(_)))) => {
+            tracing::warn!(%run_id, %err, "Reprise du replay différée : état durable indisponible");
+            None
+        }
         Ok(Err(err)) => {
             tracing::debug!(%run_id, %err, "Lecture état mécanique impossible");
             None
@@ -633,6 +638,14 @@ async fn admit_and_start_worker(
                 let Some(fresh) = load_replay_state(runtime, run_id).await else {
                     return false;
                 };
+                if fresh.run_state == "failed" {
+                    let store = Arc::clone(&runtime.store);
+                    if let Ok(Ok(cursor)) =
+                        tokio::task::spawn_blocking(move || store.latest_event_cursor()).await
+                    {
+                        runtime.publish_cursor(cursor, 4).await;
+                    }
+                }
                 if fresh.worker.revision != state.worker.revision {
                     observed_rev = None;
                 }
@@ -708,6 +721,11 @@ async fn start_admitted_worker(
             runtime.publish_cursor(cursor, 2).await;
             true
         }
+        Ok(Err(StoreError::ReplayExpired { cursor })) => {
+            runtime.publish_cursor(cursor, 4).await;
+            runtime.wake_scheduler();
+            false
+        }
         Ok(Err(err)) => {
             tracing::warn!(%worker_id, %err, "Démarrage worker replay admis refusé");
             handle_non_running_admitted_worker_if_present(
@@ -762,7 +780,7 @@ async fn execute_replay_body(
         BlockingReplayOutcome::Completed {
             done,
             detail,
-            skipped_loop,
+            visited_loops,
         } => {
             complete_run_and_notify(
                 runtime,
@@ -771,7 +789,25 @@ async fn execute_replay_body(
                 &active,
                 done,
                 detail,
-                skipped_loop,
+                visited_loops,
+            )
+            .await;
+        }
+        BlockingReplayOutcome::NeedEvidence {
+            node_id,
+            node_kind,
+            activation_scope,
+            reason,
+        } => {
+            suspend_run_for_evidence(
+                runtime,
+                run_id,
+                worker_id,
+                &active,
+                node_id,
+                node_kind,
+                activation_scope,
+                reason,
             )
             .await;
         }
@@ -797,9 +833,15 @@ async fn execute_replay_body(
 enum BlockingReplayOutcome {
     Expired(EventCursor),
     Completed {
-        skipped_loop: bool,
+        visited_loops: Vec<String>,
         done: GuardTruth,
         detail: Option<String>,
+    },
+    NeedEvidence {
+        node_id: String,
+        node_kind: &'static str,
+        activation_scope: String,
+        reason: String,
     },
     Interrupted {
         pause_requested: bool,
@@ -859,22 +901,55 @@ fn run_blocking_ast_replay(
     };
     let caps = builtin_replay_capabilities();
 
-    let result = execute_mechanical_replay_with_inputs(
+    let auto_rev_ref = state.automation.as_ref().map(|a| {
+        format!(
+            "data_revision:{}:{}",
+            a.data_revision_id,
+            a.data_content_hash.as_prefixed_str()
+        )
+    });
+    let has_automation_rows = state.automation.is_some()
+        && (!state
+            .pinned_inputs
+            .as_ref()
+            .is_some_and(|m| m.contains_key("rows"))
+            || state.cursors.iter().any(|c| {
+                c.data_revision_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("data_revision:"))
+            }));
+    let exec_ctx = ReplayExecutionContext {
+        pinned_inputs: state.pinned_inputs.as_ref(),
+        admitted_facts: (!state.admitted_facts.is_empty()).then_some(&state.admitted_facts),
+        automation_data_revision_ref: auto_rev_ref.as_deref(),
+        automation_data_digest: state.automation.as_ref().map(|a| a.data_content_hash),
+        has_automation_rows,
+    };
+
+    let result = execute_mechanical_replay_with_context(
         &definition,
         &items,
-        state.pinned_inputs.as_ref(),
+        &exec_ctx,
         &budget,
         &mut port,
         &mut gate,
         &mut barrier,
         &caps,
     );
+    map_replay_outcome(result, &port)
+}
+
+fn map_replay_outcome(
+    result: Result<ForEachExecutionResult, AutomationError>,
+    port: &DurableReplayPort<'_>,
+) -> BlockingReplayOutcome {
     if let Some(cursor) = port.expiration {
         return BlockingReplayOutcome::Expired(cursor);
     }
+    let visited_loops: Vec<String> = port.visited_loops.iter().cloned().collect();
     match result {
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
-            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
+            visited_loops,
             done: GuardTruth::True,
             detail: None,
         },
@@ -887,13 +962,24 @@ fn run_blocking_ast_replay(
                 effect_key,
             }
         }
+        Err(AutomationError::IntermediateGuardUnknown {
+            node_id,
+            node_kind,
+            activation_scope,
+            reason,
+        }) => BlockingReplayOutcome::NeedEvidence {
+            node_id,
+            node_kind,
+            activation_scope,
+            reason,
+        },
         Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
-            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
+            visited_loops,
             done: GuardTruth::False,
             detail: Some(reason),
         },
         Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
-            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
+            visited_loops,
             done: GuardTruth::Unknown,
             detail: Some(reason),
         },
@@ -904,24 +990,10 @@ fn run_blocking_ast_replay(
     }
 }
 
-fn find_first_for_each_items_path(node: &ast::Node) -> Option<&str> {
-    match node.kind() {
-        NodeKind::ForEach(fe) => Some(fe.items_path().as_str()),
-        NodeKind::Sequence(seq) => seq.steps().find_map(find_first_for_each_items_path),
-        NodeKind::Parallel(par) => par.branches().find_map(find_first_for_each_items_path),
-        NodeKind::Choice(ch) => ch
-            .cases()
-            .find_map(|c| find_first_for_each_items_path(c.then()))
-            .or_else(|| find_first_for_each_items_path(ch.otherwise())),
-        NodeKind::Repeat(rep) => find_first_for_each_items_path(rep.body()),
-        NodeKind::Action(_) | NodeKind::Task(_) | NodeKind::Fail(_) => None,
-    }
-}
-
 fn build_items_for_replay(
     store: &UnleashStore,
     state: &MechanicalReplayState,
-    definition: &Definition,
+    _definition: &Definition,
 ) -> Result<Vec<Value>, String> {
     if let Some(ref auto) = state.automation {
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
@@ -937,28 +1009,9 @@ fn build_items_for_replay(
             .map(|r| serde_json::json!({ "row_id": r.row_id, "cells": r.raw_cells }))
             .collect());
     }
-    if let Some(items_path) = find_first_for_each_items_path(definition.body()) {
-        let Some(ref inputs) = state.pinned_inputs else {
-            return Err(format!(
-                "for_each items_path `{items_path}` requiert CreateRun.inputs épinglés"
-            ));
-        };
-        let root = Value::Object(inputs.clone());
-        let resolved = if let Some(rest) = items_path.strip_prefix("/input") {
-            if rest.is_empty() {
-                root.get("input")
-            } else {
-                root.pointer(rest).or_else(|| root.pointer(items_path))
-            }
-        } else {
-            root.pointer(items_path)
-        };
-        let Some(arr) = resolved.and_then(Value::as_array) else {
-            return Err(format!(
-                "for_each items_path `{items_path}` absent ou non-tableau dans CreateRun.inputs"
-            ));
-        };
-        return Ok(arr.clone());
+    if state.pinned_inputs.is_some() {
+        // ASTRA-023 : chaque bloc for_each résout sa propre collection depuis pinned_inputs.
+        return Ok(Vec::new());
     }
     let count = state
         .cursor
@@ -984,6 +1037,8 @@ fn rebuild_effect_barrier(
         }
         match (act.state.as_str(), act.disposition.as_deref()) {
             ("observed_success", _)
+                if act.action_type == "demo.data.reconcile" && act.outputs.is_none() => {}
+            ("observed_success", _)
             | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
                 barrier.mark_succeeded(key.as_str());
             }
@@ -1007,10 +1062,12 @@ struct DurableReplayPort<'a> {
     worker_id: ReplayWorkerId,
     lease_id: LeaseId,
     fence: Fence,
-    visited_loop: bool,
+    visited_loops: BTreeSet<String>,
     loop_ids: Vec<String>,
-    next_cursor_index: u64,
-    batch_start_index: u64,
+    loop_next_index: HashMap<String, u64>,
+    loop_batch_start: HashMap<String, u64>,
+    loop_data_revision_refs: HashMap<String, String>,
+    loop_last_results_ref: HashMap<String, String>,
     project_id: ProjectId,
     reconciliation_inputs: Option<MechanicalAutomationInputs>,
     reconciliation_nodes: BTreeMap<String, ActionNode>,
@@ -1061,14 +1118,22 @@ impl<'a> DurableReplayPort<'a> {
                 );
             }
         }
-        let next_cursor_index = state
-            .cursor
-            .as_ref()
-            .map_or(0, |c| u64::try_from(c.next_index).unwrap_or(0));
-        let batch_start_index = state
-            .cursor
-            .as_ref()
-            .map_or(0, |c| u64::try_from(c.batch_start).unwrap_or(0));
+        let mut loop_next_index = HashMap::new();
+        let mut loop_batch_start = HashMap::new();
+        let mut loop_data_revision_refs = HashMap::new();
+        let mut loop_last_results_ref = HashMap::new();
+        for c in &state.cursors {
+            let _ =
+                loop_next_index.insert(c.loop_id.clone(), u64::try_from(c.next_index).unwrap_or(0));
+            let _ = loop_batch_start
+                .insert(c.loop_id.clone(), u64::try_from(c.batch_start).unwrap_or(0));
+            if let Some(ref rev_ref) = c.data_revision_ref {
+                let _ = loop_data_revision_refs.insert(c.loop_id.clone(), rev_ref.clone());
+            }
+            if let Some(ref res_ref) = c.item_results_ref {
+                let _ = loop_last_results_ref.insert(c.loop_id.clone(), res_ref.clone());
+            }
+        }
         let mut confirmed_keys = HashSet::new();
         let mut abandoned_keys = HashSet::new();
         for act in &state.actions {
@@ -1093,10 +1158,12 @@ impl<'a> DurableReplayPort<'a> {
             worker_id: state.worker.replay_worker_id,
             lease_id: active.lease_id,
             fence: active.fence,
-            visited_loop: false,
+            visited_loops: BTreeSet::new(),
             loop_ids,
-            next_cursor_index,
-            batch_start_index,
+            loop_next_index,
+            loop_batch_start,
+            loop_data_revision_refs,
+            loop_last_results_ref,
             project_id: state.project_id,
             reconciliation_inputs: state.automation.clone(),
             reconciliation_nodes,
@@ -1234,7 +1301,42 @@ pub(super) fn validate_builtin_replay_action_implementation(
 
 impl ReplayActionPort for DurableReplayPort<'_> {
     fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
-        self.visited_loop |= self.loop_ids.iter().any(|id| id == node_id);
+        if self.loop_ids.iter().any(|id| id == node_id) {
+            let _ = self.visited_loops.insert(node_id.to_owned());
+        }
+    }
+
+    fn on_for_each_loop_started(
+        &mut self,
+        loop_activation_key: &str,
+        data_digest: &str,
+        item_count: usize,
+        data_revision_ref: &str,
+    ) -> Result<(), AutomationError> {
+        let _ = self.visited_loops.insert(loop_activation_key.to_owned());
+        let _ = self
+            .loop_data_revision_refs
+            .insert(loop_activation_key.to_owned(), data_revision_ref.to_owned());
+        let count_u64 = u64::try_from(item_count).unwrap_or(u64::MAX);
+        let res = self.runtime.store.ensure_for_each_cursor(
+            self.run_id,
+            self.step_id,
+            loop_activation_key,
+            self.worker_id,
+            self.lease_id,
+            self.fence,
+            data_digest,
+            data_revision_ref,
+            count_u64,
+        );
+        self.check_interrupted_on_err(res)?;
+        self.loop_next_index
+            .entry(loop_activation_key.to_owned())
+            .or_insert(0);
+        self.loop_batch_start
+            .entry(loop_activation_key.to_owned())
+            .or_insert(0);
+        Ok(())
     }
 
     fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
@@ -1313,7 +1415,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             });
         }
         if self.reconciliation_nodes.contains_key(leaf_id) {
-            return self.execute_reconciliation(leaf_id, effect_key);
+            return self.execute_reconciliation(leaf_id, effect_key, None);
         }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(ActionInvocationOutcome {
@@ -1378,31 +1480,88 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         batch_size: usize,
         has_after_batch: bool,
     ) -> Result<(), AutomationError> {
-        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
-            return Ok(());
-        }
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
-        if idx_u64 < self.next_cursor_index {
+        let cur_next = self.loop_next_index.get(loop_id).copied().unwrap_or(0);
+        if idx_u64 < cur_next {
             return Ok(());
         }
-        let adv_res = self.runtime.store.advance_confirmed_for_each_cursor(
-            self.run_id,
-            self.step_id,
-            self.worker_id,
-            self.lease_id,
-            self.fence,
-            ItemCursorAdvance {
-                item_index: idx_u64,
-                batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
-                has_after_batch,
-                item_results_ref: None,
-            },
-        );
+        let adv_res = self
+            .runtime
+            .store
+            .advance_confirmed_for_each_cursor_for_loop(
+                self.run_id,
+                self.step_id,
+                Some(loop_id),
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                ItemCursorAdvance {
+                    item_index: idx_u64,
+                    batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
+                    has_after_batch,
+                    item_results_ref: None,
+                },
+            );
         if let Some(cursor) = self.check_interrupted_on_err(adv_res)? {
-            self.next_cursor_index = idx_u64.saturating_add(1);
+            let _ = self
+                .loop_next_index
+                .insert(loop_id.to_owned(), idx_u64.saturating_add(1));
             let _ = self.ev_tx.blocking_send(cursor);
         }
         Ok(())
+    }
+
+    fn on_for_each_item_completed_with_results(
+        &mut self,
+        loop_activation_key: &str,
+        item_index: usize,
+        batch_size: usize,
+        has_after_batch: bool,
+        batch_start: usize,
+        batch_results: &[Value],
+    ) -> Result<Option<String>, AutomationError> {
+        let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
+        if let Some(&cur_next) = self.loop_next_index.get(loop_activation_key)
+            && idx_u64 < cur_next
+        {
+            return Ok(self.loop_last_results_ref.get(loop_activation_key).cloned());
+        }
+        let data_rev_ref = self
+            .loop_data_revision_refs
+            .get(loop_activation_key)
+            .cloned()
+            .unwrap_or_default();
+        let pub_res = self
+            .runtime
+            .store
+            .publish_for_each_item_results_and_advance(
+                self.run_id,
+                self.step_id,
+                loop_activation_key,
+                &data_rev_ref,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                ItemCursorAdvance {
+                    item_index: idx_u64,
+                    batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
+                    has_after_batch,
+                    item_results_ref: None,
+                },
+                batch_start,
+                batch_results,
+            );
+        let (item_results_ref, cursor_opt) = self.check_interrupted_on_err(pub_res)?;
+        let _ = self
+            .loop_last_results_ref
+            .insert(loop_activation_key.to_owned(), item_results_ref.clone());
+        if let Some(cursor) = cursor_opt {
+            let _ = self
+                .loop_next_index
+                .insert(loop_activation_key.to_owned(), idx_u64.saturating_add(1));
+            let _ = self.ev_tx.blocking_send(cursor);
+        }
+        Ok(Some(item_results_ref))
     }
 
     fn execute_batch_hook(
@@ -1428,6 +1587,11 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
                 ),
             });
+        }
+        if self.reconciliation_nodes.contains_key(leaf_id) {
+            return self
+                .execute_reconciliation(leaf_id, effect_key, Some(batch))
+                .map(|_| ());
         }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(());
@@ -1461,26 +1625,50 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         loop_id: &str,
         batch: &BatchSummary,
     ) -> Result<(), AutomationError> {
-        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
-            return Ok(());
-        }
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
-        if end_exclusive <= self.batch_start_index {
+        let cur_batch_start = self.loop_batch_start.get(loop_id).copied().unwrap_or(0);
+        if end_exclusive <= cur_batch_start {
             return Ok(());
         }
-        let close_res = self.runtime.store.close_confirmed_after_batch_cursor(
-            self.run_id,
-            self.step_id,
-            self.worker_id,
-            self.lease_id,
-            self.fence,
-            end_exclusive,
-        );
+        let close_res = self
+            .runtime
+            .store
+            .close_confirmed_after_batch_cursor_for_loop(
+                self.run_id,
+                self.step_id,
+                Some(loop_id),
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                end_exclusive,
+            );
         if let Some(cursor) = self.check_interrupted_on_err(close_res)? {
-            self.batch_start_index = end_exclusive;
+            let _ = self
+                .loop_batch_start
+                .insert(loop_id.to_owned(), end_exclusive);
             let _ = self.ev_tx.blocking_send(cursor);
         }
         Ok(())
+    }
+
+    fn on_for_each_loop_completed(
+        &mut self,
+        loop_activation_key: &str,
+        data_revision_ref: &str,
+        all_item_results: &[Value],
+    ) -> Result<Option<String>, AutomationError> {
+        let res = self.runtime.store.publish_for_each_final_item_results(
+            self.run_id,
+            self.step_id,
+            loop_activation_key,
+            data_revision_ref,
+            self.worker_id,
+            self.lease_id,
+            self.fence,
+            all_item_results,
+        );
+        let final_ref = self.check_interrupted_on_err(res)?;
+        Ok(Some(final_ref))
     }
 }
 
@@ -1507,14 +1695,14 @@ async fn complete_run_and_notify(
     active: &unleash_store::ActiveMechanicalReservation,
     done: GuardTruth,
     detail: Option<String>,
-    skipped_loop: bool,
+    visited_loops: Vec<String>,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
     let lease_id = active.lease_id;
     let fence = active.fence;
     let res = tokio::task::spawn_blocking(move || {
-        store.complete_mechanical_replay_run_with_guard_options(
+        store.complete_mechanical_replay_run_with_visited_loops(
             run_id,
             worker_id,
             res_id,
@@ -1522,7 +1710,8 @@ async fn complete_run_and_notify(
             fence,
             done,
             detail.as_deref(),
-            skipped_loop,
+            false,
+            Some(&visited_loops),
         )
     })
     .await;
@@ -1560,6 +1749,72 @@ async fn complete_run_and_notify(
                 &join_err.to_string(),
             )
             .await;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Suspension atomique NeedEvidence avec identité de nœud et portée"
+)]
+async fn suspend_run_for_evidence(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+    worker_id: ReplayWorkerId,
+    active: &unleash_store::ActiveMechanicalReservation,
+    node_id: String,
+    node_kind: &'static str,
+    activation_scope: String,
+    reason: String,
+) {
+    let store = Arc::clone(&runtime.store);
+    let res_id = active.reservation_id;
+    let lease_id = active.lease_id;
+    let fence = active.fence;
+    let res = tokio::task::spawn_blocking(move || {
+        store.suspend_mechanical_replay_for_evidence(SuspendReplayForEvidenceRequest {
+            run_id,
+            replay_worker_id: worker_id,
+            reservation_id: res_id,
+            lease_id,
+            fence,
+            node_id,
+            node_kind: node_kind.to_owned(),
+            activation_scope,
+            reason,
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(cursor) | Err(StoreError::ReplayExpired { cursor })) => {
+            runtime.publish_cursor(cursor, 4).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                %run_id,
+                %worker_id,
+                %err,
+                "Échec de suspension NeedEvidence du run mécanique"
+            );
+            fail_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                active,
+                "NEED_EVIDENCE_SUSPEND_FAILED",
+                &err.to_string(),
+            )
+            .await;
+        }
+        Err(join_err) => {
+            tracing::error!(
+                %run_id,
+                %worker_id,
+                %join_err,
+                "Tâche de suspension NeedEvidence interrompue"
+            );
         }
     }
 }

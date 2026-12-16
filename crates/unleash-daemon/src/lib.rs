@@ -77,8 +77,9 @@ pub use config::{
 };
 pub use connector_runtime::{
     AccountVerificationVerdict, ConnectorOAuthClientConfig, ConnectorRuntimeConfig,
-    ConnectorVerificationPort, DefaultConnectorVerificationPort, NotionConnectorEndpointConfig,
-    VerificationAccountInput,
+    ConnectorVerificationPort, ConnectorWatchRunner, DefaultConnectorVerificationPort,
+    NotionConnectorEndpointConfig, VerificationAccountInput, WatchPollBatchSummary,
+    store_provider_to_connector_provider,
 };
 pub use daemon::{DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 pub use error::DaemonError;

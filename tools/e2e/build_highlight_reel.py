@@ -41,6 +41,7 @@ REEL_CLIPS: list[tuple[str, float, float]] = [
     ("45-m58-reaffectation-agent-version-diff-usages-worktree-retire-et-maintenance-stop", 4.0, 8.0),
     ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", 4.0, 8.0),
     ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", 4.0, 8.0),
+    ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", 4.0, 8.0),
     ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 7.0),
 ]
 

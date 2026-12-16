@@ -7,7 +7,7 @@
  * `RevokeSubject`), **Conflit Optimiste 2 Onglets (`expected_revision` -> `409 REVISION_CONFLICT`)**
  * & `MissionDependencies` (`RequestDependency` + rejet cycle `DependencyCycle`).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`, 2 contextes
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`, 2 contextes
  * navigateurs concurrents, 0 `page.route(...)`, 0 secret.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -20,7 +20,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -188,8 +190,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrfToken(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrfToken(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   if (!res.ok) throw new Error(`auth/status HTTP ${String(res.status)}`);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -297,6 +302,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
       );
       const socketPath = await waitForDaemonReady(daemonProc);
       const webPort = await getFreePort();
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -310,12 +316,15 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
           "none",
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
       );
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
       await waitHealthz(`${baseUrl}/healthz`);
-      const csrf = await fetchCsrfToken(baseUrl);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
+      const csrf = await fetchCsrfToken(baseUrl, launchToken);
 
       // 1. Projet Astérive + 2 Missions + Dépendance valide (m1 -> m2) + Rejet Cycle (m2 -> m1) + Rôle publié
       const projectId = randomUUID();
@@ -523,6 +532,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
           dir: `${process.cwd()}/test-results/demo-40`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -684,7 +694,10 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
         3,
         "Révocation définitive sur Onglet 1 + rejet conflit optimiste (expected_revision) sur Onglet 2",
       );
-      secondCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      secondCtx = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
+      });
       const tab2 = await secondCtx.newPage();
       await tab2.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await tab2.locator("#space-tab-agents").click();
@@ -762,7 +775,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -797,7 +810,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Toutes les délégations N+2/N+1/N et transitions de gouvernance sont exécutées à la main dans l'UI, avec vrai 2e contexte navigateur produisant un HTTP 409 serveur réel et sonde SQLite v35.",
+          "Toutes les délégations N+2/N+1/N et transitions de gouvernance sont exécutées à la main dans l'UI, avec vrai 2e contexte navigateur produisant un HTTP 409 serveur réel et sonde SQLite v36.",
       });
     } finally {
       if (secondCtx) {

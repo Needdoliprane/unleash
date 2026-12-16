@@ -301,28 +301,72 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
       parseWebLogoutResult({
         logged_out: true,
         end_session_url: "https://sso.example.com/logout",
+        revocation_propagation: "confirmed",
       }),
     ).toEqual({
       logged_out: true,
       end_session_url: "https://sso.example.com/logout",
+      revocation_propagation: "confirmed",
     });
     expect(
       parseWebLogoutResult({
         logged_out: true,
         end_session_url: "javascript:alert(1)",
+        revocation_propagation: "local_only",
       }),
     ).toEqual({
       logged_out: true,
       end_session_url: null,
+      revocation_propagation: "local_only",
     });
     expect(
       parseWebLogoutResult({
         logged_out: true,
         end_session_url: "http://sso.example.com/logout",
+        revocation_propagation: "pending_propagation",
       }),
     ).toEqual({
       logged_out: true,
       end_session_url: null,
+      revocation_propagation: "pending_propagation",
+    });
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: null,
+        revocation_propagation: "failed",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: null,
+      revocation_propagation: "failed",
+    });
+    // ASTRA-144 : une réponse absente, incomplète ou invalide ne vaut JAMAIS confirmation globale.
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: "https://sso.example.com/logout",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: "https://sso.example.com/logout",
+      revocation_propagation: "unconfirmed",
+    });
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: null,
+        revocation_propagation: "bogus_status",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: null,
+      revocation_propagation: "unconfirmed",
+    });
+    expect(parseWebLogoutResult(null)).toEqual({
+      logged_out: true,
+      end_session_url: null,
+      revocation_propagation: "unconfirmed",
     });
     expect(parseWebAuthStatus({ invalid: true })).toBeNull();
 
@@ -1525,7 +1569,65 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
 
     await user.click(logoutBtn);
     expect(await screen.findByTestId("remote-auth-gate")).toBeInTheDocument();
+    // ASTRA-144 : la réponse incomplète (sans revocation_propagation) signale explicitement une
+    // confirmation non prouvée au lieu d'afficher une confirmation globale.
+    const propagationNotice = screen.getByTestId("logout-propagation-notice");
+    expect(propagationNotice).toHaveAttribute("data-propagation", "unconfirmed");
+    expect(propagationNotice).toHaveAttribute("role", "alert");
     expect(abortedSignals.length).toBeGreaterThanOrEqual(1);
     expect(postLogoutApiCalls).toEqual([]);
+  });
+
+  it("ASTRA-144 affiche distinctement local_only, confirmed, pending_propagation et failed dans RemoteAuthGate", () => {
+    const authStatus = makeAuthStatus({
+      auth_mode: "password",
+      authenticated: false,
+      actor_label: null,
+      csrf_token: "pre-csrf",
+    });
+    const cases = [
+      {
+        propagation: "local_only" as const,
+        role: "status",
+        snippet: /portée locale seule/i,
+      },
+      {
+        propagation: "confirmed" as const,
+        role: "status",
+        snippet: /propagée au registre partagé/i,
+      },
+      {
+        propagation: "pending_propagation" as const,
+        role: "alert",
+        snippet: /en attente de confirmation/i,
+      },
+      {
+        propagation: "failed" as const,
+        role: "alert",
+        snippet: /reprise automatique non garantie/i,
+      },
+      {
+        propagation: "unconfirmed" as const,
+        role: "alert",
+        snippet: /n’a pas pu être confirmé/i,
+      },
+    ];
+    for (const c of cases) {
+      const { unmount } = render(
+        <RemoteAuthGate
+          authStatus={authStatus}
+          theme="light"
+          onSubmitLogin={vi.fn()}
+          onAuthenticated={vi.fn()}
+          onRetryStatus={vi.fn()}
+          postLogoutPropagation={c.propagation}
+        />,
+      );
+      const notice = screen.getByTestId("logout-propagation-notice");
+      expect(notice).toHaveAttribute("data-propagation", c.propagation);
+      expect(notice).toHaveAttribute("role", c.role);
+      expect(notice).toHaveTextContent(c.snippet);
+      unmount();
+    }
   });
 });

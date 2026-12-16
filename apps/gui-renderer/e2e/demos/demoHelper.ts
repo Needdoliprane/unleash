@@ -23,6 +23,27 @@ export const DEMO_OUTPUT_ROOT =
 
 export const YOUTUBE_1080P_VIEWPORT = { width: 1920, height: 1080 } as const;
 
+export async function waitForLaunchTokenFile(
+  tokenFile: string,
+  timeoutMs = 15_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(tokenFile)) {
+      const token = readFileSync(tokenFile, "utf8").trim();
+      if (token.length >= 16) {
+        return token;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Jeton de lancement OPUS-024 introuvable dans ${tokenFile}`);
+}
+
+export function launchTokenHeaders(token: string): Record<string, string> {
+  return { Authorization: `Bearer ${token}` };
+}
+
 export type VideoProbeInfo = {
   readonly width: number;
   readonly height: number;

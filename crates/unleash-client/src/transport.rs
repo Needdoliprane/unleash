@@ -14,13 +14,70 @@ use unleash_platform::{read_admin_credential, validate_socket_file, verify_same_
 use unleash_protocol::{
     AdminProof, ClientKind, HelloRequest, HelloResponse, IpcError, IpcTraceContext,
     IpcTraceContextFrame, MAX_FRAME_BYTES, ProtocolError, ProtocolVersion,
-    TRACE_CONTEXT_CAPABILITY, from_json_str_strict,
+    TRACE_CONTEXT_CAPABILITY, TRACE_CONTEXT_WORKSPACE_CAPABILITY, from_json_str_strict,
 };
 
 use crate::errors::ClientError;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+mod trace_transport_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use unleash_platform::logging::{TraceContext, scope_trace_context};
+
+    #[tokio::test]
+    async fn astra_137_transport_sends_workspace_only_to_supporting_peers() {
+        let workspace = "00000000-0000-4000-8000-000000000137";
+        for workspace_capable in [false, true] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let mut capabilities = vec![TRACE_CONTEXT_CAPABILITY];
+            if workspace_capable {
+                capabilities.push("trace_context_workspace_v1");
+            }
+            let hello = serde_json::from_value(serde_json::json!({
+                "protocol_version":ProtocolVersion,
+                "authority_generation":"00000000-0000-4000-8000-000000000001",
+                "daemon_epoch":1,
+                "daemon_instance_id":"00000000-0000-4000-8000-000000000002",
+                "stream_id":"00000000-0000-4000-8000-000000000003",
+                "max_frame_bytes":8192,"suggested_segment_bytes":1024,
+                "idempotency_retention_seconds":60,"capabilities":capabilities
+            }))
+            .unwrap();
+            let mut client = IpcConnection {
+                config: ClientConfig::new(PathBuf::from("unused"), ClientKind::Gui, "fixture"),
+                stream,
+                hello,
+                effective_max_frame_bytes: 8192,
+            };
+            let context = TraceContext::from_incoming(Some("astra-137"), None, Some("tenant-test"))
+                .with_workspace_id(Some(workspace));
+            scope_trace_context(context, client.send_active_trace_context())
+                .await
+                .unwrap();
+            let frame =
+                read_raw_frame_async(&mut peer, 8192, Duration::from_secs(1), "trace fixture")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let frame: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(
+                frame.pointer("/trace_context/tenant_id").unwrap(),
+                "tenant-test"
+            );
+            assert_eq!(
+                frame
+                    .pointer("/trace_context/workspace_id")
+                    .and_then(serde_json::Value::as_str),
+                workspace_capable.then_some(workspace)
+            );
+        }
+    }
+}
 
 /// Configuration d'une connexion cliente vers le daemon Unleash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +311,12 @@ impl IpcConnection {
                 span_id: ctx.span_id,
                 parent_span_id: ctx.parent_span_id,
                 tenant_id: ctx.tenant_id,
+                workspace_id: ctx.workspace_id.filter(|_| {
+                    self.hello
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == TRACE_CONTEXT_WORKSPACE_CAPABILITY)
+                }),
             },
         };
         self.send_json_frame(&frame, "IpcTraceContextFrame").await

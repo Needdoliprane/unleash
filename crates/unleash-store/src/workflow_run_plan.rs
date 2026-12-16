@@ -1582,11 +1582,17 @@ pub(crate) enum RunEntryKind {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ForEachCursorSeed {
+    pub loop_id: String,
+    pub data_digest: Sha256Digest,
+    pub data_revision_ref: Option<String>,
+    pub item_count: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct EntryMechanicalReplay {
     pub node_id: String,
-    pub data_digest: Sha256Digest,
-    pub item_count: u64,
-    pub has_for_each: bool,
+    pub cursors: Vec<ForEachCursorSeed>,
     pub scope_ids: Vec<String>,
 }
 
@@ -1986,52 +1992,44 @@ impl RunPlan {
                 ),
             });
         }
-        let has_for_each = contains_json_for_each(body);
-        let auto_data: Option<(String, i64)> = conn
+        let auto_data: Option<(String, String, i64)> = conn
             .query_row(
-                "SELECT adr.content_hash, adr.row_count
+                "SELECT ar.data_revision_id, adr.content_hash, adr.row_count
                  FROM automation_runs ar
                  JOIN automation_data_revisions adr ON adr.data_revision_id = ar.data_revision_id
                  WHERE ar.run_id = ?1",
                 [run_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let (data_digest, item_count) = match auto_data {
-            Some((hash_str, count_i64)) => {
-                let count = u64::try_from(count_i64).map_err(|_| {
-                    StoreError::InvariantViolation("negative data_revision row_count".to_owned())
-                })?;
-                let mode = self
-                    .automation
+        let top_loops = collect_top_level_for_each_specs(body);
+        let mut cursors = Vec::with_capacity(top_loops.len());
+        let mut total_unconditional_items = 0_u64;
+        for spec in top_loops {
+            let seed = resolve_for_each_cursor_seed(
+                &spec,
+                auto_data.as_ref(),
+                self.automation
                     .as_ref()
-                    .map_or("replay", |a| a.automation_mode.as_str());
-                verify_automation_workflow_bounds(workflow, mode, count)?;
-                (parse_hash(&hash_str)?, count)
+                    .map_or("replay", |a| a.automation_mode.as_str()),
+                self.inputs.as_ref(),
+                workflow,
+            )?;
+            if let Some(seed) = seed {
+                if !spec.in_choice_branch {
+                    total_unconditional_items =
+                        total_unconditional_items.saturating_add(seed.item_count);
+                }
+                cursors.push(seed);
             }
-            None if has_for_each => {
-                // CDX-UNL-023 : résoudre explicitement les entrées épinglées `CreateRun.inputs`
-                // pour un `for_each` sur `/input/...` (refus fail-closed si absent/non-tableau,
-                // distinction explicite liste vide `[]` vs N items en lots).
-                let items_path = first_for_each_items_path(body).ok_or_else(|| {
-                    invalid("nœud for_each sans items.path résolvable pour CreateRun")
-                })?;
-                let items = resolve_pinned_for_each_items(self.inputs.as_ref(), &items_path)?;
-                let count = u64::try_from(items.len()).map_err(|_| {
-                    StoreError::InvariantViolation("for_each item_count overflow".to_owned())
-                })?;
-                verify_automation_workflow_bounds(workflow, "replay", count)?;
-                let digest = canonical_sha256(&Value::Array(items))?;
-                (digest, count)
-            }
-            None => (self.definition_hash, 0_u64),
-        };
+        }
+        if total_unconditional_items > 0 {
+            verify_automation_workflow_bounds(workflow, "replay", total_unconditional_items)?;
+        }
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
         Ok(EntryMechanicalReplay {
             node_id,
-            data_digest,
-            item_count,
-            has_for_each,
+            cursors,
             scope_ids,
         })
     }
@@ -2069,18 +2067,136 @@ fn first_publication_only_action(root: &Value) -> Option<(String, u64)> {
     None
 }
 
-fn first_for_each_items_path(root: &Value) -> Option<String> {
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.get("kind").and_then(Value::as_str) == Some("for_each") {
-            return node
-                .pointer("/items/path")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+struct TopLevelForEachSpec {
+    loop_id: String,
+    items_path: String,
+    max_items: Option<u64>,
+    in_choice_branch: bool,
+}
+
+fn collect_top_level_for_each_specs(root: &Value) -> Vec<TopLevelForEachSpec> {
+    let mut specs = Vec::new();
+    collect_top_level_for_each_preorder(root, false, &mut specs);
+    specs
+}
+
+fn collect_top_level_for_each_preorder(
+    node: &Value,
+    in_choice_branch: bool,
+    out: &mut Vec<TopLevelForEachSpec>,
+) {
+    match node.get("kind").and_then(Value::as_str) {
+        Some("for_each") => {
+            if let (Some(loop_id), Some(items_path)) = (
+                node.get("id").and_then(Value::as_str),
+                node.pointer("/items/path").and_then(Value::as_str),
+            ) {
+                out.push(TopLevelForEachSpec {
+                    loop_id: loop_id.to_owned(),
+                    items_path: items_path.to_owned(),
+                    max_items: node.get("max_items").and_then(Value::as_u64),
+                    in_choice_branch,
+                });
+            }
         }
-        push_workflow_children(&mut pending, node);
+        Some("sequence") => {
+            if let Some(steps) = node.get("steps").and_then(Value::as_array) {
+                for step in steps {
+                    collect_top_level_for_each_preorder(step, in_choice_branch, out);
+                }
+            }
+        }
+        Some("parallel") => {
+            if let Some(branches) = node.get("branches").and_then(Value::as_array) {
+                for branch in branches {
+                    collect_top_level_for_each_preorder(branch, in_choice_branch, out);
+                }
+            }
+        }
+        Some("choice") => {
+            if let Some(cases) = node.get("cases").and_then(Value::as_array) {
+                for case in cases {
+                    if let Some(then_node) = case.get("then") {
+                        collect_top_level_for_each_preorder(then_node, true, out);
+                    }
+                }
+            }
+            if let Some(otherwise) = node.get("otherwise") {
+                collect_top_level_for_each_preorder(otherwise, true, out);
+            }
+        }
+        Some("repeat") => {
+            if let Some(body) = node.get("body") {
+                collect_top_level_for_each_preorder(body, in_choice_branch, out);
+            }
+        }
+        _ => {}
     }
-    None
+}
+
+fn resolve_for_each_cursor_seed(
+    spec: &TopLevelForEachSpec,
+    auto_data: Option<&(String, String, i64)>,
+    auto_mode: &str,
+    inputs: Option<&Map<String, Value>>,
+    workflow: &Value,
+) -> Result<Option<ForEachCursorSeed>, StoreError> {
+    if !spec.items_path.starts_with("/input") {
+        // Collection dérivée (`/items/...` ou `/results/...`) : validée et créée à l'activation.
+        return Ok(None);
+    }
+    if let Some((data_rev_id, hash_str, count_i64)) = auto_data
+        && spec.items_path == "/input/rows"
+    {
+        let count = u64::try_from(*count_i64).map_err(|_| {
+            StoreError::InvariantViolation("negative data_revision row_count".to_owned())
+        })?;
+        if let Some(max_items) = spec.max_items
+            && count > max_items
+        {
+            return Err(invalid(&format!(
+                "for_each `{}` dépasse max_items ({count} > {max_items})",
+                spec.loop_id
+            )));
+        }
+        verify_automation_workflow_bounds(workflow, auto_mode, count)?;
+        let digest = parse_hash(hash_str)?;
+        let rev_ref = format!("data_revision:{data_rev_id}:{}", digest.as_prefixed_str());
+        return Ok(Some(ForEachCursorSeed {
+            loop_id: spec.loop_id.clone(),
+            data_digest: digest,
+            data_revision_ref: Some(rev_ref),
+            item_count: count,
+        }));
+    }
+    let items = match resolve_pinned_for_each_items(inputs, &spec.items_path) {
+        Ok(items) => items,
+        Err(_) if spec.in_choice_branch => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let count = u64::try_from(items.len())
+        .map_err(|_| StoreError::InvariantViolation("for_each item_count overflow".to_owned()))?;
+    if let Some(max_items) = spec.max_items
+        && count > max_items
+    {
+        return Err(invalid(&format!(
+            "for_each `{}` dépasse max_items ({count} > {max_items})",
+            spec.loop_id
+        )));
+    }
+    verify_automation_workflow_bounds(workflow, "replay", count)?;
+    let digest = canonical_sha256(&Value::Array(items))?;
+    let rev_ref = format!(
+        "pinned_input:{}:{}",
+        spec.items_path,
+        digest.as_prefixed_str()
+    );
+    Ok(Some(ForEachCursorSeed {
+        loop_id: spec.loop_id.clone(),
+        data_digest: digest,
+        data_revision_ref: Some(rev_ref),
+        item_count: count,
+    }))
 }
 
 /// Résout un tableau d'items pour `for_each` depuis les entrées épinglées `CreateRun.inputs`
@@ -2116,17 +2232,6 @@ pub(crate) fn resolve_pinned_for_each_items(
         });
     };
     Ok(arr.clone())
-}
-
-fn contains_json_for_each(root: &Value) -> bool {
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.get("kind").and_then(Value::as_str) == Some("for_each") {
-            return true;
-        }
-        push_workflow_children(&mut pending, node);
-    }
-    false
 }
 
 pub(crate) fn collect_mechanical_scope_ids(

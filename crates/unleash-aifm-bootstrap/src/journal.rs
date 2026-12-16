@@ -10,6 +10,8 @@ use std::fs::{DirBuilder, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use unleash_platform::{assert_not_under_claude, write_private_file_atomic};
 use unleash_protocol::from_json_str_strict;
@@ -17,11 +19,15 @@ use uuid::Uuid;
 
 use crate::bootstrap::{MaterializedWorkflowBundleV1, PinnedWorkflowBinding};
 use crate::error::BootstrapError;
+use crate::v2::{MAX_BATCH_REPORT_REQUEST_BYTES, WorkerBatchReportRequest};
 use crate::wire::{
     AppliedWorkflowReport, MissionKind, WorkerModelPolicy, WorkerReviewContext,
-    WorkerReviewReportReceipt, WorkerReviewReportRequest, validate_report_markdown,
+    WorkerReviewReportReceipt, WorkerReviewReportRequest, prefixed_sha256,
+    validate_report_markdown,
 };
-use crate::wire_v2::{CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, ToolExecutionOutcome};
+use crate::wire_v2::{
+    CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, ToolExecutionOutcome, validate_idempotency_key,
+};
 
 /// Version de schéma du fichier d'état de reprise `0600` bootstrap/claim/start.
 pub(crate) const SCHEMA_BOOTSTRAP_STATE_V1: &str = "unleash.aifm-bootstrap-state.v1";
@@ -35,8 +41,15 @@ pub(crate) const SCHEMA_CHECKPOINT_JOURNAL_V2: &str = "unleash.aifm-checkpoint-j
 /// Version de schéma du journal privé `0600` de reprise/dispatch unique Tool Proxy `C15`.
 pub(crate) const SCHEMA_RESUME_JOURNAL_V2: &str = "unleash.aifm-resume-journal.v2";
 
+/// Version de schéma de l'enveloppe privée `0600` de soumission exacte `/batch-report` (`ASTRA-030`).
+pub(crate) const SCHEMA_BATCH_REPORT_ENVELOPE_V2: &str = "unleash.aifm-batch-report-envelope.v2";
+
 /// Taille maximale des fichiers d'état et de journal `0600` (`256 KiB` pour inclure `task` et `report_markdown`).
 pub(crate) const MAX_STATE_FILE_BYTES: usize = 256 * 1024;
+
+/// Taille maximale d'une enveloppe privée `/batch-report` encodée en base64 (couvre 2 Mio + métadonnées, `ASTRA-030`).
+pub(crate) const MAX_BATCH_REPORT_ENVELOPE_BYTES: usize =
+    (MAX_BATCH_REPORT_REQUEST_BYTES * 4 / 3) + 32 * 1024;
 
 /// Étape durcie du journal bootstrap / `claim-start` (`state_file_path`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,20 +714,206 @@ pub(crate) fn save_resume_dispatch_state(
     save_private_json_state(path, state, "journal de reprise")
 }
 
+/// Enveloppe privée `0600` conservant les octets canoniques exacts et la clé d'idempotence d'un
+/// `/batch-report` avant envoi (`ASTRA-030`, supporte jusqu'à 2 Mio de rapport).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedPendingBatchReportEnvelope {
+    pub(crate) schema_version: String,
+    pub(crate) mission_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) shard_id: String,
+    pub(crate) idempotency_key: String,
+    pub(crate) report_sha256: String,
+    pub(crate) request_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_resume_after_index: Option<u32>,
+    pub(crate) committed_items: usize,
+    pub(crate) canonical_request_b64: String,
+}
+
+impl PersistedPendingBatchReportEnvelope {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Construction explicite de l'enveloppe canonique batch-report avant envoi (ASTRA-030)"
+    )]
+    pub(crate) fn from_canonical_bytes(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        shard_id: Uuid,
+        idempotency_key: &str,
+        report_sha256: &str,
+        effective_resume_after_index: Option<u32>,
+        committed_items: usize,
+        canonical_request_bytes: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        validate_idempotency_key(idempotency_key)?;
+        if canonical_request_bytes.len() > MAX_BATCH_REPORT_REQUEST_BYTES {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "enveloppe batch-report dépasse {MAX_BATCH_REPORT_REQUEST_BYTES} octets ({})",
+                    canonical_request_bytes.len()
+                ),
+            });
+        }
+        Ok(Self {
+            schema_version: String::from(SCHEMA_BATCH_REPORT_ENVELOPE_V2),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            shard_id: shard_id.hyphenated().to_string(),
+            idempotency_key: idempotency_key.to_owned(),
+            report_sha256: report_sha256.to_owned(),
+            request_digest: prefixed_sha256(canonical_request_bytes),
+            effective_resume_after_index,
+            committed_items,
+            canonical_request_b64: BASE64_STANDARD.encode(canonical_request_bytes),
+        })
+    }
+}
+
+pub(crate) fn save_pending_batch_report_envelope(
+    path: &Path,
+    envelope: &PersistedPendingBatchReportEnvelope,
+) -> Result<(), BootstrapError> {
+    assert_not_under_claude(path)?;
+    save_private_json_state_with_limit(
+        path,
+        envelope,
+        "enveloppe batch-report",
+        MAX_BATCH_REPORT_ENVELOPE_BYTES,
+    )
+}
+
+pub(crate) fn load_pending_batch_report_envelope(
+    path: &Path,
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    shard_id: Uuid,
+) -> Result<
+    Option<(
+        PersistedPendingBatchReportEnvelope,
+        Vec<u8>,
+        WorkerBatchReportRequest,
+    )>,
+    BootstrapError,
+> {
+    assert_not_under_claude(path)?;
+    let Some(content) =
+        read_verified_private_state_file_with_limit(path, MAX_BATCH_REPORT_ENVELOPE_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let parsed: PersistedPendingBatchReportEnvelope =
+        from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("enveloppe batch-report JSON corrompue : {err}"),
+        })?;
+    if parsed.schema_version != SCHEMA_BATCH_REPORT_ENVELOPE_V2 {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "schema_version enveloppe batch-report inattendue '{}'",
+                parsed.schema_version
+            ),
+        });
+    }
+    if parsed.mission_id != mission_id.hyphenated().to_string()
+        || parsed.attempt_id != attempt_id.hyphenated().to_string()
+        || parsed.shard_id != shard_id.hyphenated().to_string()
+    {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: String::from(
+                "enveloppe batch-report appartient à un autre triplet (mission_id, attempt_id, shard_id)",
+            ),
+        });
+    }
+    validate_idempotency_key(&parsed.idempotency_key)?;
+    let raw_bytes = BASE64_STANDARD
+        .decode(parsed.canonical_request_b64.as_bytes())
+        .map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("enveloppe batch-report base64 invalide : {err}"),
+        })?;
+    if raw_bytes.len() > MAX_BATCH_REPORT_REQUEST_BYTES {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "corps d'enveloppe batch-report dépasse {MAX_BATCH_REPORT_REQUEST_BYTES} octets ({})",
+                raw_bytes.len()
+            ),
+        });
+    }
+    let computed_req_digest = prefixed_sha256(&raw_bytes);
+    if computed_req_digest != parsed.request_digest {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "digest d'enveloppe batch-report altéré : calculé {computed_req_digest}, persisté {}",
+                parsed.request_digest
+            ),
+        });
+    }
+    let raw_str =
+        std::str::from_utf8(&raw_bytes).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("corps d'enveloppe batch-report non UTF-8 : {err}"),
+        })?;
+    let req: WorkerBatchReportRequest =
+        from_json_str_strict(raw_str).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("requête batch-report persistée invalide : {err}"),
+        })?;
+    req.validate()?;
+    if req.report_sha256 != parsed.report_sha256
+        || req.report.mission_id != parsed.mission_id
+        || req.report.attempt_id != parsed.attempt_id
+        || req.report.shard_id != parsed.shard_id
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "enveloppe batch-report incohérente avec le rapport canonique persisté",
+            ),
+        });
+    }
+    Ok(Some((parsed, raw_bytes, req)))
+}
+
+pub(crate) fn remove_pending_batch_report_envelope(path: &Path) -> Result<(), BootstrapError> {
+    assert_not_under_claude(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(BootstrapError::Io {
+            operation: "remove_pending_batch_report_envelope",
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
 pub(crate) fn save_private_json_state<T: Serialize>(
     path: &Path,
     state: &T,
     label: &str,
 ) -> Result<(), BootstrapError> {
+    save_private_json_state_with_limit(path, state, label, MAX_STATE_FILE_BYTES)
+}
+
+pub(crate) fn save_private_json_state_with_limit<T: Serialize>(
+    path: &Path,
+    state: &T,
+    label: &str,
+    max_bytes: usize,
+) -> Result<(), BootstrapError> {
     let serialized = serde_json::to_vec(state).map_err(|err| BootstrapError::StatePersistence {
         path: path.display().to_string(),
         reason: format!("sérialisation {label} impossible : {err}"),
     })?;
-    if serialized.len() > MAX_STATE_FILE_BYTES {
+    if serialized.len() > max_bytes {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
             reason: format!(
-                "{label} dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
+                "{label} dépasse le plafond de {max_bytes} octets ({})",
                 serialized.len()
             ),
         });
@@ -856,6 +1055,14 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
 pub(crate) fn read_verified_private_state_file(
     path: &Path,
 ) -> Result<Option<String>, BootstrapError> {
+    read_verified_private_state_file_with_limit(path, MAX_STATE_FILE_BYTES)
+}
+
+#[cfg(unix)]
+pub(crate) fn read_verified_private_state_file_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, BootstrapError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use rustix::fs::{Mode, OFlags, open};
@@ -924,12 +1131,12 @@ pub(crate) fn read_verified_private_state_file(
             ),
         });
     }
-    let max_u64 = u64::try_from(MAX_STATE_FILE_BYTES).unwrap_or(u64::MAX);
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > max_u64 {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
             reason: format!(
-                "fichier d'état dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
+                "fichier d'état dépasse le plafond de {max_bytes} octets ({})",
                 meta.len()
             ),
         });
@@ -942,10 +1149,10 @@ pub(crate) fn read_verified_private_state_file(
             path: path.display().to_string(),
             reason: format!("lecture bornée fichier d'état impossible : {err}"),
         })?;
-    if bytes.len() > MAX_STATE_FILE_BYTES {
+    if bytes.len() > max_bytes {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
-            reason: format!("fichier d'état dépasse le plafond de {MAX_STATE_FILE_BYTES} octets"),
+            reason: format!("fichier d'état dépasse le plafond de {max_bytes} octets"),
         });
     }
     String::from_utf8(bytes)
@@ -959,6 +1166,14 @@ pub(crate) fn read_verified_private_state_file(
 #[cfg(not(unix))]
 pub(crate) fn read_verified_private_state_file(
     path: &Path,
+) -> Result<Option<String>, BootstrapError> {
+    read_verified_private_state_file_with_limit(path, MAX_STATE_FILE_BYTES)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_verified_private_state_file_with_limit(
+    path: &Path,
+    _max_bytes: usize,
 ) -> Result<Option<String>, BootstrapError> {
     Err(BootstrapError::StatePersistence {
         path: path.display().to_string(),

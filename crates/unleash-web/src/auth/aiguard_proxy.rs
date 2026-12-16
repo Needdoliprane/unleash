@@ -165,7 +165,7 @@ impl AiGuardProxyAuthenticator {
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-tenant-id invalide."))?;
         let workspace_id = Uuid::parse_str(raw_workspace)
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-workspace-id invalide."))?;
-        let header_data_workspace_id = self.parse_data_workspace_header(raw_data_workspace)?;
+        let header_data_workspace_id = Self::parse_data_workspace_header(raw_data_workspace)?;
         let generation = raw_gen
             .parse::<u64>()
             .map_err(|_| HttpApiError::unauthorized("En-tête x-aiguard-generation invalide."))?;
@@ -247,13 +247,12 @@ impl AiGuardProxyAuthenticator {
     }
 
     fn parse_data_workspace_header(
-        &self,
         raw_data_workspace: Option<&str>,
     ) -> Result<Option<Uuid>, HttpApiError> {
         match raw_data_workspace {
             Some(raw) => {
                 let parsed = Uuid::parse_str(raw).ok().filter(|id| !id.is_nil());
-                if parsed.is_none() && self.config.data_workspace_id.is_some() {
+                if parsed.is_none() {
                     return Err(HttpApiError::forbidden(
                         "Accès refusé : en-tête x-aiguard-data-workspace-id invalide ou nul.",
                     ));
@@ -276,19 +275,9 @@ impl AiGuardProxyAuthenticator {
         header_data_workspace_id: Option<Uuid>,
         presented_sig_bytes: &[u8],
     ) -> bool {
-        let expected_sig_v1 = compute_aiguard_identity_hmac(
-            &self.hmac_key,
-            tenant_id,
-            raw_owner,
-            raw_display,
-            workspace_id,
-            generation,
-            ts_unix,
-        );
-        if bool::from(expected_sig_v1.as_ref().ct_eq(presented_sig_bytes)) {
-            return true;
-        }
-        header_data_workspace_id.is_some_and(|data_ws| {
+        // ASTRA-075 : une seule représentation contractuelle par contexte (aucun repli v1 quand
+        // l'en-tête `x-aiguard-data-workspace-id` est présent).
+        if let Some(data_ws) = header_data_workspace_id {
             let expected_sig_v2 = compute_aiguard_identity_hmac_v2(
                 &self.hmac_key,
                 tenant_id,
@@ -299,8 +288,18 @@ impl AiGuardProxyAuthenticator {
                 ts_unix,
                 data_ws,
             );
-            bool::from(expected_sig_v2.as_ref().ct_eq(presented_sig_bytes))
-        })
+            return bool::from(expected_sig_v2.as_ref().ct_eq(presented_sig_bytes));
+        }
+        let expected_sig_v1 = compute_aiguard_identity_hmac(
+            &self.hmac_key,
+            tenant_id,
+            raw_owner,
+            raw_display,
+            workspace_id,
+            generation,
+            ts_unix,
+        );
+        bool::from(expected_sig_v1.as_ref().ct_eq(presented_sig_bytes))
     }
 
     fn enforce_data_workspace_match(
@@ -698,5 +697,68 @@ mod tests {
             .verify_headers_at(&wrong_tenant, 1_800_000_000)
             .expect_err("wrong tenant");
         assert_eq!(err.status, http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn astra_075_data_workspace_header_requires_v2_signature_without_v1_fallback() {
+        let (auth, key, tenant_id, workspace_id) = sample_authenticator();
+        let data_ws = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111);
+        let ts = 1_800_000_000;
+
+        // 1. v1 signature with an injected x-aiguard-data-workspace-id header MUST be rejected (401).
+        let mut v1_with_injected_ws =
+            signed_headers(&key, tenant_id, "user-alice", "Alice", workspace_id, 7, ts);
+        v1_with_injected_ws.insert(
+            HEADER_AIGUARD_DATA_WORKSPACE_ID,
+            HeaderValue::from_str(&data_ws.to_string()).expect("hdr"),
+        );
+        let err = auth
+            .verify_headers_at(&v1_with_injected_ws, ts + 5)
+            .expect_err("v1 signature with data_workspace header must fail closed");
+        assert_eq!(err.status, http::StatusCode::UNAUTHORIZED);
+
+        // 2. Malformed x-aiguard-data-workspace-id MUST be rejected even without configured data_workspace_id.
+        let mut malformed_ws =
+            signed_headers(&key, tenant_id, "user-alice", "Alice", workspace_id, 7, ts);
+        malformed_ws.insert(
+            HEADER_AIGUARD_DATA_WORKSPACE_ID,
+            HeaderValue::from_static("not-a-uuid"),
+        );
+        let err = auth
+            .verify_headers_at(&malformed_ws, ts + 5)
+            .expect_err("malformed data_workspace header must fail closed");
+        assert_eq!(err.status, http::StatusCode::FORBIDDEN);
+
+        // 3. Canonical v2 signature with matching x-aiguard-data-workspace-id succeeds.
+        let sig_v2 = hex::encode(
+            compute_aiguard_identity_hmac_v2(
+                &key,
+                tenant_id,
+                "user-alice",
+                "Alice",
+                workspace_id,
+                7,
+                ts,
+                data_ws,
+            )
+            .as_ref(),
+        );
+        let mut valid_v2 = v1_with_injected_ws;
+        valid_v2.insert(
+            HEADER_AIGUARD_AUTH_SIG,
+            HeaderValue::from_str(&sig_v2).expect("hdr"),
+        );
+        let verified = auth
+            .verify_headers_at(&valid_v2, ts + 5)
+            .expect("canonical v2 signature must succeed");
+        assert_eq!(verified.data_workspace_id, Some(data_ws));
+
+        // 4. v2 signature without x-aiguard-data-workspace-id header MUST fail closed (401).
+        let mut v2_without_header = valid_v2;
+        v2_without_header.remove(HEADER_AIGUARD_DATA_WORKSPACE_ID);
+        let err = auth
+            .verify_headers_at(&v2_without_header, ts + 5)
+            .expect_err("v2 signature without data_workspace header must fail");
+        assert_eq!(err.status, http::StatusCode::UNAUTHORIZED);
     }
 }

@@ -56,7 +56,10 @@ pub use security::{
 };
 pub use server::{WebServer, WebServerControl, WebServerOptions};
 pub use session::{
-    CreatedSession, MAX_ACTIVE_SESSIONS, RevokedSession, SessionCreateOutcome, SessionSnapshot,
-    SessionStore, constant_time_eq_str, generate_random_token_256,
+    CreatedSession, FileSharedSessionRegistry, MAX_ACTIVE_SESSIONS, RevocationPropagation,
+    RevokeOutcome, RevokedSession, SessionCreateOutcome, SessionSnapshot, SessionStore,
+    SharedActivityRecord, SharedSessionRegistryPort, SharedSessionRegistryState,
+    SharedSessionRegistryUnavailable, SharedUnixClock, constant_time_eq_str,
+    generate_random_token_256,
 };
 pub use sse::DEFAULT_SSE_HEARTBEAT_INTERVAL;

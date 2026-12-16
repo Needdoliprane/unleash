@@ -47,8 +47,14 @@ pub struct AutomationRunMetadataProjection {
 pub struct ForEachCursorProjection {
     /// Step instance owning the cursor.
     pub step_id: String,
+    /// Stable loop activation identifier (`ASTRA-023`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_id: String,
     /// Digest of the pinned input collection.
     pub data_digest: String,
+    /// Pinned source data revision reference (`ASTRA-035`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_revision_ref: Option<String>,
     /// Total item count in the collection.
     pub item_count: i64,
     /// Zero-based index of the next pending item.
@@ -464,20 +470,23 @@ fn load_replay_run_projection_details(
         )
         .transpose()?;
     let mut cursor_stmt = conn.prepare(
-        "SELECT step_id, data_digest, item_count, next_index, batch_start, phase, item_results_ref, revision
+        "SELECT step_id, loop_id, data_digest, data_revision_ref, item_count, next_index,
+                batch_start, phase, item_results_ref, revision
          FROM for_each_cursors WHERE run_id = ?1 ORDER BY rowid",
     )?;
     let for_each_cursors = cursor_stmt
         .query_map([&run_str], |row| {
             Ok(ForEachCursorProjection {
                 step_id: row.get(0)?,
-                data_digest: row.get(1)?,
-                item_count: row.get(2)?,
-                next_index: row.get(3)?,
-                batch_start: row.get(4)?,
-                phase: row.get(5)?,
-                item_results_ref: row.get(6)?,
-                revision: row.get(7)?,
+                loop_id: row.get(1)?,
+                data_digest: row.get(2)?,
+                data_revision_ref: row.get(3)?,
+                item_count: row.get(4)?,
+                next_index: row.get(5)?,
+                batch_start: row.get(6)?,
+                phase: row.get(7)?,
+                item_results_ref: row.get(8)?,
+                revision: row.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

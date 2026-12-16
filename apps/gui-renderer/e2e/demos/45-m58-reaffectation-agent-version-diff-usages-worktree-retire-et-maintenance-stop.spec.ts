@@ -5,7 +5,7 @@
  * Retrait Réel d'un Worktree Git Géré (`RetireWorktree` sur disque + SQLite),
  * Purge Rétention (`PurgeHistory`) & Arrêt Contrôlé (`StopDaemon`) + Redémarrage Zéro-Perte !
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai Git (`git init` + `git worktree add`),
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai Git (`git init` + `git worktree add`),
  * vrai `unleash web serve`, arrêt gracieux `StopDaemon` (exit 0 vérifié) puis relance
  * prouvant la survie intégrale des données après `F5`.
  */
@@ -27,7 +27,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -204,8 +206,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrf(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrf(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   expect(res.status).toBe(200);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -389,6 +394,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
 
       const webPort = await getFreePort();
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -402,6 +408,8 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
           socketPath,
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env, RUST_LOG: "info" },
@@ -409,8 +417,9 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
         },
       );
       await waitHealthz(`${baseUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
-      const csrf = await fetchCsrf(baseUrl);
+      const csrf = await fetchCsrf(baseUrl, launchToken);
 
       // Amorçage : projet avec dépôt Git + 2 missions + rôle N+2 + agent N+2 + skill v1 & v2
       const projectId = randomUUID();
@@ -794,6 +803,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
           dir: `${process.cwd()}/test-results/demo-45`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -1007,7 +1017,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.projects_total).toBe(1);
       expect(storeProbe.replay_workers_active).toBe(0);
@@ -1037,7 +1047,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai worktree Git supprimé sur disque par `RetireWorktree`, vraie purge `PurgeHistory`, vrai arrêt contrôlé `StopDaemon` (exit 0) puis relance d'`unleashd` sur la même base SQLite v35 intacte.",
+          "Vrai worktree Git supprimé sur disque par `RetireWorktree`, vraie purge `PurgeHistory`, vrai arrêt contrôlé `StopDaemon` (exit 0) puis relance d'`unleashd` sur la même base SQLite v36 intacte.",
       });
     } finally {
       if (context) await context.close().catch(() => {});

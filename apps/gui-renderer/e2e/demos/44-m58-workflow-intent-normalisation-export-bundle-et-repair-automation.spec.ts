@@ -12,7 +12,7 @@
  *    avec vérification `ReadArtifact` sur chaque export généré (format valide + 0 secret).
  * 4. `Rapports → Réparation d’automatisation` : sélection d'une automatisation publiée réelle
  *    (`SearchAutomations` + `GetAutomationVersion`, fix `BUG-M58-07`) → `RepairAutomation` accepté
- *    par le daemon réel + persistance `F5` + sonde SQLite v35.
+ *    par le daemon réel + persistance `F5` + sonde SQLite v36.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -24,7 +24,9 @@ import {
   DemoSession,
   humanPause,
   liveMarker,
+  launchTokenHeaders,
   readDemoManifest,
+  waitForLaunchTokenFile,
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
@@ -168,8 +170,11 @@ interface WebSessionAuth {
   readonly cookie: string;
 }
 
-async function fetchCsrf(baseUrl: string): Promise<WebSessionAuth> {
-  const res = await fetch(`${baseUrl}/api/v1/auth/status`);
+async function fetchCsrf(baseUrl: string, launchToken?: string): Promise<WebSessionAuth> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auth/status`,
+    launchToken ? { headers: launchTokenHeaders(launchToken) } : undefined,
+  );
   expect(res.status).toBe(200);
   const setCookies =
     typeof res.headers.getSetCookie === "function"
@@ -314,6 +319,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
 
       const webPort = await getFreePort();
       const baseUrl = `http://127.0.0.1:${String(webPort)}`;
+      const launchTokenFile = join(workDir, "unleash-web.launch-token");
       webProc = spawn(
         unleashBin,
         [
@@ -327,6 +333,8 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
           socketPath,
           "--dist-dir",
           distDir,
+          "--launch-token-file",
+          launchTokenFile,
         ],
         {
           env: { ...process.env, RUST_LOG: "info" },
@@ -334,8 +342,9 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
         },
       );
       await waitHealthz(`${baseUrl}/healthz`);
+      const launchToken = await waitForLaunchTokenFile(launchTokenFile);
 
-      const csrf = await fetchCsrf(baseUrl);
+      const csrf = await fetchCsrf(baseUrl, launchToken);
 
       // Amorçage projet + compétence publiée + automatisation publiée (cible réelle pour BUG-M58-07)
       mkdirSync(join(projectDir, "data"), { recursive: true });
@@ -583,6 +592,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
           dir: `${process.cwd()}/test-results/demo-44`,
           size: YOUTUBE_1080P_VIEWPORT,
         },
+        extraHTTPHeaders: launchTokenHeaders(launchToken),
         ignoreHTTPSErrors: true,
         locale: "fr-FR",
       });
@@ -784,7 +794,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
       });
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -813,7 +823,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Zéro mock : vrais appels `DraftWorkflowFromIntent`, `NormalizeWorkflowDraft`, `ExportBundle`, `ExportReport` (.md + .json) et `RepairAutomation` contre `unleashd` + canari secret `INV-052` absent des artefacts + sonde SQLite v35.",
+          "Zéro mock : vrais appels `DraftWorkflowFromIntent`, `NormalizeWorkflowDraft`, `ExportBundle`, `ExportReport` (.md + .json) et `RepairAutomation` contre `unleashd` + canari secret `INV-052` absent des artefacts + sonde SQLite v36.",
       });
     } finally {
       if (context) await context.close().catch(() => {});

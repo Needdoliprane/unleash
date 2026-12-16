@@ -853,6 +853,29 @@ fn m37_batch_requires_a_result_for_each_executed_item() {
     assert_eq!(batch_disposition(&outcomes, 1).unwrap(), unknown);
 }
 
+#[tokio::test]
+async fn astra_026_cli_rejects_a_circuit_breaker_skip_in_outcomes_file() {
+    let dir = unleash_testkit::local_test_dir("astra-026").unwrap();
+    let file = dir.path().join("outcomes.json");
+    std::fs::write(&file, br#"{"0":{"status":"skipped_circuit_open"}}"#).unwrap();
+    let err = run_batch(
+        &WorkerBatchArgs {
+            aifm_config: dir.path().join("unused-config.json"),
+            shard_id: Uuid::from_u128(1),
+            pod_uid: None,
+            resume_after_index: None,
+            item_outcomes_file: Some(file),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, CliError::InvalidArgument(ref message) if message.contains("skipped_circuit_open")),
+        "unexpected CLI error: {err}"
+    );
+}
+
 /// Exécute `unleash worker batch` (`ADR-26` : `/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
 ///
 /// # Errors
@@ -897,6 +920,8 @@ pub async fn run_batch(
                         "item_index doit être un entier décimal canonique",
                     )));
                 }
+                v.validate_executor_outcome()
+                    .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
                 mapped.insert(idx, v);
             }
             mapped
