@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0044-m79-barb008-opus-recheck — Mandat Actif 79 : Reprise Mandat 77 (`BARB-008`) & Clôture Prouvée des 5 `ABSENT_REJEU` Opus — En cours
+
+[Fiche](goals/g0044-m79-barb008-opus-recheck/goal.md) · [Journal](goals/g0044-m79-barb008-opus-recheck/journal.md)
+
 ## Travaux à venir
