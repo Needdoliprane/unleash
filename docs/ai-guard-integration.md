@@ -109,6 +109,12 @@ Lorsque le contrôleur Kubernetes `ai-guard` instancie un Job éphémère `worke
 - le superviseur démarre un `unleashd` éphémère (`--verify-integrity-on-boot`, UDS privé `0700`) puis exécute `run_worker_v2_with_options` (mode `initial`, clôture autonome `Complete` une fois l'état local terminal réussi observé, posture `guard_mode=broker_only` journalisée dans `/events`) ou `run_worker_resume_with_options` (mode `resume`, appel Tool Proxy `C15` au plus une fois) avant arrêt gracieux du daemon ;
 - **limite documentée (`OPUS-027` U-5 / `RC4(b)`)** : le pont automatique entre une approbation `ActionBroker` en attente dans un daemon `GuardRequired` et le dépôt `POST /checkpoint` (`waiting_human_approval`) relève d'un lot dédié (requête IPC dédiée + couture GuardPort `c12-only`).
 
+### Egress Web médié `web_research` (`OPUS-031` Phase 2, `U1`/`U2`)
+
+Pour les missions `MissionKind::WebResearch` (`worker-v2-web`), le worker ne réalise **jamais** de connexion TCP directe vers une cible Web publique :
+- **Proxy local chaîné (`unleash-platform`, `U1`)** : `EgressProxy::start_with_upstream` accepte une configuration `UpstreamProxyConfig` (adresse du médiateur `AI-Guard` + jeton `Proxy-Authorization: Bearer` optionnel jamais journalisé). En mode amont, toutes les requêtes `CONNECT` et HTTP sont chaînées vers le proxy amont sans résolution DNS locale de la cible ni `TcpStream::connect` direct ; les refus amont (`403` / `407`) sont relayés fidèlement sans ouvrir de tunnel.
+- **Exécuteur `web_research` fail-closed (`unleash-cli`, `U2`)** : `unleash worker run --web-fetch-url <URL>` valide **avant toute I/O** que `AIGUARD_WORKER_EGRESS_MODE=c12-and-web-permits` et que `HTTPS_PROXY` est présent et valide (avec jeton projeté optionnel via `AIGUARD_WEB_EGRESS_TOKEN_FILE`). La requête `web_fetch` passe exclusivement par le proxy local chaîné. Sur refus `403` du médiateur amont, l'exécuteur produit un artefact JSON `unleash.worker.web-fetch-artifact.v1` avec `"status": "egress_denied"` et `"sources": []` sans jamais inventer de source.
+
 ## 5. Moindre privilège par Workspace Métier (`ovpt.workspaces.v1`, Mandat 55)
 
 Un worker éphémère (`worker-v2` / C12 / Relais C14) ou un Atelier persistant (`persistent_confined_ui`) démarré pour un workspace métier `B` ne peut jamais consulter, modifier ou exfiltrer des données d'un autre workspace `D` ou `C` (même si l'utilisateur humain possède des droits sur `B` et `D`).

@@ -32,8 +32,10 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -629,12 +631,74 @@ async fn resolve_validated_addrs(
     }
 }
 
+/// Configuration d'un proxy HTTP/`CONNECT` amont imposé (`OPUS-031`).
+#[derive(Clone)]
+pub struct UpstreamProxyConfig {
+    addr: SocketAddr,
+    proxy_authorization: Option<SecretString>,
+}
+
+impl std::fmt::Debug for UpstreamProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamProxyConfig")
+            .field("addr", &self.addr)
+            .field(
+                "proxy_authorization",
+                &self.proxy_authorization.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl UpstreamProxyConfig {
+    /// Crée une configuration chaînant tout trafic vers l'adresse TCP du proxy amont.
+    #[must_use]
+    pub const fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            proxy_authorization: None,
+        }
+    }
+
+    /// Attache un jeton Bearer (`Proxy-Authorization: Bearer <token>`) sans jamais le journaliser.
+    ///
+    /// # Errors
+    /// Retourne [`EgressError::InvalidConfiguration`] si le jeton est vide ou contient `\r`/`\n`.
+    pub fn with_bearer_token(mut self, token: impl AsRef<str>) -> Result<Self, EgressError> {
+        let trimmed = token.as_ref().trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(EgressError::InvalidConfiguration {
+                reason: String::from("Jeton Proxy-Authorization amont vide ou invalide"),
+            });
+        }
+        let header_val = format!("Bearer {trimmed}");
+        HeaderValue::from_str(&header_val).map_err(|_| EgressError::InvalidConfiguration {
+            reason: String::from("Jeton Proxy-Authorization amont invalide en en-tête HTTP"),
+        })?;
+        self.proxy_authorization = Some(SecretString::from(header_val));
+        Ok(self)
+    }
+
+    /// Adresse socket du proxy amont.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn proxy_authorization_header(&self) -> Option<HeaderValue> {
+        self.proxy_authorization
+            .as_ref()
+            .and_then(|s| HeaderValue::from_str(s.expose_secret()).ok())
+    }
+}
+
 #[derive(Debug)]
 struct ProxyState {
     run_id: RunId,
     lease_id: LeaseId,
     model_policy: ModelPolicy,
     policy: EgressPolicy,
+    upstream: Option<UpstreamProxyConfig>,
     alive: AtomicBool,
     revoked: AtomicBool,
     next_seq: AtomicU64,
@@ -738,6 +802,21 @@ impl EgressProxy {
         model_policy: ModelPolicy,
         policy: EgressPolicy,
     ) -> Result<Self, EgressError> {
+        Self::start_with_upstream(run_id, lease_id, model_policy, policy, None).await
+    }
+
+    /// Démarre un [`EgressProxy`] sur `127.0.0.1:0`, optionnellement chaîné vers un proxy amont
+    /// imposé (`OPUS-031`) sans jamais ouvrir de connexion TCP directe vers la cible.
+    ///
+    /// # Errors
+    /// - [`EgressError::InvalidConfiguration`] si le bind loopback échoue.
+    pub async fn start_with_upstream(
+        run_id: RunId,
+        lease_id: LeaseId,
+        model_policy: ModelPolicy,
+        policy: EgressPolicy,
+        upstream: Option<UpstreamProxyConfig>,
+    ) -> Result<Self, EgressError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
             EgressError::InvalidConfiguration {
                 reason: format!("Impossible de binder EgressProxy sur 127.0.0.1:0 : {err}"),
@@ -754,6 +833,7 @@ impl EgressProxy {
             lease_id,
             model_policy,
             policy,
+            upstream,
             alive: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
@@ -1614,7 +1694,11 @@ async fn authorize_http_request(
         ));
     }
 
-    let dial_addrs = resolve_http_dial_addrs(state, method, &target_url, &origin).await?;
+    let dial_addrs = if let Some(ref upstream) = state.upstream {
+        vec![upstream.addr()]
+    } else {
+        resolve_http_dial_addrs(state, method, &target_url, &origin).await?
+    };
     Ok((target_url, origin, dial_addrs))
 }
 
@@ -1838,20 +1922,60 @@ async fn handle_connect_request(
         .map_or("", http::uri::Authority::as_str)
         .to_owned();
 
-    let validated =
-        match validate_connect_target(state, &method, &authority_str, req.headers()).await {
-            Ok(v) => v,
+    let mut tunnel_cancel = cancel_rx.clone();
+    let (origin, tunnel_fut): (String, TunnelFuture) = if let Some(ref upstream) = state.upstream {
+        let (canon_host, port, parsed) =
+            match parse_connect_authority(state, &method, &authority_str, req.headers()) {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+        let origin = match check_connect_policy(
+            state,
+            &method,
+            &authority_str,
+            &parsed,
+            &canon_host,
+            port,
+        ) {
+            Ok(o) => o,
             Err(resp) => return *resp,
         };
-
-    let mut tunnel_cancel = cancel_rx.clone();
-    let dial_addrs = validated.dial_addrs;
-    let tunnel_fut: TunnelFuture = Box::pin(async move {
-        tokio::select! {
-            () = wait_for_cancel(&mut tunnel_cancel) => {}
-            () = run_connect_tunnel(req, dial_addrs) => {}
-        }
-    });
+        let (upstream_stream, trailing) = match open_upstream_connect(
+            state,
+            upstream,
+            &method,
+            &authority_str,
+            &origin,
+            &canon_host,
+            port,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let fut: TunnelFuture = Box::pin(async move {
+            tokio::select! {
+                () = wait_for_cancel(&mut tunnel_cancel) => {}
+                () = run_connect_tunnel_with_stream(req, upstream_stream, trailing) => {}
+            }
+        });
+        (origin, fut)
+    } else {
+        let validated =
+            match validate_connect_target(state, &method, &authority_str, req.headers()).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+        let dial_addrs = validated.dial_addrs;
+        let fut: TunnelFuture = Box::pin(async move {
+            tokio::select! {
+                () = wait_for_cancel(&mut tunnel_cancel) => {}
+                () = run_connect_tunnel(req, dial_addrs) => {}
+            }
+        });
+        (validated.origin, fut)
+    };
 
     if !matches!(
         tokio::time::timeout(PROXY_CONNECT_TIMEOUT, tunnel_tx.send(tunnel_fut)).await,
@@ -1860,7 +1984,7 @@ async fn handle_connect_request(
         state.record_event(
             &method,
             &authority_str,
-            &validated.origin,
+            &origin,
             false,
             "proxy_tunnel_queue_unavailable",
             None,
@@ -1875,7 +1999,7 @@ async fn handle_connect_request(
     state.record_event(
         &method,
         &authority_str,
-        &validated.origin,
+        &origin,
         true,
         "allowed_connect",
         None,
@@ -1885,6 +2009,167 @@ async fn handle_connect_request(
         .status(StatusCode::OK)
         .body(empty_body())
         .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+async fn read_connect_response_head(stream: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf.get(..pos).unwrap_or_default().to_vec();
+            let tail = buf
+                .get(pos.saturating_add(4)..)
+                .unwrap_or_default()
+                .to_vec();
+            return Ok((head, tail));
+        }
+        if buf.len() >= 8192 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "réponse CONNECT amont trop volumineuse",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF amont avant fin d'en-têtes CONNECT",
+            ));
+        }
+        if let Some(slice) = chunk.get(..n) {
+            buf.extend_from_slice(slice);
+        }
+    }
+}
+
+async fn open_upstream_connect(
+    state: &ProxyState,
+    upstream: &UpstreamProxyConfig,
+    method: &Method,
+    authority_str: &str,
+    origin: &str,
+    canon_host: &str,
+    port: u16,
+) -> Result<(TcpStream, Vec<u8>), Box<Response<ProxyBody>>> {
+    let mut stream = match tokio::time::timeout(
+        PROXY_CONNECT_TIMEOUT,
+        TcpStream::connect(upstream.addr()),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            state.record_event(method, authority_str, origin, false, "upstream_error", None);
+            return Err(error_boxed(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                &format!("Échec connexion proxy amont : {err}"),
+            ));
+        }
+        Err(_) => {
+            state.record_event(
+                method,
+                authority_str,
+                origin,
+                false,
+                "upstream_timeout",
+                None,
+            );
+            return Err(error_boxed(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Délai de connexion proxy amont dépassé",
+            ));
+        }
+    };
+
+    let mut req_head =
+        format!("CONNECT {canon_host}:{port} HTTP/1.1\r\nHost: {canon_host}:{port}\r\n");
+    if let Some(auth) = upstream.proxy_authorization.as_ref() {
+        req_head.push_str("Proxy-Authorization: ");
+        req_head.push_str(auth.expose_secret());
+        req_head.push_str("\r\n");
+    }
+    req_head.push_str("\r\n");
+
+    let head_result = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, async {
+        stream.write_all(req_head.as_bytes()).await?;
+        read_connect_response_head(&mut stream).await
+    })
+    .await;
+
+    let (raw_head, trailing) = match head_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(_)) => {
+            state.record_event(method, authority_str, origin, false, "upstream_error", None);
+            return Err(error_boxed(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Échec échange CONNECT avec le proxy amont",
+            ));
+        }
+        Err(_) => {
+            state.record_event(
+                method,
+                authority_str,
+                origin,
+                false,
+                "upstream_timeout",
+                None,
+            );
+            return Err(error_boxed(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Délai échange CONNECT proxy amont dépassé",
+            ));
+        }
+    };
+
+    let status = parse_http_status_line(&raw_head).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status != StatusCode::OK {
+        state.record_event(
+            method,
+            authority_str,
+            origin,
+            false,
+            "upstream_connect_denied",
+            None,
+        );
+        return Err(error_boxed(
+            status,
+            "upstream_connect_denied",
+            "Tunnel CONNECT refusé par le proxy amont",
+        ));
+    }
+    Ok((stream, trailing))
+}
+
+fn parse_http_status_line(head: &[u8]) -> Option<StatusCode> {
+    let line = std::str::from_utf8(head).ok()?.lines().next()?;
+    let code_str = line.split_ascii_whitespace().nth(1)?;
+    let code: u16 = code_str.parse().ok()?;
+    StatusCode::from_u16(code).ok()
+}
+
+async fn run_connect_tunnel_with_stream(
+    req: Request<Incoming>,
+    mut server_stream: TcpStream,
+    trailing: Vec<u8>,
+) {
+    let Ok(Ok(upgraded)) =
+        tokio::time::timeout(PROXY_CONNECT_TIMEOUT, hyper::upgrade::on(req)).await
+    else {
+        return;
+    };
+    let mut client_io = TokioIo::new(upgraded);
+    if !trailing.is_empty() && client_io.write_all(&trailing).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        PROXY_IO_TIMEOUT,
+        tokio::io::copy_bidirectional(&mut client_io, &mut server_stream),
+    )
+    .await;
 }
 
 async fn run_connect_tunnel(req: Request<Incoming>, dial_addrs: Vec<SocketAddr>) {
@@ -1918,7 +2203,11 @@ async fn forward_http_to_validated_addrs(
     dial_addrs: &[SocketAddr],
 ) -> Result<Response<ProxyBody>, Infallible> {
     let method = req.method().clone();
-    let outbound = match build_origin_form_request(req, target_url) {
+    let outbound_res = match state.upstream {
+        Some(ref upstream) => build_upstream_proxy_http_request(req, target_url, upstream),
+        None => build_origin_form_request(req, target_url),
+    };
+    let outbound = match outbound_res {
         Ok(r) => r,
         Err(reason) => {
             state.record_event(&method, target_url.as_str(), origin, false, reason, None);
@@ -2078,6 +2367,25 @@ fn build_origin_form_request(
     parts.headers.remove(http::header::PROXY_AUTHORIZATION);
     parts.headers.insert(http::header::HOST, host_val);
     Ok(Request::from_parts(parts, body.boxed()))
+}
+
+fn build_upstream_proxy_http_request(
+    req: Request<Incoming>,
+    target_url: &Url,
+    upstream: &UpstreamProxyConfig,
+) -> Result<Request<ProxyBody>, &'static str> {
+    let abs_uri = target_url
+        .as_str()
+        .parse::<Uri>()
+        .map_err(|_| "invalid_upstream_uri")?;
+    let mut outbound = build_origin_form_request(req, target_url)?;
+    *outbound.uri_mut() = abs_uri;
+    if let Some(auth_hdr) = upstream.proxy_authorization_header() {
+        outbound
+            .headers_mut()
+            .insert(http::header::PROXY_AUTHORIZATION, auth_hdr);
+    }
+    Ok(outbound)
 }
 
 const fn is_redirect_status(status: StatusCode) -> bool {
@@ -2296,6 +2604,7 @@ mod tests {
             lease_id: LeaseId::from_u128(2),
             model_policy: ModelPolicy::Forbidden,
             policy: EgressPolicy::default(),
+            upstream: None,
             alive: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
@@ -2328,5 +2637,160 @@ mod tests {
         assert_eq!(guard_events.back().unwrap().sequence, total as u64);
         assert!(!guard_events.front().unwrap().target_url.contains("sec"));
         assert!(!guard_events.front().unwrap().target_url.contains("val"));
+    }
+
+    async fn spawn_fake_upstream_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rec = Arc::clone(&recorded_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let head =
+                        String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).to_string();
+                    rec.lock().unwrap().push(head.clone());
+                    let first_line = head.lines().next().unwrap_or("");
+                    if first_line.starts_with("CONNECT allowed.example.org:443 ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let mut ping = [0u8; 4];
+                        if sock.read_exact(&mut ping).await.is_ok() {
+                            let _ = sock.write_all(b"pong-via-upstream").await;
+                        }
+                    } else if first_line.starts_with("CONNECT ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\negress_denied",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nplain-via-upstream",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        (addr, recorded, task)
+    }
+
+    #[tokio::test]
+    async fn opus_031_upstream_proxy_chains_connect_and_http_without_direct_dial() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spy_addr = spy_listener.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_bg = Arc::clone(&spy_hits);
+        let spy_task = tokio::spawn(async move {
+            while spy_listener.accept().await.is_ok() {
+                spy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let (upstream_addr, recorded, upstream_task) = spawn_fake_upstream_proxy().await;
+        let policy = EgressPolicy::from_urls_allowing_loopback(&[
+            "https://allowed.example.org:443",
+            "https://denied.example.org:443",
+            &format!("http://{spy_addr}"),
+            &format!("https://{spy_addr}"),
+        ])
+        .unwrap();
+        let upstream_cfg = UpstreamProxyConfig::new(upstream_addr)
+            .with_bearer_token("tok-opus031-secret")
+            .unwrap();
+        assert!(!format!("{upstream_cfg:?}").contains("tok-opus031-secret"));
+
+        let proxy = EgressProxy::start_with_upstream(
+            RunId::from_u128(31),
+            LeaseId::from_u128(31),
+            ModelPolicy::Forbidden,
+            policy,
+            Some(upstream_cfg),
+        )
+        .await
+        .unwrap();
+
+        // 1. CONNECT autorisé -> 200 + tunnel bidirectionnel via l'amont (sans DNS local).
+        let mut s_ok = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_ok.write_all(
+            b"CONNECT allowed.example.org:443 HTTP/1.1\r\nHost: allowed.example.org:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut hdr = vec![0u8; 512];
+        let n = s_ok.read(&mut hdr).await.unwrap();
+        let status_line = String::from_utf8_lossy(hdr.get(..n).unwrap_or_default());
+        assert!(
+            status_line.starts_with("HTTP/1.1 200 "),
+            "got {status_line}"
+        );
+        s_ok.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 17];
+        s_ok.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong-via-upstream");
+
+        // 2. CONNECT refusé par l'amont -> 403 relayé sans ouvrir de tunnel.
+        let mut s_deny = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_deny
+            .write_all(
+                b"CONNECT denied.example.org:443 HTTP/1.1\r\nHost: denied.example.org:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut deny_buf = vec![0u8; 512];
+        let dn = s_deny.read(&mut deny_buf).await.unwrap();
+        let deny_str = String::from_utf8_lossy(deny_buf.get(..dn).unwrap_or_default());
+        assert!(deny_str.starts_with("HTTP/1.1 403 "), "got {deny_str}");
+
+        // 3. CONNECT et GET vers l'adresse espionne -> 0 dial direct vers spy_addr.
+        let mut s_spy_c = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_spy_c
+            .write_all(
+                format!("CONNECT {spy_addr} HTTP/1.1\r\nHost: {spy_addr}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut spy_resp = vec![0u8; 512];
+        let _ = s_spy_c.read(&mut spy_resp).await.unwrap();
+
+        let mut s_spy_h = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_spy_h
+            .write_all(
+                format!("GET http://{spy_addr}/probe HTTP/1.1\r\nHost: {spy_addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut http_resp = Vec::new();
+        let _ = s_spy_h.read_to_end(&mut http_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&http_resp).contains("plain-via-upstream"));
+
+        assert_eq!(spy_hits.load(Ordering::SeqCst), 0);
+        {
+            let rec = recorded.lock().unwrap();
+            assert!(rec.iter().any(|h| {
+                h.starts_with("CONNECT allowed.example.org:443 ")
+                    && h.to_ascii_lowercase()
+                        .contains("proxy-authorization: bearer tok-opus031-secret")
+            }));
+            assert!(
+                rec.iter()
+                    .any(|h| h.starts_with(&format!("GET http://{spy_addr}/probe ")))
+            );
+        }
+
+        proxy.shutdown().await;
+        upstream_task.abort();
+        spy_task.abort();
     }
 }

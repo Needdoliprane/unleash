@@ -85,7 +85,15 @@ Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worke
 
 Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
 
+Le simulateur transmet les résultats connus du dernier enfant réussi d’une `sequence` et de la branche retenue par un `choice`. Pour `parallel`, il regroupe les résultats connus des branches réussies sous `outputs.branches`. Pour `repeat`, il expose `outputs.iterations` et, si la sortie du corps est disponible, `outputs.last_outputs`. Les valeurs métier des actions proviennent du scénario.
+
+Une garde consulte le résultat calculé du bloc en priorité. Une valeur fournie pour le bloc ne peut pas faire réapparaître une branche écartée. Les sorties fictives d’une branche sont prises en compte uniquement si elle a été parcourue avec succès.
+
+Les faits du scénario peuvent arriver en plusieurs fois. Si une garde `exists` attend un fait encore absent, le simulateur laisse le choix en suspens, même si d’autres faits sont fournis. Une clé présente avec la valeur `null` compte comme observée.
+
 La simulation d’un bloc `parallel` s’arrête dès que le seuil de jointure est atteint ou que les branches restantes et indéterminées ne suffisent plus à l’atteindre. Elle conserve le premier code d’échec quand la jointure échoue.
+
+En rejeu, une branche suspendue sur une garde peut encore réussir. Tant que les réussites acquises et les branches en attente peuvent atteindre le seuil, la jointure incomplète demande les faits manquants. Si le seuil devient impossible, le premier échec définitif est conservé.
 
 Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration dans la transaction qui refuse une admission, un démarrage, une observation ou une clôture tardive. Sans effet en attente, le run échoue avec `DEADLINE_EXCEEDED`. Un effet incertain bloque le run et conserve sa place et son bail jusqu’à réconciliation.
 

@@ -226,7 +226,7 @@ pub enum MissionKind {
     AutomationReplay,
     /// Diagnostic, tests et patch sur snapshot isolé (`unleash-process-host`).
     CodeDiagnosticJ05,
-    /// Recherche et extraction Web sourcées (`unleash-browser` sous proxy egress `AI-Guard`).
+    /// Recherche et extraction Web sourcées (`web_fetch` via proxy egress local chaîné vers le médiateur `AI-Guard`, `OPUS-031`).
     WebResearch,
     /// Revue de commit historique `abc@7` (`ADR-24`).
     CommitReview,

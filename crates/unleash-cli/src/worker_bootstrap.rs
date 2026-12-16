@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,11 @@ use unleash_aifm_bootstrap::{
     validate_git_revision_40, validate_run_observe_timeout_ms, validate_sanitized_action_payload,
     validate_step_identifier, validate_worker_step_completion_state,
 };
-use unleash_platform::{SOCKET_FILENAME, assert_not_under_claude};
+use unleash_domain::{LeaseId, ModelPolicy, RunId};
+use unleash_platform::{
+    EgressPolicy, EgressProxy, SOCKET_FILENAME, UpstreamProxyConfig, assert_not_under_claude,
+    redact_url_for_audit,
+};
 use unleash_protocol::from_json_str_strict;
 use uuid::Uuid;
 
@@ -57,14 +62,14 @@ pub struct WorkerRunArgs {
     /// Fichier UTF-8 contenant le rapport Markdown produit pour `commit_review`.
     #[arg(
         long,
-        required_unless_present_any = ["resume_review", "artifact_file", "step_action_file", "shard_id", "llm_relay_prompt_file"],
+        required_unless_present_any = ["resume_review", "artifact_file", "step_action_file", "shard_id", "llm_relay_prompt_file", "web_fetch_url"],
         conflicts_with = "resume_review"
     )]
     pub review_report_file: Option<PathBuf>,
     /// Fichier d'artefact structuré (`<= 4 MiB` inline) à déposer vers `C07`.
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "step_action_file", "shard_id", "llm_relay_prompt_file"]
+        conflicts_with_all = ["review_report_file", "resume_review", "step_action_file", "shard_id", "llm_relay_prompt_file", "web_fetch_url"]
     )]
     pub artifact_file: Option<PathBuf>,
     /// Nature fermée de l'artefact (`report`, `patch`, `log_summary`, `dataset_extract`, `web_capture`).
@@ -82,14 +87,14 @@ pub struct WorkerRunArgs {
     /// Descripteur JSON fermé d'étape v2 (`complete` ou `require_approval` checkpoint).
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "shard_id", "llm_relay_prompt_file"]
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "shard_id", "llm_relay_prompt_file", "web_fetch_url"]
     )]
     pub step_action_file: Option<PathBuf>,
     /// Exécute un shard batch ADR-26 (`/shard-context` -> `/item-commit` -> `/batch-report`)
     /// directement depuis `unleash worker run` (`CDX-UNL-012`).
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "llm_relay_prompt_file"]
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "llm_relay_prompt_file", "web_fetch_url"]
     )]
     pub shard_id: Option<Uuid>,
     /// Identifiant `pod_uid` optionnel pour l'exécution shard `--shard-id`.
@@ -105,9 +110,16 @@ pub struct WorkerRunArgs {
     /// au sein du run de mission (`CDX-UNL-011`), avec dépôt corrélé du résultat sur `C07`.
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "shard_id"]
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "shard_id", "web_fetch_url"]
     )]
     pub llm_relay_prompt_file: Option<PathBuf>,
+    /// URL HTTP/HTTPS à récupérer par l'exécuteur `web_research` via le proxy egress local chaîné
+    /// vers `HTTPS_PROXY` (`OPUS-031`, fail-closed hors `AIGUARD_WORKER_EGRESS_MODE=c12-and-web-permits`).
+    #[arg(
+        long,
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "shard_id", "llm_relay_prompt_file"]
+    )]
+    pub web_fetch_url: Option<String>,
     /// Capacité demandée au relais C14 (`generate`, `embed`, `rerank`, `judge_jev`).
     #[arg(long, requires = "llm_relay_prompt_file", default_value = "generate")]
     pub llm_relay_capability: String,
@@ -364,6 +376,10 @@ pub async fn run_pipeline(
         return run_batch(&batch_args, None).await;
     }
 
+    if let Some(ref web_url) = args.web_fetch_url {
+        return run_v2_with_web_fetch_url(args, &cfg, review_options, web_url).await;
+    }
+
     if let Some(ref prompt_path) = args.llm_relay_prompt_file {
         return run_v2_with_llm_relay_prompt_file(args, &cfg, review_options, prompt_path).await;
     }
@@ -460,6 +476,287 @@ async fn run_commit_review_pipeline(
             Ok(serde_json::to_value(&outcome)?)
         }
     }
+}
+
+const WEB_RESEARCH_EGRESS_MODE: &str = "c12-and-web-permits";
+const WEB_FETCH_ARTIFACT_SCHEMA: &str = "unleash.worker.web-fetch-artifact.v1";
+
+/// Résultat structuré d'un `web_fetch` médié (`OPUS-031`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebFetchOutcome {
+    /// `true` si le proxy amont a refusé l'egress (`403`/`407`).
+    pub denied: bool,
+    /// Code HTTP observé.
+    pub http_status: u16,
+    /// Artefact JSON `unleash.worker.web-fetch-artifact.v1` (jamais de source inventée).
+    pub artifact: Value,
+}
+
+struct WebResearchEnvConfig {
+    proxy_host: String,
+    proxy_port: u16,
+    policy: EgressPolicy,
+    bearer_token: Option<String>,
+}
+
+fn parse_web_research_env(
+    url: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<WebResearchEnvConfig, CliError> {
+    let mode = get_env("AIGUARD_WORKER_EGRESS_MODE").unwrap_or_default();
+    if mode.trim() != WEB_RESEARCH_EGRESS_MODE {
+        return Err(CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!(
+                "web_research exige AIGUARD_WORKER_EGRESS_MODE={WEB_RESEARCH_EGRESS_MODE} (OPUS-031)"
+            ),
+        }));
+    }
+    let raw_proxy = get_env("HTTPS_PROXY")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Bootstrap(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "web_research exige HTTPS_PROXY valide vers le médiateur AI-Guard (OPUS-031)",
+                ),
+            })
+        })?;
+    let (proxy_host, proxy_port) = parse_upstream_proxy_host_port(&raw_proxy)?;
+    let policy = EgressPolicy::from_urls(&[url]).map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("URL --web-fetch-url refusée : {err}"),
+        })
+    })?;
+    let bearer_token = match get_env("AIGUARD_WEB_EGRESS_TOKEN_FILE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(path_str) => {
+            let path = PathBuf::from(path_str);
+            assert_not_under_claude(&path)?;
+            let raw =
+                read_confined_cli_input_file(&path, 16 * 1024, "AIGUARD_WEB_EGRESS_TOKEN_FILE")?;
+            let text = String::from_utf8(raw).map_err(|_| {
+                CliError::Bootstrap(BootstrapError::ConfigValidation {
+                    reason: String::from("AIGUARD_WEB_EGRESS_TOKEN_FILE UTF-8 invalide"),
+                })
+            })?;
+            Some(text.trim().to_owned())
+        }
+        None => None,
+    };
+    Ok(WebResearchEnvConfig {
+        proxy_host,
+        proxy_port,
+        policy,
+        bearer_token,
+    })
+}
+
+fn parse_upstream_proxy_host_port(raw: &str) -> Result<(String, u16), CliError> {
+    let invalid = || {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: String::from("HTTPS_PROXY invalide : origine http(s)://hôte:port attendue"),
+        })
+    };
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .ok_or_else(invalid)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    let (host, port_str) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    let port: u16 = port_str.parse().map_err(|_| invalid())?;
+    if host.is_empty() || port == 0 {
+        return Err(invalid());
+    }
+    Ok((host.trim_matches(['[', ']']).to_owned(), port))
+}
+
+async fn start_chained_web_proxy(cfg: WebResearchEnvConfig) -> Result<EgressProxy, CliError> {
+    let upstream_addr = match format!("{}:{}", cfg.proxy_host, cfg.proxy_port).parse::<SocketAddr>()
+    {
+        Ok(addr) => addr,
+        Err(_) => tokio::net::lookup_host((cfg.proxy_host.as_str(), cfg.proxy_port))
+            .await
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| {
+                CliError::Bootstrap(BootstrapError::ConfigValidation {
+                    reason: String::from("HTTPS_PROXY irrésoluble"),
+                })
+            })?,
+    };
+    let mut upstream = UpstreamProxyConfig::new(upstream_addr);
+    if let Some(ref token) = cfg.bearer_token {
+        upstream = upstream.with_bearer_token(token).map_err(|err| {
+            CliError::Bootstrap(BootstrapError::ConfigValidation {
+                reason: format!("Jeton web egress invalide : {err}"),
+            })
+        })?;
+    }
+    EgressProxy::start_with_upstream(
+        RunId::from_u128(Uuid::new_v4().as_u128()),
+        LeaseId::from_u128(Uuid::new_v4().as_u128()),
+        ModelPolicy::Forbidden,
+        cfg.policy,
+        Some(upstream),
+    )
+    .await
+    .map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("Démarrage EgressProxy local impossible : {err}"),
+        })
+    })
+}
+
+/// Exécute un `web_fetch` médié via [`EgressProxy::start_with_upstream`] (`OPUS-031`).
+///
+/// Fail-closed avant toute I/O si `AIGUARD_WORKER_EGRESS_MODE != "c12-and-web-permits"` ou si
+/// `HTTPS_PROXY` est absent/invalide.
+///
+/// # Errors
+/// Retourne [`CliError::Bootstrap`] en cas d'environnement invalide ou d'échec transport.
+pub async fn execute_web_research_fetch_with_env(
+    url: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<WebFetchOutcome, CliError> {
+    let cfg = parse_web_research_env(url, get_env)?;
+    let local_proxy = start_chained_web_proxy(cfg).await?;
+    let proxy = reqwest::Proxy::all(local_proxy.proxy_url_string()).map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("Configuration client proxy local impossible : {err}"),
+        })
+    })?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| {
+            CliError::Bootstrap(BootstrapError::ConfigValidation {
+                reason: format!("Initialisation client HTTP web_fetch impossible : {err}"),
+            })
+        })?;
+
+    let safe_url = redact_url_for_audit(url);
+    let resp_res = client.get(url).send().await;
+    let connect_denied = local_proxy
+        .audit_events()
+        .iter()
+        .any(|e| e.reason == "upstream_connect_denied");
+    local_proxy.shutdown().await;
+
+    let denied_outcome = |code: u16| WebFetchOutcome {
+        denied: true,
+        http_status: code,
+        artifact: serde_json::json!({
+            "schema_version": WEB_FETCH_ARTIFACT_SCHEMA,
+            "status": "egress_denied",
+            "http_status": code,
+            "url": safe_url,
+            "sources": [],
+        }),
+    };
+
+    let resp = match resp_res {
+        Ok(r) => r,
+        Err(_) if connect_denied => return Ok(denied_outcome(403)),
+        Err(err) => {
+            return Err(CliError::Bootstrap(BootstrapError::ConfigValidation {
+                reason: format!("Échec web_fetch via proxy local chaîné : {err}"),
+            }));
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 403 || status == 407 {
+        return Ok(denied_outcome(status));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let body_text = resp.text().await.unwrap_or_default();
+    let excerpt: String = body_text.chars().take(4096).collect();
+    Ok(WebFetchOutcome {
+        denied: false,
+        http_status: status,
+        artifact: serde_json::json!({
+            "schema_version": WEB_FETCH_ARTIFACT_SCHEMA,
+            "status": if (200..300).contains(&status) { "ok" } else { "http_error" },
+            "http_status": status,
+            "url": safe_url,
+            "sources": if (200..300).contains(&status) {
+                serde_json::json!([{
+                    "url": safe_url,
+                    "content_type": content_type,
+                    "excerpt": excerpt,
+                }])
+            } else {
+                serde_json::json!([])
+            },
+        }),
+    })
+}
+
+async fn run_v2_with_web_fetch_url(
+    args: &WorkerRunArgs,
+    cfg: &WorkerBootstrapConfig,
+    review_options: ReviewRunOptions,
+    web_url: &str,
+) -> Result<Value, CliError> {
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    // Fail-closed avant toute I/O (C12, daemon ou réseau).
+    let _ = parse_web_research_env(web_url, &env_lookup)?;
+    let url_owned = web_url.to_owned();
+    let v2_opts = WorkerV2RunOptions {
+        review: review_options,
+        checkpoint_journal_path: args.checkpoint_journal.clone(),
+        requires_external_llm: args.requires_external_llm,
+    };
+    let outcome = run_worker_v2_with_options(
+        cfg,
+        v2_opts,
+        |step_ctx| async move {
+            validate_worker_step_completion_state(&step_ctx.local_run_state)?;
+            let fetch = execute_web_research_fetch_with_env(&url_owned, &|k| std::env::var(k).ok())
+                .await
+                .map_err(|err| BootstrapError::ConfigValidation {
+                    reason: err.to_string(),
+                })?;
+            let payload = serde_json::to_vec(&fetch.artifact).map_err(|err| {
+                BootstrapError::IntegrityViolation {
+                    reason: format!("sérialisation artefact web_fetch impossible : {err}"),
+                }
+            })?;
+            Ok(WorkerStepDecision::Complete(WorkerStepOutput {
+                artifacts: vec![ArtifactInputSpec {
+                    step_id: String::from("web_research_step"),
+                    artifact_kind: ArtifactKind::WebCapture,
+                    filename: String::from("web-fetch-result.json"),
+                    mime_type: String::from("application/json"),
+                    payload,
+                    provenance: None,
+                }],
+                llm_calls: 0,
+                tool_calls: 1,
+                steps_completed: step_ctx.dag_actions_completed,
+                steps_total: step_ctx.dag_actions_total,
+                callback_operations_completed: 1,
+            }))
+        },
+        current_unix_secs,
+    )
+    .await?;
+    Ok(serde_json::to_value(&outcome)?)
 }
 
 async fn run_v2_with_llm_relay_prompt_file(
@@ -1005,4 +1302,142 @@ pub(crate) fn current_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod opus_031_web_research_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn opus_031_web_research_refuses_missing_https_proxy_without_io() {
+        let env = |k: &str| match k {
+            "AIGUARD_WORKER_EGRESS_MODE" => Some(String::from("c12-and-web-permits")),
+            _ => None,
+        };
+        let err = execute_web_research_fetch_with_env("https://docs.example.org/guide", &env)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Bootstrap(BootstrapError::ConfigValidation { ref reason }) if reason.contains("HTTPS_PROXY")),
+            "expected ConfigValidation for missing HTTPS_PROXY, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opus_031_web_research_refuses_non_web_egress_mode_without_io() {
+        let env = |k: &str| match k {
+            "AIGUARD_WORKER_EGRESS_MODE" => Some(String::from("c12-only")),
+            "HTTPS_PROXY" => Some(String::from("http://127.0.0.1:3128")),
+            _ => None,
+        };
+        let err = execute_web_research_fetch_with_env("https://docs.example.org/guide", &env)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Bootstrap(BootstrapError::ConfigValidation { ref reason }) if reason.contains("c12-and-web-permits")),
+            "expected ConfigValidation for wrong egress mode, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opus_031_web_research_upstream_403_produces_egress_denied_artifact_with_empty_sources()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\negress_denied",
+                    )
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://{addr}");
+        let env = |k: &str| match k {
+            "AIGUARD_WORKER_EGRESS_MODE" => Some(String::from("c12-and-web-permits")),
+            "HTTPS_PROXY" => Some(proxy_url.clone()),
+            _ => None,
+        };
+        let outcome = execute_web_research_fetch_with_env("http://blocked.example.org/doc", &env)
+            .await
+            .unwrap();
+        assert!(outcome.denied);
+        assert_eq!(
+            outcome.artifact.get("schema_version"),
+            Some(&serde_json::json!("unleash.worker.web-fetch-artifact.v1"))
+        );
+        assert_eq!(
+            outcome.artifact.get("status"),
+            Some(&serde_json::json!("egress_denied"))
+        );
+        assert_eq!(
+            outcome.artifact.get("http_status"),
+            Some(&serde_json::json!(403))
+        );
+        assert_eq!(
+            outcome.artifact.get("sources"),
+            Some(&serde_json::json!([]))
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn opus_031_web_research_upstream_200_fetches_via_chained_local_proxy_without_direct_dial()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_bg = std::sync::Arc::clone(&seen_head);
+        let task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    *seen_bg.lock().unwrap() =
+                        String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).to_string();
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\nmediated-web-response",
+                    )
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://{addr}");
+        let env = |k: &str| match k {
+            "AIGUARD_WORKER_EGRESS_MODE" => Some(String::from("c12-and-web-permits")),
+            "HTTPS_PROXY" => Some(proxy_url.clone()),
+            _ => None,
+        };
+        let outcome = execute_web_research_fetch_with_env("http://docs.example.org/article", &env)
+            .await
+            .unwrap();
+        assert!(!outcome.denied);
+        assert_eq!(
+            outcome.artifact.get("status"),
+            Some(&serde_json::json!("ok"))
+        );
+        assert_eq!(
+            outcome.artifact.get("http_status"),
+            Some(&serde_json::json!(200))
+        );
+        assert_eq!(
+            outcome.artifact.pointer("/sources/0/excerpt"),
+            Some(&serde_json::json!("mediated-web-response"))
+        );
+        assert!(
+            seen_head
+                .lock()
+                .unwrap()
+                .starts_with("GET http://docs.example.org/article ")
+        );
+        task.abort();
+    }
 }
