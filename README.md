@@ -112,6 +112,9 @@ cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/
 
 - **Documentation complète** : [`docs/README.md`](docs/README.md)
   - [`docs/quickstart.md`](docs/quickstart.md) — Du `git clone` au premier workflow exécuté
+  - [`docs/QUICK_TEST_V1.md`](docs/QUICK_TEST_V1.md) — Guide de Recette Express V1 (« 10 minutes chrono » : URLs live Local/DEV/QA, comptes/rôles sans secret & 5 parcours navigateur)
+  - [`docs/V1-SIGN-OFF-REPORT.md`](docs/V1-SIGN-OFF-REPORT.md) — Rapport Exécutif V1 Sign-Off (verdict composant vs écosystème, audits `0 P0 / 0 P1`, supply chain OCI & Top 3 vidéos 1080p)
+  - [`docs/audit-closure-matrix.md`](docs/audit-closure-matrix.md) — Matrice de clôture croisée Audits Opus 5.5 (`31/31`) + Astra 6.3 (`32/32`)
   - [`docs/workflows.md`](docs/workflows.md) — Conception, validation RFC 8785, simulation et exécution (`sequence`, `choice`, `parallel`, `for_each`)
   - [`docs/providers.md`](docs/providers.md) — OpenAI, Anthropic, Google Gemini (`x-goog-api-key`), Ollama, LM Studio, `llama.cpp`, MLX, vLLM & endpoints mTLS
   - [`docs/automations-and-agents.md`](docs/automations-and-agents.md) — Automatisations F019 déterministes, hiérarchie `N+2`/`N+1`/`N`, PTY & frontière Q-21
