@@ -393,6 +393,9 @@ fn default_pending_revocations_path(revocation_file: &Path) -> PathBuf {
 }
 
 fn parse_shared_registry_json(raw: &str) -> Result<SharedSessionRegistryState, String> {
+    if raw.trim().is_empty() {
+        return Ok(SharedSessionRegistryState::default());
+    }
     if let Ok(state) = serde_json::from_str::<SharedSessionRegistryState>(raw)
         && state.version == SHARED_REGISTRY_VERSION
     {
@@ -1012,6 +1015,53 @@ impl SessionStore {
             return self.get_and_touch_shared(raw_token, now);
         }
         Ok(self.get_and_touch_local_only(raw_token, now))
+    }
+
+    /// Résout en lecture seule une session locale ou signée pour autoriser une déconnexion
+    /// explicite (`POST /api/v1/auth/logout`) lorsque le registre partagé est indisponible
+    /// (`ASTRA-144`), sans muter le cache local afin qu'un rejet CSRF reste sans effet de bord.
+    #[must_use]
+    pub fn resolve_for_logout(&self, raw_token: &str) -> Option<SessionSnapshot> {
+        if raw_token.is_empty() {
+            return None;
+        }
+        let key = sha256_digest(raw_token.as_bytes());
+        let now = Instant::now();
+        let now_unix = self.now_unix();
+        {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get(&key) {
+                if self.is_expired(entry, now)
+                    || self.is_locally_revoked(&entry.session_id, now_unix)
+                {
+                    return None;
+                }
+                return Some(SessionSnapshot {
+                    session_id: entry.session_id.clone(),
+                    actor_label: entry.actor_label.clone(),
+                    display_name: entry.display_name.clone(),
+                    read_only: entry.read_only,
+                    csrf_token: entry.csrf_token.clone(),
+                    authorized_workspaces: entry.authorized_workspaces.clone(),
+                });
+            }
+        }
+        let signing_key = self.signing_key.as_ref()?;
+        let payload = verify_signed_session_payload(signing_key, raw_token, now_unix)?;
+        if self.is_locally_revoked(&payload.sid, now_unix) {
+            return None;
+        }
+        Some(SessionSnapshot {
+            session_id: payload.sid,
+            actor_label: payload.act,
+            display_name: payload.dn,
+            read_only: payload.ro,
+            csrf_token: Zeroizing::new(payload.csrf),
+            authorized_workspaces: payload.ws,
+        })
     }
 
     fn get_and_touch_local_only(&self, raw_token: &str, now: Instant) -> Option<SessionSnapshot> {

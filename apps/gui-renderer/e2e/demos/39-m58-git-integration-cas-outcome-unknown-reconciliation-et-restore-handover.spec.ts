@@ -6,7 +6,7 @@
  * `Actions à réconcilier` (`ReconcileAction` + `ResolveActionOutcome`) & Remise de restauration
  * (`RestoreBackup` -> `read_only_recovery`, `F016`).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`, vrai dépôt Git
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`, vrai dépôt Git
  * local + worktrees réels sur disque, 0 `page.route(...)`, 0 secret.
  */
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -1058,7 +1058,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -1089,7 +1089,7 @@ test.describe("Démo 39 — Intégration Git CAS, Issue Inconnue (INV-027), Réc
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai dépôt Git créé avec `git init` et worktrees réels, vrai CAS `git update-ref`, vrai verrou `.lock`, vraies commandes `ReconcileAction`/`ResolveActionOutcome`/`RestoreBackup` via UI et sonde SQLite v35.",
+          "Vrai dépôt Git créé avec `git init` et worktrees réels, vrai CAS `git update-ref`, vrai verrou `.lock`, vraies commandes `ReconcileAction`/`ResolveActionOutcome`/`RestoreBackup` via UI et sonde SQLite v36.",
       });
     } finally {
       if (existsSync(lockFilePath)) {

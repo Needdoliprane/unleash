@@ -1375,31 +1375,57 @@ async fn resolve_active_session(
     Ok(Some((raw_token, snapshot)))
 }
 
-async fn require_authenticated_session(
+async fn resolve_session_for_logout(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
-    require_csrf: bool,
-) -> Result<(String, SessionSnapshot), HttpApiError> {
-    let (raw_token, snapshot) = match &state.auth {
-        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
-            let verified = proxy_auth.verify_headers(headers)?;
-            (
-                String::new(),
-                SessionSnapshot {
-                    session_id: verified.session_id,
-                    actor_label: verified.actor_label,
-                    display_name: verified.display_name,
-                    read_only: false,
-                    csrf_token: verified.csrf_token,
-                    authorized_workspaces: Vec::new(),
-                },
-            )
-        }
-        _ => resolve_active_session(headers, peer, state)
-            .await?
-            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+) -> Result<Option<(String, SessionSnapshot)>, HttpApiError> {
+    if is_local_none_off_loopback(headers, peer, state) {
+        return Ok(None);
+    }
+    let cookie_name = session_cookie_name(peer.is_secure);
+    let Some(raw_token) = extract_cookie(headers, cookie_name) else {
+        return Ok(None);
     };
+    let lookup_token = raw_token.clone();
+    let Some(snapshot) = run_sessions_blocking(&state.sessions, move |s| {
+        match s.get_and_touch_checked(&lookup_token) {
+            Ok(found) => found,
+            Err(_) => {
+                // Registre partagé temporairement indisponible (`ASTRA-144`) : autorise la
+                // résolution locale/signée en lecture seule afin que `POST /api/v1/auth/logout`
+                // puisse révoquer localement et journaliser l'obligation durable au lieu de 503.
+                s.resolve_for_logout(&lookup_token)
+            }
+        }
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    if let AuthRuntime::TrustedProxy(ref tp) = state.auth {
+        match tp.authenticate(peer) {
+            Ok(current_actor) if current_actor == snapshot.actor_label => {}
+            _ => {
+                let revoke_token = raw_token.clone();
+                if let Some(revoked) =
+                    run_sessions_blocking(&state.sessions, move |s| s.revoke(&revoke_token)).await?
+                {
+                    state.core.cancel_session_streams(&revoked.session_id);
+                }
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((raw_token, snapshot)))
+}
+
+fn verify_session_workspace_and_csrf(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    snapshot: &SessionSnapshot,
+    require_csrf: bool,
+) -> Result<(), HttpApiError> {
     if !snapshot.authorized_workspaces.is_empty()
         && let Some(raw_ws) = headers
             .get("x-unleash-workspace")
@@ -1440,6 +1466,64 @@ async fn require_authenticated_session(
             return Err(HttpApiError::forbidden("Jeton X-Unleash-CSRF invalide."));
         }
     }
+    Ok(())
+}
+
+async fn require_authenticated_session(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    state: &WebAppState,
+    require_csrf: bool,
+) -> Result<(String, SessionSnapshot), HttpApiError> {
+    let (raw_token, snapshot) = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let verified = proxy_auth.verify_headers(headers)?;
+            (
+                String::new(),
+                SessionSnapshot {
+                    session_id: verified.session_id,
+                    actor_label: verified.actor_label,
+                    display_name: verified.display_name,
+                    read_only: false,
+                    csrf_token: verified.csrf_token,
+                    authorized_workspaces: Vec::new(),
+                },
+            )
+        }
+        _ => resolve_active_session(headers, peer, state)
+            .await?
+            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+    };
+    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
+    Ok((raw_token, snapshot))
+}
+
+async fn require_authenticated_session_for_logout(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    state: &WebAppState,
+    require_csrf: bool,
+) -> Result<(String, SessionSnapshot), HttpApiError> {
+    let (raw_token, snapshot) = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let verified = proxy_auth.verify_headers(headers)?;
+            (
+                String::new(),
+                SessionSnapshot {
+                    session_id: verified.session_id,
+                    actor_label: verified.actor_label,
+                    display_name: verified.display_name,
+                    read_only: false,
+                    csrf_token: verified.csrf_token,
+                    authorized_workspaces: Vec::new(),
+                },
+            )
+        }
+        _ => resolve_session_for_logout(headers, peer, state)
+            .await?
+            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
+    };
+    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
     Ok((raw_token, snapshot))
 }
 
@@ -2020,7 +2104,7 @@ async fn handle_auth_logout(
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     let (raw_token, snapshot) =
-        match require_authenticated_session(headers, peer, state, true).await {
+        match require_authenticated_session_for_logout(headers, peer, state, true).await {
             Ok(pair) => pair,
             Err(err) => return build_error_response(&err, peer.is_secure),
         };

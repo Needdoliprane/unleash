@@ -7,7 +7,7 @@
  * `Paramètres → Budgets & Capacité` (plafond USD global + Recharts) & cycle de vie complet
  * d'une compétence (`DeprecateSkillVersion` / `RevokeSkillVersion` + `CreateRoleDraft`) + `F5`.
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` SQLite v35, vrai `unleash web serve`, vrai `unleash` CLI,
+ * Politique ZÉRO-MOCK : vrai `unleashd` SQLite v36, vrai `unleash web serve`, vrai `unleash` CLI,
  * vrai `unleash tui` dans un PTY macOS réel, vraie paire de clés Ed25519 + serveur HTTP de
  * manifeste local, 0 `page.route(...)`, 0 secret.
  */
@@ -849,7 +849,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
       );
       await humanPause(page, 700);
 
-      await demo.announceChapter(4, "Persistance F5 & cohérence triple-client SQLite v35");
+      await demo.announceChapter(4, "Persistance F5 & cohérence triple-client SQLite v36");
       await page.reload({ waitUntil: "domcontentloaded" });
       await demo.goToSpace("skills");
       await expect(
@@ -872,7 +872,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -912,7 +912,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vraie paire de clés Ed25519 générée à chaud, vrai `unleash tui` piloté dans un PTY macOS réel, vraies mutations CLI/Web sur un unique SQLite v35, 0 mock.",
+          "Vraie paire de clés Ed25519 générée à chaud, vrai `unleash tui` piloté dans un PTY macOS réel, vraies mutations CLI/Web sur un unique SQLite v36, 0 mock.",
       });
     } finally {
       if (context) {

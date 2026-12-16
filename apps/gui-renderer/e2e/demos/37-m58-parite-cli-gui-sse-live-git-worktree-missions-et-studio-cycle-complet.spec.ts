@@ -17,7 +17,7 @@
  *    - Envoi d'un échange humain UTF-8 dans `MissionsSpace` -> persistance `F5` + relecture `unleash --json snapshot`.
  * 4. Chaîne complète gouvernance Découverte -> Studio (`100 %` manuelle UI) :
  *    - `KnowledgeSpace` : `DeclareWorkIntent` -> `DiscoverResources` -> `RecordDiscoveryDecision` ;
- *    - `StudioSpace` : `CreateSkillDraft` (`skill.asterive.audit-paie`) -> `ValidateSkill` -> sélection du reçu de découverte -> `PublishSkillVersion` -> statut `Publié` après `F5` + `unleash --json status/recovery` + sonde SQLite v35 (`0` worker/réservation orphelin, `0` secret).
+ *    - `StudioSpace` : `CreateSkillDraft` (`skill.asterive.audit-paie`) -> `ValidateSkill` -> sélection du reçu de découverte -> `PublishSkillVersion` -> statut `Publié` après `F5` + `unleash --json status/recovery` + sonde SQLite v36 (`0` worker/réservation orphelin, `0` secret).
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -728,7 +728,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       await publishBtn.click();
       await expect(page.getByText(/Publié/i).first()).toBeVisible({ timeout: 15_000 });
 
-      // Rechargement F5 + sondes CLI status/recovery & SQLite v35
+      // Rechargement F5 + sondes CLI status/recovery & SQLite v36
       await page.reload({ waitUntil: "domcontentloaded" });
       await demo.goToSpace("skills");
       await expect(page.getByText("skill.asterive.audit-paie").first()).toBeVisible({
@@ -753,7 +753,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       expect(cliRecovery.status).toBe(0);
 
       const dbMetrics = probeSqliteDataDir(dataDir);
-      expect(dbMetrics.user_version).toBe(35);
+      expect(dbMetrics.user_version).toBe(36);
       expect(dbMetrics.integrity_ok).toBe(true);
       expect(dbMetrics.projects_total).toBeGreaterThanOrEqual(1);
       expect(dbMetrics.missions_total).toBeGreaterThanOrEqual(1);
@@ -789,7 +789,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
           "37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts",
         liveRunMarker: marker,
         zeroCheatProof:
-          "Aucune injection cachée : vraies commandes `unleash` CLI, vrai dépôt Git créé avec `git init`, vraie chaîne `DeclareWorkIntent` -> `DiscoverResources` -> `RecordDiscoveryDecision` -> `PublishSkillVersion` 100 % manuelle dans l'UI et sonde SQLite v35.",
+          "Aucune injection cachée : vraies commandes `unleash` CLI, vrai dépôt Git créé avec `git init`, vraie chaîne `DeclareWorkIntent` -> `DiscoverResources` -> `RecordDiscoveryDecision` -> `PublishSkillVersion` 100 % manuelle dans l'UI et sonde SQLite v36.",
       });
     } finally {
       if (context) {

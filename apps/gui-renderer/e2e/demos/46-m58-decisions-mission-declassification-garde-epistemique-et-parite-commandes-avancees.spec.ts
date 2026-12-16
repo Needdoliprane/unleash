@@ -6,7 +6,7 @@
  * `RecordObservation` / `RecordJudgment` — `INV-029`), Libellés Français `UX-M58-10` (`État · En attente`)
  * & Parité Catalogue Live `Commandes avancées` (`ParityOperationDrawer` : `GetClientCapabilities` >= 200 ops).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`, 0 `page.route(...)`, 0 secret.
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`, 0 `page.route(...)`, 0 secret.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -652,7 +652,7 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.decisions_total).toBeGreaterThanOrEqual(1);
       expect(storeProbe.declassification_total).toBeGreaterThanOrEqual(1);
@@ -682,7 +682,7 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Zéro mock : 3 rejets 403 réels sur FORBIDDEN_GUI_OPERATIONS, vraies tables `domain_decisions` et `declassification_decisions` sondées dans SQLite v35, exécution live via `ParityOperationDrawer`.",
+          "Zéro mock : 3 rejets 403 réels sur FORBIDDEN_GUI_OPERATIONS, vraies tables `domain_decisions` et `declassification_decisions` sondées dans SQLite v36, exécution live via `ParityOperationDrawer`.",
       });
     } finally {
       if (context) await context.close().catch(() => {});

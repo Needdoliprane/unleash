@@ -30,6 +30,7 @@ DEFAULT_DEMO_ROOT = Path("/Volumes/Home/MacStudioData/demo/unleash")
 REQUIRED_ROOT_FILES = (
     "INDEX.md",
     "gaps-audit.md",
+    "audit-closure-matrix.md",
     "functional-matrix.md",
     "functional-matrix.json",
     "buttons-coverage.md",
@@ -122,7 +123,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Contrôle qualité automatique campagne vidéo 1080p M74")
     parser.add_argument("--root", type=Path, default=DEFAULT_DEMO_ROOT)
     parser.add_argument("--expected-sha", default="", help="SHA Git court attendu dans chaque summary.md")
-    parser.add_argument("--expected-count", type=int, default=52, help="Nombre minimal de dossiers vidéo attendus")
+    parser.add_argument("--expected-count", type=int, default=53, help="Nombre minimal de dossiers vidéo attendus")
     args = parser.parse_args()
 
     root: Path = args.root

@@ -12,7 +12,7 @@
  *    avec vérification `ReadArtifact` sur chaque export généré (format valide + 0 secret).
  * 4. `Rapports → Réparation d’automatisation` : sélection d'une automatisation publiée réelle
  *    (`SearchAutomations` + `GetAutomationVersion`, fix `BUG-M58-07`) → `RepairAutomation` accepté
- *    par le daemon réel + persistance `F5` + sonde SQLite v35.
+ *    par le daemon réel + persistance `F5` + sonde SQLite v36.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -784,7 +784,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
       });
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -813,7 +813,7 @@ test.describe("Démo 44 — Intention → Normalisation → ExportBundle SHA-256
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Zéro mock : vrais appels `DraftWorkflowFromIntent`, `NormalizeWorkflowDraft`, `ExportBundle`, `ExportReport` (.md + .json) et `RepairAutomation` contre `unleashd` + canari secret `INV-052` absent des artefacts + sonde SQLite v35.",
+          "Zéro mock : vrais appels `DraftWorkflowFromIntent`, `NormalizeWorkflowDraft`, `ExportBundle`, `ExportReport` (.md + .json) et `RepairAutomation` contre `unleashd` + canari secret `INV-052` absent des artefacts + sonde SQLite v36.",
       });
     } finally {
       if (context) await context.close().catch(() => {});

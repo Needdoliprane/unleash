@@ -1129,7 +1129,7 @@ test.describe("Démo 41 — Shards ADR-26 (DLQ + Circuit-Breaker + Reprise + Fen
       );
 
       const storeProbe = probeSqliteDataDir(atelierStateDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -1177,7 +1177,7 @@ test.describe("Démo 41 — Shards ADR-26 (DLQ + Circuit-Breaker + Reprise + Fen
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai binaire `unleash worker batch` contre vrai serveur HTTPS mTLS C12 vérifiant `X-Request-Digest` RFC 8785, vrai superviseur `unleash auto-entrypoint`, 0 mock et sonde SQLite v35.",
+          "Vrai binaire `unleash worker batch` contre vrai serveur HTTPS mTLS C12 vérifiant `X-Request-Digest` RFC 8785, vrai superviseur `unleash auto-entrypoint`, 0 mock et sonde SQLite v36.",
       });
     } finally {
       if (context) {

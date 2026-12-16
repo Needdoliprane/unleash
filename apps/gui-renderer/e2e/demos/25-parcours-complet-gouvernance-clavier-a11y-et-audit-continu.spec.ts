@@ -7,12 +7,12 @@
  * 1. Navigation 100 % clavier alignée TUI (`2=Workspaces`, `5=Workflows`, `9=Reports`, `0=Settings`, `1=Overview`)
  *    + palette `Control+k` + fermeture `Escape` sans piégeage de focus ;
  * 2. Modification inline du projet (`ReviseProject` — « Modifier le nom ou le mandat ») + rechargement `F5`
- *    prouvant la persistance durable et l'absence de régression dans SQLite v35 ;
+ *    prouvant la persistance durable et l'absence de régression dans SQLite v36 ;
  * 3. Création d'un instantané de rapport scellé (`CreateReportSnapshot`) + comparaison structurée (`CompareReports`) ;
  * 4. Contrôle Accessibilité WCAG : boutons icônes nommés, zoom `125 %` + Mode Sombre à `0 px` d'overflow horizontal ;
  * 5. Vérification CLI réelle fail-closed Mandat 55 (`unleash worker run` sans `AIFM_DATA_WORKSPACE_ID` et
  *    `unleash auto-entrypoint` avec divergence `AIGUARD_DATA_WORKSPACE_ID != AIFM_DATA_WORKSPACE_ID`) ;
- * 6. Sonde finale Oracle 2 sur `unleash-authority.db` (`schema_version == 35`, `events_total` en hausse,
+ * 6. Sonde finale Oracle 2 sur `unleash-authority.db` (`schema_version == 36`, `events_total` en hausse,
  *    `replay_workers_active == 0`, `capacity_reservations_held_non_terminal == 0`, `0` fuite secret).
  */
 
@@ -40,7 +40,7 @@ function resolveUnleashBin(): string {
 }
 
 test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports & CLI M55 Fail-Closed", () => {
-  test("raccourcis clavier TUI 1..0 + ⌘K/Escape, ReviseProject inline + F5, CreateReportSnapshot + CompareReports, Zoom 125% Sombre, CLI M55 fail-closed & Oracle 2 SQLite v35", async ({
+  test("raccourcis clavier TUI 1..0 + ⌘K/Escape, ReviseProject inline + F5, CreateReportSnapshot + CompareReports, Zoom 125% Sombre, CLI M55 fail-closed & Oracle 2 SQLite v36", async ({
     browser,
   }) => {
     const manifest = readDemoManifest();
@@ -64,7 +64,7 @@ test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports 
     try {
       await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
       const probeStart = await demo.probeBackend("gov-a11y-start", {
-        notes: "Baseline SQLite v35 avant parcours clavier WCAG, édition inline et audit rapports",
+        notes: "Baseline SQLite v36 avant parcours clavier WCAG, édition inline et audit rapports",
       });
 
       // 1. Navigation 100 % raccourcis clavier alignés TUI (hors champ texte) + Palette ⌘K + Escape
@@ -139,7 +139,7 @@ test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports 
       await editNameInput.fill(revisedName);
       const editDescInput = revisePanel.getByLabel("Description du projet");
       await editDescInput.fill(
-        `Mandat révisé en direct avec contrôle d'accessibilité WCAG & SQLite v35 (${marker})`,
+        `Mandat révisé en direct avec contrôle d'accessibilité WCAG & SQLite v36 (${marker})`,
       );
       await revisePanel.getByRole("button", { name: "Enregistrer projet" }).click();
       await expect(page.getByRole("combobox", { name: "Projet actif" })).toHaveValue(revisedName, {
@@ -264,13 +264,13 @@ test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports 
       const probeEnd = await demo.probeBackend("gov-a11y-end", {
         assertZeroBlockedWorkers: true,
         notes:
-          "Sonde finale Oracle 2 : SQLite v35, delta events, 0 worker bloqué, 0 bouton non nommé WCAG & CLI M55 fail-closed",
+          "Sonde finale Oracle 2 : SQLite v36, delta events, 0 worker bloqué, 0 bouton non nommé WCAG & CLI M55 fail-closed",
       });
       if (probeStart && probeEnd) {
         const beforeEvents = Number(probeStart.sqlite_tables.events_total ?? 0);
         const afterEvents = Number(probeEnd.sqlite_tables.events_total ?? 0);
         expect(afterEvents).toBeGreaterThan(beforeEvents);
-        expect(Number(probeEnd.sqlite_tables.schema_version ?? 0)).toBe(35);
+        expect(Number(probeEnd.sqlite_tables.schema_version ?? 0)).toBe(36);
       }
 
       demo.recordCustomProbe(
@@ -293,20 +293,20 @@ test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports 
           sqlite_schema_version: probeEnd?.sqlite_tables.schema_version ?? null,
         },
         true,
-        "Clavier TUI 1..0 + ⌘K/Escape, ReviseProject + F5, CreateReportSnapshot + CompareReports, WCAG 0 bouton sans nom, CLI M55 fail-closed et SQLite v35 vérifiés",
+        "Clavier TUI 1..0 + ⌘K/Escape, ReviseProject + F5, CreateReportSnapshot + CompareReports, WCAG 0 bouton sans nom, CLI M55 fail-closed et SQLite v36 vérifiés",
       );
 
       await demo.finalize(context, {
         title:
           "25 — Gouvernance, Accessibilité Clavier WCAG, Édition Inline, Rapports & CLI M55 Fail-Closed",
         promise:
-          "Parcours continu avancé prouvant la navigation 100 % clavier alignée TUI (1..0, ⌘K, Escape), la modification inline ReviseProject persistée après F5, la création et comparaison de rapports scellés (CompareReports), un audit DOM WCAG (0 bouton sans nom accessible, Mode Sombre + Zoom 125 % à 0 px d'overflow), les garde-fous CLI Mandat 55 fail-closed et l'intégrité SQLite v35.",
-        deploymentMode: "Local natif (unleashd SQLite v35 + unleash-web + CLI binaire)",
+          "Parcours continu avancé prouvant la navigation 100 % clavier alignée TUI (1..0, ⌘K, Escape), la modification inline ReviseProject persistée après F5, la création et comparaison de rapports scellés (CompareReports), un audit DOM WCAG (0 bouton sans nom accessible, Mode Sombre + Zoom 125 % à 0 px d'overflow), les garde-fous CLI Mandat 55 fail-closed et l'intégrité SQLite v36.",
+        deploymentMode: "Local natif (unleashd SQLite v36 + unleash-web + CLI binaire)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [],
         specFile: "25-parcours-complet-gouvernance-clavier-a11y-et-audit-continu.spec.ts",
         liveRunMarker: marker,
-        zeroCheatProof: `Vraies mutations ReviseProject (${revisedName}) + CreateReportSnapshot + CompareReports sur unleash-authority.db (schema_version=35), audit WCAG réel sur ${String(a11yAudit.totalButtons)} boutons et refus CLI réels Mandat 55 (exit ${String(missingWsRun.status)} / ${String(divergentEntryRun.status)}).`,
+        zeroCheatProof: `Vraies mutations ReviseProject (${revisedName}) + CreateReportSnapshot + CompareReports sur unleash-authority.db (schema_version=36), audit WCAG réel sur ${String(a11yAudit.totalButtons)} boutons et refus CLI réels Mandat 55 (exit ${String(missingWsRun.status)} / ${String(divergentEntryRun.status)}).`,
       });
     } finally {
       await context.close();

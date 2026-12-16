@@ -5,7 +5,7 @@
  * Retrait Réel d'un Worktree Git Géré (`RetireWorktree` sur disque + SQLite),
  * Purge Rétention (`PurgeHistory`) & Arrêt Contrôlé (`StopDaemon`) + Redémarrage Zéro-Perte !
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai Git (`git init` + `git worktree add`),
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai Git (`git init` + `git worktree add`),
  * vrai `unleash web serve`, arrêt gracieux `StopDaemon` (exit 0 vérifié) puis relance
  * prouvant la survie intégrale des données après `F5`.
  */
@@ -1007,7 +1007,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.projects_total).toBe(1);
       expect(storeProbe.replay_workers_active).toBe(0);
@@ -1037,7 +1037,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai worktree Git supprimé sur disque par `RetireWorktree`, vraie purge `PurgeHistory`, vrai arrêt contrôlé `StopDaemon` (exit 0) puis relance d'`unleashd` sur la même base SQLite v35 intacte.",
+          "Vrai worktree Git supprimé sur disque par `RetireWorktree`, vraie purge `PurgeHistory`, vrai arrêt contrôlé `StopDaemon` (exit 0) puis relance d'`unleashd` sur la même base SQLite v36 intacte.",
       });
     } finally {
       if (context) await context.close().catch(() => {});

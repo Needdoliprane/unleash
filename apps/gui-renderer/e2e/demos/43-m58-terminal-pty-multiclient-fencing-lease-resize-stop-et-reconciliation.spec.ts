@@ -718,7 +718,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
       // === Chapitre 4 : Arrêt propre (`StopProcess` SIGTERM UI → escalade `grace_timeout_ms=0` SIGKILL) + `F5` ===
       await demo.announceChapter(
         4,
-        "Arrêt contrôlé du PTY (StopProcess SIGTERM UI → escalade SIGKILL) + persistance F5 + SQLite v35",
+        "Arrêt contrôlé du PTY (StopProcess SIGTERM UI → escalade SIGKILL) + persistance F5 + SQLite v36",
       );
       await actPanel1.getByRole("button", { name: "Arrêter le processus" }).click();
       await expect(actPanel1.getByTestId("terminals-command-feedback")).toContainText(
@@ -782,7 +782,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -815,7 +815,7 @@ test.describe("Démo 43 — Terminal PTY Multi-Clients, Lease Fencing (1→2), R
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Vrai processus `/bin/sh -i` isolé dans `unleash-process-host`, vraies commandes `AcquireTerminal`/`ResizeTerminal`/`SendTerminalInput`/`ReleaseTerminal`/`StopProcess`, rejet serveur réel sur `(lease1, fence1)` périmé et sonde SQLite v35.",
+          "Vrai processus `/bin/sh -i` isolé dans `unleash-process-host`, vraies commandes `AcquireTerminal`/`ResizeTerminal`/`SendTerminalInput`/`ReleaseTerminal`/`StopProcess`, rejet serveur réel sur `(lease1, fence1)` périmé et sonde SQLite v36.",
       });
     } finally {
       if (context2) await context2.close().catch(() => {});

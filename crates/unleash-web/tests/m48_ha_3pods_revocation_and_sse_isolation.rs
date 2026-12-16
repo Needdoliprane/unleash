@@ -307,3 +307,138 @@ async fn t_m48_ext_sse_per_session_cap_429_and_clean_release_on_disconnect() {
     drop(sse_2);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_m75_astra_143_144_http_503_fail_closed_and_degraded_logout_pending_flush() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pass = "m75-degraded-logout-pass!";
+    let pw_file = write_secret_file(dir.path(), "pw.hash", &make_argon2_hash(pass));
+    let key_file = write_secret_file(
+        dir.path(),
+        "session.key",
+        "7575757575757575757575757575757575757575757575757575757575757575",
+    );
+    // Pré-crée un fichier registre vide (0 octet, cas réel Demo 19 / `touch` K8s) pour prouver
+    // que `parse_shared_registry_json` initialise un état vide au lieu d'échouer en `503`.
+    let rev_file = write_secret_file(dir.path(), "revoked-degraded.json", "");
+    let lock_file = dir.path().join("revoked-degraded.json.lock");
+    let pending_file = dir.path().join("revoked-degraded.json.pending.json");
+
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x0075_0144));
+    let pod_a = RunningWebServer::start(
+        ha_pod_config(&pw_file, &key_file, &rev_file),
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let pod_b = RunningWebServer::start(
+        ha_pod_config(&pw_file, &key_file, &rev_file),
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+
+    let client = plain_http_client();
+    let base_a = format!("http://{}", pod_a.addr);
+    let base_b = format!("http://{}", pod_b.addr);
+
+    let (cookie_1, csrf_1) = login_password(&client, &base_a, pass).await;
+    assert_eq!(
+        query_projects(&client, &base_a, &cookie_1, &csrf_1).await,
+        200
+    );
+    assert_eq!(
+        query_projects(&client, &base_b, &cookie_1, &csrf_1).await,
+        200
+    );
+    assert!(
+        lock_file.exists(),
+        "le verrou du registre partagé doit exister après login"
+    );
+
+    // Simule une indisponibilité du registre partagé en remplaçant le verrou par un répertoire
+    // (provoque `EISDIR` sur `O_RDWR`, fiable même sous `uid=0` dans les conteneurs CI).
+    std::fs::remove_file(&lock_file).expect("remove lock file");
+    std::fs::create_dir(&lock_file).expect("replace lock file with dir");
+
+    // 1. ASTRA-143 : toutes les requêtes applicatives échouent fail-closed en 503.
+    assert_eq!(
+        query_projects(&client, &base_a, &cookie_1, &csrf_1).await,
+        503,
+        "ASTRA-143 : Pod A doit refuser fail-closed (503) lorsque le registre partagé est indisponible"
+    );
+    let ops_b = client
+        .get(format!("{base_b}/api/v1/operations"))
+        .header("Cookie", &cookie_1)
+        .send()
+        .await
+        .expect("ops pod B");
+    assert_eq!(
+        ops_b.status().as_u16(),
+        503,
+        "ASTRA-143 : GET /api/v1/operations sur Pod B doit aussi refuser en 503"
+    );
+
+    // 2. Même en mode dégradé, un logout sans CSRF valide reste strictement rejeté en 403.
+    let bad_logout = client
+        .post(format!("{base_a}/api/v1/auth/logout"))
+        .header("Cookie", &cookie_1)
+        .header("Origin", &base_a)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .expect("logout without csrf");
+    assert_eq!(
+        bad_logout.status().as_u16(),
+        403,
+        "la garde CSRF doit rester active sur logout en mode dégradé"
+    );
+
+    // 3. ASTRA-144 : le logout légitime aboutit en 200 OK avec `pending_propagation` et journal 0600.
+    let logout_resp = client
+        .post(format!("{base_a}/api/v1/auth/logout"))
+        .header("Cookie", &cookie_1)
+        .header("X-Unleash-CSRF", &csrf_1)
+        .header("Origin", &base_a)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .expect("degraded logout");
+    assert_eq!(logout_resp.status().as_u16(), 200);
+    let logout_body: WebLogoutResult = recv_json(logout_resp).await;
+    assert!(logout_body.logged_out);
+    assert_eq!(
+        logout_body.revocation_propagation,
+        RevocationPropagation::PendingPropagation,
+        "ASTRA-144 : la déconnexion avec registre indisponible doit retourner pending_propagation"
+    );
+    assert!(
+        pending_file.exists(),
+        "le journal durable .pending.json doit être écrit"
+    );
+    let pending_mode = std::fs::metadata(&pending_file)
+        .expect("pending metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(pending_mode, 0o600, ".pending.json doit être en mode 0600");
+
+    // 4. Rétablissement du registre : la boucle périodique de Pod A purge .pending.json et propage la révocation vers Pod B.
+    std::fs::remove_dir(&lock_file).expect("restore lock path");
+
+    let mut propagated = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if query_projects(&client, &base_b, &cookie_1, &csrf_1).await == 401 {
+            propagated = true;
+            break;
+        }
+    }
+    assert!(
+        propagated,
+        "ASTRA-144 : la révocation en attente doit être propagée automatiquement à Pod B (401)"
+    );
+
+    pod_a.shutdown().await;
+    pod_b.shutdown().await;
+}

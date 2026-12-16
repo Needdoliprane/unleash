@@ -7,7 +7,7 @@
  * `RevokeSubject`), **Conflit Optimiste 2 Onglets (`expected_revision` -> `409 REVISION_CONFLICT`)**
  * & `MissionDependencies` (`RequestDependency` + rejet cycle `DependencyCycle`).
  *
- * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v35, vrai `unleash web serve`, 2 contextes
+ * Politique ZÉRO-MOCK : vrai `unleashd` + SQLite v36, vrai `unleash web serve`, 2 contextes
  * navigateurs concurrents, 0 `page.route(...)`, 0 secret.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -762,7 +762,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(35);
+      expect(storeProbe.user_version).toBe(36);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);
@@ -797,7 +797,7 @@ test.describe("Démo 40 — Hiérarchie Agents N+2/N+1/N, Gouvernance Live, Conf
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
         zeroCheatProof:
-          "Toutes les délégations N+2/N+1/N et transitions de gouvernance sont exécutées à la main dans l'UI, avec vrai 2e contexte navigateur produisant un HTTP 409 serveur réel et sonde SQLite v35.",
+          "Toutes les délégations N+2/N+1/N et transitions de gouvernance sont exécutées à la main dans l'UI, avec vrai 2e contexte navigateur produisant un HTTP 409 serveur réel et sonde SQLite v36.",
       });
     } finally {
       if (secondCtx) {
