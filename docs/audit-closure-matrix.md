@@ -159,3 +159,27 @@ Intégrité vérifiée par SHA-256 sur les packs sources (`lots/lot7/preflight/u
 Voir aussi :
 - [Rapport Exécutif V1 Sign-Off](V1-SIGN-OFF-REPORT.md)
 - [Guide de Recette Express V1 pour Louis](QUICK_TEST_V1.md)
+
+---
+
+## 6. Clôture Mandat 77 (`BARB-001..021`) & Contre-Vérification des 5 `ABSENT_REJEU` Opus (Mandat Actif 79)
+
+### 6.1 Clôture `BARB-008` (seul constat Mandat 77 dans le périmètre `OVPT Unleash`)
+
+Les 20 autres constats `BARB-001..021` relèvent exclusivement des dépôts frères (`ovpt-aifm` : `004..006, 014..016` ; `ovpt-scribe` : `001, 019..021` ; `ovtp-ops` : `009..011, 017..018` ; `ovpt-hector` : `002..003, 012` ; `ai-guard` : `007` ; `ovpt-dam` : `013`).
+
+| ID M77 | Sév. | Résumé & source vérifiée | Preuve `RED → GREEN` & Recettes Réelles | `verdict` |
+| :--- | :---: | :--- | :--- | :---: |
+| `BARB-008` | P2 | Le simulateur AST (`SimExplorer`, `crates/unleash-daemon/src/ipc/workflows_auto/workflows.rs`) ignorait le bilan `/results/<id>/outputs` (`item_count`, `completed_count`, `batch_count`, `all_items_completed`) d'une boucle `for_each` achevée lors de l'évaluation des gardes `choice`, `repeat.until` et `completion.success_when`, et ne stoppait pas une `Sequence` après une étape partielle. Patch vérifié par SHA-256 (`cc9211df647fa2e7781cbb0d16c0a372a1885bd626405d7e851d901760d3e73c` dans `series/unleash/BARB-008.patch`), hunk Rust appliqué proprement + delta `docs/workflows.md` aligné sur M75 (`ASTRA-024`/`036`). | **RED** (`cargo test --locked -p unleash-daemon --lib t_f006_008_for_each_projects_closed_counts_before_completion`) : `exit 101` (`left: Some(true) != right: Some(false)` sur `rows=[]`) → **GREEN** : `10/10` `t_f006_008*` PASS (dont `t_f006_008_for_each_projects_closed_counts_before_completion` et `t_f006_008_inner_counts_expire_between_rows`) · Workspace Rust complet (`fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, `doc`, `cargo deny check`) : **PASS (`0` échec)** · Preuve live IPC/SQLite `DaemonSession` (`CreateWorkflowDraft` → `ValidateWorkflowDraft` → `SimulateWorkflow` `unleash.workflow.v1.2`) : `rows=[]` → `completed` / `completion_satisfied=False`, `rows=[1,2,3]` → `completed` / `completion_satisfied=True` (`BARB_008_LIVE_IPC_SQLITE_PROOF=PASS`) · Suite `pnpm run test:e2e` (`UNLEASH_E2E_FIXTURE_MODE=host`, CLI Docker Desktop saturée sur l'hôte) : `17/18 PASS` (seul test #5 requérant le sidecar Docker loopback `network_mode: none`). | **CLOS (Unleash · PR M79)** |
+
+### 6.2 Attestation de Clôture des 5 `ABSENT_REJEU` Claude Opus 5.5 sur Unleash
+
+Le relevé `lot0/history/opus-integration-20261215T020609Z.jsonl` (Mandat 69) avait gelé `dev` au commit `417e77cb`, **antérieur** au merge de la PR #7 (`d3760d1f`, Mandat 63) qui a intégré ces 5 correctifs. Les 5 constats sont re-vérifiés au `HEAD` courant en code, tests exécutés et binaire déployé :
+
+| ID Opus | Sév. | État `lot0` (`417e77cb`) | Ancres code vérifiées sur `HEAD` | Commit d'intégration | Test de non-régression exécuté en M79 (`PASS`) |
+| :--- | :---: | :---: | :--- | :---: | :--- |
+| `OPUS-001` | P1 | `ABSENT_REJEU` | `crates/unleash-daemon/src/config.rs:207`, `daemon.rs:973`, `guard_runtime.rs:51,73` (`--pinned-guard-endpoint` verrouillé au processus `unleashd`) | `44e34aee` (PR #7 `d3760d1f`) | `cargo test --locked -p unleash-daemon --test t_m1_request_backup_ipc opus_001` (**`2/2 PASS`**) |
+| `OPUS-002` | P1 | `ABSENT_REJEU` | `crates/unleash-daemon/src/ipc/security_recovery.rs` (`handle_restore_backup` refuse `RestoreBackup` avant toute barrière sous `--persist-sync-dir` / `--snapshot-dir`) | `2693e941`, `05785180` (PR #7 `d3760d1f`) | `cargo test --locked -p unleash-daemon --lib opus_002_restore_backup_refused_before_barrier` (**`1/1 PASS`**) |
+| `OPUS-102` | P3 | `ABSENT_REJEU` | `crates/unleash-web/src/config.rs:973` (refus démarrage si `allowed_roles` vide) & `crates/unleash-web/src/auth/oidc.rs:183,504` (`read_only_roles` fail-closed) | `074b2cc4` (PR #7 `d3760d1f`) | `cargo test --locked -p unleash-web --test security_hardening opus_102 && cargo test --locked -p unleash-web --test oidc_pkce_jwks t_m47_ext_oidc_viewer` (**`2/2 PASS`**) |
+| `OPUS-105` | P3 | `ABSENT_REJEU` | `crates/unleash-daemon/src/ha_leader.rs:38` & `crates/unleash-daemon/src/main.rs:101` (`validate_daemon_ha_environment` fail-closed sur réglages HA-Active non câblés) | `931b1d9d` (PR #7 `d3760d1f`) | `cargo test --locked -p unleash-daemon --test t_opus_105_ha_env_fail_closed` (**`1/1 PASS`**) |
+| `OPUS-106` | P3 | `ABSENT_REJEU` | `crates/unleash-store/src/error.rs:112`, `backup.rs:599` & `crates/unleash-daemon/src/main.rs:525` (`StoreError::SnapshotUnchanged`, `StaleFence` non avalé) | `ffd783da` (PR #7 `d3760d1f`) | `cargo test --locked -p unleash-daemon --test t_k8s_snapshot t_opus_106_snapshot_dir_refused_publication_fails_shutdown` (**`1/1 PASS`**) |

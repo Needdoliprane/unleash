@@ -1320,6 +1320,7 @@ struct SimExplorer {
     failed: bool,
     failure_code: Option<String>,
     fixtures: Map<String, Value>,
+    loop_results: Map<String, Value>,
     max_paths: usize,
     paths_visited: usize,
     steps: Vec<Value>,
@@ -1327,6 +1328,10 @@ struct SimExplorer {
 }
 
 impl SimExplorer {
+    fn guard(&self, guard: &Guard) -> Option<bool> {
+        evaluate_projected_guard(guard, &self.fixtures, &self.loop_results)
+    }
+
     fn visit(&mut self, node: &Node, depth: usize) {
         if depth > 48 {
             self.unexplored_branches
@@ -1361,8 +1366,9 @@ impl SimExplorer {
             })),
             NodeKind::Sequence(seq) => {
                 for step in seq.steps() {
+                    let before = self.unexplored_branches.len();
                     self.visit_child(step, depth + 1);
-                    if self.failed {
+                    if self.failed || self.unexplored_branches.len() != before {
                         break;
                     }
                 }
@@ -1423,7 +1429,7 @@ impl SimExplorer {
     /// feuilles mutuellement exclusives dans la même trace).
     fn visit_choice(&mut self, node_id: &str, choice: &ChoiceNode, depth: usize) {
         for (idx, case) in choice.cases().enumerate() {
-            match evaluate_guard_with_fixtures(case.when(), &self.fixtures) {
+            match self.guard(case.when()) {
                 Some(true) => {
                     self.visit(case.then(), depth + 1);
                     return;
@@ -1455,7 +1461,7 @@ impl SimExplorer {
             if self.failed || self.unexplored_branches.len() != before {
                 return;
             }
-            match evaluate_guard_with_fixtures(rep.until(), &self.fixtures) {
+            match self.guard(rep.until()) {
                 Some(true) => return,
                 Some(false) => {}
                 None => {
@@ -1517,6 +1523,20 @@ impl SimExplorer {
                 start = end;
             }
         }
+        if start == row_count {
+            self.loop_results.insert(
+                node_id.to_owned(),
+                json!({
+                    "status": "succeeded",
+                    "outputs": {
+                        "item_count": row_count,
+                        "completed_count": start,
+                        "batch_count": row_count.div_ceil(batch_size),
+                        "all_items_completed": true
+                    }
+                }),
+            );
+        }
     }
 
     fn visit_scoped(&mut self, node_id: &str, scope: Value, node: &Node, depth: usize) -> bool {
@@ -1527,7 +1547,9 @@ impl SimExplorer {
             return false;
         };
         let previous = items.insert(node_id.to_owned(), scope);
+        let baseline = self.loop_results.clone();
         self.visit_child(node, depth);
+        self.loop_results = baseline;
         if let Some(items) = self
             .fixtures
             .get_mut("items")
@@ -1553,6 +1575,7 @@ fn simulate_ast_paths(
         failed: false,
         failure_code: None,
         fixtures: fixtures.clone(),
+        loop_results: Map::new(),
         max_paths: cap,
         paths_visited: 1,
         steps: Vec::new(),
@@ -1569,7 +1592,7 @@ fn simulate_ast_paths(
     };
     let completion_satisfied = !explorer.failed
         && explorer.unexplored_branches.is_empty()
-        && evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
+        && explorer.guard(definition.success_when()).unwrap_or(false);
     let mut trace = json!({
         "workflow_id": definition.workflow_id().as_str(),
         "schema_version": definition.schema_version(),
@@ -1617,12 +1640,24 @@ fn resolve_pointer_value<'a>(fixtures: &'a Map<String, Value>, path: &str) -> Op
     Some(current)
 }
 
+#[cfg(test)]
 fn evaluate_guard_with_fixtures(guard: &Guard, fixtures: &Map<String, Value>) -> Option<bool> {
+    evaluate_projected_guard(guard, fixtures, &Map::new())
+}
+
+fn evaluate_projected_guard(
+    guard: &Guard,
+    fixtures: &Map<String, Value>,
+    loop_results: &Map<String, Value>,
+) -> Option<bool> {
     use unleash_harness::engine::guard::{GuardTruth, ProjectionRead, evaluate_guard};
 
     let truth = evaluate_guard(guard, &|path| {
         let raw = path.as_str();
-        if let Some(value) = resolve_pointer_value(fixtures, raw) {
+        let projected = raw
+            .strip_prefix("/results")
+            .and_then(|path| resolve_pointer_value(loop_results, path));
+        if let Some(value) = projected.or_else(|| resolve_pointer_value(fixtures, raw)) {
             ProjectionRead::Present(value)
         } else if raw.starts_with("/facts/") && !fixtures.contains_key("facts") {
             ProjectionRead::Unknown
@@ -2647,4 +2682,58 @@ fn t_f006_008_m16_after_batch_uses_each_closed_batch() {
     let partial = simulate(json!([1, 2, 3]), &body, 2);
     assert_eq!(partial.status, StoreSimStatus::BoundedPartial);
     assert!(partial.trace.pointer("/steps/2").is_none());
+}
+
+#[test]
+fn t_f006_008_for_each_projects_closed_counts_before_completion() {
+    let count = "/results/rows/outputs/completed_count";
+    let missing = json!({"op":"not","term":{"op":"exists","path":count}});
+    let positive = json!({"op":"gt","path":count,"value":0});
+    let optional = json!({"op":"any","terms":[missing,positive]});
+    let batches = json!({"op":"eq","path":"/results/rows/outputs/batch_count","value":2});
+    for (rows, guard, expected) in [
+        (json!([]), optional, false),
+        (json!([]), json!({"op":"exists","path":"/results"}), false),
+        (json!([1, 2, 3]), batches, true),
+    ] {
+        let def = m16_definition(&m16_batch_body(), &guard);
+        let fixtures = Map::from_iter([("input".into(), json!({"rows":rows}))]);
+        let out = simulate_ast_paths(&def, &fixtures, 0, 8);
+        assert_eq!(out.status, StoreSimStatus::Completed);
+        assert_eq!(
+            out.trace
+                .get("completion_satisfied")
+                .and_then(Value::as_bool),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn t_f006_008_inner_counts_expire_between_rows() {
+    let action = |id: &str| {
+        let mut a = m16_batch_body().get("body").unwrap().clone();
+        *a.get_mut("id").unwrap() = json!(id);
+        a
+    };
+    let read = json!({"id":"read","kind":"sequence","steps":[action("observe")]});
+    let once = json!({"id":"once","kind":"repeat","max_iterations":1,
+        "body":read,"until":{"op":"eq","path":"/results/read/status","value":"succeeded"}});
+    let inner = json!({"id":"inner","kind":"for_each","max_items":1,"batch_size":1,
+        "items":{"source":"path","path":"/items/outer/value"},"body":once});
+    let second = json!({"op":"eq","path":"/items/outer/index","value":1});
+    let zero = json!({"op":"eq","path":"/results/inner/outputs/completed_count","value":0});
+    let check = json!({"id":"check","kind":"choice","cases":[{
+        "when":{"op":"all","terms":[second,zero]},
+        "then":{"id":"stale","kind":"fail","code":"STALE","message":"stale count"}
+    }],"otherwise":action("record")});
+    let outer = json!({"id":"outer","kind":"for_each","max_items":2,"batch_size":2,
+        "items":{"source":"path","path":"/input/rows"},
+        "body":{"id":"each","kind":"sequence","steps":[inner,check]}});
+    let def = m16_definition(&outer, &json!({"op":"exists","path":"/input/rows"}));
+    let rows = vec![json!([]), json!([1])];
+    let fixtures = Map::from_iter([("input".into(), json!({"rows":rows}))]);
+    let out = simulate_ast_paths(&def, &fixtures, 0, 16);
+    assert_eq!(out.status, StoreSimStatus::BoundedPartial);
+    assert!(out.trace.get("failure_code").is_none());
 }

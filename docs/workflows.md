@@ -91,6 +91,10 @@ Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration
 
 Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.
 
+Après la dernière ligne et son éventuel `after_batch`, les choix suivants et la condition de fin lisent le bilan simulé dans `/results/<id>/outputs`. Les valeurs calculées de `item_count`, `completed_count`, `batch_count` et `all_items_completed` remplacent celles du scénario. Un tableau vide donne trois zéros et `all_items_completed=true`. Pour exiger au moins une ligne, utilisez `completed_count > 0`.
+
+Une séquence simulée s’arrête si une étape reste partielle. Chaque ligne et chaque fin de lot disposent de leurs propres résultats de boucles imbriquées.
+
 En replay, un rapprochement CSV dans `after_batch` vérifie les sources épinglées et publie le rapport avant la clôture du lot. Les étapes suivantes du hook peuvent lire ses sorties. Si une source a changé, le rapprochement échoue avec `STALE_EVIDENCE`.
 
 À la reprise d’un rapprochement CSV avec `retry_policy: never`, le moteur restitue l’échec déjà observé et son code de cause lorsqu’il est disponible.
