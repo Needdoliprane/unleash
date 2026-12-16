@@ -4,6 +4,8 @@ Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v
 
 ## Cycle de vie d'un workflow
 
+Le rejeu de `DraftWorkflowFromIntent` par l’API Rust du Store restitue le texte, l’empreinte, la révision et la date de la création, même après une normalisation ou une sauvegarde. Pour lire la dernière révision, utilisez `get_workflow_draft_snapshot`.
+
 Lors du rejeu de `NormalizeWorkflowDraft`, l’API Rust du Store ne restitue le texte que si son empreinte et sa taille correspondent à la normalisation enregistrée. Une modification de mise en forme compatible conserve le résultat initial. Si une édition a remplacé ce contenu, le Store signale `EvidenceUnavailable`. Le reçu d’origine et la version courante du brouillon restent inchangés.
 
 Dans le graphe d’un run, une action qui porte un `definition_node_id` apparaît
