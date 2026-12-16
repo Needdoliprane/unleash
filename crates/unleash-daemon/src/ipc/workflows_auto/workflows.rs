@@ -1332,6 +1332,19 @@ impl SimExplorer {
         evaluate_projected_guard(guard, &self.fixtures, &self.loop_results)
     }
 
+    fn known_result(&self, node: &Node) -> Option<&Value> {
+        let id = node.id().as_str();
+        self.loop_results
+            .get(id)
+            .or_else(|| self.fixtures.get("results")?.get(id))
+    }
+
+    fn forward_result(&mut self, id: &str, child: &Node) {
+        if let Some(result) = self.known_result(child).cloned() {
+            self.loop_results.insert(id.to_owned(), result);
+        }
+    }
+
     fn visit(&mut self, node: &Node, depth: usize) {
         if depth > 48 {
             self.unexplored_branches
@@ -1369,8 +1382,11 @@ impl SimExplorer {
                     let before = self.unexplored_branches.len();
                     self.visit_child(step, depth + 1);
                     if self.failed || self.unexplored_branches.len() != before {
-                        break;
+                        return;
                     }
+                }
+                if let Some(last) = seq.steps().last() {
+                    self.forward_result(node.id().as_str(), last);
                 }
             }
             NodeKind::Parallel(par) => {
@@ -1384,6 +1400,7 @@ impl SimExplorer {
                 };
                 let (mut successes, mut unknown) = (0, 0);
                 let mut first_failure = None;
+                let mut results = Map::new();
                 for (index, branch) in par.branches().enumerate() {
                     self.failed = false;
                     self.failure_code = None;
@@ -1393,6 +1410,15 @@ impl SimExplorer {
                         first_failure = first_failure.or_else(|| self.failure_code.take());
                     } else if self.unexplored_branches.len() == before {
                         successes += 1;
+                        let id = branch.id().as_str();
+                        let result = self.known_result(branch).or_else(|| {
+                            self.fixtures
+                                .get("results")?
+                                .get(node.id().as_str())?
+                                .pointer("/outputs/branches")?
+                                .get(id)
+                        });
+                        results.insert(id.to_owned(), result.cloned().unwrap_or_else(|| json!({})));
                     } else {
                         unknown += 1;
                     }
@@ -1403,6 +1429,12 @@ impl SimExplorer {
                 }
                 self.failed = successes + unknown < required;
                 self.failure_code = if self.failed { first_failure } else { None };
+                if successes >= required {
+                    self.loop_results.insert(
+                        node.id().as_str().to_owned(),
+                        json!({"status":"succeeded","outputs":{"branches":results}}),
+                    );
+                }
             }
             NodeKind::Choice(choice) => self.visit_choice(node.id().as_str(), choice, depth),
             NodeKind::Repeat(rep) => self.visit_repeat(node.id().as_str(), rep, depth),
@@ -1428,11 +1460,12 @@ impl SimExplorer {
     /// garde inconnue marquée `unexplored_branches` → `BoundedPartial`, sans mélanger de
     /// feuilles mutuellement exclusives dans la même trace).
     fn visit_choice(&mut self, node_id: &str, choice: &ChoiceNode, depth: usize) {
+        let mut selected = choice.otherwise();
         for (idx, case) in choice.cases().enumerate() {
             match self.guard(case.when()) {
                 Some(true) => {
-                    self.visit(case.then(), depth + 1);
-                    return;
+                    selected = case.then();
+                    break;
                 }
                 Some(false) => {}
                 None => {
@@ -1442,7 +1475,11 @@ impl SimExplorer {
                 }
             }
         }
-        self.visit(choice.otherwise(), depth + 1);
+        let before = self.unexplored_branches.len();
+        self.visit(selected, depth + 1);
+        if !self.failed && self.unexplored_branches.len() == before {
+            self.forward_result(node_id, selected);
+        }
     }
 
     /// CDX-UNL-024 : évalue la garde `until` après chaque itération et signale toute
@@ -1462,7 +1499,18 @@ impl SimExplorer {
                 return;
             }
             match self.guard(rep.until()) {
-                Some(true) => return,
+                Some(true) => {
+                    let mut outputs = Map::from_iter([("iterations".into(), json!(iter + 1))]);
+                    if let Some(last) = self.known_result(rep.body()).and_then(|r| r.get("outputs"))
+                    {
+                        outputs.insert("last_outputs".into(), last.clone());
+                    }
+                    self.loop_results.insert(
+                        node_id.to_owned(),
+                        json!({"status":"succeeded","outputs":outputs}),
+                    );
+                    return;
+                }
                 Some(false) => {}
                 None => {
                     self.unexplored_branches
@@ -1536,6 +1584,19 @@ impl SimExplorer {
                     }
                 }),
             );
+            // Le simulateur ne produit pas de référence d’artefact.
+            if let Some(reference) = self
+                .fixtures
+                .get("results")
+                .and_then(|r| r.get(node_id))
+                .and_then(|r| r.pointer("/outputs/item_results_ref"))
+                && let Some(Value::Object(outputs)) = self
+                    .loop_results
+                    .get_mut(node_id)
+                    .and_then(|r| r.get_mut("outputs"))
+            {
+                outputs.insert("item_results_ref".into(), reference.clone());
+            }
         }
     }
 
@@ -1662,14 +1723,15 @@ fn evaluate_projected_guard(
                 .and_then(|_| resolve_pointer_value(fixtures, raw))
                 .map_or(ProjectionRead::Unknown, ProjectionRead::Present);
         }
-        let projected = raw
-            .strip_prefix("/results")
-            .and_then(|path| resolve_pointer_value(loop_results, path));
-        if let Some(value) = projected.or_else(|| resolve_pointer_value(fixtures, raw)) {
-            ProjectionRead::Present(value)
+        let value = if let Some(suffix) = raw.strip_prefix("/results")
+            && let Some(id) = suffix.split('/').nth(1)
+            && loop_results.contains_key(id)
+        {
+            resolve_pointer_value(loop_results, suffix)
         } else {
-            ProjectionRead::Absent
-        }
+            resolve_pointer_value(fixtures, raw)
+        };
+        value.map_or(ProjectionRead::Absent, ProjectionRead::Present)
     });
     match truth {
         Ok(GuardTruth::True) => Some(true),
@@ -2764,4 +2826,59 @@ fn t_f006_008_partial_facts_do_not_select_an_unobserved_fallback() {
         simulate_ast_paths(&def, &fixtures, 0, 8).status,
         StoreSimStatus::Failed
     );
+}
+
+#[test]
+fn t_f006_008_composite_nodes_export_the_selected_fixture() {
+    let leaf = m16_batch_body().get("body").unwrap().clone();
+    let guard = json!({"op":"exists","path":"/input/ok"});
+    let route = json!({"id":"route","kind":"choice","cases":[{"when":guard,"then":leaf}],
+        "otherwise":{"id":"fail","kind":"fail","code":"STOP","message":"unselected"}});
+    let once = json!({"id":"once","kind":"repeat","max_iterations":1,"until":guard,"body":route});
+    let group = json!({"id":"group","kind":"sequence","steps":[once]});
+    let body = json!({"id":"root","kind":"parallel","join":"any_success","branches":[group,
+        {"id":"late","kind":"fail","code":"LATE","message":"unvisited"}]});
+    let fixtures = Map::from_iter([
+        ("input".into(), json!({"ok":true})),
+        (
+            "results".into(),
+            json!({"row":{"status":"succeeded","outputs":{"mutation_count":0}}}),
+        ),
+    ]);
+    let path = "/results/root/outputs/branches/group/outputs/last_outputs/mutation_count";
+    for (guard, expected) in [
+        (json!({"op":"eq","path":path,"value":0}), true),
+        (
+            json!({"op":"not","term":{"op":"exists","path":path}}),
+            false,
+        ),
+    ] {
+        let out = simulate_ast_paths(&m16_definition(&body, &guard), &fixtures, 0, 8);
+        assert_eq!(
+            out.trace.get("completion_satisfied"),
+            Some(&json!(expected))
+        );
+    }
+}
+
+#[test]
+fn t_f006_008_parallel_uses_only_the_branches_reached_in_this_run() {
+    let action = |id: &str| {
+        let mut a = m16_batch_body().get("body").unwrap().clone();
+        *a.get_mut("id").unwrap() = json!(id);
+        a
+    };
+    let body = json!({"id":"group","kind":"parallel","join":"any_success",
+        "branches":[action("first"),action("second")]});
+    let guard = json!({"op":"all","terms":[
+        {"op":"eq","path":"/results/group/outputs/branches/first/outputs/mutation_count","value":0},
+        {"op":"not","term":{"op":"exists","path":"/results/group/outputs/branches/second"}}
+    ]});
+    let first = json!({"status":"succeeded","outputs":{"mutation_count":0}});
+    let stale = json!({"status":"succeeded","outputs":{"branches":{"second":first}}});
+    let fixtures = Map::from_iter([("results".into(), json!({"first":first,"group":stale}))]);
+    let out = simulate_ast_paths(&m16_definition(&body, &guard), &fixtures, 0, 8);
+    assert_eq!(out.trace.pointer("/steps/0/node_id"), Some(&json!("first")));
+    assert!(out.trace.pointer("/steps/1").is_none());
+    assert_eq!(out.trace.get("completion_satisfied"), Some(&json!(true)));
 }
