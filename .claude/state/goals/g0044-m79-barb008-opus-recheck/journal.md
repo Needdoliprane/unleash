@@ -17,3 +17,14 @@
 - **Preuve live IPC/SQLite `BARB-008`** (`DaemonSession` sur `unleashd` compilé) : `LIVE_SIM_EMPTY: completed completion_satisfied=False`, `LIVE_SIM_3ROWS: completed completion_satisfied=True` (`BARB_008_LIVE_IPC_SQLITE_PROOF=PASS`).
 - **Suite Playwright `pnpm run test:e2e`** (`UNLEASH_E2E_FIXTURE_MODE=host`) : `17/18 PASS` en `1m07s` (CLI Docker Desktop `>8s` timeout sur l'hôte empêchant le sidecar `network_mode: none` du test #5).
 - **Documentation & Dossier** : section « Clôture Mandat 77 (`BARB-001..021`) » ajoutée dans `docs/audit-closure-matrix.md` + miroir `/Volumes/Home/MacStudioData/demo/unleash/audit-closure-matrix.md`, `HANDOFF.md` mis à jour. Prêt pour ouverture PR #13 → `dev`.
+
+## 2026-12-16T14:31:00+01:00 .. 16:50:00+01:00 — Merge PR #13, OCI `sha-8479b927`, Déploiement & Preuves Live K8s DEV == QA
+
+- **PR #13 (`3afe19f7 → 8479b927`)** : `ci` `#49808394443` **`5/5 success`**, mergée avec `--delete-branch`, branche locale supprimée, worktree `.claude/worktrees/g0044-m79-barb008` purgé.
+- **Mono-Build OCI `ASTRA-120` (`container-image` `#49820684876`)** : **`6/6 success`**, Docker Scout **`0C/0H` fixable** sur `@M = sha256:c4fa2725…`, attestation SBOM+SLSA `sha256:37eab3ed…`, exact index **`F = sha256:e00e5537d4ef408cf664cca548223cc1ff5591d745d65dba71df6c433d18465f`** sur GHCR, Docker Hub et miroir bit-à-bit Harbor DEV (`skopeo --all --preserve-digests` TLS strict).
+- **Qualification Live K8s DEV == QA** :
+  - `verify_k8s_unleash.py --env dev --expected-digest sha256:e00e5537…` : **`10/10 + 10b PASS`** (`n8jxz → jwpkt`, `0` restart, SSE `76 ms`).
+  - `verify_k8s_unleash.py --env qa --compare-dev --expected-digest sha256:e00e5537…` : **`11/11 + 10b PASS`** (`4cbmz → 7xff2`, `DEV == QA` exact `imageID`, `0` `imagePullSecret`, `0` restart, SSE `75 ms`).
+  - **Preuves live sur QA (`7xff2`) & DEV (`jwpkt`)** : `BARB-008` (`SimulateWorkflow` v1.2 `rows=[] → False` / `rows=[1,2,3] → True`), `OPUS-001` (`--pinned-guard-endpoint`), `OPUS-002` (`POST /api/v1/command/RestoreBackup` → `HTTP 403 CAPABILITY_UNAVAILABLE`), `OPUS-102` (`allowed_roles` + `unleash-viewer` `403`), `OPUS-105` (`UNLEASH_HA_MODE=active_lease` → `exit 1 HA_COORDINATOR_UNAVAILABLE`), `OPUS-106` (`--persist-sync-dir` + `10b` hard-kill PASS).
+  - **HA & Logs QA** : `verify-k8s-ha.py --audit-only --env qa` **`PASS=23, EXEMPT=5, GAP=0`** ; `verify-k8s-logs.py --env qa` `ns=unleash` **`1 592` lignes, `100 %` JSON, `invalid=0, leaks=0`**, Zero-Secret `0` fuite (`16 592` lignes).
+- **Clôture `g0044`** : pins K8s, docs et `HANDOFF.md` poussés sur `dev`, validation CI `dev` `5/5`, promotion `--ff-only` `dev → main` (`0` tag `v*`).
