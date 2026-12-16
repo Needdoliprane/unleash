@@ -31,6 +31,8 @@ pub const MAX_ACTIVE_SESSIONS: usize = 4_096;
 const SIGNED_SESSION_PREFIX: &str = "u1.";
 const SIGNED_SESSION_DOMAIN: &[u8] = b"unleash.web.session.v1\0";
 const MAX_SIGNED_COOKIE_BYTES: usize = 3_072;
+const MAX_SHARED_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PENDING_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -360,7 +362,7 @@ impl SharedSessionRegistryPort for FileSharedSessionRegistry {
         lock_file
             .lock()
             .map_err(|err| format!("verrou exclusif registre partagé : {err}"))?;
-        let mut state = match std::fs::read_to_string(&self.path) {
+        let mut state = match read_private_file_bounded(&self.path, MAX_SHARED_REGISTRY_BYTES) {
             Ok(raw) => parse_shared_registry_json(&raw)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 SharedSessionRegistryState::default()
@@ -408,16 +410,85 @@ fn parse_shared_registry_json(raw: &str) -> Result<SharedSessionRegistryState, S
     ))
 }
 
-fn open_lock_file_private(path: &Path) -> Result<std::fs::File, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
+fn read_private_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lien symbolique refusé",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "fichier régulier requis",
+        ));
     }
-    opts.open(path)
-        .map_err(|err| format!("ouverture verrou fichier partagé : {err}"))
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "taille maximale autorisée dépassée",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn open_lock_file_private(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .map_err(|err| format!("ouverture verrou fichier partagé : {err}"))?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(String::from(
+                "ouverture verrou fichier partagé : lien symbolique refusé",
+            ));
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|err| format!("ouverture verrou fichier partagé : {err}"))?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("métadonnées verrou fichier partagé : {err}"))?;
+    if !meta.is_file() {
+        return Err(String::from(
+            "verrou fichier partagé : fichier régulier requis",
+        ));
+    }
+    Ok(file)
 }
 
 fn write_private_bytes_atomic(path: &Path, payload: &[u8]) -> Result<(), String> {
@@ -467,7 +538,7 @@ struct PendingRevocationJournal {
 }
 
 fn read_pending_journal(path: &Path) -> Result<HashMap<String, i64>, String> {
-    match std::fs::read_to_string(path) {
+    match read_private_file_bounded(path, MAX_PENDING_JOURNAL_BYTES) {
         Ok(raw) => {
             let parsed: PendingRevocationJournal = serde_json::from_str(&raw)
                 .map_err(|err| format!("lecture journal révocations en attente : {err}"))?;
@@ -643,10 +714,19 @@ impl SessionStore {
         pending_revocations_file: Option<PathBuf>,
         clock_unix: SharedUnixClock,
     ) -> Self {
-        let initial_pending = pending_revocations_file
-            .as_deref()
-            .and_then(|p| read_pending_journal(p).ok())
-            .unwrap_or_default();
+        let initial_pending = match pending_revocations_file.as_deref() {
+            Some(p) => match read_pending_journal(p) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Journal local de révocations en attente illisible ou corrompu au démarrage"
+                    );
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        };
         let store = Self {
             ttl,
             idle_timeout,

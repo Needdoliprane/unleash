@@ -844,7 +844,67 @@ async fn t_astra_142_watch_runner_intervals_pause_modify_delete_dup_expired_curs
     });
     assert_eq!(del_state, "missing_or_hidden");
 
-    // 5) Réponse RateLimited (120 s) -> conserve cur-3, backoff compte respecté, pas de saut.
+    // 4b) Échec transitoire de read_document : le curseur NE doit PAS avancer et last_error_code est enregistré,
+    // puis le document est bien ingéré à la passe suivante sans perte silencieuse.
+    clock.advance(Duration::from_secs(65));
+    let t2b = clock.now_ms();
+    mock_state.docs_by_id.lock().unwrap().insert(
+        "gd-mod-1".to_owned(),
+        ("rev-4".to_owned(), b"watch payload v4".to_vec(), t2b),
+    );
+    mock_state
+        .change_pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(DocumentChangesPage {
+            changes: vec![doc_meta("gd-mod-1", "rev-4", t2b)],
+            tombstones: Vec::new(),
+            next_cursor: Some("cur-4".to_owned()),
+            has_more: false,
+            observed_at_ms: t2b,
+            filtered_out_of_scope_count: 0,
+        }));
+    *mock_state.next_read_err.lock().unwrap() = Some(ConnectorError::TransportUnavailable {
+        reason: "503 temporary read failure".to_owned(),
+    });
+    let s2_err = runner.poll_due_watches_once(&store, t2b).await.unwrap();
+    assert_eq!(s2_err.pages_committed, 0);
+    assert_eq!(s2_err.changes_applied, 0);
+    let (cur_after_read_err, last_err_after_read_err): (Option<String>, Option<String>) =
+        tokio::task::block_in_place(|| {
+            store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT provider_cursor, last_error_code FROM connector_watches WHERE watch_id = 'watch-142'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap()
+        });
+    assert_eq!(cur_after_read_err.as_deref(), Some("cur-3"));
+    assert!(last_err_after_read_err.is_some());
+
+    // Reprise après rétablissement de read_document : rev-4 ingéré et curseur avancé à cur-4.
+    clock.advance(Duration::from_secs(65));
+    let t2c = clock.now_ms();
+    mock_state
+        .change_pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(DocumentChangesPage {
+            changes: vec![doc_meta("gd-mod-1", "rev-4", t2c)],
+            tombstones: Vec::new(),
+            next_cursor: Some("cur-4".to_owned()),
+            has_more: false,
+            observed_at_ms: t2c,
+            filtered_out_of_scope_count: 0,
+        }));
+    let s2_ok = runner.poll_due_watches_once(&store, t2c).await.unwrap();
+    assert_eq!(s2_ok.pages_committed, 1);
+    assert_eq!(s2_ok.changes_applied, 1);
+
+    // 5) Réponse RateLimited (120 s) -> conserve cur-4, backoff compte respecté, pas de saut.
     clock.advance(Duration::from_secs(65));
     mock_state
         .change_pages
@@ -883,7 +943,7 @@ async fn t_astra_142_watch_runner_intervals_pause_modify_delete_dup_expired_curs
             })
             .unwrap()
     });
-    assert_eq!(cur_after_reopen.as_deref(), Some("cur-3"));
+    assert_eq!(cur_after_reopen.as_deref(), Some("cur-4"));
 
     let runner2 = make_runner(&mock_state);
     clock.advance(Duration::from_secs(120));

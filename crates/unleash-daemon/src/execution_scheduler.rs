@@ -62,17 +62,62 @@ pub trait CheckpointExecutorPort: Send + Sync {
     );
 }
 
-/// Adaptateur monotone par défaut du daemon pour le suivi des demandes de checkpoint
-/// dans l'incarnation courante (`ASTRA-033`).
+/// Adaptateur monotone par défaut du daemon pour le suivi des frontières sûres et des
+/// demandes de checkpoint dans l'incarnation courante (`ASTRA-033`).
 #[derive(Debug, Default)]
 pub struct DefaultCheckpointExecutorPort {
+    /// Frontières sûres effectivement observées par les exécuteurs actifs de cette incarnation.
+    safe_boundaries: Mutex<BTreeMap<ReservationId, ObservedSafeBoundary>>,
     /// Horodatages monotones en RAM des demandes remises dans cette époque exacte.
     delivered_at: Mutex<BTreeMap<(InvocationId, ReservationId, Uuid, DaemonEpoch), Instant>>,
+    /// Dernière demande de checkpoint remise par réservation dans l'époque courante.
+    delivered_requests: Mutex<BTreeMap<(ReservationId, Uuid, DaemonEpoch), CheckpointRequest>>,
+}
+
+impl DefaultCheckpointExecutorPort {
+    /// Enregistre une frontière sûre effectivement observée pour une réservation active.
+    pub fn report_safe_boundary(&self, boundary: ObservedSafeBoundary) {
+        let mut guard = self
+            .safe_boundaries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.insert(boundary.reservation_id, boundary);
+    }
+
+    /// Retire l'observation de frontière sûre à la sortie ou à la libération de l'exécuteur.
+    pub fn clear_safe_boundary(&self, reservation_id: ReservationId) {
+        let mut guard = self
+            .safe_boundaries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.remove(&reservation_id);
+    }
+
+    /// Retourne la demande de checkpoint remise à une réservation dans cette époque exacte.
+    #[must_use]
+    pub fn delivered_request_for(
+        &self,
+        reservation_id: ReservationId,
+        authority_generation: AuthorityGeneration,
+        daemon_epoch: DaemonEpoch,
+    ) -> Option<CheckpointRequest> {
+        let guard = self
+            .delivered_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&(reservation_id, authority_generation.as_uuid(), daemon_epoch))
+            .copied()
+    }
 }
 
 impl CheckpointExecutorPort for DefaultCheckpointExecutorPort {
     fn observe_safe_boundaries(&self) -> Vec<ObservedSafeBoundary> {
-        Vec::new()
+        let guard = self
+            .safe_boundaries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().cloned().collect()
     }
 
     fn observed_request_elapsed(
@@ -118,6 +163,19 @@ impl CheckpointExecutorPort for DefaultCheckpointExecutorPort {
                 continuation.daemon_epoch,
             ))
             .or_insert_with(Instant::now);
+        drop(guard);
+        let mut req_guard = self
+            .delivered_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = req_guard.insert(
+            (
+                request.target,
+                continuation.authority_generation.as_uuid(),
+                continuation.daemon_epoch,
+            ),
+            request,
+        );
     }
 }
 

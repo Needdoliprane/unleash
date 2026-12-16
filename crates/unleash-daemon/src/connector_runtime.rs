@@ -2397,16 +2397,21 @@ pub(crate) fn build_document_read_grant(
                 message: "fournisseur sans adaptateur DocumentConnector".to_owned(),
             }
         })?;
-    let token = runtime
-        .get_valid_cached_token(
-            &account.connector_account_id,
-            account.auth_generation,
-            now_ms,
-        )
-        .map_or_else(
-            || ConnectorSecret::new("runtime-connector-grant"),
-            |(secret, _, _)| secret,
-        );
+    let token = if let Some((secret, _, _)) = runtime.get_valid_cached_token(
+        &account.connector_account_id,
+        account.auth_generation,
+        now_ms,
+    ) {
+        secret
+    } else if runtime.config.document_connectors.contains_key(&provider) {
+        // Double injectable explicite configuré sur le runtime sans jeton OAuth mis en cache.
+        ConnectorSecret::new("injected-document-connector-grant")
+    } else {
+        return Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::ConnectorAuthRequired),
+            message: "aucun jeton OAuth valide en cache pour ce compte connecteur".to_owned(),
+        });
+    };
     let scopes: std::collections::BTreeSet<String> =
         account.consented_scopes.iter().cloned().collect();
     let mut grant = ConnectorGrant::new(
@@ -2505,6 +2510,49 @@ impl ConnectorWatchRunner {
         Self {
             registry: ConnectorRuntimeRegistry::new(config),
         }
+    }
+
+    /// Démarre la boucle périodique de surveillance documentaire liée au cycle de vie du daemon (`ASTRA-142`).
+    ///
+    /// Partage le `ConnectorRuntimeRegistry` (et son cache OAuth) de `state` et s'arrête proprement
+    /// dès réception de `stop_rx` ou sortie du mode `Ready`.
+    pub(crate) fn spawn_watch_scheduler(
+        state: std::sync::Weak<DaemonRuntimeState>,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let Some(runtime_state) = state.upgrade() else {
+                            break;
+                        };
+                        if runtime_state.current_mode() != unleash_domain::DaemonMode::Ready {
+                            continue;
+                        }
+                        let registry = runtime_for_state(&runtime_state);
+                        let now_ms = TimestampMs::new(chrono::Utc::now().timestamp_millis());
+                        if let Err(err) =
+                            poll_due_watches_with_registry(&runtime_state.store, &registry, now_ms)
+                                .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "Passe périodique de surveillance documentaire F013 en échec transitoire"
+                            );
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// Exécute une passe bornée sur toutes les surveillances actives dues à `now_ms` (`ASTRA-142`).
@@ -2683,7 +2731,7 @@ async fn poll_single_watch(
             }
         };
 
-        let changes = collect_watch_page_changes(
+        let changes = match collect_watch_page_changes(
             store,
             &*connector,
             &grant,
@@ -2692,7 +2740,16 @@ async fn poll_single_watch(
             container_id.as_deref(),
             &page,
         )
-        .await?;
+        .await
+        {
+            Ok(changes) => changes,
+            Err(WatchPageReadError::Connector(err)) => {
+                handle_watch_list_changes_error(store, registry, &watch, now_ms, &err, summary)
+                    .await;
+                return Ok(());
+            }
+            Err(WatchPageReadError::Store(err)) => return Err(err),
+        };
         let cycle_completed = !page.has_more;
         let next_cursor = page.next_cursor.or_else(|| watch.provider_cursor.clone());
         let page_commit = unleash_store::connectors::WatchPollPageCommitRequest {
@@ -2726,6 +2783,11 @@ async fn poll_single_watch(
     Ok(())
 }
 
+enum WatchPageReadError {
+    Connector(ConnectorError),
+    Store(StoreError),
+}
+
 async fn collect_watch_page_changes(
     store: &Arc<UnleashStore>,
     connector: &dyn unleash_connectors::DocumentConnector,
@@ -2734,7 +2796,7 @@ async fn collect_watch_page_changes(
     root_id: &str,
     container_id: Option<&str>,
     page: &unleash_connectors::DocumentChangesPage,
-) -> Result<Vec<unleash_store::connectors::WatchPageChangeSpec>, StoreError> {
+) -> Result<Vec<unleash_store::connectors::WatchPageChangeSpec>, WatchPageReadError> {
     let mut specs = Vec::new();
     for meta in &page.changes {
         let rev_ref = meta
@@ -2747,7 +2809,8 @@ async fn collect_watch_page_changes(
         if run_store_blocking(store, move |s| {
             s.has_connector_resource_revision(&acc_owned, &obj_owned, &rev_owned)
         })
-        .await?
+        .await
+        .map_err(WatchPageReadError::Store)?
         {
             continue;
         }
@@ -2761,9 +2824,10 @@ async fn collect_watch_page_changes(
             expected_revision: meta.remote_revision_or_etag.clone(),
             max_bytes: MAX_WATCH_READ_BYTES,
         };
-        let Ok(payload) = connector.read_document(grant, read_req).await else {
-            continue;
-        };
+        let payload = connector
+            .read_document(grant, read_req)
+            .await
+            .map_err(WatchPageReadError::Connector)?;
         let media = payload
             .metadata
             .mime_type
@@ -2774,7 +2838,8 @@ async fn collect_watch_page_changes(
         let (content_hash, byte_count) = run_store_blocking(store, move |s| {
             publish_connector_document_object(&s, &content_bytes, &media, &owner_id)
         })
-        .await?;
+        .await
+        .map_err(WatchPageReadError::Store)?;
         let cap_consistency = map_capture_consistency(
             payload.provenance.capture_consistency,
             !payload.partial_capture_warnings.is_empty(),

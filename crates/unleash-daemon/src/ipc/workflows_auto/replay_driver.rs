@@ -1067,6 +1067,7 @@ struct DurableReplayPort<'a> {
     loop_next_index: HashMap<String, u64>,
     loop_batch_start: HashMap<String, u64>,
     loop_data_revision_refs: HashMap<String, String>,
+    loop_last_results_ref: HashMap<String, String>,
     project_id: ProjectId,
     reconciliation_inputs: Option<MechanicalAutomationInputs>,
     reconciliation_nodes: BTreeMap<String, ActionNode>,
@@ -1120,6 +1121,7 @@ impl<'a> DurableReplayPort<'a> {
         let mut loop_next_index = HashMap::new();
         let mut loop_batch_start = HashMap::new();
         let mut loop_data_revision_refs = HashMap::new();
+        let mut loop_last_results_ref = HashMap::new();
         for c in &state.cursors {
             let _ =
                 loop_next_index.insert(c.loop_id.clone(), u64::try_from(c.next_index).unwrap_or(0));
@@ -1127,6 +1129,9 @@ impl<'a> DurableReplayPort<'a> {
                 .insert(c.loop_id.clone(), u64::try_from(c.batch_start).unwrap_or(0));
             if let Some(ref rev_ref) = c.data_revision_ref {
                 let _ = loop_data_revision_refs.insert(c.loop_id.clone(), rev_ref.clone());
+            }
+            if let Some(ref res_ref) = c.item_results_ref {
+                let _ = loop_last_results_ref.insert(c.loop_id.clone(), res_ref.clone());
             }
         }
         let mut confirmed_keys = HashSet::new();
@@ -1158,6 +1163,7 @@ impl<'a> DurableReplayPort<'a> {
             loop_next_index,
             loop_batch_start,
             loop_data_revision_refs,
+            loop_last_results_ref,
             project_id: state.project_id,
             reconciliation_inputs: state.automation.clone(),
             reconciliation_nodes,
@@ -1515,6 +1521,11 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         batch_results: &[Value],
     ) -> Result<Option<String>, AutomationError> {
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
+        if let Some(&cur_next) = self.loop_next_index.get(loop_activation_key)
+            && idx_u64 < cur_next
+        {
+            return Ok(self.loop_last_results_ref.get(loop_activation_key).cloned());
+        }
         let data_rev_ref = self
             .loop_data_revision_refs
             .get(loop_activation_key)
@@ -1541,6 +1552,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 batch_results,
             );
         let (item_results_ref, cursor_opt) = self.check_interrupted_on_err(pub_res)?;
+        let _ = self
+            .loop_last_results_ref
+            .insert(loop_activation_key.to_owned(), item_results_ref.clone());
         if let Some(cursor) = cursor_opt {
             let _ = self
                 .loop_next_index

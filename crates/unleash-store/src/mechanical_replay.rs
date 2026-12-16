@@ -1724,93 +1724,16 @@ impl UnleashStore {
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            if daemon.mode != DaemonMode::Ready {
-                return Err(StoreError::RecoveryInProgress(
-                    "résolution need_evidence refusée hors mode ready".to_owned(),
-                ));
-            }
-            if daemon.daemon_epoch != expected_daemon_epoch {
-                return Err(StoreError::StaleFence {
-                    message: format!(
-                        "époque divergente pour résolution need_evidence (attendu {}, courant {})",
-                        expected_daemon_epoch.as_u64(),
-                        daemon.daemon_epoch.as_u64()
-                    ),
-                });
-            }
-            require_live_replay(tx, run_id, now)?;
-            let run_str = run_id.to_string();
-            let (run_state, run_rev, def_hash_s, proj_s): (String, i64, String, String) = tx
-                .query_row(
-                    "SELECT r.state, r.revision, v.content_hash, m.project_id
-                     FROM workflow_runs r
-                     JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
-                     JOIN missions m ON m.mission_id = r.mission_id
-                     WHERE r.run_id = ?1",
-                    [&run_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
-            if parse_hash(&def_hash_s)? != expected_definition_hash {
-                return Err(invalid(
-                    "empreinte de définition divergente lors de la résolution need_evidence",
-                ));
-            }
-            let (step_id, step_state): (String, String) = tx
-                .query_row(
-                    "SELECT step_id, state FROM step_instances WHERE run_id = ?1 ORDER BY rowid ASC LIMIT 1",
-                    [&run_str],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::NotFound(format!("étape introuvable pour run {run_id}")))?;
-            if run_state != "blocked" || step_state != "waiting_evidence" {
-                return Err(invalid(&format!(
-                    "résolution need_evidence exige run=blocked et step=waiting_evidence (observé {run_state}/{step_state})"
-                )));
-            }
-            let running = transition_run(
-                RunState::Blocked,
-                RunEvent::ResolveBlock {
-                    resolved_guard: None,
-                    pause_requested: false,
-                },
-            )?;
-            let next_run_rev = Revision::new(u64::try_from(run_rev).unwrap_or(0).saturating_add(1));
-            tx.execute(
-                "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
-                params![
-                    running.to_string(),
-                    i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
-                    &run_str,
-                ],
-            )?;
-            tx.execute(
-                "UPDATE step_instances SET state = 'ready', revision = revision + 1 WHERE step_id = ?1",
-                [&step_id],
-            )?;
-            let project: ProjectId = proj_s.parse()?;
-            let cursor = append_internal_event(
+            tx_resolve_mechanical_replay_need_evidence(
                 tx,
                 &cfg,
                 &daemon,
                 now,
-                AggregateKind::WorkflowRun.as_str(),
-                run_id.as_uuid(),
-                next_run_rev,
-                Some(project),
-                "RunEvidenceResolved",
-                &json!({
-                    "run_id": run_id,
-                    "step_id": step_id,
-                    "definition_hash": expected_definition_hash.as_prefixed_str(),
-                    "daemon_epoch": daemon.daemon_epoch.as_u64(),
-                    "admitted_facts": Value::Object(admitted_facts),
-                }),
-            )?;
-            let _ = tx_requeue_worker_for_run(tx, &cfg, &daemon, now, run_id)?;
-            Ok(cursor)
+                run_id,
+                expected_definition_hash,
+                expected_daemon_epoch,
+                admitted_facts,
+            )
         })
     }
 
@@ -6084,6 +6007,109 @@ fn invalid(msg: &str) -> StoreError {
         reason: None,
         message: msg.to_owned(),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Helper transactionnel interne partagé entre resolve_mechanical_replay_need_evidence et AcceptStep"
+)]
+pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &crate::commands::DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    expected_definition_hash: Sha256Digest,
+    expected_daemon_epoch: DaemonEpoch,
+    admitted_facts: serde_json::Map<String, Value>,
+) -> Result<EventCursor, StoreError> {
+    if daemon.mode != DaemonMode::Ready {
+        return Err(StoreError::RecoveryInProgress(
+            "résolution need_evidence refusée hors mode ready".to_owned(),
+        ));
+    }
+    if daemon.daemon_epoch != expected_daemon_epoch {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "époque divergente pour résolution need_evidence (attendu {}, courant {})",
+                expected_daemon_epoch.as_u64(),
+                daemon.daemon_epoch.as_u64()
+            ),
+        });
+    }
+    require_live_replay(tx, run_id, now)?;
+    let run_str = run_id.to_string();
+    let (run_state, run_rev, def_hash_s, proj_s): (String, i64, String, String) = tx
+        .query_row(
+            "SELECT r.state, r.revision, v.content_hash, m.project_id
+             FROM workflow_runs r
+             JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE r.run_id = ?1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+    if parse_hash(&def_hash_s)? != expected_definition_hash {
+        return Err(invalid(
+            "empreinte de définition divergente lors de la résolution need_evidence",
+        ));
+    }
+    let (step_id, step_state): (String, String) = tx
+        .query_row(
+            "SELECT step_id, state FROM step_instances WHERE run_id = ?1 ORDER BY rowid ASC LIMIT 1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("étape introuvable pour run {run_id}")))?;
+    if run_state != "blocked" || step_state != "waiting_evidence" {
+        return Err(invalid(&format!(
+            "résolution need_evidence exige run=blocked et step=waiting_evidence (observé {run_state}/{step_state})"
+        )));
+    }
+    let running = transition_run(
+        RunState::Blocked,
+        RunEvent::ResolveBlock {
+            resolved_guard: None,
+            pause_requested: false,
+        },
+    )?;
+    let next_run_rev = Revision::new(u64::try_from(run_rev).unwrap_or(0).saturating_add(1));
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
+        params![
+            running.to_string(),
+            i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+            &run_str,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE step_instances SET state = 'ready', revision = revision + 1 WHERE step_id = ?1",
+        [&step_id],
+    )?;
+    let project: ProjectId = proj_s.parse()?;
+    let cursor = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        run_id.as_uuid(),
+        next_run_rev,
+        Some(project),
+        "RunEvidenceResolved",
+        &json!({
+            "run_id": run_id,
+            "step_id": step_id,
+            "definition_hash": expected_definition_hash.as_prefixed_str(),
+            "daemon_epoch": daemon.daemon_epoch.as_u64(),
+            "admitted_facts": Value::Object(admitted_facts),
+        }),
+    )?;
+    let _ = tx_requeue_worker_for_run(tx, cfg, daemon, now, run_id)?;
+    Ok(cursor)
 }
 
 /// Retained exact outputs; absence never reconstructs a business result from an action status.

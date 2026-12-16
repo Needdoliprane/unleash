@@ -18,13 +18,16 @@ use unleash_store::{
 };
 
 use crate::config::ExecutionVersionsAvailability;
-use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+use crate::execution_scheduler::{
+    DefaultCheckpointExecutorPort, ExecutionSchedulingInputs, ObservedSafeBoundary,
+    schedule_invocation_execution,
+};
 use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{
     InvocationWorkerStep, OutputCollection, WorkerEventSink, WorkerLaunchError,
     prepare_invocation_worker,
 };
-use unleash_scheduler::Decision;
+use unleash_scheduler::{CheckpointEligibility, Decision};
 
 /// Contrôleur des workers d'invocation d'une incarnation du daemon.
 ///
@@ -37,6 +40,7 @@ pub(crate) struct ManagedWorkers(Arc<WorkerSet>);
 struct WorkerSet {
     tasks: Mutex<WorkerTasks>,
     wakeup: SchedulerWakeup,
+    checkpoint_port: Arc<DefaultCheckpointExecutorPort>,
     event_sink: OnceLock<WorkerEventSink>,
     supported_execution_versions: OnceLock<ExecutionVersionsAvailability>,
 }
@@ -88,6 +92,11 @@ impl ManagedWorkers {
         &self.0.wakeup
     }
 
+    /// Port monotone de frontières sûres et de demandes de checkpoint partagé par l'incarnation (`ASTRA-033`).
+    pub(crate) fn checkpoint_port(&self) -> Arc<DefaultCheckpointExecutorPort> {
+        Arc::clone(&self.0.checkpoint_port)
+    }
+
     /// Lie le puits de publication d'événements et de réveil ordonnanceur.
     pub(crate) fn bind_event_sink(&self, sink: WorkerEventSink) {
         crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
@@ -125,6 +134,7 @@ impl ManagedWorkers {
         let executable = executable.to_path_buf();
         let event_sink = self.event_sink();
         let versions = self.supported_execution_versions();
+        let checkpoint_port = self.checkpoint_port();
         self.track(&gate, move |reply| {
             run_worker(
                 store,
@@ -133,6 +143,7 @@ impl ManagedWorkers {
                 draining,
                 event_sink,
                 versions,
+                checkpoint_port,
                 move |start| {
                     let _ = reply.send(start);
                 },
@@ -184,6 +195,7 @@ impl ManagedWorkers {
         let executable = executable.to_path_buf();
         let event_sink = self.event_sink();
         let versions = self.supported_execution_versions();
+        let checkpoint_port = self.checkpoint_port();
         self.track(&gate, move |reply| async move {
             if *draining.borrow() {
                 let _ = reply.send(Err(WorkerLaunchError::Draining));
@@ -215,6 +227,7 @@ impl ManagedWorkers {
                 draining,
                 event_sink,
                 versions,
+                checkpoint_port,
                 move |start| {
                     let _ = reply.send(Ok(InvocationWorkerStep::Admitted { admission, start }));
                 },
@@ -260,6 +273,32 @@ impl ManagedWorkers {
     }
 }
 
+struct ActiveSafeBoundaryGuard {
+    port: Arc<DefaultCheckpointExecutorPort>,
+    reservation_id: unleash_domain::ReservationId,
+}
+
+impl ActiveSafeBoundaryGuard {
+    fn register(port: Arc<DefaultCheckpointExecutorPort>, boundary: ObservedSafeBoundary) -> Self {
+        let reservation_id = boundary.reservation_id;
+        port.report_safe_boundary(boundary);
+        Self {
+            port,
+            reservation_id,
+        }
+    }
+}
+
+impl Drop for ActiveSafeBoundaryGuard {
+    fn drop(&mut self) {
+        self.port.clear_safe_boundary(self.reservation_id);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Cycle de vie complet d'un worker d'invocation avec observation de frontière sûre"
+)]
 async fn run_worker(
     store: Arc<UnleashStore>,
     admission: AdmissionCommit,
@@ -267,12 +306,20 @@ async fn run_worker(
     mut draining: watch::Receiver<bool>,
     event_sink: Option<WorkerEventSink>,
     supported_execution_versions: ExecutionVersionsAvailability,
+    checkpoint_port: Arc<DefaultCheckpointExecutorPort>,
     report: impl FnOnce(Result<Started, WorkerLaunchError>),
 ) -> Result<(), WorkerLaunchError> {
     if *draining.borrow() {
         report(Err(WorkerLaunchError::Draining));
         return Ok(());
     }
+    let observed_boundary = ObservedSafeBoundary {
+        reservation_id: admission.reservation_id,
+        authority_generation: admission.lease.authority_generation,
+        daemon_epoch: admission.lease.daemon_epoch,
+        fence: admission.lease.fence,
+        eligibility: CheckpointEligibility::SafeBoundary,
+    };
     let invocation_id = match admission.unit {
         AdmissionUnit::Invocation(inv_id) => Some(inv_id),
         _ => None,
@@ -331,6 +378,8 @@ async fn run_worker(
             return report_start_error(report, error);
         }
     };
+    let _safe_boundary_guard =
+        ActiveSafeBoundaryGuard::register(checkpoint_port, observed_boundary);
     let start_cursor = worker.start_cursor();
     if let Some(sink) = sink_for_settlement.as_ref() {
         sink.publish_admitted_step(&store, admission_cursor, Ok(start_cursor))

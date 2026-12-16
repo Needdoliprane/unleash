@@ -1563,8 +1563,19 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 caller: node.id().as_str().to_owned(),
             }),
         };
-        self.action_port
-            .on_node_completed(node.id().as_str(), res.is_ok());
+        let empty_root_for_each = matches!(node.kind(), NodeKind::ForEach(_))
+            && matches!(frame, ExecutionFrame::Root)
+            && self.is_root_for_each
+            && res
+                .as_ref()
+                .ok()
+                .and_then(|v| v.pointer("/outputs/item_count"))
+                .and_then(Value::as_u64)
+                == Some(0);
+        if !empty_root_for_each {
+            self.action_port
+                .on_node_completed(node.id().as_str(), res.is_ok());
+        }
         res
     }
 

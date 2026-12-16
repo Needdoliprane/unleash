@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use crate::broker_activity::{BrokerActivity, BrokerActivityGuard};
 use crate::execution_scheduler::{
-    CheckpointExecutorPort, DefaultCheckpointExecutorPort, ExecutionSchedulingInputs,
-    consume_checkpoint_proposal, populate_checkpoint_inputs, schedule_prepared_invocations,
+    CheckpointExecutorPort, ExecutionSchedulingInputs, consume_checkpoint_proposal,
+    populate_checkpoint_inputs, schedule_prepared_invocations,
 };
 use crate::ipc::DaemonRuntimeState;
 use crate::managed_workers::{ManagedWorkers, ScheduledTurn};
@@ -608,7 +608,7 @@ impl DaemonRuntimeState {
                 subscriptions: Arc::clone(&self.subscriptions),
                 last_published_seq: Arc::clone(&self.last_published_seq),
                 activity: Arc::clone(&self.broker_activity),
-                checkpoint_port: Arc::new(DefaultCheckpointExecutorPort::default()),
+                checkpoint_port: self.invocation_workers.checkpoint_port(),
                 draining: self.drain_started_tx.subscribe(),
                 mode: Arc::clone(&self.mode),
                 unusable_reported: None,
@@ -1337,7 +1337,9 @@ mod tests {
             draining,
             mode: Arc::new(RwLock::new(DaemonMode::Ready)),
             unusable_reported: None,
-            checkpoint_port: Arc::new(super::DefaultCheckpointExecutorPort::default()),
+            checkpoint_port: Arc::new(
+                crate::execution_scheduler::DefaultCheckpointExecutorPort::default(),
+            ),
         };
 
         verify_continuation_unknown_case(&store, &task, &mut sub, &last_published_seq, admission_1)

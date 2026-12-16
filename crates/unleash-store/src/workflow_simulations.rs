@@ -639,6 +639,106 @@ impl UnleashStore {
         })
     }
 
+    /// Variante atomique de [`Self::accept_step_with`] pour résoudre une suspension intermédiaire
+    /// `NeedEvidence` sur un run mécanique (`ASTRA-034`) dans la même transaction que la décision
+    /// `AcceptStep`, en contrôlant l'empreinte de définition et l'époque courante, en publiant
+    /// `RunEvidenceResolved` sans muter les entrées épinglées et en remettant le worker en file.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::accept_step_with`] ou
+    /// [`Self::resolve_mechanical_replay_need_evidence`].
+    pub fn accept_step_and_resolve_mechanical_need_evidence(
+        &self,
+        req: AcceptStepRequest,
+        expected_definition_hash: Sha256Digest,
+        expected_daemon_epoch: unleash_domain::DaemonEpoch,
+        admitted_facts: serde_json::Map<String, Value>,
+        progress_policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
+    ) -> Result<StepDecisionCommit, StoreError> {
+        require_non_empty(&req.decision_id, "decision_id")?;
+        require_non_empty(&req.decided_by_principal_id, "decided_by_principal_id")?;
+        require_non_empty(&req.reason, "reason")?;
+        let digest =
+            compute_idempotent_command_digest("AcceptStep", req.authority_generation, &req)?;
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
+                let decision = read_domain_decision_conn(tx, &req.decision_id)?;
+                let (state, rev) = read_step_state_and_rev(tx, req.step_id)?;
+                return Ok(StepDecisionCommit {
+                    decision,
+                    step_id: req.step_id,
+                    step_state: state,
+                    step_revision: rev,
+                    receipt,
+                    replayed: true,
+                    extra_event_cursors: Vec::new(),
+                });
+            }
+            ensure_command_write_mode(&daemon)?;
+            require_active_principal_tx(tx, &req.decided_by_principal_id)?;
+            let step_ctx = load_step_context_tx(tx, req.step_id)?;
+            ensure_scope_not_frozen_tx(tx, Some(step_ctx.project_id), None, Some(step_ctx.run_id))?;
+            ensure_run_allows_step_decision(step_ctx.run_id, step_ctx.run_state)?;
+            if step_ctx.revision != req.expected_step_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: step_ctx.revision,
+                    expected_revision: req.expected_step_revision,
+                    command_id: Some(req.command_id),
+                });
+            }
+            ensure_no_unknown_actions_for_step_tx(tx, req.step_id)?;
+            let resolved_cursor =
+                crate::mechanical_replay::tx_resolve_mechanical_replay_need_evidence(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    step_ctx.run_id,
+                    expected_definition_hash,
+                    expected_daemon_epoch,
+                    admitted_facts,
+                )?;
+            let mut commit = persist_step_decision_tx(
+                tx,
+                &cfg,
+                &daemon,
+                now,
+                &StepDecisionWrite {
+                    actor_id: &req.actor_id,
+                    command_id: req.command_id,
+                    request_id: req.request_id,
+                    command_type: "AcceptStep",
+                    event_type: "StepAccepted",
+                    decision_kind: "accept_step",
+                    verdict: "accepted",
+                    decision_id: &req.decision_id,
+                    step_id: req.step_id,
+                    step_ctx: &step_ctx,
+                    target_state: StepState::Ready,
+                    expected_step_revision: req.expected_step_revision,
+                    decided_by_principal_id: &req.decided_by_principal_id,
+                    owner_epoch: req.owner_epoch,
+                    evidence_bundle_id: req.evidence_bundle_id.as_deref(),
+                    reason: &req.reason,
+                    payload: &req.payload,
+                    command_digest: digest,
+                },
+                progress_policy,
+            )?;
+            commit.extra_event_cursors.push(resolved_cursor);
+            Ok(commit)
+        })
+    }
+
     /// Enregistre une demande de correction (`RequestCorrection`) dans `domain_decisions`
     /// et bascule l'étape vers `blocked` (si non déjà bloquée).
     ///
