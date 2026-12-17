@@ -1,7 +1,13 @@
 # OVPT Unleash — Rapport Exécutif de Certification V1 (`V1 Sign-Off Report`)
 
-**Date** : `2026-12-16T22:02:00Z` · **Mandats** : Mandat Actif 76 (`g0043`, PR #12 `20914951`) + Mandat Actif 79 (`g0044`, PR #13 `8479b927`, `BARB-008` + 5 `ABSENT_REJEU`) + Mandat Actif 83 (`g0045`, PR #14 `3944a34e` : `PREC-003/013/014` + `OPUS-031` Phase 2 `U1`/`U2` + ré-audit `ASTRA-030`, revue indépendante `m83-verifier` **`SIGN-OFF PASS`**) · **Image OCI qualifiée** : `sha-3944a34e` (`F = sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28`)  
-**Documents liés** : [Matrice de Clôture Audits (63/63)](audit-closure-matrix.md) · [Guide de Recette Express Louis (10 min)](QUICK_TEST_V1.md) · [Déploiement HA](deployment-ha.md)
+**Date** : `2026-12-17T02:26:00Z` · **Mandats** : Mandat Actif 76 (`g0043`) + Mandat Actif 79 (`g0044`, `BARB-008`) + Mandat Actif 83 (`g0045`, `PREC-003/013/014` + `OPUS-031 U1/U2`) + **Mandat Actif 86 (`g0046`, PR #15 en cours : `RES-014` + `BUG-M86-01` + `ASTRA-030` C12 + `Obs-M76-05` + `CVE-2026-150246` + campagne 1080p Zéro Triche `56/56`)** · **Image OCI déployée courante** : `sha-3944a34e` (`F = sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28` — nouvel index `F_m86` en attente de `container-image` post-PR #15)  
+**Documents liés** : [Matrice de Clôture Audits (63/63 + M86)](audit-closure-matrix.md) · [Guide de Recette Express Louis (10 min)](QUICK_TEST_V1.md) · [Déploiement HA](deployment-ha.md)
+
+> [!WARNING]
+> **Clé API tierce manquante sur le poste (Mandat Actif 86 — Escalade Honnête, Zéro Mock)** :
+> - **`OPENROUTER_API_KEY` est absente** des fichiers `.env` locaux autorisés (seules les clés OpenAI et Anthropic sont présentes en RAM). Conformément au Mandat 86 §0 & §2B.1, aucun mock n'a été substitué : la **Démo 49** prouve la configuration complète d'OpenRouter (`https://openrouter.ai/api/v1`) dans l'UI, le **rejet réel HTTP `401` / auth** avec une clé volontairement invalide, puis la bascule vers un 3e fournisseur fonctionnel (**Ollama `smollm2:135m`** + contrôle `/v1/chat/completions`). Fournir `OPENROUTER_API_KEY` si vous souhaitez rejouer un appel cloud OpenRouter direct.
+> - **Langue de l'interface V1** : `apps/gui-renderer` est **100 % française native** en V1 (aucun sous-système i18n EN dans `src/` ; l'internationalisation EN est prévue post-V1).
+> - **Podman local** : `podman version 6.2.0` (`podman-machine-default`, `libkrun`) s'exécute en **`rootless=false`, `arch=arm64`**, consigné honnêtement dans la matrice de déploiement.
 
 ---
 
@@ -52,7 +58,7 @@ Catalogue complet (`53/53` vidéos, `HIGHLIGHT_REEL_1080p.mp4` `23` clips / `182
 
 ## 5. Notes Non Bloquantes Consignées pour `v1.0.1`
 
-- **UI/UX (`Obs-M76-01..05`)** : (1) francisation résiduelle `draft`/`warning` + détail daemon PTY dans *Alertes* Overview ; (2) rendu Markdown enrichi dans la modale opt-in `AiLogicAssistModal` (marqueurs `### `) ; (3) libellé *Relais AIFM C14* → *Relais IA AIFM* ; (4) sélecteur de comparaison *Rapports* sans préfixe hexadécimal court ; (5) alignement de la page HTML statique d'erreur OIDC `403` (`OIDC_ERROR_PAGE_CSS` dans `crates/unleash-web/src/server.rs`, actuellement `#0f766e` / `#f6f7f9`) sur la charte OVPT `#FAFAF8` / `#161714` / `#E2F471`.
+- **UI/UX (`Obs-M76-01..04`)** : (1) francisation résiduelle `draft`/`warning` + détail daemon PTY dans *Alertes* Overview ; (2) rendu Markdown enrichi dans la modale opt-in `AiLogicAssistModal` (marqueurs `### `) ; (3) libellé *Relais AIFM C14* → *Relais IA AIFM* ; (4) sélecteur de comparaison *Rapports* sans préfixe hexadécimal court. *(Note : **`Obs-M76-05`** — alignement `OIDC_ERROR_PAGE_CSS` sur la charte OVPT §0 — est **CLOS** en Mandat 86, commit `5d8ea0ca`.)*
 - **Tests moteur** : promouvoir le scénario live `1 000` items (interruption + reprise à froid) en test d'intégration permanent dans `crates/unleash-daemon/tests/`.
 
 ---
