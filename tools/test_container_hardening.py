@@ -749,7 +749,17 @@ class ContainerHardeningTests(unittest.TestCase):
                 vols = {v["name"]: v for v in pod_spec.get("volumes", [])}
                 self.assertEqual(vols["unleashd-llm-tls-ram"]["emptyDir"]["medium"], "Memory")
             else:
-                self.assertNotIn("unleashd-llm-tls-ram", patch_text.split("- name: unleash-web", 1)[1].split("volumes:", 1)[0])
+                patch_code = "\n".join(ln for ln in patch_text.splitlines() if not ln.lstrip().startswith("#"))
+                web_block = patch_code.split("- name: unleash-web", 1)[1].split("volumes:", 1)[0]
+                for forbidden in (
+                    "unleashd-llm-tls-ram",
+                    "local-llm-tls-src",
+                    "unleash-airgap-config",
+                    "unleash-data",
+                    "unleash-local",
+                    "oidc-secret-src",
+                ):
+                    self.assertNotIn(forbidden, web_block)
             for fname in ("provider-nemotron.json", "settings-airgap.json", "bootstrap-airgap-provider.sh", "networkpolicy-airgap.yaml"):
                 self.assertEqual(
                     (dev_dir / fname).read_bytes(),
