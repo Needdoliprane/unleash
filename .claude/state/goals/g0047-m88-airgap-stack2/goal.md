@@ -1,6 +1,6 @@
 # g0047-m88-airgap-stack2 — Mandat Actif 88 : Stack 2 « Airgap B2B » 100 % Isolée (`unleash-airgap` DEV & QA, `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-17T06:42:02Z par l'utilisateur ; outil : Antigravity (`/goal /boost`)
 - Branche : `feat/airgap-stack2-local-llm` ; base : `dev@f90d4a63ea1070205f10105300c2932ec68f927c`
 - Worktree : `.claude/worktrees/g0047-m88-airgap`
@@ -21,12 +21,12 @@
 - [x] **Portes locales & CI NAS + Mono-Build OCI `ASTRA-120` (`DEV == QA`, `0C/0H`)** :
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-features --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo deny check`, tests Python `tools/`, `validate.py`, `generate_sbom.py --check-spdx --check`.
   - Préservation des 8 invariants `CI_RUNS_ON` (`0` modification `.github/workflows/`), index OCI unique `F_m88` `0C/0H` fixable Docker Scout, miroité bit-à-bit sur Harbor DEV.
-- [ ] **Qualification Live DEV & QA (`unleash-airgap`) + Non-régression Stack 1 Cloud (`unleash`)** :
+- [x] **Qualification Live DEV & QA (`unleash-airgap`) + Non-régression Stack 1 Cloud (`unleash`)** :
   - OIDC PKCE `S256` (`unleash-airgap.{dev,qa}.k8s.home.arpa`), RBAC `403`, isolation cross-stack des cookies (`unleash-airgap` ≠ `unleash`), logs NDJSON `100 %` (`0` secret).
   - Preuve live `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` (mTLS `ovtp-local-llm:8443`) : inventaire `/v1/models`, sonde `generation_probe`, conversation streaming + workflow multi-étapes (génération + étape déterministe/outil), latence et tokens consignés, isolation egress (`api.openai.com`, `huggingface.co`, `openrouter.ai`, `engine-v1.ovpt-aifm:8447` bloqués).
   - Contrôle corrélé `ovpt-aifm-airgap ↔ ai-guard-airgap ↔ unleash-airgap` (digests réels, NetPols, escalade honnête si un digest partenaire comme `AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST` reste ancien).
   - Non-régression complète sur Stack 1 Cloud DEV & QA (`namespace: unleash` intact, `F_m86`, `0` restart).
-- [ ] **Documentation, revue indépendante, merge `dev` → `main` & nettoyage Git** :
+- [x] **Documentation, revue indépendante, merge `dev` → `main` & nettoyage Git** :
   - Mise à jour `deploy/k8s/README.md`, `README.md`, `docs/deployment.md`, `docs/providers.md`, `docs/QUICK_TEST_V1.md`, `HANDOFF.md`, `.claude/state/current-state.md`.
   - Revue lecture seule indépendante (`research`).
   - PR → `dev` (`--delete-branch`), promotion `--ff-only` `dev → main`, suppression branche locale + worktree + `git fetch --prune`, `0` tag `v*`.

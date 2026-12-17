@@ -668,10 +668,18 @@ def verify_egress_isolation(homelab_dir: Path, env: str, probe_image: str | None
                 assert "ipBlock" not in peer, f"[{env}] {np_name} has ipBlock egress: {peer}"
 
     if not probe_image:
-        probe_image = base.kubectl(
-            homelab_dir, env, "-n", "ovpt-aifm-airgap", "get", "deploy", "c14-gateway",
-            "-o", "jsonpath={.spec.template.spec.containers[0].image}",
-        ).stdout.strip()
+        if env == "qa":
+            # QA `unleash-airgap` intentionally has zero imagePullSecrets; `c14-gateway` uses a
+            # private Docker Hub repo, so default to a public digest-pinned Python 3.12 image.
+            probe_image = (
+                "docker.io/library/python:3.12-slim"
+                "@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+            )
+        else:
+            probe_image = base.kubectl(
+                homelab_dir, env, "-n", "ovpt-aifm-airgap", "get", "deploy", "c14-gateway",
+                "-o", "jsonpath={.spec.template.spec.containers[0].image}",
+            ).stdout.strip()
     assert "@sha256:" in probe_image, f"probe image must be pinned by digest: {probe_image}"
 
     inner_py = r'''

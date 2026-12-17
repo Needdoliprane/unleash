@@ -55,3 +55,24 @@
   - **Logout & logs** : `Clear-Site-Data`, ancien cookie rejeté (`401`), NDJSON `unleashd=37`, `unleash-web=74`, `invalid=0`, `leaks=0`.
   - **Non-régression Stack 1 Cloud DEV** : `unleash-7498f45b89-4c4mj`, `F_m86 = sha256:afc1f708…`, `restarts=0`, HTTPS 200.
   - **Partenaires airgap DEV** : `ovtp-local-llm` (`2` pods Running), `ovpt-aifm-airgap` (`13` pods Running ; note hors périmètre : `AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST=sha256:f0663157…` sur `engine-v1` et `c12-orchestrator`), `ai-guard-airgap` (`3` pods Running).
+
+## 2026-12-17T11:18Z — Merge PR #16, qualification live QA 100 % PASS (`--compare-dev`) & clôture
+
+- **Commit `C2` (`f4b039ed6a985a24925af4150a0260042f9695ad`) & PR #16** (`https://github.com/Needdoliprane/unleash/pull/16`) :
+  - Run CI `50025417030` : **`5/5 success` tentative 1** (`Dossier` `34s`, `cargo-deny` `50s`, `GUI Renderer` `3m10s`, `Rust (ubuntu-latest)` `27m48s`, `Rust (macos-latest)` `1h09m51s`).
+  - Fusionnée dans `dev@24fed7623eeace2825703435f1b1767247279bb1` (`--merge --delete-branch`, branche distante `feat/airgap-stack2-local-llm` supprimée).
+  - `git diff --exit-code ad24e535 24fed762 -- Dockerfile .dockerignore skill.schema.json Cargo.* rust-toolchain.toml crates/ apps/gui-renderer/ tools/ci/oci_promote.py .github/workflows/{ci,container-image}.yml` → **`BUILD_INPUTS_IDENTICAL=OK`**.
+- **Qualification live QA `unleash-airgap` (`verify_k8s_unleash_airgap.py --env qa --compare-dev`)** :
+  - 1er passage bloqué au Check 08 (`ErrImagePull` sur le pod sonde éphémère) car `docker.io/dolicorp/aifm-ai-runtime` est privé alors que `qa/unleash-airgap` n'a volontairement aucun `imagePullSecret`. Corrigé par défaut pour QA dans `tools/e2e/verify_k8s_unleash_airgap.py` vers `docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`. (1er passage Check 06 à froid : `chat=960 ms`, `in=28`, `out=11`.)
+  - 2e passage complet (49 s) : **`ALL K8S UNLEASH AIRGAP CHECKS PASSED (env=qa)`** :
+    - Pod `unleash-678f856f8c-8t59l` `2/2 Running` (`0` restart, `qa-worker-03`), `imageID = sha256:fc27f0ff…`, `0` `imagePullSecrets`, `mTLS=0400`, `CA=private-only`, `Certificate/unleash-web-tls Ready`, `PVC/unleash-data Bound truenas-nfs-qa`.
+    - OIDC PKCE `S256` (`https://unleash-airgap.qa.k8s.home.arpa`), RBAC `403`, isolation cookie cross-stack (`authenticated=false` / `401` sur `unleash.qa.k8s.home.arpa`), `4/4` CSRF/Origin `403`, SSE `76 ms`, NFS `gen-001797505885363-1-000009`.
+    - **Nemotron mTLS** : `validate=OK`, `inventory=1446 ms`, `gen_probe=1107 ms`, conversation streaming `7b4439c1` `turn_latency_ms=933 ms` (`in=5` via cache KV `llama-server` / `in=28` à froid, `out=11`, JSON strict `{"status":"ok","stack":"airgap"}`).
+    - **Workflow multi-étapes** : `airgap_wf_d1f9128b` (`run=3cc7f790`, `state=succeeded`, `steps=3`).
+    - **Isolation egress & mTLS `TLSv1.3` + `tool_calls`** : `6/6` bloqués (`api.openai.com:443`, `huggingface.co:443`, `openrouter.ai:443`, `engine-v1.ovpt-aifm:8447`, `unleash-web.unleash:7432`, `local_llm_no_client_cert -> HTTP_400`), `engine-v1.ovpt-aifm-airgap:8447 OPEN`, `TLSv1.3`, `tool_calls` `get_time({"city":"Paris"})` (`in=65`, `cached=1`, `out=15`).
+    - **Logout & logs** : `Clear-Site-Data`, ancien cookie rejeté (`401`), NDJSON `unleashd=71`, `unleash-web=145`, `invalid=0`, `leaks=0`.
+    - **Non-régression Stack 1 Cloud QA** : `unleash-ff7b6d87b-kzflb`, `F_m86 = sha256:afc1f708…`, `restarts=0`, HTTPS 200.
+    - **`--compare-dev`** : **`DEV == QA`** exact digest `sha256:fc27f0ffbf9d61782db14efa0ac65fbb2710c71a7f9d288dddca6da5a78c96ef` ; AC DEV et QA distinctes.
+  - **`verify-k8s-ha.py --audit-only --env qa`** (lecture seule) : **`PASS=24, EXEMPT(HA-Warm-Recovery)=5, GAP=0, TOTAL=29`**.
+  - **Partenaires airgap (parité exacte DEV == QA)** : `ovtp-local-llm` (`llama-chat`/`llama-embed` `sha256:e3f7294e…`, `runtime-tls` `sha256:a8cb0f33…`), `ovpt-aifm-airgap` (`c12-orchestrator` `sha256:9f1d078e…`, `c14-gateway` `sha256:dcf4e4be…`, `engine-v1` `sha256:17fd189a…` — note hors périmètre : `AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST=sha256:f0663157…` sur `engine-v1` et `c12-orchestrator` en DEV & QA), `ai-guard-airgap` (`sha256:8e727660…`).
+- **Runs `dev@24fed762` & clôture** : course connue `/home/ci-unleash/setup-pnpm` (`ENOTEMPTY` / `exit 127`) entre `ci` `50038952246` (annulé, supplanté par ce commit de clôture `C3`) et `container-image` `50038952403` (`Dossier`/`cargo-deny`/`GUI` verts ; `Rust (ubuntu-latest)` relancé via `--failed` dès fin de `macos-latest`, sans chevauchement avec `C3`). Promotion `--ff-only` `dev → main` déclenchée une fois `ci` (`C3`) `5/5` et `container-image` `50038952403` `6/6` verts ; **`0` tag `v*`**.
