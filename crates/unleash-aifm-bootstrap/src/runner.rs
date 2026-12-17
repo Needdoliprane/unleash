@@ -44,7 +44,7 @@ use crate::journal::{
 };
 use crate::v2::{
     BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition,
-    MAX_BATCH_REPORT_REQUEST_BYTES, WorkerBatchAttemptStatus, WorkerBatchReportReadRequest,
+    MAX_BATCH_REPORT_REQUEST_BYTES, WorkerAttemptReceiptStatus, WorkerAttemptReceiptStatusResponse,
     WorkerBatchReportReceipt, WorkerBatchReportRequest, WorkerItemCommitReceipt,
     WorkerItemCommitRequest, WorkerShardContextRequest,
 };
@@ -4535,8 +4535,8 @@ where
 pub const BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE: &str =
     "clôture confirmée, rapport indisponible";
 
-/// Issue de la consultation lecture seule `/batch-report/read` après perte de réponse ou perte de
-/// disque local (`ASTRA-030`).
+/// Issue de la consultation lecture seule `GET .../shards/{shard_id}/attempts/{attempt_id}/receipt`
+/// après perte de réponse ou perte de disque local (`ASTRA-030`).
 ///
 /// Ne fabrique jamais un [`BatchShardReport`] à partir du seul reçu et ne conclut jamais à
 /// l'absence d'effet lorsque `C12` est indisponible ou sans preuve terminale concordante.
@@ -4580,8 +4580,8 @@ pub enum BatchReportReconciliationOutcome {
     },
 }
 
-fn classify_batch_report_read_response(
-    resp: crate::v2::WorkerBatchReportReadResponse,
+fn classify_attempt_receipt_status_response(
+    resp: WorkerAttemptReceiptStatusResponse,
     tenant_id: Uuid,
     mission_id: Uuid,
     attempt_id: Uuid,
@@ -4598,12 +4598,12 @@ fn classify_batch_report_read_response(
             reason,
         }
     };
-    match resp.attempt_status {
-        WorkerBatchAttemptStatus::Completed => {
+    match resp.status {
+        WorkerAttemptReceiptStatus::ConfirmedCompleted => {
             let (Some(report_sha256), Some(receipt)) = (resp.report_sha256, resp.receipt) else {
                 return pending(
                     "RECEIPT_INTEGRITY_MISMATCH",
-                    String::from("statut Completed sans report_sha256 ni reçu terminal"),
+                    String::from("statut CONFIRMED_COMPLETED sans report_sha256 ni reçu terminal"),
                 );
             };
             if let Some(expected) = expected_report_sha256
@@ -4626,27 +4626,23 @@ fn classify_batch_report_read_response(
                 notice: String::from(BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE),
             }
         }
-        WorkerBatchAttemptStatus::Active => pending(
-            "ATTEMPT_ACTIVE",
+        WorkerAttemptReceiptStatus::PendingReconciliation => pending(
+            "PENDING_RECONCILIATION",
             String::from(
-                "tentative encore active sans clôture confirmée : en attente de rapprochement",
+                "tentative encore active ou sans clôture confirmée : en attente de rapprochement",
             ),
         ),
-        WorkerBatchAttemptStatus::Replaced => pending(
-            "ATTEMPT_REPLACED",
+        WorkerAttemptReceiptStatus::ReceiptInconsistent => pending(
+            "RECEIPT_INCONSISTENT",
             String::from(
-                "tentative d'origine remplacée sans substitution autorisée : en attente de rapprochement",
+                "ligne C12 incohérente (reçu ou empreinte manquant/invalide) : en attente de rapprochement",
             ),
         ),
-        WorkerBatchAttemptStatus::Expired => pending(
-            "ATTEMPT_EXPIRED",
+        WorkerAttemptReceiptStatus::AttemptNotCompleted => pending(
+            "ATTEMPT_NOT_COMPLETED",
             String::from(
-                "tentative d'origine expirée sans clôture confirmée : en attente de rapprochement",
+                "tentative d'origine clôturée sans reçu terminal (EXPIRED_FENCED) : aucune substitution autorisée",
             ),
-        ),
-        WorkerBatchAttemptStatus::Failed => pending(
-            "ATTEMPT_FAILED",
-            String::from("tentative d'origine en échec sans reçu de clôture confirmé"),
         ),
     }
 }
@@ -4654,13 +4650,17 @@ fn classify_batch_report_read_response(
 /// Rapproche en lecture seule l'état terminal d'une tentative de shard côté `C12` après perte de
 /// réponse ou perte de disque (`ASTRA-030`).
 ///
+/// Interroge la route lecture seule `GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt?mission_id={mission_id}`.
+///
 /// - Ne déclenche ni collecte, ni clôture, ni publication côté `C12`.
 /// - Ne réexécute aucun item et ne fabrique jamais de [`BatchShardReport`] synthétique.
 /// - Restitue [`BatchReportReconciliationOutcome::ConfirmedReceiptOnly`] uniquement lorsque `C12`
-///   atteste `COMPLETED` avec un reçu conforme à `(tenant_id, mission_id, attempt_id, shard_id)`
-///   et à l'éventuelle empreinte locale attendue `expected_report_sha256`.
+///   atteste `CONFIRMED_COMPLETED` (`attempt_state == "COMPLETED"`) avec un reçu conforme à
+///   `(tenant_id, mission_id, shard_id, attempt_id)` et à l'éventuelle empreinte locale attendue
+///   `expected_report_sha256`.
 /// - Maintient [`BatchReportReconciliationOutcome::PendingReconciliation`] dans tous les autres cas
-///   (C12 indisponible, tentative active/remplacée/expirée/échouée, reçu absent ou incohérent).
+///   (C12 indisponible, `PENDING_RECONCILIATION`, `ATTEMPT_NOT_COMPLETED`, `RECEIPT_INCONSISTENT`,
+///   reçu absent, substitué ou incohérent).
 ///
 /// # Errors
 /// Retourne [`BootstrapError`] uniquement si la configuration locale ou le chargement TLS/mTLS échoue.
@@ -4676,13 +4676,6 @@ pub async fn reconcile_worker_batch_receipt(
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
 
-    let req = WorkerBatchReportReadRequest::new(tenant_id, mission_id, attempt_id, shard_id)?;
-    let idem = derive_v2_idempotency_key(
-        "batch-report-read",
-        mission_id,
-        attempt_id,
-        &[shard_id.as_bytes()],
-    );
     let pending = |reason_code: &str, reason: String| {
         Ok(BatchReportReconciliationOutcome::PendingReconciliation {
             tenant_id,
@@ -4694,8 +4687,11 @@ pub async fn reconcile_worker_batch_receipt(
         })
     };
 
-    match http_client.read_batch_report_receipt(&idem, &req).await {
-        Ok(resp) => Ok(classify_batch_report_read_response(
+    match http_client
+        .read_batch_report_receipt(tenant_id, mission_id, shard_id, attempt_id)
+        .await
+    {
+        Ok(resp) => Ok(classify_attempt_receipt_status_response(
             resp,
             tenant_id,
             mission_id,

@@ -1174,6 +1174,8 @@ impl UnleashStore {
     /// (`changed`, `previous_hash`, `normalized_hash`, longueurs) depuis le journal d'événements.
     ///
     /// # Errors
+    /// Au rejeu, renvoie `EvidenceUnavailable` si le brouillon actuel ne permet plus de
+    /// restituer les octets associés à l’empreinte initiale.
     /// Refuse une lignée obsolète, une révision obsolète (`RevisionConflict`), un contenu non JSON
     /// (`InvalidArgument`), une portée gelée ou un brouillon absent (`NotFound`).
     pub fn normalize_workflow_draft(
@@ -1605,7 +1607,32 @@ fn read_normalize_draft_replay_tx(
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(draft.text_utf8.len());
-    let normalized_text = draft.text_utf8.clone();
+    let normalized_text = if Sha256Digest::from_bytes(draft.text_utf8.as_bytes()) == normalized_hash
+    {
+        draft.text_utf8
+    } else {
+        canonicalize_workflow_draft_text(&draft.text_utf8)
+            .ok()
+            .filter(|(_, digest)| *digest == normalized_hash)
+            .map(|(text, _)| text)
+            .ok_or_else(|| {
+                StoreError::EvidenceUnavailable(
+                    "Le texte normalisé de cette révision n’est plus disponible".to_owned(),
+                )
+            })?
+    };
+    if normalized_text.len() != normalized_byte_length {
+        return Err(StoreError::InvariantViolation(
+            "Longueur du texte normalisé incohérente avec l’événement".to_owned(),
+        ));
+    }
+    let draft = WorkflowDraftRecord {
+        revision: receipt.new_revision,
+        updated_at_ms: TimestampMs::new(receipt.accepted_at.timestamp_millis()),
+        text_utf8: normalized_text.clone(),
+        text_hash: normalized_hash,
+        ..draft
+    };
     Ok(NormalizeWorkflowDraftCommit {
         draft,
         previous_hash,
@@ -2610,4 +2637,70 @@ fn parse_step_state(raw: &str) -> Result<StepState, StoreError> {
             "état step_instances inconnu : '{other}'"
         ))),
     }
+}
+
+#[test]
+fn t_f006_normalization_replay_keeps_one_revision() -> Result<(), StoreError> {
+    use unleash_domain::{Sequence, StreamId};
+    use unleash_protocol::ReceiptState;
+
+    // T-F006-007: regression on replay after a later edit of the same draft.
+    let directory = tempfile::tempdir()?;
+    let mut conn = Connection::open(directory.path().join("draft.sqlite"))?;
+    let tx = conn.transaction()?;
+    let original = br#"{"n":1}"#;
+    let changed = br#"{"n":2}"#;
+    let expected = Sha256Digest::from_bytes(original);
+    let receipt = CommandReceipt {
+        receipt_id: ReceiptId::from_u128(10),
+        command_id: CommandId::from_u128(11),
+        accepted_at: chrono::DateTime::UNIX_EPOCH,
+        aggregate_id: uuid::Uuid::from_u128(12),
+        new_revision: Revision::new(2),
+        operation_id: None,
+        state: ReceiptState::Completed,
+        event_cursor: EventCursor::new(StreamId::from_u128(14), Sequence::new(1)),
+        result_ref: Some("workflow-draft:d".into()),
+    };
+    tx.execute(
+        "CREATE TABLE workflow_drafts AS SELECT 'd' AS draft_id, ?1 AS project_id,
+        ?2 AS text_hash, ?3 AS text_utf8, 3 AS revision, 'user:fixture' AS created_by_actor,
+        0 AS created_at_ms, 45 AS updated_at_ms",
+        params![
+            ProjectId::from_u128(1).to_string(),
+            Sha256Digest::from_bytes(changed).as_prefixed_str(),
+            changed.as_slice()
+        ],
+    )?;
+    tx.execute("CREATE TABLE events AS SELECT ?1 AS causation_receipt_id,?2 AS payload_json",
+        params![receipt.receipt_id.to_string(),json!({
+            "previous_hash":expected.as_prefixed_str(),"normalized_hash":expected.as_prefixed_str(),
+            "previous_byte_length":original.len(),"normalized_byte_length":original.len(),"changed":false
+        }).to_string()])?;
+    assert!(matches!(
+        read_normalize_draft_replay_tx(&tx, "d", receipt.clone()),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
+    for text in [original.as_slice(), br#" { "n" : 1 } "#.as_slice()] {
+        tx.execute(
+            "UPDATE workflow_drafts SET text_utf8=?1,text_hash=?2",
+            params![text, Sha256Digest::from_bytes(text).as_prefixed_str()],
+        )?;
+        let result = read_normalize_draft_replay_tx(&tx, "d", receipt.clone())?;
+        assert_eq!(result.normalized_text.as_bytes(), original);
+        assert_eq!(result.normalized_hash, expected);
+        assert_eq!(result.draft.text_utf8, result.normalized_text);
+        assert_eq!(result.draft.text_hash, expected);
+        assert_eq!(result.draft.revision, result.receipt.new_revision);
+        assert_eq!(result.draft.updated_at_ms, TimestampMs::new(0));
+    }
+    tx.execute(
+        "UPDATE events SET payload_json=json_set(payload_json, '$.normalized_byte_length', 88)",
+        [],
+    )?;
+    assert!(matches!(
+        read_normalize_draft_replay_tx(&tx, "d", receipt),
+        Err(StoreError::InvariantViolation(_))
+    ));
+    Ok(())
 }

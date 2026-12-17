@@ -4,19 +4,21 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-16T23:02:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-17T03:48:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` → `main` (Mandat Actif 83 `g0045-m83-v1-final` **`DONE — PREC-003/013/014 + OPUS-031 PHASE 2 (U1/U2) + ASTRA-030 QUALIFIÉS LIVE DEV == QA SUR OCI sha-3944a34e (0C/0H) · 0 tag v*`** — PR #14 `3944a34e` + pins K8s `sha-3944a34e` & clôture `g0045`)
-- **Worktrees actifs** : `0` worktree actif (`git worktree list` : seul dépôt principal `/Volumes/personal_folder/Unleash` + archive lecture seule `/Volumes/Home/MacStudioData/tmp/opus-55-global-audit/wt-unleash` non modifiée ; `.claude/worktrees/g0045-m83-prec` et `.claude/worktrees/g0045-m83-opus031` supprimés & purgés)
+- **Branche active** : `feat/m86-res014-full-e2e-v1` → PR #15 → `dev` (Mandat Actif 86 `g0046-m86-v1-ultimate` **`EN ATTENTE CI PR #15 — RES-014 + BUG-M86-01/02 + ASTRA-030 C12 + Obs-M76-05 + CVE-2026-150246 + 8/8 démos M86 PASS · campagne complète 56/56 lancée en parallèle · 0 tag v*`** ; base `dev == main == f400c360`)
+- **Worktrees actifs** : `1` worktree actif (`.claude/worktrees/g0046-m86-v1` sur `feat/m86-res014-full-e2e-v1` ; worktree temporaire `.claude/worktrees/g0046-m86-demos` et branche `feat/m86-demos` déjà purgés)
 - **SHA Git de l'image OCI qualifiée & déployée (DEV = QA = prod-ha = GHCR = Docker Hub = Harbor DEV — mono-build `ASTRA-120` Mandat 83)** :
   - **Commit source** : `3944a34e68983d102356f72f4176f8f1080fdc90` (PR #14 M83 `20681563` : `PREC-003/013/014` + `OPUS-031` Phase 2 `U1`/`U2` + `BARB-008` + `31/31` Opus 5.5 + `32/32` Astra 6.3 + schéma SQLite v36)
   - **Index OCI immuable `F` (Docker Hub public, `0` `imagePullSecret`)** : **`docker.io/dolicorp/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28`**
   - **Miroir GHCR (identique)** : `ghcr.io/needdoliprane/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28`
   - **Miroir bit-à-bit Harbor DEV (identique)** : `registry.k8s.home.arpa/dev/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28`
   - **Manifeste `linux/amd64` scanné (`M`)** : `sha256:ce83c7815de599c083dc896c9320378a73b3b74b3be61a0892e4d81db43edc34` ; **Attestation SBOM SPDX + SLSA v1 `mode=max`** : `sha256:2933d4a5049b53cc91c90c38646e1e5aa0e90a519824ed5d634c6c5ed2ff40cb` ; **Docker Scout (pré-promotion sur exact `oci-dir` `M`)** : **`PASS` (`0C / 0H` fixable)** · Reçu : `oci-promotion-receipt-49896382560-2`
-- **État `git status`** : **`[EN ATTENTE CI FINAL DEV → PROMOTION main — MANDAT ACTIF 83 g0045-m83-v1-final · UNLEASH VERT LIVE DEV == QA · TAMPON V1 GLOBAL REFUSÉ · 0 tag v*]`** — `0` worktree actif, `validate.py` `0 errors`, SPDX `1 327/1 327`, DEV `10/10+10b` & QA `11/11+10b` (`DEV == QA` exact `sha256:0ce7e8a9…`), Logs QA `ns=unleash` `1 845` lignes `100 %` JSON `0` fuite.
+- **État `git status`** : **`[EN ATTENTE CI PR #15 — MANDAT ACTIF 86 g0046-m86-v1-ultimate · 0 tag v*]`** — `dev == origin/dev == main == origin/main == f400c360` ; `1` worktree actif `.claude/worktrees/g0046-m86-v1` (`feat/m86-res014-full-e2e-v1`) ; workspace Rust `100 % PASS` (`2 787` tests), GUI `100 % PASS` (`75/75`, `600/600` Vitest), `validate.py` `0 errors`, SPDX `1 327/1 327`, `42/42` Python `tools/`, `8/8` démos M86 `PASS` (`h264 High + AAC 48 kHz`), `0` modification `.github/workflows/`.
 
 ### Runs CI / Pipelines asynchrones
+- `ci` (PR #15 `feat/m86-res014-full-e2e-v1 → dev`, **Mandat Actif 86**) : **`EN ATTENTE CI`** (tournage complet frais `56/56` en parallèle).
+- `ci` (`dev@f400c360`, **Mandat Actif 83 clôture PR #14**) : https://github.com/Needdoliprane/unleash/actions/runs/49916821645 — **`DONE`** (`5/5 success` tentative 4 ; promu `--ff-only` sur `main@f400c360`).
 - `container-image` (`dev@3944a34e`, **Mandat Actif 83 `PREC-003/013/014` + `OPUS-031 U1/U2` mono-build `ASTRA-120`**) : https://github.com/Needdoliprane/unleash/actions/runs/49896382560 — **`DONE`** (`6/6 success` tentative 2 après `429` transitoire `auth.docker.io` sur `cargo-deny` : `CI Gate` `5/5` Ubuntu + macOS + GUI + cargo-deny + Dossier + `Container Image` Docker Scout **`0C/0H` fixable** sur `@M` + promotion exact `F = sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28` GHCR & Docker Hub).
 - `ci` (PR #14 `feat/m83-prec-opus031-v1-stamp → dev`, `20681563`, **Mandat Actif 83**) : https://github.com/Needdoliprane/unleash/actions/runs/49880530153 — **`DONE`** (`5/5 success` : Ubuntu `30m46s`, macOS `1h01m01s`, GUI `4m18s`, cargo-deny `1m00s`, Dossier `33s` → mergée `3944a34e`).
 - `container-image` (`dev@8479b927`, **Mandat Actif 79 `BARB-008` mono-build `ASTRA-120`**) : https://github.com/Needdoliprane/unleash/actions/runs/49820684876 — **`DONE`** (`6/6 success` : `CI Gate` `5/5` Ubuntu + macOS + GUI + cargo-deny + Dossier + `Container Image` Docker Scout **`0C/0H` fixable** sur `@M` + promotion exact `F = sha256:e00e5537d4ef408cf664cca548223cc1ff5591d745d65dba71df6c433d18465f` GHCR & Docker Hub).
@@ -56,6 +58,25 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - `container-image` sur `dev@af6720d7` : https://github.com/Needdoliprane/unleash/actions/runs/49101269807 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`, SBOM/SLSA `mode=max`).
 
 ## 2. Journal chronologique des actions
+
+0bs. **`2026-12-17T03:48:00+01:00` — `[EN ATTENTE CI PR #15 · 0 tag v*]` Ouverture PR #15 Mandat Actif 86 (`/goal /swarm /boost`, `g0046-m86-v1-ultimate`, `feat/m86-res014-full-e2e-v1 → dev`) : `RES-014`, `BUG-M86-01/02`, `ASTRA-030` C12, `Obs-M76-05`, `CVE-2026-150246` & Campagne 1080p Zéro Triche (`8/8` M86 PASS, `56/56` en cours)** :
+     - **Phase 1 — Clôture « Résilience » (`resilience-20261216`, `.patch` uniquement, zéro merge `wt-*`) & correctifs P1/P3 (`RED → GREEN`)** :
+       - Prévol `preflight.py unleash --json` sur `origin/dev@f400c360` : `action=CHECK_PATCHES`, `matched=4/5`, `mail=["series/unleash/RES-014.patch"]` (SHA-256 `364e0f02…`).
+       - `935b3cdb` **`RES-014` (P2)** : patch exact + test réel WAL sur disque `shutdown()`/`open()` (`t_res_014_normalize_replay_after_wal_reopen_and_edit`).
+       - `b02a14ad` **`BUG-M86-01` (P1)** : propagation `actor_id` dans `GetDaemonStatus` / `execute_query_as_operator` / `handle_query_operation` / `ProviderSetupWizard.tsx` (corrige HTTP `404` `TestProviderProfile` en sessions web distantes, `10/10 PASS`, cross-user refusé `NotFoundOrHidden`).
+       - **`BUG-M86-02` (P1, découvert par le tournage zéro-triche `03`/`level-4`)** : ajout du tiroir optionnel *« Données d’entrée (facultatif) »* (objet JSON validé inline, omis si vide → `CreateRun.payload.inputs`) dans `WorkflowRunPreparationFields.tsx` & `WorkflowRunCreateForm.tsx` pour démarrer les workflows `for_each` (`/input/items`) créés dans l'éditeur visuel sans HTTP `400`.
+       - `355d59e4` **`ASTRA-030` (P1, alignement C12)** : alignement pré-V1 `ADR-23` sur la route réelle `ovpt-aifm` `GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt?mission_id={mission_id}` (`70/70` lib + `17/17` `worker_missions_v2` PASS).
+       - `5d8ea0ca` **`Obs-M76-05` (P3)** : `OIDC_ERROR_PAGE_CSS` aligné sur la charte OVPT §0 (`#FAFAF8`/`#E2F471`/`#5555FF` clair, `#151713`/`#E2F471`/`#8A8AFF` sombre, `box-shadow:none`).
+       - `e59d48b0` : stabilisation de 2 tests daemon sous contention CI NAS (`ManualClock` + `OP_TIMEOUT = 30s`).
+       - **`CVE-2026-150246` (`shadow`)** : ajout `ARG DEBIAN_SEC_EPOCH=20261217-cve-2026-150246` dans `deploy/k8s/Dockerfile` avant `apt-get update && apt-get upgrade -y` pour invalider le cache Debian Trixie sur le runner NAS.
+     - **Portes locales complètes & revue indépendante (`m86-verifier` `SIGN-OFF PASS` `#30`)** :
+       - Workspace Rust : `fmt`, `clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-features --locked` (`370` suites, **`2 787 passed`**, `0 failed`, `113 ignored`), `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo deny check` — **100 % PASS**.
+       - GUI CI-équivalente : `format:check`, `tsc --noEmit`, `eslint . --max-warnings 0`, `vitest` (**`75/75`, `600/600` PASS**), `vite build` (`2.90 s`) — **100 % PASS**.
+       - Dossier & outils : `validate.py` **`0 errors`**, SPDX **`1 327/1 327` (`missing: 0`)**, `unittest` **`42/42 OK`**, **`0`** modification `.github/workflows/`.
+     - **Campagne vidéo 1080p Zéro Triche (`AAC 48 kHz` + `h264 High` + `SHOWCASE.html`)** :
+       - **`8/8` démos nouvelles/modifiées `PASS`** (`02` `51.07 s`, `03` `80.47 s`, `06` `20.17 s`, `49` `72.73 s` — `0` profil → OpenAI + Anthropic + OpenRouter `outcome=refused` / HTTP `401` direct + Ollama `smollm2:135m` `/v1` `200`, `50` `37.07 s` — `RES-014` WAL reopen + backup/restore `read_only_recovery`, `51` `17.13 s` — `OPUS-031 U1/U2` `0` hit direct + `0` Pod résiduel + K8s DEV↔QA digest parity, `level-2` `35.67 s`, `level-4` `93.37 s` — `25→26` étapes `for_each` + `after_batch` live `100 %`), Zero-Leak **`237` fichiers `0` fuite**.
+       - Escalade honnête en tête de `docs/V1-SIGN-OFF-REPORT.md` : `OPENROUTER_API_KEY` absente (zéro mock), UI 100 % FR native en V1 (EN post-V1), Podman `6.2.0` (`rootless=false`, `arm64`).
+       - Lancement immédiat de la campagne complète fraîche **`56/56`** sur le SHA PR #15 en parallèle de la CI NAS.
 
 0br. **`2026-12-16T23:02:00+01:00` — `[DONE — PREC-003/013/014 + OPUS-031 U1/U2 + ASTRA-030 QUALIFIÉS LIVE DEV == QA SUR OCI sha-3944a34e (0C/0H), PRÊT PROMOTION main, 0 tag v*]` Clôture Autonome Mandat Actif 83 (`/goal /swarm /boost`, `g0045-m83-v1-final`, PR #14 `3944a34e`) : Audit « Précision », Couture `OPUS-031` Phase 2 (`U1`/`U2`), Ré-Audit `ASTRA-030` (P1) & Qualification Live `DEV == QA`** :
      - **Swarm (`/swarm`, 3 workers terminés & purgés + `coordinator`)** :

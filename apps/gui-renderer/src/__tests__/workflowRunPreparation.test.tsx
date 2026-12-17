@@ -415,4 +415,44 @@ it("distingue deux missions homonymes par leur référence exacte", async () => 
   await screen.findByText("Périmètre de la mission repris");
   await user.click(screen.getByRole("button", { name: "Préparer l’exécution" }));
   expect(transport.commands("CreateRun")[0]?.request.payload.mission_id).toBe(otherMission);
+  expect(transport.commands("CreateRun")[0]?.request.payload).not.toHaveProperty("inputs");
+});
+
+it("transmet CreateRun.inputs en JSON objet pour for_each et rejette un JSON invalide (BUG-M86-02)", async () => {
+  const user = userEvent.setup();
+  const transport = new FixtureTransport({
+    queries: {
+      ListWorkflows: response({ items: [publication] }),
+      ListMissions: response({ items: [mandate] }),
+      SearchEvents: response({ items: [assignment] }),
+    },
+  });
+  render(
+    <WorkflowRunCreateForm
+      projectId={project}
+      transport={transport}
+      onConsult={() => {}}
+      onConfirmed={() => {}}
+    />,
+  );
+  await openPreparation(user);
+  await screen.findByText("Périmètre de la mission repris");
+  await user.click(screen.getByText("Données d’entrée (facultatif)"));
+  const field = screen.getByTestId("workflow-run-inputs-json");
+  const submitBtn = screen.getByRole("button", { name: "Préparer l’exécution" });
+
+  await user.click(field);
+  await user.paste("[1,2]");
+  expect(screen.getByRole("alert")).toHaveTextContent(/objet JSON/i);
+  expect(submitBtn).toBeDisabled();
+
+  await user.clear(field);
+  await user.paste('{"items": ["lot-1", "lot-2"]}');
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(submitBtn).toBeEnabled();
+
+  await user.click(submitBtn);
+  expect(transport.commands("CreateRun")[0]?.request.payload.inputs).toEqual({
+    items: ["lot-1", "lot-2"],
+  });
 });

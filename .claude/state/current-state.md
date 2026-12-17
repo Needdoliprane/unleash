@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0046-m86-v1-ultimate — Mandat Actif 86 : Clôture `RES-014`, Matrice E2E Intégrale & Campagne Vidéo 1080p Zéro Triche (`56/56`) — En cours
+
+[Fiche](goals/g0046-m86-v1-ultimate/goal.md) · [Journal](goals/g0046-m86-v1-ultimate/journal.md)
+
 ## Travaux à venir

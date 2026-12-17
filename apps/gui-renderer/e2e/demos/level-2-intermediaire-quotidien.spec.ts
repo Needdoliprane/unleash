@@ -188,6 +188,11 @@ test.describe("Palier 2 — Usage quotidien combiné (Pro conditionnel, dual-LLM
         "tier2-reload-persisted",
         "Palier 2 — état d'approbation persisté après F5",
       );
+      await demo.probeBackend("post-tier2-guardport-f5", {
+        assertZeroBlockedWorkers: true,
+        notes:
+          "Vérification Oracle 2 Palier 2 après bascule Anthropic + approbation GuardPort + F5",
+      });
     } finally {
       await setGuardMode(guardControlUrl, "allow").catch(() => {});
       await demo.finalize(context, {
@@ -198,6 +203,8 @@ test.describe("Palier 2 — Usage quotidien combiné (Pro conditionnel, dual-LLM
         authProfile: "none",
         modelsUsed: [manifest.openaiModel, manifest.anthropicModel],
         specFile: "level-2-intermediaire-quotidien.spec.ts",
+        manualCreationProof:
+          "Parcours combiné quotidien : chargement explicite du preset produit Pro (choice) suivi de modification manuelle volontaire, correction réelle par OpenAI (gpt-4o-mini), bascule manuelle vers Anthropic Haiku dans le Chat, déclenchement et approbation humaine GuardPort v1.1 en direct, rechargement F5 et sonde SQLite. Pour la construction 100 % manuelle from-scratch de choice + parallel + for_each + after_batch sans preset, voir les Démos 03 et L04.",
       });
     }
   });

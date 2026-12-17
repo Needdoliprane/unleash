@@ -152,8 +152,17 @@ export function WorkflowRunCreateForm({
 
   async function prepare(preparation: Preparation) {
     if (!projectId || !canSubmit || sending.current.has(projectId)) return;
-    const { workflowId, version, digest, missionId, scope, reason, predecessor, published } =
-      preparation;
+    const {
+      workflowId,
+      version,
+      digest,
+      missionId,
+      scope,
+      reason,
+      predecessor,
+      inputs,
+      published,
+    } = preparation;
     if (!workflowId || !reason) {
       recordSubmission({ state: "refused", message: "Renseignez le workflow et le motif." });
       return;
@@ -193,6 +202,7 @@ export function WorkflowRunCreateForm({
           selection_reason: reason,
           scope_ref: scope,
           ...(predecessor ? { predecessor_run_id: predecessor } : {}),
+          ...(inputs ? { inputs } : {}),
         },
       });
       if (

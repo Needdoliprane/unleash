@@ -57,7 +57,7 @@ use unleash_aifm_bootstrap::{
     ExecutionProfile, ItemDisposition, LlmRelayCapability, LlmRelayEgressClass,
     MAX_BATCH_SHARD_ITEMS, MissionKind, PairedLocalProConfig, PendingApprovalSpec,
     RedactedPairingRef, ReviewReportInput, SCHEMA_ARTIFACT_RECEIPT_V2,
-    SCHEMA_BATCH_REPORT_READ_RESPONSE_V2, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2,
+    SCHEMA_ATTEMPT_RECEIPT_STATUS_V2, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2,
     SCHEMA_CHECKPOINT_RECEIPT_V2, SCHEMA_EVENT_RECEIPT_V2, SCHEMA_HECTOR_PAIRING_CLAIM_V1,
     SCHEMA_ITEM_COMMIT_RECEIPT_V2, SCHEMA_LLM_RELAY_RESPONSE_V2, SCHEMA_MANIFEST_V1,
     SCHEMA_MANIFEST_V2, SCHEMA_RESUME_CONTEXT_V2, SCHEMA_REVIEW_CONTEXT_V1,
@@ -931,8 +931,11 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
     let head = std::str::from_utf8(&buf[..header_end]).unwrap();
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap();
-    let path = request_line.split_whitespace().nth(1).unwrap().to_owned();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let path = parts.next().unwrap().to_owned();
     let mut headers = HashMap::new();
+    headers.insert(String::from(":method"), method);
     let mut content_len = 0_usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -997,8 +1000,7 @@ fn is_v2_route(path: &str) -> bool {
             | "/internal/v1/worker-missions/shard-context"
             | "/internal/v1/worker-missions/item-commit"
             | "/internal/v1/worker-missions/batch-report"
-            | "/internal/v1/worker-missions/batch-report/read"
-    )
+    ) || path.starts_with("/internal/v1/worker-missions/shards/")
 }
 
 fn v2_error_reply(
@@ -1238,6 +1240,9 @@ fn dispatch_aifm_v2_route(
     headers: &HashMap<String, String>,
     body: &[u8],
 ) -> HttpReplyAction {
+    if path.starts_with("/internal/v1/worker-missions/shards/") {
+        return dispatch_attempt_receipt_get(st, path, headers, body);
+    }
     let req_val: Value = from_json_str_strict(std::str::from_utf8(body).unwrap()).unwrap();
     if is_v2_route(path) {
         let (cid, idem, req_digest) = match verify_v2_request_headers(st, headers, &req_val) {
@@ -1942,64 +1947,99 @@ fn dispatch_canonical_v2_route(
             respond_v2(200, "OK", cid, raw)
         }
         "/internal/v1/worker-missions/batch-report/read" => {
-            st.batch_report_read_calls += 1;
-            assert_eq!(
-                req_val["schema_version"],
-                "aifm.worker-batch-report-read-request.v2"
-            );
-            if st.batch_report_read_unavailable {
-                return v2_error_reply(
-                    503,
-                    "STORAGE_UNAVAILABLE",
-                    "PostgreSQL C12 temporairement indisponible",
-                    cid,
-                    true,
-                );
-            }
-            if let Some(mut forced) = st.batch_report_read_override.take() {
-                if let Some(obj) = forced.as_object_mut() {
-                    obj.insert(String::from("correlation_id"), json!(cid));
-                }
-                return respond_v2(200, "OK", cid, serde_json::to_vec(&forced).unwrap());
-            }
-            let tenant_id = req_val["tenant_id"].as_str().unwrap();
-            let mission_id = req_val["mission_id"].as_str().unwrap();
-            let attempt_id = req_val["attempt_id"].as_str().unwrap();
-            let shard_id = req_val["shard_id"].as_str().unwrap();
-            if let Some(rcpt) = st
-                .batch_report_receipts
-                .get(&(shard_id.to_owned(), attempt_id.to_owned()))
-                .cloned()
-            {
-                let sha = rcpt["report_sha256"].as_str().unwrap().to_owned();
-                let raw = serde_json::to_vec(&json!({
-                    "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
-                    "correlation_id": cid,
-                    "tenant_id": tenant_id,
-                    "mission_id": mission_id,
-                    "attempt_id": attempt_id,
-                    "shard_id": shard_id,
-                    "attempt_status": "completed",
-                    "report_sha256": sha,
-                    "receipt": rcpt,
-                }))
-                .unwrap();
-                respond_v2(200, "OK", cid, raw)
-            } else {
-                let raw = serde_json::to_vec(&json!({
-                    "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
-                    "correlation_id": cid,
-                    "tenant_id": tenant_id,
-                    "mission_id": mission_id,
-                    "attempt_id": attempt_id,
-                    "shard_id": shard_id,
-                    "attempt_status": "active",
-                }))
-                .unwrap();
-                respond_v2(200, "OK", cid, raw)
-            }
+            v2_error_reply(404, "NOT_FOUND", "route removed in real C12", cid, false)
         }
         other => panic!("unexpected v2 path: {other}"),
+    }
+}
+
+fn dispatch_attempt_receipt_get(
+    st: &mut MockAifmV2State,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> HttpReplyAction {
+    assert_eq!(
+        headers.get(":method").map(String::as_str),
+        Some("GET"),
+        "ASTRA-030 real C12 route requires HTTP GET"
+    );
+    assert!(body.is_empty(), "ASTRA-030 GET route must have empty body");
+    st.batch_report_read_calls += 1;
+    let cid = headers
+        .get("x-correlation-id")
+        .cloned()
+        .expect("X-Correlation-Id header required on attempt receipt GET");
+    if st.batch_report_read_unavailable {
+        return v2_error_reply(
+            503,
+            "STORAGE_UNAVAILABLE",
+            "PostgreSQL C12 temporairement indisponible",
+            &cid,
+            true,
+        );
+    }
+    let (route_path, query) = path.split_once('?').unwrap_or((path, ""));
+    let rest = route_path
+        .strip_prefix("/internal/v1/worker-missions/shards/")
+        .and_then(|s| s.strip_suffix("/receipt"))
+        .expect(
+            "expected /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt",
+        );
+    let (shard_id, attempt_id) = rest
+        .split_once("/attempts/")
+        .expect("expected {shard_id}/attempts/{attempt_id}");
+    let mission_id = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("mission_id="))
+        .or_else(|| headers.get("x-mission-id").map(String::as_str))
+        .expect("mission_id query param or X-Mission-Id required");
+    if let Some(mut forced) = st.batch_report_read_override.take() {
+        if let Some(obj) = forced.as_object_mut() {
+            obj.insert(String::from("correlation_id"), json!(cid));
+        }
+        return respond_v2(200, "OK", &cid, serde_json::to_vec(&forced).unwrap());
+    }
+    let tenant_id = st
+        .shards
+        .values()
+        .find_map(|s| s["tenant_id"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| next_v4().hyphenated().to_string());
+    if let Some(rcpt) = st
+        .batch_report_receipts
+        .get(&(shard_id.to_owned(), attempt_id.to_owned()))
+        .cloned()
+    {
+        let sha = rcpt["report_sha256"].as_str().unwrap().to_owned();
+        let raw = serde_json::to_vec(&json!({
+            "schema_version": "aifm.worker-attempt-receipt-status.v2",
+            "correlation_id": cid,
+            "status": "CONFIRMED_COMPLETED",
+            "tenant_id": tenant_id,
+            "mission_id": mission_id,
+            "shard_id": shard_id,
+            "attempt_id": attempt_id,
+            "attempt_state": "COMPLETED",
+            "c20_audit_acked": true,
+            "report_sha256": sha,
+            "receipt": rcpt,
+        }))
+        .unwrap();
+        respond_v2(200, "OK", &cid, raw)
+    } else {
+        let raw = serde_json::to_vec(&json!({
+            "schema_version": "aifm.worker-attempt-receipt-status.v2",
+            "correlation_id": cid,
+            "status": "PENDING_RECONCILIATION",
+            "tenant_id": tenant_id,
+            "mission_id": mission_id,
+            "shard_id": shard_id,
+            "attempt_id": attempt_id,
+            "attempt_state": "ACTIVE",
+            "c20_audit_acked": false,
+        }))
+        .unwrap();
+        respond_v2(200, "OK", &cid, raw)
     }
 }
 
@@ -5548,7 +5588,7 @@ async fn t_astra_030_exact_batch_report_envelope_over_256kib_and_disk_loss_recon
     assert!(matches!(
         before_commit,
         BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
-            if reason_code == "ATTEMPT_ACTIVE"
+            if reason_code == "PENDING_RECONCILIATION"
     ));
 
     // 2b) Stockage C12 indisponible (503) : reste en attente de rapprochement, jamais absence d'effet.
@@ -5563,34 +5603,69 @@ async fn t_astra_030_exact_batch_report_envelope_over_256kib_and_disk_loss_recon
     ));
     server.state.lock().unwrap().batch_report_read_unavailable = false;
 
-    // 2c) Tentative remplacée sur C12 : jamais substituée à l'originale -> PendingReconciliation.
+    // 2c) Tentative expirée/fencée sur C12 (`EXPIRED_FENCED` -> `ATTEMPT_NOT_COMPLETED`) : jamais substituée.
     server.state.lock().unwrap().batch_report_read_override = Some(json!({
-        "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+        "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
         "correlation_id": next_v4().hyphenated().to_string(),
+        "status": "ATTEMPT_NOT_COMPLETED",
         "tenant_id": tenant_id.hyphenated().to_string(),
         "mission_id": mission_id.hyphenated().to_string(),
-        "attempt_id": attempt2.hyphenated().to_string(),
         "shard_id": shard2.hyphenated().to_string(),
-        "attempt_status": "replaced",
+        "attempt_id": attempt2.hyphenated().to_string(),
+        "attempt_state": "EXPIRED_FENCED",
+        "c20_audit_acked": false,
     }));
-    let replaced = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+    let expired = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
         .await
         .unwrap();
     assert!(matches!(
-        replaced,
+        expired,
         BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
-            if reason_code == "ATTEMPT_REPLACED"
+            if reason_code == "ATTEMPT_NOT_COMPLETED"
+    ));
+
+    // 2c-bis) Anti-substitution `current_attempt_id` : si C12 renvoie un autre attempt_id -> fail-closed.
+    server.state.lock().unwrap().batch_report_read_override = Some(json!({
+        "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
+        "correlation_id": next_v4().hyphenated().to_string(),
+        "status": "CONFIRMED_COMPLETED",
+        "tenant_id": tenant_id.hyphenated().to_string(),
+        "mission_id": mission_id.hyphenated().to_string(),
+        "shard_id": shard2.hyphenated().to_string(),
+        "attempt_id": next_v4().hyphenated().to_string(),
+        "attempt_state": "COMPLETED",
+        "c20_audit_acked": true,
+        "report_sha256": format!("sha256:{}", "a".repeat(64)),
+        "receipt": {
+            "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+            "shard_id": shard2.hyphenated().to_string(),
+            "report_sha256": format!("sha256:{}", "a".repeat(64)),
+            "queue_paused": false,
+            "dlq_routed_count": 0,
+            "requeued_count": 0,
+            "recorded_at_unix_secs": now_unix_secs(),
+        }
+    }));
+    let substituted = reconcile_worker_batch_receipt(&cfg_diskless, tenant_id, shard2, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        substituted,
+        BatchReportReconciliationOutcome::PendingReconciliation { ref reason_code, .. }
+            if reason_code == "RECEIPT_INTEGRITY_MISMATCH"
     ));
 
     // 2d) Reçu incohérent (digest du reçu != report_sha256 de la ligne) -> PendingReconciliation fail-closed.
     server.state.lock().unwrap().batch_report_read_override = Some(json!({
-        "schema_version": SCHEMA_BATCH_REPORT_READ_RESPONSE_V2,
+        "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
         "correlation_id": next_v4().hyphenated().to_string(),
+        "status": "CONFIRMED_COMPLETED",
         "tenant_id": tenant_id.hyphenated().to_string(),
         "mission_id": mission_id.hyphenated().to_string(),
-        "attempt_id": attempt2.hyphenated().to_string(),
         "shard_id": shard2.hyphenated().to_string(),
-        "attempt_status": "completed",
+        "attempt_id": attempt2.hyphenated().to_string(),
+        "attempt_state": "COMPLETED",
+        "c20_audit_acked": true,
         "report_sha256": format!("sha256:{}", "a".repeat(64)),
         "receipt": {
             "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,

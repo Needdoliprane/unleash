@@ -94,7 +94,9 @@ LABEL org.opencontainers.image.title="OVPT Unleash Runtime" \
 # - `git` is intentionally omitted from the K8s runtime (no local Git workspaces mounted in K8s pods;
 #   eliminates git, expat, krb5, libcurl, and transitive Perl packages). Optional host-local Git IPCs
 #   return typed errors cleanly if invoked without a host `git` binary.
-RUN apt-get update \
+ARG DEBIAN_SEC_EPOCH=20261217-cve-2026-150246
+RUN : "${DEBIAN_SEC_EPOCH}" \
+    && apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

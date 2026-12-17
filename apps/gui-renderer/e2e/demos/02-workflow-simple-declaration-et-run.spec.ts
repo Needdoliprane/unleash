@@ -72,7 +72,7 @@ test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run
       await saveWizard.click();
       await expect(saveWizard).toBeHidden({ timeout: 20_000 });
 
-      // 2. Construction manuelle de 2 étapes exécutables dans VisualWorkflowEditor (zéro import JSON)
+      // 2. Construction manuelle de 3 étapes exécutables dans VisualWorkflowEditor (zéro import JSON)
       const editor = page.locator(".visual-workflow-editor");
       await expect(editor).toBeVisible({ timeout: 15_000 });
 
@@ -110,7 +110,8 @@ test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run
 
       await addExecutableAction();
       await addExecutableAction();
-      await expect(page.getByTestId("workflow-scale-summary")).toContainText("2 actions");
+      await addExecutableAction();
+      await expect(page.getByTestId("workflow-scale-summary")).toContainText("3 actions");
       await humanPause(page, 1400);
 
       // 3. Consultation réelle de l'Aide IA (`AiLogicAssistModal` avec OpenAI gpt-4o-mini)
@@ -143,7 +144,7 @@ test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run
       await demo.captureStep(
         3,
         "editor-ai-logic-assist",
-        `Éditeur visuel 2 étapes manuelles + Aide IA OpenAI (${manifest.openaiModel})`,
+        `Éditeur visuel 3 étapes manuelles + Aide IA OpenAI (${manifest.openaiModel})`,
         { isThumbnail: true },
       );
       await page.getByTestId("ai-logic-assist-cancel").click();
@@ -165,7 +166,7 @@ test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run
       await demo.captureStep(
         4,
         "draft-validated",
-        "Validation serveur réussie sur le workflow 2 étapes construit à la main",
+        "Validation serveur réussie sur le workflow 3 étapes construit à la main",
       );
 
       const publishStageBtn = page.getByRole("button", { name: "Continuer vers la publication" });
@@ -229,24 +230,47 @@ test.describe("Demo 02 — Workflow Simple (Construction Manuelle, Aide IA & Run
       await demo.captureStep(
         5,
         "run-completed-flowchart",
-        "Exécution fluide terminée à 100 % — barre, ruban d’étapes et graphe SVG synchronisés",
+        "Exécution fluide 3 étapes terminée à 100 % — barre, ruban d’étapes et graphe SVG synchronisés",
+      );
+
+      // 6. Rechargement dur F5 vérifiant la persistance du run terminé depuis SQLite
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 25_000 });
+      await demo.goToSpace("workflows");
+      await page
+        .getByRole("button", { name: /Exécutions/i })
+        .first()
+        .click();
+      await expect(
+        page.getByText(/Audit securite Asterive|Terminé|Réussi|succeeded/i).first(),
+      ).toBeVisible({
+        timeout: 15_000,
+      });
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        6,
+        "run-persisted-after-f5",
+        "Persistance F5 confirmée — run 3 étapes Astérive toujours présent dans l’historique SQLite",
       );
 
       await demo.probeBackend("post-wf-simple-manual", {
         assertZeroBlockedWorkers: true,
-        notes: "Vérification Oracle 2 après exécution du workflow 2 étapes construit à la main",
+        notes:
+          "Vérification Oracle 2 après exécution + F5 du workflow 3 étapes construit à la main",
       });
 
       await demo.finalize(context, {
-        title: "02 — Workflow Simple Astérive Systèmes (Construction Manuelle, IA & Run Fluide)",
+        title:
+          "02 — Workflow Simple Astérive Systèmes 3 Étapes (Construction Manuelle, IA, Run & F5)",
         promise:
-          "Création manuelle de 2 étapes exécutables dans VisualWorkflowEditor (zéro import JSON), revue par l'assistant IA OpenAI (gpt-4o-mini), validation, publication et exécution fluide 100 % observée en 1080p.",
+          "Création manuelle de 3 étapes exécutables dans VisualWorkflowEditor (zéro import JSON), revue par l'assistant IA OpenAI (gpt-4o-mini), validation, publication, exécution fluide 100 % et persistance vérifiée après F5 en 1080p.",
         deploymentMode: "Local natif (unleashd + unleash-web + WorkflowEngine)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [manifest.openaiModel],
         specFile: "02-workflow-simple-declaration-et-run.spec.ts",
         liveRunMarker: marker,
-        zeroCheatProof: `Workflow 2 étapes créé en direct à la main via WorkflowCreationWizard + VisualWorkflowEditor (zéro import JSON) et revu par OpenAI ${manifest.openaiModel} (${marker}).`,
+        zeroCheatProof: `Workflow 3 étapes créé en direct à la main via WorkflowCreationWizard + VisualWorkflowEditor (zéro import JSON) et revu par OpenAI ${manifest.openaiModel} (${marker}).`,
+        manualCreationProof: `Zéro import JSON, zéro preset pré-semé : 3 actions demo.data.observe ajoutées clic par clic dans VisualWorkflowEditor, revues par OpenAI (${manifest.openaiModel}), validées, publiées, exécutées jusqu'à 100 % puis vérifiées après rechargement dur F5 et sonde SQLite (${marker}).`,
         fluidityProof:
           "SSE ouvert dès prepared (40 ms), barre de progression workflow-run-progress-bar (0 -> 100 %) et graphe SVG avec états d'arêtes synchronisés.",
       });

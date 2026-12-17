@@ -4,6 +4,8 @@ Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v
 
 ## Cycle de vie d'un workflow
 
+Lors du rejeu de `NormalizeWorkflowDraft`, l’API Rust du Store ne restitue le texte que si son empreinte et sa taille correspondent à la normalisation enregistrée. Une modification de mise en forme compatible conserve le résultat initial. Si une édition a remplacé ce contenu, le Store signale `EvidenceUnavailable`. Le reçu d’origine et la version courante du brouillon restent inchangés.
+
 Dans le graphe d’un run, une action qui porte un `definition_node_id` apparaît
 sur sa feuille. Une étape parente peut avoir le même `step_id` et conserver son
 propre état de traitement. Elle ne comptabilise cette action qu’en l’absence

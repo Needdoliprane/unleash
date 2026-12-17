@@ -29,6 +29,8 @@ from typing import Any
 DEFAULT_DEMO_ROOT = Path("/Volumes/Home/MacStudioData/demo/unleash")
 REQUIRED_ROOT_FILES = (
     "INDEX.md",
+    "SHOWCASE.html",
+    "providers-backends-matrix.md",
     "gaps-audit.md",
     "audit-closure-matrix.md",
     "functional-matrix.md",
@@ -88,10 +90,8 @@ def ffprobe_video(mp4_path: Path) -> dict[str, Any]:
             "ffprobe",
             "-v",
             "error",
-            "-select_streams",
-            "v:0",
             "-show_entries",
-            "stream=width,height,codec_name,pix_fmt,avg_frame_rate:format=duration",
+            "stream=codec_type,width,height,codec_name,profile,pix_fmt,avg_frame_rate,sample_rate:format=duration",
             "-of",
             "json",
             str(mp4_path),
@@ -103,27 +103,32 @@ def ffprobe_video(mp4_path: Path) -> dict[str, Any]:
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe erreur sur {mp4_path}: {proc.stderr.strip()}")
     data = json.loads(proc.stdout)
-    stream = (data.get("streams") or [{}])[0]
+    streams = data.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None) or (streams[0] if streams else {})
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None) or {}
     fmt = data.get("format") or {}
-    fps_raw = str(stream.get("avg_frame_rate") or "0/1")
+    fps_raw = str(v_stream.get("avg_frame_rate") or "0/1")
     num, _, den = fps_raw.partition("/")
     fps = (float(num) / float(den)) if den and float(den) > 0 else float(num or 0)
     return {
-        "width": int(stream.get("width") or 0),
-        "height": int(stream.get("height") or 0),
-        "codec_name": str(stream.get("codec_name") or ""),
-        "pix_fmt": str(stream.get("pix_fmt") or ""),
+        "width": int(v_stream.get("width") or 0),
+        "height": int(v_stream.get("height") or 0),
+        "codec_name": str(v_stream.get("codec_name") or ""),
+        "profile": str(v_stream.get("profile") or ""),
+        "pix_fmt": str(v_stream.get("pix_fmt") or ""),
         "fps": round(fps, 2),
+        "audio_codec": str(a_stream.get("codec_name") or ""),
+        "audio_sample_rate": int(a_stream.get("sample_rate") or 0),
         "duration": round(float(fmt.get("duration") or 0.0), 2),
         "faststart": has_faststart_moov_before_mdat(mp4_path),
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Contrôle qualité automatique campagne vidéo 1080p M74")
+    parser = argparse.ArgumentParser(description="Contrôle qualité automatique campagne vidéo 1080p M86")
     parser.add_argument("--root", type=Path, default=DEFAULT_DEMO_ROOT)
     parser.add_argument("--expected-sha", default="", help="SHA Git court attendu dans chaque summary.md")
-    parser.add_argument("--expected-count", type=int, default=53, help="Nombre minimal de dossiers vidéo attendus")
+    parser.add_argument("--expected-count", type=int, default=56, help="Nombre minimal de dossiers vidéo attendus")
     args = parser.parse_args()
 
     root: Path = args.root
@@ -168,10 +173,16 @@ def main() -> int:
                     errors.append(f"{d.name}: résolution non 1080p ({info['width']}x{info['height']})")
                 if info["codec_name"] != "h264":
                     errors.append(f"{d.name}: codec != h264 ({info['codec_name']})")
+                if info["profile"] != "High":
+                    errors.append(f"{d.name}: profile != High ({info['profile']})")
                 if info["pix_fmt"] != "yuv420p":
                     errors.append(f"{d.name}: pix_fmt != yuv420p ({info['pix_fmt']})")
                 if not (29.0 <= info["fps"] <= 31.0):
                     errors.append(f"{d.name}: fps hors 30fps ({info['fps']})")
+                if info["audio_codec"] != "aac":
+                    errors.append(f"{d.name}: audio_codec != aac ({info['audio_codec']})")
+                if info["audio_sample_rate"] != 48000:
+                    errors.append(f"{d.name}: audio_sample_rate != 48000 ({info['audio_sample_rate']})")
                 if info["duration"] <= 10.0:
                     errors.append(f"{d.name}: durée <= 10s ({info['duration']}s)")
                 if not info["faststart"]:
@@ -197,6 +208,8 @@ def main() -> int:
                 errors.append(f"{d.name}: summary.md ne cite pas le SHA attendu `{args.expected_sha}`")
             if "**PASS**" not in stxt:
                 errors.append(f"{d.name}: summary.md ne porte pas le statut **PASS**")
+            if "Preuve de création manuelle" not in stxt and "Zéro Triche" not in stxt:
+                errors.append(f"{d.name}: summary.md ne porte pas la section Preuve de création manuelle / Zéro Triche")
 
     # 3. Contrôle functional-matrix.json (100 % PASS, 0 skip)
     fm = root / "functional-matrix.json"
@@ -225,7 +238,7 @@ def main() -> int:
 
     print(
         f"[PASS] Campagne vidéo 1080p validée : {len(demo_dirs)}/{len(demo_dirs)} vidéos "
-        f"(1920x1080 h264 yuv420p 30fps +faststart, durée cumulée {total_duration:.1f}s), "
+        f"(1920x1080 h264 High yuv420p 30fps AAC 48kHz +faststart, durée cumulée {total_duration:.1f}s), "
         f"0 .webm résiduel, 0 .DS_Store, 0 secret sur {scanned} fichiers texte."
     )
     return 0

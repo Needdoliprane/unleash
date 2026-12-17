@@ -49,11 +49,8 @@ pub const SCHEMA_BATCH_REPORT_REQUEST_V2: &str = "aifm.worker-batch-report-reque
 /// Schéma du reçu durable retourné par `/batch-report` (`ADR-26`).
 pub const SCHEMA_BATCH_REPORT_RECEIPT_V2: &str = "aifm.worker-batch-report-receipt.v2";
 
-/// Schéma d'une requête de consultation lecture seule `POST /internal/v1/worker-missions/batch-report/read` (`ASTRA-030`).
-pub const SCHEMA_BATCH_REPORT_READ_REQUEST_V2: &str = "aifm.worker-batch-report-read-request.v2";
-
-/// Schéma de la réponse de consultation lecture seule `/batch-report/read` (`ASTRA-030`).
-pub const SCHEMA_BATCH_REPORT_READ_RESPONSE_V2: &str = "aifm.worker-batch-report-read-response.v2";
+/// Schéma de la réponse lecture seule `GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt` (`ASTRA-030`).
+pub const SCHEMA_ATTEMPT_RECEIPT_STATUS_V2: &str = "aifm.worker-attempt-receipt-status.v2";
 
 /// Plafond absolu d'items dans un shard `micro_batch` (`ADR-18` / `ADR-26`).
 pub const MAX_BATCH_SHARD_ITEMS: u32 = 1_000;
@@ -79,10 +76,7 @@ pub const MAX_ITEM_COMMIT_REQUEST_BYTES: usize = 32 * 1024;
 /// Taille maximale en octets d'une requête `/batch-report` (`2 MiB`).
 pub const MAX_BATCH_REPORT_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
-/// Taille maximale en octets d'une requête `/batch-report/read` (`8 KiB`, `ASTRA-030`).
-pub const MAX_BATCH_REPORT_READ_REQUEST_BYTES: usize = 8 * 1024;
-
-/// Taille maximale en octets d'une réponse `/batch-report/read` (`64 KiB`, `ASTRA-030`).
+/// Taille maximale en octets d'une réponse `GET .../attempts/{attempt_id}/receipt` (`64 KiB`, `ASTRA-030`).
 pub const MAX_BATCH_REPORT_READ_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Nature typée d'une mission `worker-missions.v2` (`ADR-25`), réexportée depuis [`crate::wire`].
@@ -833,116 +827,53 @@ pub struct WorkerBatchReportReceipt {
     pub recorded_at_unix_secs: i64,
 }
 
-/// État durable côté `C12` d'une tentative de shard consultée en lecture seule (`ASTRA-030`).
+/// Statut de réconciliation lecture seule retourné par C12 `GET .../shards/{shard_id}/attempts/{attempt_id}/receipt` (`ASTRA-030`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerBatchAttemptStatus {
-    /// Tentative encore active sans clôture terminale confirmée.
-    Active,
-    /// Tentative close de façon durable avec reçu conforme dans `PostgreSQL`.
-    Completed,
-    /// Tentative remplacée par une relève ultérieure (jamais substituée à l'originale).
-    Replaced,
-    /// Tentative expirée sans clôture confirmée.
-    Expired,
-    /// Tentative échouée sans clôture de rapport valide.
-    Failed,
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkerAttemptReceiptStatus {
+    /// Clôture terminale confirmée (`attempt_state == "COMPLETED"` + reçu et empreinte valides).
+    ConfirmedCompleted,
+    /// Tentative active ou absente : jamais conclure à l'absence d'effets de bord.
+    PendingReconciliation,
+    /// Ligne `COMPLETED` mais reçu ou empreinte durable incohérent côté C12.
+    ReceiptInconsistent,
+    /// Tentative clôturée hors succès (`EXPIRED_FENCED`) sans reçu terminal.
+    AttemptNotCompleted,
 }
 
-/// Requête fermée en lecture seule pour `POST /internal/v1/worker-missions/batch-report/read` (`ASTRA-030`).
-///
-/// Ne déclenche ni collecte, ni clôture, ni publication côté `C12` et ne substitue jamais la
-/// tentative courante à la tentative d'origine.
+/// Réponse lecture seule de `GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt` (`ASTRA-030`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkerBatchReportReadRequest {
-    /// Version de contrat (`aifm.worker-batch-report-read-request.v2`).
-    pub schema_version: String,
-    /// UUID canonique du tenant propriétaire.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub tenant_id: String,
-    /// UUID canonique de la mission d'origine.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID canonique de la tentative d'origine (jamais substituée).
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// UUID canonique du shard d'origine.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub shard_id: String,
-}
-
-impl WorkerBatchReportReadRequest {
-    /// Construit et valide une requête lecture seule `/batch-report/read` (`ASTRA-030`).
-    ///
-    /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si l'encodage ou les bornes échouent.
-    pub fn new(
-        tenant_id: Uuid,
-        mission_id: Uuid,
-        attempt_id: Uuid,
-        shard_id: Uuid,
-    ) -> Result<Self, BootstrapError> {
-        let req = Self {
-            schema_version: String::from(SCHEMA_BATCH_REPORT_READ_REQUEST_V2),
-            tenant_id: tenant_id.hyphenated().to_string(),
-            mission_id: mission_id.hyphenated().to_string(),
-            attempt_id: attempt_id.hyphenated().to_string(),
-            shard_id: shard_id.hyphenated().to_string(),
-        };
-        req.validate()?;
-        Ok(req)
-    }
-
-    /// Valide les bornes strictes de la requête `/batch-report/read`.
-    ///
-    /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ viole le contrat.
-    pub fn validate(&self) -> Result<(), BootstrapError> {
-        if self.schema_version != SCHEMA_BATCH_REPORT_READ_REQUEST_V2 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "schema_version batch-report/read requête inattendue '{}'",
-                    self.schema_version
-                ),
-            });
-        }
-        require_canonical_uuid(&self.tenant_id, "tenant_id")?;
-        require_canonical_uuid(&self.mission_id, "mission_id")?;
-        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
-        require_canonical_uuid(&self.shard_id, "shard_id")?;
-        let _ = encode_bounded_utf8_request_with_limit(self, MAX_BATCH_REPORT_READ_REQUEST_BYTES)?;
-        Ok(())
-    }
-}
-
-/// Réponse lecture seule de `POST /internal/v1/worker-missions/batch-report/read` (`ASTRA-030`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerBatchReportReadResponse {
-    /// Version de contrat (`aifm.worker-batch-report-read-response.v2`).
+pub struct WorkerAttemptReceiptStatusResponse {
+    /// Version de contrat (`aifm.worker-attempt-receipt-status.v2`).
     pub schema_version: String,
     /// UUID de corrélation retourné par `C12`.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub correlation_id: String,
+    /// Statut de réconciliation projeté par `C12`.
+    pub status: WorkerAttemptReceiptStatus,
     /// UUID canonique du tenant.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub tenant_id: String,
     /// UUID canonique de la mission d'origine.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
-    /// UUID canonique de la tentative d'origine.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
     /// UUID canonique du shard d'origine.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub shard_id: String,
-    /// Statut durable lu dans le même instantané SQL côté `C12`.
-    pub attempt_status: WorkerBatchAttemptStatus,
-    /// Empreinte `sha256:...` du rapport clôturé (obligatoire uniquement si `attempt_status == Completed`).
+    /// UUID canonique de la tentative d'origine (jamais substituée par `current_attempt_id`).
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// État brut de la tentative dans `orchestration.trigger_shard_attempts` (`COMPLETED`, `ACTIVE`, `EXPIRED_FENCED`, ou `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_state: Option<String>,
+    /// Indique si l'obligation d'audit C20 a été acquittée.
+    #[serde(default)]
+    pub c20_audit_acked: bool,
+    /// Empreinte `sha256:...` du rapport clôturé (obligatoire uniquement si `status == ConfirmedCompleted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_sha256: Option<String>,
-    /// Reçu terminal durable (obligatoire uniquement si `attempt_status == Completed`).
+    /// Reçu terminal durable (obligatoire uniquement si `status == ConfirmedCompleted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<WorkerBatchReportReceipt>,
 }
@@ -1244,24 +1175,25 @@ pub fn decode_batch_report_receipt_strict(
     Ok(receipt)
 }
 
-/// Décode strictement une réponse `/batch-report/read` (`ASTRA-030`) et contrôle la concordance
-/// entre statut, `report_sha256` et reçu.
+/// Décode strictement une réponse `GET .../attempts/{attempt_id}/receipt` (`ASTRA-030`) et
+/// contrôle la concordance entre `status`, `attempt_state`, `report_sha256` et `receipt`.
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le schéma, le statut ou le reçu
-/// est incohérent (par exemple `Completed` sans reçu concordant, ou reçu attaché à une tentative non close).
-pub fn decode_batch_report_read_response_strict(
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille (`> 64 KiB`), le schéma, le statut
+/// ou le reçu est incohérent (par exemple `CONFIRMED_COMPLETED` sans `attempt_state == "COMPLETED"`
+/// ni reçu concordant, ou reçu attaché à une tentative non confirmée).
+pub fn decode_attempt_receipt_status_response_strict(
     raw_bytes: &[u8],
-) -> Result<WorkerBatchReportReadResponse, BootstrapError> {
-    let resp: WorkerBatchReportReadResponse = decode_strict_bounded(
+) -> Result<WorkerAttemptReceiptStatusResponse, BootstrapError> {
+    let resp: WorkerAttemptReceiptStatusResponse = decode_strict_bounded(
         raw_bytes,
         MAX_BATCH_REPORT_READ_RESPONSE_BYTES,
-        "réponse batch-report/read",
+        "réponse attempt-receipt-status",
     )?;
-    if resp.schema_version != SCHEMA_BATCH_REPORT_READ_RESPONSE_V2 {
+    if resp.schema_version != SCHEMA_ATTEMPT_RECEIPT_STATUS_V2 {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "schema_version inattendue pour batch-report/read : '{}'",
+                "schema_version inattendue pour attempt-receipt-status : '{}'",
                 resp.schema_version
             ),
         });
@@ -1269,23 +1201,34 @@ pub fn decode_batch_report_read_response_strict(
     let _ = require_non_nil_canonical_uuid(&resp.correlation_id, "correlation_id")?;
     require_canonical_uuid(&resp.tenant_id, "tenant_id")?;
     require_canonical_uuid(&resp.mission_id, "mission_id")?;
-    require_canonical_uuid(&resp.attempt_id, "attempt_id")?;
     require_canonical_uuid(&resp.shard_id, "shard_id")?;
+    require_canonical_uuid(&resp.attempt_id, "attempt_id")?;
     if let Some(ref sha) = resp.report_sha256 {
         parse_prefixed_sha256(sha).map_err(|reason| BootstrapError::IntegrityViolation {
-            reason: format!("report_sha256 invalide dans batch-report/read : {reason}"),
+            reason: format!("report_sha256 invalide dans attempt-receipt-status : {reason}"),
         })?;
     }
-    match resp.attempt_status {
-        WorkerBatchAttemptStatus::Completed => {
+    match resp.status {
+        WorkerAttemptReceiptStatus::ConfirmedCompleted => {
+            if resp.attempt_state.as_deref() != Some("COMPLETED") {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "attempt-receipt-status CONFIRMED_COMPLETED sans attempt_state='COMPLETED'",
+                    ),
+                });
+            }
             let Some(ref sha) = resp.report_sha256 else {
                 return Err(BootstrapError::IntegrityViolation {
-                    reason: String::from("batch-report/read Completed sans report_sha256 durable"),
+                    reason: String::from(
+                        "attempt-receipt-status CONFIRMED_COMPLETED sans report_sha256 durable",
+                    ),
                 });
             };
             let Some(ref rcpt) = resp.receipt else {
                 return Err(BootstrapError::IntegrityViolation {
-                    reason: String::from("batch-report/read Completed sans reçu terminal"),
+                    reason: String::from(
+                        "attempt-receipt-status CONFIRMED_COMPLETED sans reçu terminal",
+                    ),
                 });
             };
             if rcpt.schema_version != SCHEMA_BATCH_REPORT_RECEIPT_V2
@@ -1297,19 +1240,18 @@ pub fn decode_batch_report_read_response_strict(
             {
                 return Err(BootstrapError::IntegrityViolation {
                     reason: String::from(
-                        "reçu /batch-report/read incohérent avec (shard_id, report_sha256) ou hors bornes",
+                        "reçu attempt-receipt-status incohérent avec (shard_id, report_sha256) ou hors bornes",
                     ),
                 });
             }
         }
-        WorkerBatchAttemptStatus::Active
-        | WorkerBatchAttemptStatus::Replaced
-        | WorkerBatchAttemptStatus::Expired
-        | WorkerBatchAttemptStatus::Failed => {
+        WorkerAttemptReceiptStatus::PendingReconciliation
+        | WorkerAttemptReceiptStatus::ReceiptInconsistent
+        | WorkerAttemptReceiptStatus::AttemptNotCompleted => {
             if resp.receipt.is_some() {
                 return Err(BootstrapError::IntegrityViolation {
                     reason: String::from(
-                        "reçu terminal interdit pour une tentative non Completed dans batch-report/read",
+                        "reçu terminal interdit pour une tentative non CONFIRMED_COMPLETED",
                     ),
                 });
             }
@@ -1781,6 +1723,105 @@ mod tests {
         .expect("serialize bad br ts");
         assert!(matches!(
             decode_batch_report_receipt_strict(&bad_br_ts),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn t_astra_030_attempt_receipt_status_strict_decode() {
+        let sha = prefixed_sha256(b"report-body");
+        let corr = "11111111-1111-4111-8111-111111111111";
+        let mission = "22222222-2222-4222-8222-222222222222";
+        let attempt = "33333333-3333-4333-8333-333333333333";
+
+        let valid = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
+            "correlation_id": corr,
+            "status": "CONFIRMED_COMPLETED",
+            "tenant_id": TEST_TENANT_ID,
+            "mission_id": mission,
+            "shard_id": TEST_SHARD_ID,
+            "attempt_id": attempt,
+            "attempt_state": "COMPLETED",
+            "c20_audit_acked": true,
+            "report_sha256": sha,
+            "receipt": {
+                "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+                "shard_id": TEST_SHARD_ID,
+                "report_sha256": sha,
+                "queue_paused": false,
+                "dlq_routed_count": 0,
+                "requeued_count": 0,
+                "recorded_at_unix_secs": 1_796_600_000
+            }
+        }))
+        .expect("serialize valid attempt receipt status");
+        let parsed = decode_attempt_receipt_status_response_strict(&valid).expect("decode valid");
+        assert_eq!(
+            parsed.status,
+            WorkerAttemptReceiptStatus::ConfirmedCompleted
+        );
+        assert!(parsed.c20_audit_acked);
+
+        // CONFIRMED_COMPLETED with non-COMPLETED attempt_state must fail closed.
+        let bad_state = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
+            "correlation_id": corr,
+            "status": "CONFIRMED_COMPLETED",
+            "tenant_id": TEST_TENANT_ID,
+            "mission_id": mission,
+            "shard_id": TEST_SHARD_ID,
+            "attempt_id": attempt,
+            "attempt_state": "ACTIVE",
+            "c20_audit_acked": false,
+            "report_sha256": sha,
+            "receipt": {
+                "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+                "shard_id": TEST_SHARD_ID,
+                "report_sha256": sha,
+                "queue_paused": false,
+                "dlq_routed_count": 0,
+                "requeued_count": 0,
+                "recorded_at_unix_secs": 1_796_600_000
+            }
+        }))
+        .expect("serialize bad state");
+        assert!(matches!(
+            decode_attempt_receipt_status_response_strict(&bad_state),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+
+        // Non-CONFIRMED_COMPLETED carrying a receipt must fail closed.
+        let forged_rcpt = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_ATTEMPT_RECEIPT_STATUS_V2,
+            "correlation_id": corr,
+            "status": "ATTEMPT_NOT_COMPLETED",
+            "tenant_id": TEST_TENANT_ID,
+            "mission_id": mission,
+            "shard_id": TEST_SHARD_ID,
+            "attempt_id": attempt,
+            "attempt_state": "EXPIRED_FENCED",
+            "c20_audit_acked": false,
+            "receipt": {
+                "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+                "shard_id": TEST_SHARD_ID,
+                "report_sha256": sha,
+                "queue_paused": false,
+                "dlq_routed_count": 0,
+                "requeued_count": 0,
+                "recorded_at_unix_secs": 1_796_600_000
+            }
+        }))
+        .expect("serialize forged receipt");
+        assert!(matches!(
+            decode_attempt_receipt_status_response_strict(&forged_rcpt),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+
+        // Oversized (> 64 KiB) payload must fail closed.
+        let huge = vec![b' '; MAX_BATCH_REPORT_READ_RESPONSE_BYTES + 1];
+        assert!(matches!(
+            decode_attempt_receipt_status_response_strict(&huge),
             Err(BootstrapError::IntegrityViolation { .. })
         ));
     }

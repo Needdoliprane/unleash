@@ -1077,3 +1077,145 @@ async fn t_f012_013_policy_mandate_visibility_and_revocation_keep_the_authentica
     );
     assert_eq!(fixture.policy_receipts(), 1);
 }
+
+fn inventory_probe_cmd(
+    client: &UnleashClient,
+    profile: &Profile,
+    id: u128,
+    mandate_ref: unleash_domain::ReceiptId,
+) -> CommandEnvelope {
+    command(
+        client,
+        id,
+        "TestProviderProfile",
+        Uuid::from_u128(id),
+        json!({
+            "profile_id": profile.id,
+            "profile_version": 1,
+            "phase": "inventory",
+            "locality": "local_only",
+            "capability_set": [],
+            "limits": limits(),
+            "mandate_ref": mandate_ref,
+        }),
+    )
+}
+
+async fn assert_probe_hidden(
+    client: &mut UnleashClient,
+    profile: &Profile,
+    id: u128,
+    mandate_ref: unleash_domain::ReceiptId,
+    label: &str,
+) {
+    let res = client
+        .send_command(&inventory_probe_cmd(client, profile, id, mandate_ref))
+        .await;
+    assert!(
+        matches!(res, Err(ClientError::Remote(ref err)) if err.code == ErrorCode::NotFoundOrHidden),
+        "{label} doit être refusé fail-closed, reçu: {res:?}"
+    );
+}
+
+// BUG-M86-01 : en session web attestée (`oidc:...`), GetDaemonStatus expose `actor_id`,
+// SetPolicy émet le mandat pour ce principal et TestProviderProfile réussit sans 404,
+// tout en conservant strictement l'isolation inter-principaux (fail-closed).
+#[tokio::test]
+async fn t_bug_m86_01_web_operator_mandate_and_probe_roundtrip() {
+    use unleash_protocol::ReceiptState;
+
+    let (fixture, mut local_cli) = Fixture::start().await;
+    let socket = fixture.handle.socket_path().to_path_buf();
+    let mut alice = UnleashClient::connect(
+        ClientConfig::new(socket.clone(), ClientKind::Gui, "web-oidc-alice")
+            .with_operator_actor("oidc:alice"),
+    )
+    .await
+    .unwrap();
+    let mut bob = UnleashClient::connect(
+        ClientConfig::new(socket, ClientKind::Gui, "web-oidc-bob").with_operator_actor("oidc:bob"),
+    )
+    .await
+    .unwrap();
+
+    let alice_status = alice
+        .query(&query(900, "GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_status.result.get("actor_id").and_then(Value::as_str),
+        Some("oidc:alice")
+    );
+    let local_status = local_cli
+        .query(&query(901, "GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    let owner_uid = local_status
+        .result
+        .get("owner_uid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let local_principal = format!("uid:{owner_uid}");
+    assert_eq!(
+        local_status.result.get("actor_id").and_then(Value::as_str),
+        Some(local_principal.as_str())
+    );
+
+    let profile = fixture
+        .configure(&mut alice, Uuid::from_u128(0xf012_8601), None, 910)
+        .await
+        .unwrap();
+    assert_eq!(profile.principal, "oidc:alice");
+
+    let expires = expires_at();
+    let alice_grant = alice
+        .send_command(&policy(
+            &alice,
+            920,
+            None,
+            0,
+            Some(issue(&profile, "inventory", expires)),
+        ))
+        .await
+        .unwrap();
+    let alice_probe = alice
+        .send_command(&inventory_probe_cmd(
+            &alice,
+            &profile,
+            930,
+            alice_grant.receipt_id,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(alice_probe.state, ReceiptState::Accepted);
+
+    assert_probe_hidden(&mut bob, &profile, 931, alice_grant.receipt_id, "oidc:bob").await;
+    assert_probe_hidden(
+        &mut local_cli,
+        &profile,
+        932,
+        alice_grant.receipt_id,
+        "uid:<owner_uid>",
+    )
+    .await;
+
+    let mut local_mandate = issue(&profile, "inventory", expires);
+    local_mandate
+        .as_object_mut()
+        .unwrap()
+        .insert("principal_id".into(), json!(local_principal));
+    let local_grant = alice
+        .send_command(&policy(&alice, 933, None, 1, Some(local_mandate)))
+        .await
+        .unwrap();
+    assert_probe_hidden(
+        &mut alice,
+        &profile,
+        934,
+        local_grant.receipt_id,
+        "oidc:alice sur mandat uid:<owner_uid>",
+    )
+    .await;
+
+    fixture.shutdown().await;
+}

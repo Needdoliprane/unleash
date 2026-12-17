@@ -692,6 +692,7 @@ async fn query_daemon_status(
         "stream_id": daemon_row.stream_id,
         "revision": daemon_row.revision.as_u64(),
         "owner_uid": if is_scoped { Value::Null } else { json!(daemon_row.owner_uid) },
+        "actor_id": if is_scoped { Value::Null } else { json!(session.actor_id.as_str()) },
         "started_at_ms": daemon_row.started_at_ms.as_i64(),
         "dead_letter": dead_letters,
         "dead_letter_count": dead_letters.len(),

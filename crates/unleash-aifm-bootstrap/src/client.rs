@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+    RETRY_AFTER,
 };
 use reqwest::{Certificate, Client, Identity, StatusCode};
 use unleash_platform::redact_url_for_audit;
@@ -25,13 +26,13 @@ use zeroize::Zeroizing;
 use crate::config::{InstallationTrustConfig, LoadedTrustMaterial, read_bearer_token_file};
 use crate::error::BootstrapError;
 use crate::v2::{
-    MAX_BATCH_REPORT_READ_REQUEST_BYTES, MAX_BATCH_REPORT_READ_RESPONSE_BYTES,
-    MAX_BATCH_REPORT_REQUEST_BYTES, MAX_ITEM_COMMIT_REQUEST_BYTES, MAX_SHARD_CONTEXT_REQUEST_BYTES,
-    MAX_SHARD_RESPONSE_BYTES, WorkerBatchReportReadRequest, WorkerBatchReportReadResponse,
-    WorkerBatchReportReceipt, WorkerBatchReportRequest, WorkerItemCommitReceipt,
-    WorkerItemCommitRequest, WorkerShardContextRequest, WorkerShardContextResponse,
-    decode_batch_report_read_response_strict, decode_batch_report_receipt_strict,
-    decode_item_commit_receipt_strict, decode_shard_context_strict,
+    MAX_BATCH_REPORT_READ_RESPONSE_BYTES, MAX_BATCH_REPORT_REQUEST_BYTES,
+    MAX_ITEM_COMMIT_REQUEST_BYTES, MAX_SHARD_CONTEXT_REQUEST_BYTES, MAX_SHARD_RESPONSE_BYTES,
+    WorkerAttemptReceiptStatusResponse, WorkerBatchReportReceipt, WorkerBatchReportRequest,
+    WorkerItemCommitReceipt, WorkerItemCommitRequest, WorkerShardContextRequest,
+    WorkerShardContextResponse, decode_attempt_receipt_status_response_strict,
+    decode_batch_report_receipt_strict, decode_item_commit_receipt_strict,
+    decode_shard_context_strict,
 };
 use crate::wire::{
     AifmErrorCode, HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_ATTACHMENT_PAGE_BYTES,
@@ -116,7 +117,7 @@ const TOOL_PROXY_EXECUTE_PATH: &str = "/internal/v1/worker-missions/tool-proxy/e
 const SHARD_CONTEXT_PATH: &str = "/internal/v1/worker-missions/shard-context";
 const ITEM_COMMIT_PATH: &str = "/internal/v1/worker-missions/item-commit";
 const WORKER_BATCH_REPORT_PATH: &str = "/internal/v1/worker-missions/batch-report";
-const WORKER_BATCH_REPORT_READ_PATH: &str = "/internal/v1/worker-missions/batch-report/read";
+const WORKER_SHARDS_PREFIX: &str = "/internal/v1/worker-missions/shards";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -972,11 +973,11 @@ impl AifmHttpClient {
     }
 
     /// Route v2 lecture seule (`ASTRA-030`) — Consulte le reçu terminal durable d'une tentative
-    /// de shard via `POST /internal/v1/worker-missions/batch-report/read` sans déclencher aucune
-    /// collecte, clôture ni publication côté `C12`.
+    /// de shard via `GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt?mission_id={mission_id}`
+    /// sans déclencher aucune collecte, clôture ni publication côté `C12`.
     ///
     /// Vérifie que la réponse porte exactement le quadruplet d'origine `(tenant_id, mission_id,
-    /// attempt_id, shard_id)` afin de ne jamais substituer une relève ultérieure à la tentative
+    /// shard_id, attempt_id)` afin de ne jamais substituer `current_attempt_id` à la tentative
     /// initiale.
     ///
     /// # Errors
@@ -984,35 +985,40 @@ impl AifmHttpClient {
     /// réponse viole le contrat strict ou diverge des coordonnées d'origine.
     pub async fn read_batch_report_receipt(
         &self,
-        idempotency_key: &str,
-        req: &WorkerBatchReportReadRequest,
-    ) -> Result<WorkerBatchReportReadResponse, BootstrapError> {
-        validate_idempotency_key(idempotency_key)?;
-        req.validate()?;
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        shard_id: Uuid,
+        attempt_id: Uuid,
+    ) -> Result<WorkerAttemptReceiptStatusResponse, BootstrapError> {
+        let tenant_str = tenant_id.hyphenated().to_string();
+        let mission_str = mission_id.hyphenated().to_string();
+        let shard_str = shard_id.hyphenated().to_string();
+        let attempt_str = attempt_id.hyphenated().to_string();
+        let path = format!(
+            "{WORKER_SHARDS_PREFIX}/{shard_str}/attempts/{attempt_str}/receipt?mission_id={mission_str}"
+        );
         match self
-            .post_v2_json(
-                "batch-report-read",
-                WORKER_BATCH_REPORT_READ_PATH,
-                idempotency_key,
+            .get_v2_json(
+                "attempt-receipt-read",
+                &path,
+                &mission_str,
+                &attempt_str,
                 Uuid::new_v4(),
-                req,
-                MAX_BATCH_REPORT_READ_REQUEST_BYTES,
                 MAX_BATCH_REPORT_READ_RESPONSE_BYTES,
-                false,
             )
             .await?
         {
             EndpointOutcome::Ok(reply) => {
-                let resp = decode_batch_report_read_response_strict(&reply.body)?;
+                let resp = decode_attempt_receipt_status_response_strict(&reply.body)?;
                 if resp.correlation_id != reply.correlation_id
-                    || resp.tenant_id != req.tenant_id
-                    || resp.mission_id != req.mission_id
-                    || resp.attempt_id != req.attempt_id
-                    || resp.shard_id != req.shard_id
+                    || resp.tenant_id != tenant_str
+                    || resp.mission_id != mission_str
+                    || resp.shard_id != shard_str
+                    || resp.attempt_id != attempt_str
                 {
                     return Err(BootstrapError::IntegrityViolation {
                         reason: String::from(
-                            "réponse /batch-report/read divergente des coordonnées d'origine (tenant_id, mission_id, attempt_id, shard_id)",
+                            "réponse attempt-receipt-status divergente des coordonnées d'origine (tenant_id, mission_id, shard_id, attempt_id)",
                         ),
                     });
                 }
@@ -1023,7 +1029,7 @@ impl AifmHttpClient {
                 code,
                 retry_after_secs: _,
             } => Err(endpoint_unavailable_error(
-                "/batch-report/read",
+                "/shards/{shard_id}/attempts/{attempt_id}/receipt",
                 status,
                 code,
             )),
@@ -1795,6 +1801,80 @@ impl AifmHttpClient {
         let is_expected_2xx =
             status == StatusCode::OK || (accept_created_201 && status == StatusCode::CREATED);
         if is_expected_2xx {
+            verify_v2_response_headers(&headers, &correlation_str)?;
+            let raw = read_bounded_response(
+                &mut response,
+                max_success_bytes,
+                operation,
+                false,
+                audit_origin,
+            )
+            .await?;
+            let header_strs = collect_header_values(&headers, HEADER_RECEIPT_SHA256)?;
+            verify_sha256_header(HEADER_RECEIPT_SHA256, &header_strs, &raw)?;
+            return Ok(EndpointOutcome::Ok(V2HttpReply {
+                status,
+                correlation_id: correlation_str,
+                body: raw,
+            }));
+        }
+
+        let err_bytes =
+            read_bounded_response(&mut response, 16 * 1024, operation, true, audit_origin).await?;
+        classify_v2_error_response(operation, status, &headers, &err_bytes)
+    }
+
+    async fn get_v2_json(
+        &self,
+        operation: &'static str,
+        path_and_query: &str,
+        mission_id: &str,
+        attempt_id: &str,
+        correlation_id: Uuid,
+        max_success_bytes: usize,
+    ) -> Result<EndpointOutcome<V2HttpReply>, BootstrapError> {
+        let url = format!("{}{}", self.base_origin, path_and_query);
+        let audit_origin = self.base_origin.as_str();
+        let correlation_str = correlation_id.hyphenated().to_string();
+
+        let dynamic_token = self.load_dynamic_bearer_token().await?;
+
+        let mut builder = self
+            .http
+            .get(&url)
+            .header(ACCEPT, "application/json")
+            .header(HEADER_CORRELATION_ID, correlation_str.as_str())
+            .header("X-Mission-Id", mission_id)
+            .header("X-Attempt-Id", attempt_id);
+        if let Some(ws_id) = self
+            .data_workspace_scope
+            .as_ref()
+            .map(|s| s.data_workspace_id)
+        {
+            builder = builder.header(HEADER_OVPT_WORKSPACE_ID, ws_id.hyphenated().to_string());
+        }
+        if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
+            builder = builder
+                .header("x-request-id", trace_ctx.request_id.as_str())
+                .header("traceparent", trace_ctx.traceparent());
+        }
+        if let Some(ref token) = dynamic_token {
+            builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
+        }
+
+        let mut response = builder
+            .send()
+            .await
+            .map_err(|err| BootstrapError::HttpTransport {
+                operation,
+                timed_out: !err.is_connect(),
+                reason: sanitize_reqwest_error(&err, audit_origin),
+            })?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+
+        if status == StatusCode::OK {
             verify_v2_response_headers(&headers, &correlation_str)?;
             let raw = read_bounded_response(
                 &mut response,

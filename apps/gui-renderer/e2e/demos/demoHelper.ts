@@ -48,9 +48,12 @@ export type VideoProbeInfo = {
   readonly width: number;
   readonly height: number;
   readonly codec_name: string;
+  readonly profile: string;
   readonly pix_fmt: string;
   readonly fps: number;
   readonly duration_seconds: number;
+  readonly audio_codec: string;
+  readonly audio_sample_rate: number;
   readonly faststart: boolean;
 };
 
@@ -93,8 +96,11 @@ export type DemoManifest = {
   readonly k8sQaUrl?: string;
   readonly k8sDevUrl?: string;
   readonly k8sQaStorageState?: string;
+  readonly k8sDevStorageState?: string;
   readonly k8sQaPodName?: string;
   readonly k8sQaImageDigest?: string;
+  readonly k8sDevPodName?: string;
+  readonly k8sDevImageDigest?: string;
 };
 
 export type CapturedStep = {
@@ -223,8 +229,15 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.k8sQaStorageState === "string"
       ? { k8sQaStorageState: rec.k8sQaStorageState }
       : {}),
+    ...(typeof rec.k8sDevStorageState === "string"
+      ? { k8sDevStorageState: rec.k8sDevStorageState }
+      : {}),
     ...(typeof rec.k8sQaPodName === "string" ? { k8sQaPodName: rec.k8sQaPodName } : {}),
     ...(typeof rec.k8sQaImageDigest === "string" ? { k8sQaImageDigest: rec.k8sQaImageDigest } : {}),
+    ...(typeof rec.k8sDevPodName === "string" ? { k8sDevPodName: rec.k8sDevPodName } : {}),
+    ...(typeof rec.k8sDevImageDigest === "string"
+      ? { k8sDevImageDigest: rec.k8sDevImageDigest }
+      : {}),
   };
 }
 
@@ -389,10 +402,8 @@ function probeMp4Video(mp4Path: string): VideoProbeInfo {
     [
       "-v",
       "error",
-      "-select_streams",
-      "v:0",
       "-show_entries",
-      "stream=width,height,codec_name,pix_fmt,avg_frame_rate",
+      "stream=codec_type,width,height,codec_name,profile,pix_fmt,avg_frame_rate,sample_rate",
       "-show_entries",
       "format=duration",
       "-of",
@@ -406,30 +417,41 @@ function probeMp4Video(mp4Path: string): VideoProbeInfo {
   }
   const parsed = JSON.parse(res.stdout) as {
     streams?: {
+      codec_type?: string;
       width?: number;
       height?: number;
       codec_name?: string;
+      profile?: string;
       pix_fmt?: string;
       avg_frame_rate?: string;
+      sample_rate?: string | number;
     }[];
     format?: { duration?: string };
   };
-  const stream = parsed.streams?.[0];
-  const width = stream?.width ?? 0;
-  const height = stream?.height ?? 0;
-  const codecName = stream?.codec_name ?? "";
-  const pixFmt = stream?.pix_fmt ?? "";
-  const fps = parseFrameRate(stream?.avg_frame_rate);
+  const streams = parsed.streams ?? [];
+  const vStream = streams.find((s) => s.codec_type === "video") ?? streams[0];
+  const aStream = streams.find((s) => s.codec_type === "audio");
+  const width = vStream?.width ?? 0;
+  const height = vStream?.height ?? 0;
+  const codecName = vStream?.codec_name ?? "";
+  const profile = vStream?.profile ?? "";
+  const pixFmt = vStream?.pix_fmt ?? "";
+  const fps = parseFrameRate(vStream?.avg_frame_rate);
+  const audioCodec = aStream?.codec_name ?? "";
+  const audioSampleRate = Number(aStream?.sample_rate ?? 0);
   const durationSeconds = Number(parsed.format?.duration ?? 0);
   return {
     width,
     height,
     codec_name: codecName,
+    profile,
     pix_fmt: pixFmt,
     fps,
     duration_seconds: Number.isFinite(durationSeconds)
       ? Math.round(durationSeconds * 100) / 100
       : 0,
+    audio_codec: audioCodec,
+    audio_sample_rate: Number.isFinite(audioSampleRate) ? Math.round(audioSampleRate) : 0,
     faststart: true,
   };
 }
@@ -773,6 +795,7 @@ export class DemoSession {
       readonly liveRunMarker?: string;
       readonly antiMockProof?: string;
       readonly zeroCheatProof?: string;
+      readonly manualCreationProof?: string;
       readonly fluidityProof?: string;
       readonly bugsFixed?: readonly string[];
     },
@@ -832,7 +855,7 @@ export class DemoSession {
     );
     expect(probe.status, `ffmpeg validation échouée: ${probe.stderr}`).toBe(0);
 
-    // Transcodage YouTube-grade Full HD 1080p : H.264 High 4.1, CRF 18, 30 fps, yuv420p, +faststart
+    // Transcodage YouTube-grade Full HD 1080p : H.264 High 4.1, CRF 18, 30 fps, yuv420p, AAC 48 kHz, +faststart
     const mp4Dest = join(this.outDir, "demo.mp4");
     const conv = spawnSync(
       ffmpeg,
@@ -842,6 +865,14 @@ export class DemoSession {
         "error",
         "-i",
         webmDest,
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
         "-vf",
         "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
         "-c:v",
@@ -858,6 +889,13 @@ export class DemoSession {
         "yuv420p",
         "-r",
         "30",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-b:a",
+        "128k",
+        "-shortest",
         "-movflags",
         "+faststart",
         mp4Dest,
@@ -869,12 +907,15 @@ export class DemoSession {
     expect(statSync(mp4Dest).size, `demo.mp4 trop petit`).toBeGreaterThan(50 * 1024);
     videoLink = "./demo.mp4";
 
-    // Vérification automatique obligatoire via ffprobe (1920x1080, h264, yuv420p, durée > 10 s)
+    // Vérification automatique obligatoire via ffprobe (1920x1080, h264 High, yuv420p, AAC 48 kHz, durée > 10 s)
     videoProbe = probeMp4Video(mp4Dest);
     expect(videoProbe.width, `ffprobe width attendu 1920`).toBe(1920);
     expect(videoProbe.height, `ffprobe height attendu 1080`).toBe(1080);
     expect(videoProbe.codec_name, `ffprobe codec attendu h264`).toBe("h264");
+    expect(videoProbe.profile, `ffprobe profile attendu High`).toBe("High");
     expect(videoProbe.pix_fmt, `ffprobe pix_fmt attendu yuv420p`).toBe("yuv420p");
+    expect(videoProbe.audio_codec, `ffprobe audio_codec attendu aac`).toBe("aac");
+    expect(videoProbe.audio_sample_rate, `ffprobe audio_sample_rate attendu 48000`).toBe(48000);
     expect(videoProbe.duration_seconds, `ffprobe durée vidéo doit dépasser 10 s`).toBeGreaterThan(
       10,
     );
@@ -920,6 +961,12 @@ export class DemoSession {
     const recordedAtIso = new Date().toISOString();
     const gitSha = resolveDemoGitSha();
 
+    const manualCreationProofText =
+      opts.manualCreationProof ??
+      opts.zeroCheatProof ??
+      opts.antiMockProof ??
+      "Configuration et exécution réelles à l'écran contre unleashd + unleash-web + SQLite durable (zéro import caché, zéro mock API/LLM).";
+
     const ytDescLines = [
       `# ${opts.title}`,
       "",
@@ -931,11 +978,11 @@ export class DemoSession {
       "",
       "## Preuves Techniques Vérifiées (Standard OVPT v3 Quadruple-Oracle)",
       "",
-      `- **Qualité vidéo** : Full HD \`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High 4.1, CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`+faststart\`, durée \`${String(videoProbe.duration_seconds)} s\`.`,
+      `- **Qualité vidéo** : Full HD \`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` ${videoProbe.profile} 4.1, CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, audio \`${videoProbe.audio_codec.toUpperCase()} ${String(Math.round(videoProbe.audio_sample_rate / 1000))} kHz\`, \`+faststart\`, durée \`${String(videoProbe.duration_seconds)} s\`.`,
       `- **Traçabilité** : SHA Git \`${gitSha}\` · Date du tournage \`${recordedAtIso}\`.`,
       `- **Mode déployé** : ${opts.deploymentMode} · **Auth** : ${opts.authProfile}.`,
       `- **Modèles IA réels** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Exécution déterministe hors modèle (`model_policy=forbidden`)"}.`,
-      `- **Anti-mock & honnêteté** : ${opts.zeroCheatProof ?? opts.antiMockProof ?? "Configuration et exécution réelles à l'écran contre unleashd + unleash-web + SQLite durable (zéro mock API/LLM)."}`,
+      `- **Preuve de création manuelle (Zéro Triche)** : ${manualCreationProofText}`,
       ...(opts.fluidityProof ? [`- **Fluidité visuelle** : ${opts.fluidityProof}`] : []),
       "- **Sécurité Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe affiché, filmé ou écrit.",
       "",
@@ -951,6 +998,7 @@ export class DemoSession {
       git_sha: gitSha,
       generated_at: recordedAtIso,
       live_run_marker: markerValue,
+      manual_creation_proof: manualCreationProofText,
       oracle1_ui: {
         http_errors: this.httpErrors.length,
         console_errors: this.consoleErrors.length,
@@ -994,7 +1042,7 @@ export class DemoSession {
       `- **Mode déployé** : ${opts.deploymentMode}`,
       `- **Profil / Auth** : ${opts.authProfile}`,
       `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
-      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` High CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`+faststart\`, \`${String(videoProbe.duration_seconds)} s\`, \`${String(sizeKiB)} KiB\`)`,
+      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`${String(videoProbe.width)}×${String(videoProbe.height)}\`, \`${videoProbe.codec_name}\` ${videoProbe.profile} CRF 18, \`${String(videoProbe.fps)} fps\`, \`${videoProbe.pix_fmt}\`, \`${videoProbe.audio_codec.toUpperCase()} ${String(Math.round(videoProbe.audio_sample_rate / 1000))} kHz\`, \`+faststart\`, \`${String(videoProbe.duration_seconds)} s\`, \`${String(sizeKiB)} KiB\`)`,
       `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [youtube-description.md](./youtube-description.md)`,
       `- **Sondes Backend / Store / Partenaires (Oracles 2 & 3)** : [backend-probes.json](./backend-probes.json) (\`${String(this.backendProbes.length)}\` sondes vérifiées, \`0\` secret dans les logs)`,
       `- **Commande de rejeu 1-ligne** : \`${replayCmd}\` (\`e2e/demos/${normalizedSpecFile}\`)`,
@@ -1005,6 +1053,10 @@ export class DemoSession {
         ? [`- **Correctifs RED → GREEN vérifiés** : ${opts.bugsFixed.join(" ; ")}`]
         : []),
       "- **Politique Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe capturé ni affiché.",
+      "",
+      "## Preuve de création manuelle (Zéro Triche)",
+      "",
+      manualCreationProofText,
       "",
       "## Captures clés 1080p (`steps/`)",
       "",
