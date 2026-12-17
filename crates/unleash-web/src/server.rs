@@ -2640,10 +2640,10 @@ fn build_error_response_with_cookies(
 }
 
 const OIDC_ERROR_PAGE_CSS: &str = "\
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#475569;--accent:#0f766e;--accent-fg:#ffffff;--badge-bg:#fef2f2;--badge-fg:#b91c1c;--badge-bd:#fecaca}\
-@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--border:#1f2937;--fg:#f8fafc;--muted:#94a3b8;--accent:#14b8a6;--accent-fg:#042f2e;--badge-bg:#450a0a;--badge-fg:#fca5a5;--badge-bd:#7f1d1d}}\
+:root{color-scheme:light dark;--bg:#FAFAF8;--card:#FFFFFF;--border:#E4E4DF;--fg:#101010;--muted:#5C5C57;--accent:#E2F471;--accent-fg:#171B07;--focus:#5555FF;--badge-bg:#FEF2F2;--badge-fg:#991B1B;--badge-bd:#FECACA}\
+@media (prefers-color-scheme:dark){:root{--bg:#151713;--card:#1C1F19;--border:#393A34;--fg:#F2F4EB;--muted:#B9BFAF;--accent:#E2F471;--accent-fg:#171B07;--focus:#8A8AFF;--badge-bg:#350B16;--badge-fg:#FFA0AD;--badge-bd:#7F1D1D}}\
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif;line-height:1.5}\
-main{width:100%;max-width:460px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:0 12px 32px rgba(15,23,42,.08)}\
+main{width:100%;max-width:460px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:32px;box-shadow:none}\
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:.02em;color:var(--fg);margin-bottom:20px}\
 .dot{width:10px;height:10px;border-radius:999px;background:var(--accent);display:inline-block}\
 .badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--badge-bg);color:var(--badge-fg);border:1px solid var(--badge-bd);margin-bottom:14px}\
@@ -2651,7 +2651,7 @@ h1{margin:0 0 10px;font-size:21px;line-height:1.3;font-weight:700}\
 p{margin:0 0 24px;color:var(--muted);font-size:14.5px}\
 .actions{display:flex;gap:12px;flex-wrap:wrap}\
 a.btn{display:inline-flex;align-items:center;justify-content:center;padding:10px 18px;border-radius:10px;background:var(--accent);color:var(--accent-fg);text-decoration:none;font-weight:600;font-size:14px}\
-a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}";
+a.btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}";
 
 fn accept_prefers_html(headers: &HeaderMap) -> bool {
     let mut html_q: f32 = 0.0;
@@ -2875,5 +2875,22 @@ mod tests {
             .await
             .expect("server task exits")
             .expect("no panic");
+    }
+
+    #[test]
+    fn obs_m76_05_oidc_error_page_uses_canonical_ovpt_palette() {
+        let css = OIDC_ERROR_PAGE_CSS.to_ascii_lowercase();
+        assert!(
+            !css.contains("#0f766e") && !css.contains("#14b8a6"),
+            "palette sarcelle héritée interdite dans OIDC_ERROR_PAGE_CSS"
+        );
+        assert!(
+            css.contains("#fafaf8") && css.contains("#e2f471"),
+            "tokens OVPT §0 (#FAFAF8, #E2F471) attendus dans OIDC_ERROR_PAGE_CSS"
+        );
+        assert!(
+            css.contains("#151713") && css.contains("box-shadow:none"),
+            "mode sombre OVPT (#151713) et box-shadow:none attendus"
+        );
     }
 }
