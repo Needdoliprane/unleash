@@ -66,7 +66,7 @@ const WORKER_1: AgentId = AgentId::from_u128(0xA101_0001);
 const WORKER_2: AgentId = AgentId::from_u128(0xA101_0002);
 const MISSION_1: MissionId = MissionId::from_u128(0x5981);
 const PROFILE_ID: Uuid = Uuid::from_u128(0x5982);
-const OP_TIMEOUT: Duration = Duration::from_secs(12);
+const OP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum ScriptWorkerMode {

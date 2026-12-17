@@ -497,7 +497,8 @@ fn t_f006_008_m37_complex_guards_match_sqlite_on_first_admission() {
         let admitted = Bundle::pinned_run_inputs(Some(&bundle), digest).unwrap();
         assert_eq!(Bundle::pinned_run_inputs(None, digest).unwrap(), None);
         let dir = local_test_dir("m37-guard").unwrap();
-        let cfg = StoreConfig::new(dir.path());
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.clock = Arc::new(unleash_testkit::ManualClock::default());
         let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(def.clone()));
         let run = RunId::from_u128(0xD006_0837);
         bench.create_and_start_run_with_inputs(run, admitted);
