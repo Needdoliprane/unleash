@@ -36,8 +36,25 @@ export type Preparation = {
   scope: string;
   reason: string;
   predecessor: string;
+  inputs?: Record<string, unknown>;
   published?: { id: string; label: string; missionRevision: number };
 };
+
+function parseRunInputs(
+  raw: string,
+): { value: Record<string, unknown> | undefined } | { error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined };
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { error: 'Les données d’entrée doivent être un objet JSON (ex. {"items": []}).' };
+    }
+    return { value: parsed as Record<string, unknown> };
+  } catch {
+    return { error: "JSON des données d’entrée invalide." };
+  }
+}
 
 type Choice = SmartFieldOption & { value: string; label: string };
 type Workflow = Choice & { workflowId: string; version: number; digest: string };
@@ -345,6 +362,8 @@ export function WorkflowRunPreparationFields({
   const [reasonDraft, setReasonDraft] = useState<string | null>(null);
   const [predecessor, setPredecessor] = useState<{ run: Choice; mission: string } | null>(null);
   const [choosePredecessor, setChoosePredecessor] = useState(false);
+  const [showInputs, setShowInputs] = useState(false);
+  const [inputsDraft, setInputsDraft] = useState("");
   const [showGraph, setShowGraph] = useState(false);
   const [expertDefaults, setExpertDefaults] = useState<Record<string, string>>({});
   const active = enabled && !expert;
@@ -415,9 +434,12 @@ export function WorkflowRunPreparationFields({
   const catalogsReady =
     (Boolean(automationSource) || workflows.state === "ready") && missions.state === "ready";
 
+  const parsedInputs = useMemo(() => parseRunInputs(inputsDraft), [inputsDraft]);
+  const inputsError = "error" in parsedInputs ? parsedInputs.error : null;
+
   function prepare(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!active || !ready || !catalogsReady || !reason.trim()) return;
+    if (!active || !ready || !catalogsReady || !reason.trim() || "error" in parsedInputs) return;
     submit({
       workflowId: workflow.workflowId,
       version: workflow.version,
@@ -426,6 +448,7 @@ export function WorkflowRunPreparationFields({
       scope,
       reason: reason.trim(),
       predecessor: linkedRun?.value ?? "",
+      ...(parsedInputs.value ? { inputs: parsedInputs.value } : {}),
       published: { id: workflow.value, label: workflow.label, missionRevision: mission.revision },
     });
   }
@@ -599,11 +622,37 @@ export function WorkflowRunPreparationFields({
               ) : null}
             </details>
           ) : null}
+          {!automationSource ? (
+            <details
+              data-testid="workflow-run-inputs-disclosure"
+              open={showInputs}
+              onToggle={(event) => {
+                setShowInputs(event.currentTarget.open);
+              }}
+            >
+              <summary>Données d’entrée (facultatif)</summary>
+              <label className="workflow-run-field">
+                Données d’entrée (JSON)
+                <textarea
+                  className="control-input"
+                  data-testid="workflow-run-inputs-json"
+                  rows={3}
+                  spellCheck={false}
+                  placeholder='{"items": ["lot-1", "lot-2"]}'
+                  value={inputsDraft}
+                  onChange={(event) => {
+                    setInputsDraft(event.currentTarget.value);
+                  }}
+                />
+              </label>
+              {inputsError ? <p role="alert">{inputsError}</p> : null}
+            </details>
+          ) : null}
           <div className="space-actions">
             <Button
               className="control-button control-button-primary"
               type="submit"
-              isDisabled={!ready || !catalogsReady || !reason.trim()}
+              isDisabled={!ready || !catalogsReady || !reason.trim() || inputsError !== null}
             >
               Préparer l’exécution
             </Button>
