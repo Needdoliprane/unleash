@@ -2192,9 +2192,10 @@ async fn handle_query_operation(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if let Err(err) = require_authenticated_session(req.headers(), peer, state, true).await {
-        return build_error_response(&err, peer.is_secure);
-    }
+    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
+        Ok(pair) => pair,
+        Err(err) => return build_error_response(&err, peer.is_secure),
+    };
     let op = match resolve_web_operation(&op_name, OperationKind::Query) {
         Ok(op) => op,
         Err(err) => return build_error_response(&err, peer.is_secure),
@@ -2212,7 +2213,12 @@ async fn handle_query_operation(
             );
         }
     };
-    match state.core.execute_query(op, input).await {
+    let op_actor = ipc_operator_actor_for_session(&session.actor_label);
+    match state
+        .core
+        .execute_query_as_operator(op, input, op_actor.as_deref())
+        .await
+    {
         Ok(resp) => build_json_response(StatusCode::OK, &resp, peer.is_secure, &[], false),
         Err(err) => build_error_response(&HttpApiError::from_presentation(&err), peer.is_secure),
     }

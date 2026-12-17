@@ -1077,3 +1077,129 @@ async fn t_f012_013_policy_mandate_visibility_and_revocation_keep_the_authentica
     );
     assert_eq!(fixture.policy_receipts(), 1);
 }
+
+// BUG-M86-01 : en session web attestée (`oidc:...`), GetDaemonStatus expose `actor_id`,
+// SetPolicy émet le mandat pour ce principal et TestProviderProfile réussit sans 404,
+// tout en conservant strictement l'isolation inter-principaux (fail-closed).
+#[tokio::test]
+async fn t_bug_m86_01_web_operator_mandate_and_probe_roundtrip() {
+    use unleash_protocol::ReceiptState;
+
+    let (fixture, mut local_cli) = Fixture::start().await;
+    let socket = fixture.handle.socket_path().to_path_buf();
+    let mut alice = UnleashClient::connect(
+        ClientConfig::new(socket.clone(), ClientKind::Gui, "web-oidc-alice")
+            .with_operator_actor("oidc:alice"),
+    )
+    .await
+    .unwrap();
+    let mut bob = UnleashClient::connect(
+        ClientConfig::new(socket, ClientKind::Gui, "web-oidc-bob").with_operator_actor("oidc:bob"),
+    )
+    .await
+    .unwrap();
+
+    // 1. GetDaemonStatus doit exposer l'identité effective de la session (`actor_id`).
+    let alice_status = alice
+        .query(&query(900, "GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_status.result.get("actor_id").and_then(Value::as_str),
+        Some("oidc:alice"),
+        "BUG-M86-01: GetDaemonStatus doit exposer actor_id='oidc:alice' pour une session web attestée"
+    );
+    let local_status = local_cli
+        .query(&query(901, "GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    let owner_uid = local_status
+        .result
+        .get("owner_uid")
+        .and_then(Value::as_u64)
+        .expect("owner_uid numérique attendu");
+    let local_principal = format!("uid:{owner_uid}");
+    assert_eq!(
+        local_status.result.get("actor_id").and_then(Value::as_str),
+        Some(local_principal.as_str())
+    );
+
+    // 2. Alice configure un profil local puis émet un mandat d'inventaire pour son propre actor_id.
+    let profile = fixture
+        .configure(&mut alice, Uuid::from_u128(0xf012_8601), None, 910)
+        .await
+        .unwrap();
+    assert_eq!(profile.principal, "oidc:alice");
+
+    let expires = expires_at();
+    let alice_grant = alice
+        .send_command(&policy(
+            &alice,
+            920,
+            None,
+            0,
+            Some(issue(&profile, "inventory", expires)),
+        ))
+        .await
+        .unwrap();
+
+    let inventory_probe =
+        |client: &UnleashClient, id: u128, mandate_ref: unleash_domain::ReceiptId| {
+            command(
+                client,
+                id,
+                "TestProviderProfile",
+                Uuid::from_u128(id),
+                json!({
+                    "profile_id": profile.id,
+                    "profile_version": 1,
+                    "phase": "inventory",
+                    "locality": "local_only",
+                    "capability_set": [],
+                    "limits": limits(),
+                    "mandate_ref": mandate_ref,
+                }),
+            )
+        };
+
+    // 3. Alice exécute TestProviderProfile avec son mandat -> accepté (plus de 404 NotFoundOrHidden).
+    let alice_probe = alice
+        .send_command(&inventory_probe(&alice, 930, alice_grant.receipt_id))
+        .await
+        .expect("BUG-M86-01: TestProviderProfile doit être accepté pour le titulaire oidc:alice");
+    assert_eq!(alice_probe.state, ReceiptState::Accepted);
+
+    // 4. Isolation inter-principaux strictement préservée (fail-closed) :
+    //    - bob (oidc:bob) ne peut PAS utiliser le mandat d'alice.
+    let bob_stolen = bob
+        .send_command(&inventory_probe(&bob, 931, alice_grant.receipt_id))
+        .await;
+    assert!(
+        matches!(bob_stolen, Err(ClientError::Remote(ref err)) if err.code == ErrorCode::NotFoundOrHidden),
+        "Un autre opérateur web (oidc:bob) doit être refusé fail-closed, reçu: {bob_stolen:?}"
+    );
+    //    - local_cli (uid:<owner_uid>) ne peut PAS utiliser le mandat d'alice.
+    let local_stolen = local_cli
+        .send_command(&inventory_probe(&local_cli, 932, alice_grant.receipt_id))
+        .await;
+    assert!(
+        matches!(local_stolen, Err(ClientError::Remote(ref err)) if err.code == ErrorCode::NotFoundOrHidden),
+        "Le client local uid:<owner_uid> ne doit pas pouvoir utiliser le mandat d'oidc:alice, reçu: {local_stolen:?}"
+    );
+    //    - Un mandat émis explicitement pour uid:<owner_uid> reste inutilisable par oidc:alice.
+    let mut local_mandate = issue(&profile, "inventory", expires);
+    local_mandate["principal_id"] = json!(local_principal);
+    let local_grant = alice
+        .send_command(&policy(&alice, 933, None, 1, Some(local_mandate)))
+        .await
+        .unwrap();
+    let alice_mismatched = alice
+        .send_command(&inventory_probe(&alice, 934, local_grant.receipt_id))
+        .await;
+    assert!(
+        matches!(alice_mismatched, Err(ClientError::Remote(ref err)) if err.code == ErrorCode::NotFoundOrHidden),
+        "oidc:alice ne doit pas pouvoir consommer un mandat destiné à uid:<owner_uid>, reçu: {alice_mismatched:?}"
+    );
+
+    fixture.shutdown().await;
+}

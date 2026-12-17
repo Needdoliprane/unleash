@@ -269,6 +269,24 @@ impl PresentationCore {
         op: OperationName,
         input: GuiQueryInput,
     ) -> Result<QueryResponse, PresentationError> {
+        self.execute_query_as_operator(op, input, None).await
+    }
+
+    /// Exécute une opération de lecture exposée en attestant optionnellement l'identité
+    /// opérateur vérifiée côté serveur (`unleash-web`, `BUG-M86-01`).
+    ///
+    /// # Sûreté à l'annulation
+    /// Identique à [`Self::execute_query`] : la connexion par opérateur est retirée du cache
+    /// pendant le vol afin qu'une future annulée ferme immédiatement son socket sans corruption.
+    ///
+    /// # Errors
+    /// Retourne [`PresentationError`] si l'opération est interdite, invalide ou si l'IPC échoue.
+    pub async fn execute_query_as_operator(
+        &self,
+        op: OperationName,
+        input: GuiQueryInput,
+        operator_actor: Option<&str>,
+    ) -> Result<QueryResponse, PresentationError> {
         let verified = validate_exposed_operation(op.as_str())?;
         ensure_operation_kind(verified, OperationKind::Query)?;
         validate_webview_payload(&input.payload)?;
@@ -280,6 +298,30 @@ impl PresentationCore {
             project_id: input.project_id,
             payload: input.payload,
         };
+
+        if let Some(op_actor) = normalize_operator_actor(operator_actor) {
+            let mut client = self.take_or_connect_operator_client(op_actor).await?;
+            let mut res = client.query(&envelope).await;
+            if let Err(ref err) = res
+                && should_reset_client_connection(err)
+            {
+                tracing::info!(
+                    operation = verified.as_str(),
+                    actor = %op_actor,
+                    error = %err,
+                    "Reconnexion IPC opérateur sur lecture pure après coupure de connexion en cache"
+                );
+                drop(client);
+                let mut fresh_client = self.take_or_connect_operator_client(op_actor).await?;
+                res = fresh_client.query(&envelope).await;
+                client = fresh_client;
+            }
+            if !res.as_ref().is_err_and(should_reset_client_connection) {
+                self.store_operator_client(op_actor.to_owned(), client)
+                    .await;
+            }
+            return res.map_err(PresentationError::from);
+        }
 
         let mut client_guard = self.client.lock().await;
         let (mut client, was_cached) = self.take_or_connect_client(&mut client_guard).await?;

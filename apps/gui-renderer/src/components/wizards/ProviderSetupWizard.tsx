@@ -502,6 +502,8 @@ export function ProviderSetupWizard({
       const detail = profileDetail(profileRes.result);
       const statusRec = asRecord(statusRes.result);
       const ownerUid = readOptionalNumber(statusRec, "owner_uid");
+      const actorId = readOptionalString(statusRec, "actor_id");
+      const operatorPrincipal = actorId ?? (ownerUid !== null ? `uid:${String(ownerUid)}` : null);
       const authorityGeneration = readOptionalString(statusRec, "authority_generation");
       const policyRec = asRecord(policyRes.result);
       const globalPolicy = asOptionalRecord(policyRec.global_policy);
@@ -516,6 +518,7 @@ export function ProviderSetupWizard({
         (m) =>
           m.scopeKind === (scope === null ? "global" : "project") &&
           m.scopeId === (scope ?? "global") &&
+          (operatorPrincipal === null || m.principal === operatorPrincipal) &&
           m.profileId === detail.id &&
           m.profileVersion === detail.version &&
           m.configurationDigest === detail.configurationDigest,
@@ -523,7 +526,7 @@ export function ProviderSetupWizard({
 
       let mandateRef = existingMandate?.reference ?? null;
       if (!mandateRef) {
-        if (ownerUid === null || !authorityGeneration) {
+        if (operatorPrincipal === null || !authorityGeneration) {
           setProbeFeedback({
             kind: "error",
             message: "Impossible d’identifier la session opérateur pour autoriser la détection.",
@@ -546,7 +549,7 @@ export function ProviderSetupWizard({
             reason: "Détection des modèles lancée par l’opérateur",
             provider_probe_mandate: {
               kind: "issue",
-              principal_id: `uid:${String(ownerUid)}`,
+              principal_id: operatorPrincipal,
               profile_id: detail.id,
               profile_version: detail.version,
               phase: "inventory",
