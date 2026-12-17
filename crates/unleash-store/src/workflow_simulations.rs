@@ -410,7 +410,7 @@ pub struct WorkflowDraftRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDraftCommit {
-    /// Brouillon persisté.
+    /// Brouillon tel qu’il était à la création, y compris au rejeu.
     pub draft: WorkflowDraftRecord,
     /// Hypothèses explicites retenues.
     pub assumptions: Vec<String>,
@@ -1104,7 +1104,14 @@ impl UnleashStore {
                 req.authority_generation,
                 digest,
             )? {
-                let draft = read_workflow_draft_conn(tx, &req.draft_id)?;
+                // REQ-PERSIST-004 : le digest vérifié inclut le texte de la création.
+                let draft = WorkflowDraftRecord {
+                    text_hash: Sha256Digest::from_bytes(req.initial_text_utf8.as_bytes()),
+                    text_utf8: req.initial_text_utf8,
+                    revision: receipt.new_revision,
+                    updated_at_ms: TimestampMs::new(receipt.accepted_at.timestamp_millis()),
+                    ..read_workflow_draft_conn(tx, &req.draft_id)?
+                };
                 return Ok(WorkflowDraftCommit {
                     draft,
                     assumptions: req.assumptions,
