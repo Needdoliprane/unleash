@@ -1190,6 +1190,44 @@ fn t_f006_002_valid_report_retains_exact_normalized_cas_bytes_with_receipt() {
     store.shutdown().unwrap();
 }
 
+fn save_workflow_draft_text(
+    store: &UnleashStore,
+    actor: &ActorId,
+    command: u128,
+    expected: Revision,
+    text: &str,
+) {
+    let outcome = store
+        .commit_command(CommitCommandRequest {
+            actor_id: actor.clone(),
+            envelope: commit_envelope(
+                store,
+                command,
+                "SaveWorkflowDraft",
+                PROJECT,
+                DRAFT.as_uuid(),
+                expected,
+                Map::from_iter([("text".to_owned(), json!(text))]),
+            ),
+            target_aggregate: AggregateKind::WorkflowDraft,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SaveWorkflowDraft {
+                draft_id: DRAFT,
+                project_id: PROJECT,
+                text_utf8: text.as_bytes().to_vec(),
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+}
+
 // RES-014 / T-F006-007 / REQ-COMP-007 : rejeu NormalizeWorkflowDraft sur WAL disque + réouverture.
 #[test]
 fn t_res_014_normalize_replay_after_wal_reopen_and_edit() {
@@ -1232,64 +1270,28 @@ fn t_res_014_normalize_replay_after_wal_reopen_and_edit() {
         expected_revision: Revision::new(1),
     };
     let normalized = store.normalize_workflow_draft(norm_req.clone()).unwrap();
-    assert!(!normalized.replayed);
-    assert!(normalized.changed);
+    assert!(!normalized.replayed && normalized.changed);
     assert_eq!(normalized.normalized_text, r#"{"a":1,"b":2}"#);
     assert_eq!(normalized.draft.revision, Revision::new(2));
     let norm_receipt = normalized.receipt.clone();
     let norm_updated_at = normalized.draft.updated_at_ms;
 
-    let save_draft = |store: &UnleashStore, command: u128, expected: Revision, text: &str| {
-        let outcome = store
-            .commit_command(CommitCommandRequest {
-                actor_id: actor.clone(),
-                envelope: commit_envelope(
-                    store,
-                    command,
-                    "SaveWorkflowDraft",
-                    PROJECT,
-                    DRAFT.as_uuid(),
-                    expected,
-                    Map::from_iter([("text".to_owned(), json!(text))]),
-                ),
-                target_aggregate: AggregateKind::WorkflowDraft,
-                operation_id: None,
-                receipt_state: ReceiptState::Completed,
-                result_ref: None,
-                retention_days_override: None,
-                fence_assertion: None,
-                mutation: CommandMutation::SaveWorkflowDraft {
-                    draft_id: DRAFT,
-                    project_id: PROJECT,
-                    text_utf8: text.as_bytes().to_vec(),
-                },
-                events: Vec::new(),
-                capacity_reservations: Vec::new(),
-                budget_reservations: Vec::new(),
-            })
-            .unwrap();
-        assert!(matches!(outcome, CommitOutcome::Committed(_)));
-    };
-
     // 2. Éditer le brouillon (rev 3) avec un contenu différent de même taille en octets.
     clock.advance_ms(2_000);
     let edited_same_len = r#"{"a":9,"b":2}"#;
     assert_eq!(edited_same_len.len(), normalized.normalized_text.len());
-    save_draft(&store, 0x7403, Revision::new(2), edited_same_len);
+    save_workflow_draft_text(&store, &actor, 0x7403, Revision::new(2), edited_same_len);
 
     // 3. Fermer puis réouvrir le Store sur le même répertoire WAL sur disque.
     store.shutdown().unwrap();
     let store = UnleashStore::open(make_config()).unwrap();
 
-    // Rejouer le premier command_id de NormalizeWorkflowDraft -> EvidenceUnavailable.
     let mut replay_after_edit = norm_req.clone();
     replay_after_edit.request_id = RequestId::from_u128(0x7404);
     assert!(matches!(
         store.normalize_workflow_draft(replay_after_edit),
         Err(StoreError::EvidenceUnavailable(_))
     ));
-
-    // Vérifier que rev 3 et le reçu initial sont strictement intacts.
     let snap = store
         .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
         .unwrap();
@@ -1303,11 +1305,10 @@ fn t_res_014_normalize_replay_after_wal_reopen_and_edit() {
     // 4. Édition uniquement cosmétique (espaces) -> rev 4, puis fermeture + réouverture WAL.
     clock.advance_ms(3_000);
     let cosmetic_text = r#"  {  "b" : 2 , "a" : 1 }  "#;
-    save_draft(&store, 0x7405, Revision::new(3), cosmetic_text);
+    save_workflow_draft_text(&store, &actor, 0x7405, Revision::new(3), cosmetic_text);
     store.shutdown().unwrap();
     let store = UnleashStore::open(make_config()).unwrap();
 
-    // Rejouer NormalizeWorkflowDraft -> restitue exactement les octets normalisés, empreinte, rev 2 et updated_at_ms.
     let mut replay_cosmetic = norm_req;
     replay_cosmetic.request_id = RequestId::from_u128(0x7406);
     let replayed = store.normalize_workflow_draft(replay_cosmetic).unwrap();
@@ -1320,7 +1321,6 @@ fn t_res_014_normalize_replay_after_wal_reopen_and_edit() {
     assert_eq!(replayed.draft.updated_at_ms, norm_updated_at);
     assert_eq!(replayed.receipt, norm_receipt);
 
-    // L'état courant en base reste bien la révision 4 cosmétique.
     let snap_after = store
         .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
         .unwrap();
