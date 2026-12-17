@@ -78,16 +78,16 @@ Le realm `unleash` (ainsi que `aifm`, `hector`, `scribe`) embarque les mappers `
 
 ## 3. Les 5 Parcours Navigateur « 10 Minutes Chrono »
 
-> **Catalogue vidéo 1080p complet (`53/53` vidéos)** : sur le poste de démo, ouvrir `$UNLEASH_DEMO_DIR/gallery.html` ou `$UNLEASH_DEMO_DIR/INDEX.md` (les slugs exacts ci-dessous correspondent 1:1 aux dossiers `<slug>/demo.mp4` et aux specs Playwright liées dans `apps/gui-renderer/e2e/demos/`).
+> **Catalogue vidéo 1080p complet (`56/56` vidéos, `h264 High + AAC 48 kHz`)** : sur le poste de démo, ouvrir `$UNLEASH_DEMO_DIR/SHOWCASE.html`, `$UNLEASH_DEMO_DIR/gallery.html` ou `$UNLEASH_DEMO_DIR/INDEX.md` (les slugs exacts ci-dessous correspondent 1:1 aux dossiers `<slug>/demo.mp4` et aux specs Playwright liées dans `apps/gui-renderer/e2e/demos/`).
 
 ### Parcours 1 (~2 min) — Quickstart Local & Parité Triple-Client (`CLI` + `TUI` + `Web UI`)
 1. Lancer `make doctor && make quickstart` (ou ouvrir l'instance locale existante) et ouvrir le lien `http://127.0.0.1:7432/#unleash_launch=…` affiché dans le terminal (vérifier `OPUS-024` : sans jeton, une session loopback anonyme est refusée `401`).
 2. Ouvrir dans un second terminal `make up-tui` (parité complète des 10 espaces Ratatui) et vérifier que le projet amorcé est identique en TUI et en Web UI.
 3. Dans un terminal, créer un projet en CLI (`unleash --socket "${DATA_ROOT:-$HOME/.unleash-dev}/runtime/rdv/daemon.sock" project create --name "Recette Louis"`) : le projet apparaît **en temps réel via SSE sans `F5`** dans la Web UI, puis survit à `F5`.
 4. **Vidéos 1080p correspondantes** (`$UNLEASH_DEMO_DIR/INDEX.md`) :
-   - Slug `level-1-simple-prise-en-main` (`33.4 s`) — spec [`level-1-simple-prise-en-main.spec.ts`](../apps/gui-renderer/e2e/demos/level-1-simple-prise-en-main.spec.ts)
-   - Slug `37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet` (`46.7 s`) — spec [`37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts`](../apps/gui-renderer/e2e/demos/37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts)
-   - Slug `42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519` (`32.7 s`) — spec [`42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts`](../apps/gui-renderer/e2e/demos/42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts)
+   - Slug `level-1-simple-prise-en-main` (`23.8 s`) — spec [`level-1-simple-prise-en-main.spec.ts`](../apps/gui-renderer/e2e/demos/level-1-simple-prise-en-main.spec.ts)
+   - Slug `37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet` (`47.5 s`) — spec [`37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts`](../apps/gui-renderer/e2e/demos/37-m58-parite-cli-gui-sse-live-git-worktree-missions-et-studio-cycle-complet.spec.ts)
+   - Slug `42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519` (`33.7 s`) — spec [`42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts`](../apps/gui-renderer/e2e/demos/42-m58-parite-triple-client-cli-tui-web-connecteurs-budgets-et-supply-chain-ed25519.spec.ts)
 
 ### Parcours 2 (~2 min) — K8s QA Live, SSO Keycloak 26.8.2, RBAC `403` & Isolation Multi-Orgs / QA↔DEV
 1. Ouvrir `https://unleash.qa.k8s.home.arpa` → redirection Keycloak PKCE `S256` (`https://sso.qa.k8s.home.arpa/realms/unleash`) → se connecter en `admin` (mot de passe depuis `../ovtp-ops/.state/k8s-qa/clients/unleash/handoff.json`).
@@ -95,48 +95,51 @@ Le realm `unleash` (ainsi que `aifm`, `hector`, `scribe`) embarque les mappers `
 3. En fenêtre privée, tenter `user5` (ou `user5-a`) sur `https://unleash.qa.k8s.home.arpa` : **refus fail-closed `403 Forbidden`**, aucun cookie `__Host-unleash_session` émis.
 4. En Compose local (`python3 -B tools/e2e/setup_quick_test_pack.py`), vérifier l'isolation stricte : `user1-a` accède à `:17434` (projets *Astérive*) mais reçoit `403` sur `:17435` (*Béryl*), et inversement pour `user1-b`.
 5. **Vidéos 1080p correspondantes** (`$UNLEASH_DEMO_DIR/INDEX.md`) :
-   - Slug `20-kubernetes-qa-live-sso-keycloak-et-survie-cluster` (`20.7 s`) — spec [`20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts`](../apps/gui-renderer/e2e/demos/20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts)
+   - Slug `20-kubernetes-qa-live-sso-keycloak-et-survie-cluster` (`20.6 s`, live `F_m86`) — spec [`20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts`](../apps/gui-renderer/e2e/demos/20-kubernetes-qa-live-sso-keycloak-et-survie-cluster.spec.ts)
+   - Slug `51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa` (`17.2 s`, `OPUS-031 U1/U2` + `DEV == QA` `F_m86`) — spec [`51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa.spec.ts`](../apps/gui-renderer/e2e/demos/51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa.spec.ts)
    - Slug `10-ledger-audit-et-isolation-web` (`18.4 s`) — spec [`10-ledger-audit-et-isolation-web.spec.ts`](../apps/gui-renderer/e2e/demos/10-ledger-audit-et-isolation-web.spec.ts)
-   - Slug `35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live` (`17.6 s`) — spec [`35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts`](../apps/gui-renderer/e2e/demos/35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts)
+   - Slug `35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live` (`17.5 s`) — spec [`35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts`](../apps/gui-renderer/e2e/demos/35-m58-oidc-entreprise-a-groups-vs-b-affectation-viewer-et-revocation-live.spec.ts)
 
 ### Parcours 3 (~2 min) — Workflows v1.2 (`for_each`), Aide IA & Souveraineté `model_policy=forbidden` (`F019`)
 1. Ouvrir **Workflows**, choisir un preset (ou construire des étapes `choice` / `parallel` / `for_each`), cliquer **Simuler (Dry-Run)** puis **Publier** et **Démarrer** : observer l'avancement temps réel dans le graphe SVG + barre de progression + mise en pause / reprise sans doublon (`ASTRA-023`/`035`).
 2. Introduire une erreur de validation volontaire et cliquer **Expliquer & corriger l'erreur** : vérifier le bandeau *Protection Zéro-Secret active*, l'explication en français et le diff proposé avant application explicite.
 3. Ouvrir **Automatisations (`F019`)** et lancer un rejeu `template.reconcile-csv` (`model_policy=forbidden`) : vérifier le badge *Sans modèle (déterministe)* et `0` appel LLM consommé (et vérifier `local_only` sans repli cloud dans *Paramètres → Modèles IA*).
 4. **Vidéos 1080p correspondantes** (`$UNLEASH_DEMO_DIR/INDEX.md`) :
-   - Slug `level-4-stress-25-steps-config-enfer` (`146.8 s`, **Top 3**) — spec [`level-4-stress-25-steps-config-enfer.spec.ts`](../apps/gui-renderer/e2e/demos/level-4-stress-25-steps-config-enfer.spec.ts)
-   - Slug `18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live` (`68.2 s`, **Top 3**) — spec [`18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live.spec.ts`](../apps/gui-renderer/e2e/demos/18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live.spec.ts)
-   - Slug `level-2-intermediaire-quotidien` (`50.4 s`) — spec [`level-2-intermediaire-quotidien.spec.ts`](../apps/gui-renderer/e2e/demos/level-2-intermediaire-quotidien.spec.ts)
-   - Slug `04-automations-supervisees-f019` (`30.2 s`) — spec [`04-automations-supervisees-f019.spec.ts`](../apps/gui-renderer/e2e/demos/04-automations-supervisees-f019.spec.ts)
-   - Slug `24-souverainete-local-pro-et-politique-forbidden-sans-nuage` (`19.8 s`) — spec [`24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts`](../apps/gui-renderer/e2e/demos/24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts)
+   - Slug `level-4-stress-25-steps-config-enfer` (`92.7 s`, **Top 3**, sans `pauseRunId`) — spec [`level-4-stress-25-steps-config-enfer.spec.ts`](../apps/gui-renderer/e2e/demos/level-4-stress-25-steps-config-enfer.spec.ts)
+   - Slug `18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live` (`67.0 s`, **Top 3**) — spec [`18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live.spec.ts`](../apps/gui-renderer/e2e/demos/18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live.spec.ts)
+   - Slug `49-m86-providers-manuels-openai-anthropic-openrouter-et-panne` (`70.4 s`, **Top 3**, `0` profil → OpenAI/Anthropic/OpenRouter `401`/Ollama) — spec [`49-m86-providers-manuels-openai-anthropic-openrouter-et-panne.spec.ts`](../apps/gui-renderer/e2e/demos/49-m86-providers-manuels-openai-anthropic-openrouter-et-panne.spec.ts)
+   - Slug `level-2-intermediaire-quotidien` (`43.2 s`) — spec [`level-2-intermediaire-quotidien.spec.ts`](../apps/gui-renderer/e2e/demos/level-2-intermediaire-quotidien.spec.ts)
+   - Slug `04-automations-supervisees-f019` (`30.1 s`) — spec [`04-automations-supervisees-f019.spec.ts`](../apps/gui-renderer/e2e/demos/04-automations-supervisees-f019.spec.ts)
+   - Slug `24-souverainete-local-pro-et-politique-forbidden-sans-nuage` (`18.8 s`) — spec [`24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts`](../apps/gui-renderer/e2e/demos/24-souverainete-local-pro-et-politique-forbidden-sans-nuage.spec.ts)
 
 ### Parcours 4 (~2 min) — Agents `N+2 / N+1 / N`, Terminal PTY (`F010`) & Réconciliation Git Worktree (`INV-027`)
 1. Dans **Atelier Compétences**, créer un rôle canonique guidé (`Niveau hiérarchique : N+2 · Stratégie`, compétence associée sans UUID brut), puis dans **Agents**, inspecter l'arbre `N+2 → N+1 → N`, la jauge d'admission globale `5/50` (`INV-035`) et l'inspecteur de rôle lisible.
 2. Ouvrir **Terminaux**, acquérir un bail PTY (`unleash-process-host`), exécuter une commande shell interactive, vérifier la sortie propre (zéro séquence ANSI parasite dans l'aperçu texte) et la survie après `F5`.
 3. Ouvrir **Espaces de travail**, inspecter un diff Git CodeMirror sur un worktree actif, vérifier le flux `Préparer l'intégration → Publier l'intégration` et la section `Actions à réconcilier` (toute issue inconnue `INV-027` exige réconciliation explicite sans retry automatique).
 4. **Vidéos 1080p correspondantes** (`$UNLEASH_DEMO_DIR/INDEX.md`) :
-   - Slug `47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e` (`36.1 s`) — spec [`47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts`](../apps/gui-renderer/e2e/demos/47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts)
-   - Slug `40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets` (`51.4 s`) — spec [`40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts`](../apps/gui-renderer/e2e/demos/40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts)
-   - Slug `43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation` (`34.5 s`) — spec [`43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts`](../apps/gui-renderer/e2e/demos/43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts)
-   - Slug `39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover` (`51.8 s`) — spec [`39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover.spec.ts`](../apps/gui-renderer/e2e/demos/39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover.spec.ts)
+   - Slug `47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e` (`35.8 s`) — spec [`47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts`](../apps/gui-renderer/e2e/demos/47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts)
+   - Slug `40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets` (`51.7 s`) — spec [`40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts`](../apps/gui-renderer/e2e/demos/40-m58-hierarchie-agents-n2-n1-n-delegation-gouvernance-revocation-et-conflit-2-onglets.spec.ts)
+   - Slug `43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation` (`34.2 s`) — spec [`43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts`](../apps/gui-renderer/e2e/demos/43-m58-terminal-pty-multiclient-fencing-lease-resize-stop-et-reconciliation.spec.ts)
+   - Slug `39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover` (`52.1 s`) — spec [`39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover.spec.ts`](../apps/gui-renderer/e2e/demos/39-m58-git-integration-cas-outcome-unknown-reconciliation-et-restore-handover.spec.ts)
 
 ### Parcours 5 (~2 min) — HA Sessions `ASTRA-143/144`, Intégrité `persist-sync` `ASTRA-135`, Confinement AI-Guard & VictoriaLogs
 1. Dans **Paramètres → Sauvegardes**, déclencher une sauvegarde (`RequestBackup`), cliquer **Valider l'intégrité** (`ValidateBackup` SHA-256) et vérifier les badges `Manifeste validé` et `Lignée : Courante` (`ASTRA-135` vérifie chaque objet catalogue avant publication `COMPLETE.json`).
 2. Cliquer **Se déconnecter** (`POST /api/v1/auth/logout`) : observer la notice de confirmation (`ASTRA-144`), vérifier le rejet `401` immédiat sur réutilisation de l'ancien cookie ; en topologie HA multi-réplicas (`Demo 48`), une panne du registre partagé bloque toute route normale en `503` fail-closed (`ASTRA-143`) tout en permettant un logout local honnête avec alerte `.remote-auth-alert` et vidange automatique dès rétablissement (`ASTRA-144`).
 3. Vérifier le confinement d'atelier persistant derrière le proxy AI-Guard (`https://ws-ai-guard.qa.k8s.home.arpa`, origine isolée `OPUS-033`, signature HMAC v2 `ASTRA-075`, badge humain `Workspace : <nom>`, coupure `403` cross-workspace) et ouvrir VictoriaLogs QA (`http://127.0.0.1:9428/select/vmui/` avec filtre `namespace:unleash`) pour confirmer **100 % NDJSON valide et 0 secret**.
 4. **Vidéos 1080p correspondantes** (`$UNLEASH_DEMO_DIR/INDEX.md`) :
-   - Slug `48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36` (`28.8 s`, **Top 3**) — spec [`48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts`](../apps/gui-renderer/e2e/demos/48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts)
-   - Slug `12-worker-persistant-ui-confine-proxy-aiguard` (`20.7 s`) — spec [`12-worker-persistant-ui-confine-proxy-aiguard.spec.ts`](../apps/gui-renderer/e2e/demos/12-worker-persistant-ui-confine-proxy-aiguard.spec.ts)
-   - Slug `22-workspaces-metier-moindre-privilege-m55` (`18.6 s`) — spec [`22-workspaces-metier-moindre-privilege-m55.spec.ts`](../apps/gui-renderer/e2e/demos/22-workspaces-metier-moindre-privilege-m55.spec.ts)
+   - Slug `50-m86-res014-rejeu-normalisation-wal-et-crash-restore` (`37.2 s`, `RES-014` WAL reopen + `RestoreBackup` `read_only_recovery`) — spec [`50-m86-res014-rejeu-normalisation-wal-et-crash-restore.spec.ts`](../apps/gui-renderer/e2e/demos/50-m86-res014-rejeu-normalisation-wal-et-crash-restore.spec.ts)
+   - Slug `48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36` (`28.8 s`) — spec [`48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts`](../apps/gui-renderer/e2e/demos/48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts)
+   - Slug `12-worker-persistant-ui-confine-proxy-aiguard` (`20.4 s`) — spec [`12-worker-persistant-ui-confine-proxy-aiguard.spec.ts`](../apps/gui-renderer/e2e/demos/12-worker-persistant-ui-confine-proxy-aiguard.spec.ts)
+   - Slug `22-workspaces-metier-moindre-privilege-m55` (`18.4 s`) — spec [`22-workspaces-metier-moindre-privilege-m55.spec.ts`](../apps/gui-renderer/e2e/demos/22-workspaces-metier-moindre-privilege-m55.spec.ts)
    - Slug `34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14` (`25.8 s`) — spec [`34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14.spec.ts`](../apps/gui-renderer/e2e/demos/34-m58-boucle-complete-b-vs-d-killswitch-chirurgical-et-relais-c14.spec.ts)
 
 ---
 
-## 4. Top 3 des Vidéos Phares à Regarder en Premier
+## 4. Top 3 des Vidéos Phares à Regarder en Premier (M86)
 
-1. **`18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live/demo.mp4`** (`68.2 s`, 8 chapitres) — OpenAI `gpt-4o-mini` → Anthropic `claude-haiku-4-5-20251001` → `⌘K` → workflow SSE live → PTY live → Git Diff CodeMirror → rapport ledger + `F5`.
-2. **`level-4-stress-25-steps-config-enfer/demo.mp4`** (`146.8 s`, 6 chapitres) — Construction manuelle en direct de 25→26 étapes (`parallel`/`choice`/`for_each`), Dry-Run, aide IA, pause checkpoint et reprise `450/450` lots à `100 %`.
-3. **`48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36/demo.mp4`** (`28.8 s`, 4 chapitres) — SQLite v36, HA Sessions v2 Pod A↔B, révocation confirmée `401` vs alerte dégradée `ASTRA-144` et `persist-sync` `ASTRA-135` *(en binôme avec `20-kubernetes-qa-live-sso-keycloak-et-survie-cluster/demo.mp4` `20.7 s` et `HIGHLIGHT_REEL_1080p.mp4` `182.0 s` / `23` clips)*.
+1. **`49-m86-providers-manuels-openai-anthropic-openrouter-et-panne/demo.mp4`** (`70.4 s`) — `0` profil → OpenAI `gpt-4o-mini` → Anthropic `claude-haiku-4-5-20251001` → OpenRouter `401` réel → bascule Ollama `smollm2:135m` + `F5`.
+2. **`level-4-stress-25-steps-config-enfer/demo.mp4`** (`92.7 s`) — Construction manuelle en direct de 25→26 étapes (`parallel`/`choice`/`for_each`/`after_batch`), `CreateRun.inputs` (`BUG-M86-02`), exécution live `26/26` à `100 %`.
+3. **`18-magie-ia-bout-en-bout-chat-workflow-git-terminal-live/demo.mp4`** (`67.0 s`) — OpenAI → Anthropic → `⌘K` → workflow SSE live → PTY live → Git Diff CodeMirror → rapport ledger + `F5` *(en binôme avec `20` `20.6 s` `F_m86`, `50` `37.2 s`, `51` `17.2 s` `F_m86` et `HIGHLIGHT_REEL_1080p.mp4` `206.0 s` / `26` clips)*.
 
 Voir aussi :
 - [Rapport Exécutif V1 Sign-Off](V1-SIGN-OFF-REPORT.md)
