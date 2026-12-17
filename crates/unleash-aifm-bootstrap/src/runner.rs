@@ -4535,8 +4535,8 @@ where
 pub const BATCH_REPORT_CONFIRMED_UNAVAILABLE_NOTICE: &str =
     "clôture confirmée, rapport indisponible";
 
-/// Issue de la consultation lecture seule `/batch-report/read` après perte de réponse ou perte de
-/// disque local (`ASTRA-030`).
+/// Issue de la consultation lecture seule `GET .../shards/{shard_id}/attempts/{attempt_id}/receipt`
+/// après perte de réponse ou perte de disque local (`ASTRA-030`).
 ///
 /// Ne fabrique jamais un [`BatchShardReport`] à partir du seul reçu et ne conclut jamais à
 /// l'absence d'effet lorsque `C12` est indisponible ou sans preuve terminale concordante.

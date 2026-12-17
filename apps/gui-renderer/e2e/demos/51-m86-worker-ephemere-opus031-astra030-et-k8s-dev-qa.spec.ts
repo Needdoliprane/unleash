@@ -1129,6 +1129,9 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
             aligned_c12_route:
               "GET /internal/v1/worker-missions/shards/{shard_id}/attempts/{attempt_id}/receipt?mission_id={mission_id}",
             schema_version: "aifm.worker-attempt-receipt-status.v2",
+            executed_in_playwright: false,
+            verified_by:
+              "cargo test --locked -p unleash-aifm-bootstrap (70/70 lib + 17/17 worker_missions_v2)",
           },
           k8s_dev: {
             url: manifest.k8sDevUrl ?? "https://unleash.dev.k8s.home.arpa",
@@ -1145,7 +1148,7 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
           image_id_parity_dev_eq_qa: imageParityDevEqQa,
         },
         true,
-        "OPUS-031 Phase 2 (U1+U2, 0 direct hit), parité ASTRA-030, 0 Pod worker résiduel et parité live K8s DEV == QA validés",
+        "OPUS-031 Phase 2 (U1+U2, 0 direct hit), 0 Pod worker résiduel et parité live K8s DEV == QA validés (contrat ASTRA-030 prouvé par suite Rust unleash-aifm-bootstrap)",
       );
 
       await demo.finalize(context, {
@@ -1157,7 +1160,7 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
         modelsUsed: [],
         specFile: `${DEMO_ID}.spec.ts`,
         liveRunMarker: marker,
-        manualCreationProof: `Zéro mock métier : vrai binaire unleash worker run --web-fetch-url exécuté contre un proxy HTTP médiateur + cible espionne (direct_spy_hits=0) + serveur mTLS C12 local, contrôle kubectl live sur DEV et QA (0 Pod worker résiduel + parité imageID DEV == QA) et parcours UI live K8s DEV + QA avec F5 (${marker}).`,
+        manualCreationProof: `Zéro mock métier : vrai binaire unleash worker run --web-fetch-url exécuté contre un proxy HTTP médiateur + cible espionne (direct_spy_hits=0) + serveur mTLS C12 local, contrôle kubectl live sur DEV et QA (0 Pod worker résiduel + parité imageID DEV == QA) et parcours UI live K8s DEV + QA avec F5 ; le rejeu ASTRA-030 (GET .../receipt) est attesté par la suite Rust unleash-aifm-bootstrap, non rejoué dans ce spec Playwright (${marker}).`,
       });
     } finally {
       if (context) {
