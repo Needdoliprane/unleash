@@ -270,7 +270,7 @@ fn request(dialect: RemoteProbeDialect, port: u16) -> TestResult<FrozenProbeRequ
             total_ms: 5_000,
         },
         body: body(dialect)?,
-        secret_ref: SecretRef::new("probe-fixture-credential")?,
+        secret_ref: Some(SecretRef::new("probe-fixture-credential")?),
     })?)
 }
 
@@ -1084,7 +1084,7 @@ fn t_f_func_01_probe_accepts_gemini_alt_sse_and_openrouter_prefix_and_rejects_se
             profile: make_profile()?,
             limits,
             body: br#"{"contents":[]}"#.to_vec(),
-            secret_ref: secret_ref.clone(),
+            secret_ref: Some(secret_ref.clone()),
         })
         .is_ok(),
         "Gemini :streamGenerateContent?alt=sse probe MUST be accepted"
@@ -1113,7 +1113,7 @@ fn t_f_func_01_probe_accepts_gemini_alt_sse_and_openrouter_prefix_and_rejects_se
                 profile: make_profile()?,
                 limits,
                 body: br#"{"contents":[]}"#.to_vec(),
-                secret_ref: secret_ref.clone(),
+                secret_ref: Some(secret_ref.clone()),
             })
             .is_err(),
             "Gemini secret query MUST be rejected: {bad_ep}"
@@ -1138,7 +1138,7 @@ fn t_f_func_01_probe_accepts_gemini_alt_sse_and_openrouter_prefix_and_rejects_se
         profile: make_profile()?,
         limits,
         body: br#"{"model":"openai/gpt-4o-mini","messages":[]}"#.to_vec(),
-        secret_ref,
+        secret_ref: Some(secret_ref),
     })?
     .with_custom_auth_header("x-api-key")?;
     assert_eq!(frozen_or.payload_digest().as_raw_bytes().len(), 32);
@@ -1293,5 +1293,368 @@ async fn t_cdx_unl_020_vertex_bearer_extra_headers_and_private_ca_pem() -> TestR
         exec2.receipt.is_err(),
         "CDX-UNL-020: untrusted private CA PEM MUST fail closed"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests both self-hosted auth=none success (no Authorization header) and ExternalCloud fail-closed rejection"
+)]
+async fn t_m88_03_probe_transport_none_auth_self_hosted_only() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let source = TcpListener::bind("127.0.0.1:0").await?;
+    let port = source.local_addr()?.port();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let nemotron_sse = concat!(
+        "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11},\"timings\":{\"predicted_n\":1}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let worker = tokio::spawn(serve(
+        source,
+        tls.server.clone(),
+        sse(nemotron_sse),
+        stop_rx,
+    ));
+    let placement = RemoteProbePlacement {
+        endpoint: route(RemoteProbeDialect::OpenaiChatCompletions, port),
+        host: "localhost".to_owned(),
+        port,
+        evidence_digest: Sha256Digest::from_bytes(b"m88-ev"),
+        admission_digest: Sha256Digest::from_bytes(b"m88-adm"),
+        valid_until_ms: DEADLINE,
+    };
+    let probe_body = canonicalize_to_vec(
+        &unleash_protocol::provider_probe::remote_probe_body_with_thinking(
+            RemoteProbeDialect::OpenaiChatCompletions,
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            PROMPT,
+            16,
+            Some(false),
+        ),
+    )?;
+    let req = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+        placement: &placement,
+        dialect: RemoteProbeDialect::OpenaiChatCompletions,
+        host: "localhost",
+        provider: "openai_compatible",
+        model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+        profile: ProfileRef::new("m88-prof", 1, Sha256Digest::from_bytes(b"m88-prof"))?,
+        limits: ProbeLimits {
+            connect_ms: 2_000,
+            total_ms: 5_000,
+        },
+        body: probe_body.clone(),
+        secret_ref: None,
+    })?
+    .with_placement_class(unleash_protocol::PlacementClass::SelfHostedPrivate)
+    .with_tls_config(unleash_protocol::ProviderTlsConfig {
+        ca_cert_file: Some(tls.ca_pem_path.to_string_lossy().into_owned()),
+        client_cert_file: None,
+        client_key_file: None,
+    });
+    let broker = Broker::new()?;
+    let auth = compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: "provider_probe_mandate".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::ModelDispatch])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from(["model.provider_probe".into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(Vec::new()),
+            allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::AllowedBounded,
+            data_locality: DataLocality::ApprovedRemote,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+    let act_intent = ActionIntent {
+        action_id: ACTION,
+        subject: ActionSubject::new_control_plane(ActorId::new("fixture")?, "receipt:m88".into())?,
+        project_id: None,
+        verb: "model.provider_probe".into(),
+        resource_refs: vec![
+            NormalizedResourceRef::ModelTarget {
+                provider: "openai_compatible".into(),
+                model_id: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB".into(),
+                locality: DataLocality::ApprovedRemote,
+            },
+            NormalizedResourceRef::NetworkEndpoint {
+                host: "localhost".into(),
+                port: Some(port),
+                is_private_or_loopback: true,
+            },
+        ],
+        payload_digest: req.body_digest(),
+        reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+        effects_class: EffectsClass::ModelDispatch,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: broker.fence,
+        action_deadline: DEADLINE,
+        isolation_requirements: IsolationRequirements::from_authority(&auth),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let decision = match broker
+        .engine
+        .authorize_action(act_intent.clone(), &auth)
+        .await?
+    {
+        AuthorizationOutcome::Authorized(d) => d,
+        AuthorizationOutcome::ApprovalRequired { .. } => return Err("unexpected approval".into()),
+    };
+    let obs_port = Arc::new(Port::default());
+    let exec = execute_remote_probe(
+        req,
+        BrokerDispatch {
+            broker: &broker.engine,
+            action: ACTION,
+            decision: &decision.decision_ref,
+            fence: broker.fence,
+            authority: &auth,
+            clock: broker.clock.clone(),
+            secrets: &broker.secrets,
+        },
+        obs_port.as_ref(),
+        |_| Ok(()),
+        &ProbeTlsRoots::platform(),
+    )
+    .await?;
+    let _ = stop_tx.send(());
+    let captured = worker.await??;
+    assert!(captured.connected);
+    let receipt = exec.receipt?;
+    assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
+    let raw_req = std::str::from_utf8(&captured.request)?;
+    assert!(
+        !raw_req.to_ascii_lowercase().contains("authorization:"),
+        "auth=none probe MUST NOT send an Authorization header"
+    );
+    assert!(
+        raw_req.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"),
+        "probe body MUST carry chat_template_kwargs.enable_thinking=false: {raw_req}"
+    );
+    assert_eq!(
+        obs_port
+            .persisted
+            .lock()
+            .map_err(|_| "lock")?
+            .first()
+            .map(|o| o.terminal_kind),
+        Some(ProbeTerminalKind::Complete)
+    );
+
+    // Negative cases: ExternalCloud/LocalLoopback auth=none, mismatched secret_refs, and empty
+    // resolved secret MUST all fail closed with `remote_probe_binding_rejected` and zero observations.
+    let assert_binding_rejected = |label: &str,
+                                   exec: ProbeExecution,
+                                   port: &Port,
+                                   permit_called: &std::sync::atomic::AtomicBool,
+                                   expect_permit: bool|
+     -> TestResult {
+        assert!(
+            matches!(
+                exec.receipt,
+                Err(ActionBrokerError::ContractViolation { ref reason, .. })
+                    if reason == "remote_probe_binding_rejected"
+            ),
+            "{label}: expected ContractViolation(remote_probe_binding_rejected), got {:?}",
+            exec.receipt
+        );
+        assert_eq!(
+            permit_called.load(std::sync::atomic::Ordering::SeqCst),
+            expect_permit,
+            "{label}: unexpected take_permit invocation state"
+        );
+        assert!(
+            persisted(port).is_empty(),
+            "{label}: rejected probe MUST NOT persist any observation"
+        );
+        Ok(())
+    };
+
+    for (label, placement_class) in [
+        (
+            "ExternalCloud",
+            unleash_protocol::PlacementClass::ExternalCloud,
+        ),
+        (
+            "LocalLoopback",
+            unleash_protocol::PlacementClass::LocalLoopback,
+        ),
+    ] {
+        let bad_req = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+            placement: &placement,
+            dialect: RemoteProbeDialect::OpenaiChatCompletions,
+            host: "localhost",
+            provider: "openai_compatible",
+            model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            profile: ProfileRef::new("m88-prof", 1, Sha256Digest::from_bytes(b"m88-prof"))?,
+            limits: ProbeLimits {
+                connect_ms: 2_000,
+                total_ms: 5_000,
+            },
+            body: probe_body.clone(),
+            secret_ref: None,
+        })?
+        .with_placement_class(placement_class);
+        let broker_neg = Broker::new()?;
+        let dec_neg = match broker_neg
+            .engine
+            .authorize_action(act_intent.clone(), &auth)
+            .await?
+        {
+            AuthorizationOutcome::Authorized(d) => d,
+            AuthorizationOutcome::ApprovalRequired { .. } => {
+                return Err("unexpected approval".into());
+            }
+        };
+        let obs_neg = Arc::new(Port::default());
+        let permit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let permit_flag = Arc::clone(&permit_called);
+        let exec_neg = execute_remote_probe(
+            bad_req,
+            BrokerDispatch {
+                broker: &broker_neg.engine,
+                action: ACTION,
+                decision: &dec_neg.decision_ref,
+                fence: broker_neg.fence,
+                authority: &auth,
+                clock: broker_neg.clock.clone(),
+                secrets: &broker_neg.secrets,
+            },
+            obs_neg.as_ref(),
+            move |_| {
+                permit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            &ProbeTlsRoots::platform(),
+        )
+        .await?;
+        assert_binding_rejected(label, exec_neg, obs_neg.as_ref(), &permit_called, false)?;
+    }
+
+    // Mismatch (req: None, intent: Some), (req: Some, intent: None), and empty resolved secret.
+    let auth_with_secret = compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: "provider_probe_mandate".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::ModelDispatch])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from(["model.provider_probe".into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(Vec::new()),
+            allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+            allowed_secret_refs: Some(BTreeSet::from([broker.secret.as_opaque_str().to_owned()])),
+            model_policy: ModelPolicy::AllowedBounded,
+            data_locality: DataLocality::ApprovedRemote,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+    let mut intent_with_secret = act_intent.clone();
+    intent_with_secret.secret_refs = vec![broker.secret.clone()];
+    for (label, req_secret, intent_case, auth_case, empty_secret, expect_permit) in [
+        (
+            "req_none_intent_some",
+            None,
+            intent_with_secret.clone(),
+            &auth_with_secret,
+            false,
+            false,
+        ),
+        (
+            "req_some_intent_none",
+            Some(broker.secret.clone()),
+            act_intent,
+            &auth,
+            false,
+            false,
+        ),
+        (
+            "empty_resolved_secret",
+            Some(broker.secret.clone()),
+            intent_with_secret,
+            &auth_with_secret,
+            true,
+            true,
+        ),
+    ] {
+        let bad_req = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+            placement: &placement,
+            dialect: RemoteProbeDialect::OpenaiChatCompletions,
+            host: "localhost",
+            provider: "openai_compatible",
+            model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            profile: ProfileRef::new("m88-prof", 1, Sha256Digest::from_bytes(b"m88-prof"))?,
+            limits: ProbeLimits {
+                connect_ms: 2_000,
+                total_ms: 5_000,
+            },
+            body: probe_body.clone(),
+            secret_ref: req_secret,
+        })?
+        .with_placement_class(unleash_protocol::PlacementClass::SelfHostedPrivate);
+        let broker_neg = Broker::new()?;
+        if empty_secret {
+            broker_neg
+                .secrets
+                .store(&broker_neg.secret, SecretString::from(String::new()))?;
+        }
+        let dec_neg = match broker_neg
+            .engine
+            .authorize_action(intent_case, auth_case)
+            .await?
+        {
+            AuthorizationOutcome::Authorized(d) => d,
+            AuthorizationOutcome::ApprovalRequired { .. } => {
+                return Err("unexpected approval".into());
+            }
+        };
+        let obs_neg = Arc::new(Port::default());
+        let permit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let permit_flag = Arc::clone(&permit_called);
+        let exec_neg = execute_remote_probe(
+            bad_req,
+            BrokerDispatch {
+                broker: &broker_neg.engine,
+                action: ACTION,
+                decision: &dec_neg.decision_ref,
+                fence: broker_neg.fence,
+                authority: auth_case,
+                clock: broker_neg.clock.clone(),
+                secrets: &broker_neg.secrets,
+            },
+            obs_neg.as_ref(),
+            move |_| {
+                permit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            &ProbeTlsRoots::platform(),
+        )
+        .await?;
+        assert_binding_rejected(
+            label,
+            exec_neg,
+            obs_neg.as_ref(),
+            &permit_called,
+            expect_permit,
+        )?;
+    }
     Ok(())
 }

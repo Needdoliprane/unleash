@@ -18,7 +18,7 @@ use unleash_protocol::{
     ProviderServerManagement, ProviderTlsConfig, canonical_sha256, canonicalize_to_vec,
     provider_probe::{
         RemoteProbeDialect, RemoteProbePlacement, RemoteProbeRequestBinding,
-        admitted_remote_probe_digest, remote_probe_body,
+        admitted_remote_probe_digest, remote_probe_body_with_thinking,
     },
     provider_profile::ProviderEndpointDestination,
 };
@@ -183,8 +183,8 @@ pub struct RemoteProbeTransport {
     pub route: String,
     /// Dialecte qualifié.
     pub dialect: RemoteProbeDialect,
-    /// Référence opaque du secret, résolue par le courtier au seul dispatch autorisé.
-    pub secret_ref: SecretRef,
+    /// Référence opaque du secret, ou `None` en mode `self_hosted_private` sans secret (mTLS).
+    pub secret_ref: Option<SecretRef>,
     /// Nom d'en-tête personnalisé si `ProviderAuthentication::CustomHeader` est configuré.
     pub custom_auth_header: Option<String>,
     /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`, `CDX-UNL-020`).
@@ -259,8 +259,8 @@ pub(crate) struct RemoteQualification {
     pub(crate) destination: ProviderEndpointDestination,
     /// Route native canonique.
     pub(crate) route: String,
-    /// Référence opaque du secret du profil.
-    pub(crate) secret_ref: SecretRef,
+    /// Référence opaque du secret du profil, ou `None` en mode `self_hosted_private` (mTLS).
+    pub(crate) secret_ref: Option<SecretRef>,
     /// Nom d'en-tête HTTP d'authentification personnalisé si déclaré.
     pub(crate) custom_auth_header: Option<String>,
     /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`).
@@ -290,9 +290,16 @@ pub(crate) fn qualification(
         return None;
     }
     let dialect = RemoteProbeDialect::qualified(payload.dialect())?;
+    let placement = payload.effective_placement_class();
     let (secret_ref, custom_auth_header, use_bearer_auth) = match payload.auth() {
+        ProviderAuthentication::None
+            if placement == PlacementClass::SelfHostedPrivate
+                && !payload.provider_kind().is_external_cloud_provider() =>
+        {
+            (None, None, false)
+        }
         ProviderAuthentication::SecretRef { secret_ref } => (
-            secret_ref,
+            Some(secret_ref.clone()),
             None,
             dialect == RemoteProbeDialect::GoogleGeminiNative
                 && payload.provider_kind() == ProviderKind::GoogleVertex,
@@ -300,7 +307,7 @@ pub(crate) fn qualification(
         ProviderAuthentication::CustomHeader {
             header_name,
             secret_ref,
-        } => (secret_ref, Some(header_name.clone()), false),
+        } => (Some(secret_ref.clone()), Some(header_name.clone()), false),
         _ => return None,
     };
     let destination = payload.endpoint_destination().ok()?;
@@ -309,12 +316,12 @@ pub(crate) fn qualification(
         dialect,
         destination,
         route,
-        secret_ref: secret_ref.clone(),
+        secret_ref,
         custom_auth_header,
         use_bearer_auth,
         tls: payload.tls().filter(|cfg| !cfg.is_empty()).cloned(),
         extra_headers: payload.extra_headers().clone(),
-        placement: payload.effective_placement_class(),
+        placement,
     })
 }
 
@@ -339,8 +346,7 @@ pub(super) fn verify(
         || fact.state != PlacementState::Verified
         || fact.limits != LIMITS
         || frozen != context.remote_endpoint
-        || context.preparation.secret_refs.as_slice()
-            != std::slice::from_ref(&qualification.secret_ref)
+        || context.preparation.secret_refs.as_slice() != qualification.secret_ref.as_slice()
     {
         return Err(unavailable(
             "placement distant approuvé divergent ou non vérifié",
@@ -674,8 +680,7 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
     let profile = &selected.profile;
     let qualification =
         qualification(profile, context.preparation.locality).ok_or_else(unavailable)?;
-    if context.preparation.secret_refs.as_slice() != std::slice::from_ref(&qualification.secret_ref)
-    {
+    if context.preparation.secret_refs.as_slice() != qualification.secret_ref.as_slice() {
         return Err(unavailable());
     }
     let daemon = read_daemon_state_conn(tx)?;
@@ -689,11 +694,12 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         tx,
         config,
         &probe,
-        &remote_probe_body(
+        &remote_probe_body_with_thinking(
             qualification.dialect,
             &preparation.resolved_model_id,
             FIXTURE_PROMPT,
             preparation.limits.max_output_tokens,
+            profile.configuration.payload.enable_thinking(),
         ),
     )?;
     let total_ms = preparation.limits.timeout_ms;
@@ -714,9 +720,10 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         connect_ms,
         total_ms,
         body_digest: probe.payload_digest(),
-        secret_ref_digest: Sha256Digest::from_bytes(
-            qualification.secret_ref.as_opaque_str().as_bytes(),
-        ),
+        secret_ref_digest: qualification
+            .secret_ref
+            .as_ref()
+            .map(|r| Sha256Digest::from_bytes(r.as_opaque_str().as_bytes())),
     }
     .digest()
     .map_err(|_| unavailable())?;

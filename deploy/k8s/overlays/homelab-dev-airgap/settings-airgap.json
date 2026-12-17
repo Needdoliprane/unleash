@@ -1,0 +1,17 @@
+{
+  "scope_kind": "user",
+  "scope_id": "default",
+  "patch": {
+    "budget_account": {
+      "scope_type": "global",
+      "scope_id": "global",
+      "currency": "USD",
+      "limit_micros": 0
+    },
+    "chat_default_profile": {
+      "operation": "set",
+      "profile_id": "a17a8800-0000-4000-8000-000000000001",
+      "profile_version": 1
+    }
+  }
+}

@@ -675,6 +675,88 @@ class ContainerHardeningTests(unittest.TestCase):
         ):
             self.assertNotIn("imagePullSecrets", qa_related.read_text(encoding="utf-8"))
 
+    def test_k8s_airgap_overlays_isolation_and_parity(self) -> None:
+        dev_dir = REPO_ROOT / "deploy" / "k8s" / "overlays" / "homelab-dev-airgap"
+        qa_dir = REPO_ROOT / "deploy" / "k8s" / "overlays" / "homelab-qa-airgap"
+        dev_kust = (dev_dir / "kustomization.yaml").read_text(encoding="utf-8")
+        qa_kust = (qa_dir / "kustomization.yaml").read_text(encoding="utf-8")
+        self.assertIn("namespace: unleash-airgap", dev_kust)
+        self.assertIn("namespace: unleash-airgap", qa_kust)
+        self.assertIn("newName: registry.k8s.home.arpa/dev/unleash", dev_kust)
+        self.assertIn("newName: docker.io/dolicorp/unleash", qa_kust)
+        dev_tag = re.search(r"newTag:\s*(\S+)", dev_kust)
+        qa_tag = re.search(r"newTag:\s*(\S+)", qa_kust)
+        dev_dig = re.search(r"digest:\s*(sha256:[0-9a-f]{64})", dev_kust)
+        qa_dig = re.search(r"digest:\s*(sha256:[0-9a-f]{64})", qa_kust)
+        self.assertIsNotNone(dev_tag)
+        self.assertIsNotNone(qa_tag)
+        self.assertIsNotNone(dev_dig)
+        self.assertIsNotNone(qa_dig)
+        self.assertEqual(dev_tag.group(1), qa_tag.group(1))
+        self.assertEqual(dev_dig.group(1), qa_dig.group(1))
+
+        # QA airgap must never declare imagePullSecrets (public Docker Hub image).
+        for qa_file in qa_dir.rglob("*"):
+            if qa_file.is_file():
+                self.assertNotIn("imagePullSecrets", qa_file.read_text(encoding="utf-8"))
+
+        for env_name, odir in (("dev", dev_dir), ("qa", qa_dir)):
+            toml_text = (odir / "unleash-web.toml").read_text(encoding="utf-8")
+            self.assertIn(f'public_origin = "https://unleash-airgap.{env_name}.k8s.home.arpa"', toml_text)
+            self.assertIn(f'issuer_url = "https://sso.{env_name}.k8s.home.arpa/realms/unleash"', toml_text)
+            self.assertIn("allow_web_secret_write_only = false", toml_text)
+            netpol = (odir / "networkpolicy-airgap.yaml").read_text(encoding="utf-8")
+            netpol_code = "\n".join(ln for ln in netpol.splitlines() if not ln.lstrip().startswith("#"))
+            self.assertNotIn("ipBlock", netpol_code)
+            self.assertNotIn("0.0.0.0/0", netpol_code)
+            self.assertNotIn("::/0", netpol_code)
+            ns_matches = re.findall(r"kubernetes\.io/metadata\.name:\s*['\"]?([a-z0-9-]+)['\"]?", netpol_code)
+            self.assertEqual(set(ns_matches), {"kube-system", "traefik", "ovtp-local-llm", "ovpt-aifm-airgap"})
+            self.assertNotIn("ovpt-aifm", ns_matches)
+            self.assertNotIn("unleash", ns_matches)
+
+            patch_text = (odir / f"patches-{env_name}-airgap.yaml").read_text(encoding="utf-8")
+            self.assertNotIn("ca-certificates.crt", patch_text)
+            self.assertIn("ovtp-local-llm-client-tls", patch_text)
+            self.assertIn("UNLEASH_C14_RELAY_URL", patch_text)
+            self.assertIn("chmod 0400 /run/unleashd/llm-tls/ca.crt", patch_text)
+            self.assertIn("medium: Memory", patch_text)
+            self.assertRegex(patch_text, r"name:\s*AIFM_ALLOW_EXTERNAL\s+value:\s*[\"']false[\"']")
+            if yaml is not None:
+                docs = [d for d in yaml.safe_load_all(patch_text) if isinstance(d, dict)]
+                dep = next(d for d in docs if d.get("kind") == "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                ctrs = {c["name"]: c for c in pod_spec["containers"]}
+                web_mounts = {m["name"] for m in ctrs["unleash-web"].get("volumeMounts", [])}
+                self.assertTrue(
+                    web_mounts.isdisjoint({
+                        "unleashd-llm-tls-ram",
+                        "local-llm-tls-src",
+                        "unleash-airgap-config",
+                        "unleash-data",
+                        "unleash-local",
+                        "oidc-secret-src",
+                    })
+                )
+                tls_mount = next(
+                    m for m in ctrs["unleashd"]["volumeMounts"] if m["name"] == "unleashd-llm-tls-ram"
+                )
+                self.assertTrue(tls_mount.get("readOnly"))
+                d_env = {e["name"]: e.get("value") for e in ctrs["unleashd"].get("env", [])}
+                self.assertEqual(d_env.get("AIFM_ALLOW_EXTERNAL"), "false")
+                self.assertEqual(d_env.get("AIFM_EGRESS_CLOUD_ALLOWED"), "false")
+                self.assertEqual(d_env.get("AIFM_C14_ALLOWED_EGRESS_CLASSES"), "local")
+                vols = {v["name"]: v for v in pod_spec.get("volumes", [])}
+                self.assertEqual(vols["unleashd-llm-tls-ram"]["emptyDir"]["medium"], "Memory")
+            else:
+                self.assertNotIn("unleashd-llm-tls-ram", patch_text.split("- name: unleash-web", 1)[1].split("volumes:", 1)[0])
+            for fname in ("provider-nemotron.json", "settings-airgap.json", "bootstrap-airgap-provider.sh", "networkpolicy-airgap.yaml"):
+                self.assertEqual(
+                    (dev_dir / fname).read_bytes(),
+                    (qa_dir / fname).read_bytes(),
+                    f"Airgap DEV/QA drift detected in {fname}",
+                )
+
     def test_dockerignore_hygiene(self) -> None:
         text = DOCKERIGNORE_PATH.read_text(encoding="utf-8")
         lines = {line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")}

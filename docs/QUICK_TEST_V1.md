@@ -23,10 +23,12 @@ Guide prêt à l'emploi pour tester OVPT Unleash V1 en direct dans le navigateur
 | **Docker Local — Keycloak** | OIDC public (realm `unleash`) / Admin | `https://sso.ovpt.test:18440/realms/unleash` · `https://sso.ovpt.test:18441/admin/` | CA publique `../ovtp-ops/.state/public/ca.crt` (Admin loopback uniquement) |
 | **Docker Local — Scribe** | OVPT Scribe local (raccourci `#doc/<id>`) | `https://localhost:18447` | CA publique `../ovtp-ops/.state/public/ca.crt` |
 | **K8s DEV (`--context dev`)** | **Unleash Web DEV** | `https://unleash.dev.k8s.home.arpa` | MetalLB `192.168.1.215` · CA `~/homelab-k8s/config/dev/ca/homelab-dev-ca.crt` · `ns/unleash` |
+| **K8s DEV (`--context dev`)** | **Unleash Airgap DEV (Stack 2)** | `https://unleash-airgap.dev.k8s.home.arpa` | MetalLB `192.168.1.215` · `ns/unleash-airgap` · `0` egress Internet · `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` mTLS |
 | **K8s DEV (`--context dev`)** | Keycloak DEV (realm `unleash`) / Admin | `https://sso.dev.k8s.home.arpa/realms/unleash` · `https://sso-admin.dev.k8s.home.arpa/admin/` | Parité stricte d'issuer navigateur = pod (`ovtp-identity`) |
 | **K8s DEV (`--context dev`)** | Scribe DEV / AI-Guard UI Proxy DEV | `https://scribe.dev.k8s.home.arpa` · `https://ws-ai-guard.dev.k8s.home.arpa` | Origine proxy UI dédiée `OPUS-033` ≠ `https://ai-guard.dev.k8s.home.arpa` |
 | **K8s DEV (`--context dev`)** | VictoriaLogs DEV (logs NDJSON) | `http://127.0.0.1:9428/select/vmui/` *(via port-forward)* | `ClusterIP` interne `svc/victoria-logs.ovtp-logging.svc.cluster.local:9428` (0 exposition LAN) |
 | **K8s QA (`--context qa`)** | **Unleash Web QA** | `https://unleash.qa.k8s.home.arpa` | MetalLB `192.168.1.230` · CA `~/homelab-k8s/config/qa/ca/homelab-qa-ca.crt` · `ns/unleash` · `DEV == QA` |
+| **K8s QA (`--context qa`)** | **Unleash Airgap QA (Stack 2)** | `https://unleash-airgap.qa.k8s.home.arpa` | MetalLB `192.168.1.230` · `ns/unleash-airgap` · `0` egress Internet · `DEV == QA` · `0` secret de tirage |
 | **K8s QA (`--context qa`)** | Keycloak QA (realm `unleash`) / Admin | `https://sso.qa.k8s.home.arpa/realms/unleash` · `https://sso-admin.qa.k8s.home.arpa/admin/` | CNPG HA 2 instances (`keycloak-pg`) + Keycloak 2 réplicas |
 | **K8s QA (`--context qa`)** | Scribe QA / AI-Guard UI Proxy QA | `https://scribe.qa.k8s.home.arpa` · `https://ws-ai-guard.qa.k8s.home.arpa` | Origine proxy UI dédiée `OPUS-033` ≠ `https://ai-guard.qa.k8s.home.arpa` |
 | **K8s QA (`--context qa`)** | VictoriaLogs QA (logs NDJSON) | `http://127.0.0.1:9428/select/vmui/` *(via port-forward)* | `ClusterIP` interne `svc/victoria-logs.ovtp-logging.svc.cluster.local:9428` (`ns=unleash` 100 % JSON) |
@@ -36,8 +38,8 @@ Guide prêt à l'emploi pour tester OVPT Unleash V1 en direct dans le navigateur
 ```text
 # /etc/hosts (résolution locale + homelab DEV / QA)
 127.0.0.1      sso.ovpt.test unleash.ovpt.localhost unleash-a.ovpt.localhost unleash-b.ovpt.localhost
-192.168.1.215  unleash.dev.k8s.home.arpa sso.dev.k8s.home.arpa scribe.dev.k8s.home.arpa ws-ai-guard.dev.k8s.home.arpa
-192.168.1.230  unleash.qa.k8s.home.arpa sso.qa.k8s.home.arpa scribe.qa.k8s.home.arpa ws-ai-guard.qa.k8s.home.arpa
+192.168.1.215  unleash.dev.k8s.home.arpa unleash-airgap.dev.k8s.home.arpa sso.dev.k8s.home.arpa scribe.dev.k8s.home.arpa ws-ai-guard.dev.k8s.home.arpa
+192.168.1.230  unleash.qa.k8s.home.arpa unleash-airgap.qa.k8s.home.arpa sso.qa.k8s.home.arpa scribe.qa.k8s.home.arpa ws-ai-guard.qa.k8s.home.arpa
 ```
 
 ```sh

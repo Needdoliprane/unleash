@@ -966,3 +966,106 @@ async fn t_f_func_02_openrouter_prefix_and_custom_auth_header_over_tls() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn t_m88_01_completions_decoder_accepts_llamacpp_timings_and_rejects_unknown_fields() -> TestResult
+{
+    let nemotron_sse = concat!(
+        "data: {\"id\":\"chatcmpl-m88\",\"object\":\"chat.completion.chunk\",\"created\":1797489954,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"system_fingerprint\":\"b13368-7b923e60a\",\"id_slot\":0,\"prompt_progress\":{\"total\":26,\"cache\":0,\"processed\":26,\"time_ms\":12},\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-m88\",\"object\":\"chat.completion.chunk\",\"created\":1797489954,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-m88\",\"object\":\"chat.completion.chunk\",\"created\":1797489954,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-m88\",\"object\":\"chat.completion.chunk\",\"created\":1797489954,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"chatcmpl-m88\",\"object\":\"chat.completion.chunk\",\"created\":1797489954,\"model\":\"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB\",\"system_fingerprint\":\"b13368-7b923e60a\",\"choices\":[],\"usage\":{\"completion_tokens\":6,\"prompt_tokens\":26,\"total_tokens\":32,\"prompt_tokens_details\":{\"cached_tokens\":0}},\"timings\":{\"cache_n\":0,\"prompt_n\":26,\"prompt_ms\":142.5,\"predicted_n\":6,\"predicted_ms\":167.2}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let out = decoder::decode(
+        ConversationDialect::OpenaiChatCompletions,
+        nemotron_sse.as_bytes(),
+    )?;
+    assert_eq!(out.terminal, ConversationTerminal::Complete);
+    assert_eq!(out.text, "{\"ok\":true}");
+    assert_eq!(
+        out.reported_model.as_deref(),
+        Some("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB")
+    );
+    let usage = out.usage.ok_or("missing usage")?;
+    assert_eq!(usage.input, Some(26));
+    assert_eq!(usage.output, Some(6));
+    assert!(!out.usage_incoherent);
+
+    assert!(
+        decoder::decode(
+            ConversationDialect::OpenaiChatCompletions,
+            nemotron_sse
+                .replace("\"id_slot\":0,", "\"evil_field\":true,")
+                .as_bytes(),
+        )
+        .is_err(),
+        "unknown non-llama.cpp chunk field MUST remain rejected"
+    );
+    assert!(
+        decoder::decode(
+            ConversationDialect::OpenaiChatCompletions,
+            nemotron_sse
+                .replace(
+                    "\"content\":\"{\\\"ok\\\":true}\"",
+                    "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\"}]"
+                )
+                .as_bytes(),
+        )
+        .is_err(),
+        "tool_calls in delta MUST remain rejected by the conversation stream decoder"
+    );
+    assert!(
+        decoder::decode(
+            ConversationDialect::OpenaiChatCompletions,
+            nemotron_sse
+                .replace(
+                    "\"finish_reason\":\"stop\"",
+                    "\"finish_reason\":\"tool_calls\""
+                )
+                .as_bytes(),
+        )
+        .is_err(),
+        "finish_reason=tool_calls MUST remain rejected by the conversation stream decoder"
+    );
+    Ok(())
+}
+
+#[test]
+fn t_m88_02_conversation_with_enable_thinking_requires_non_cloud_chat_completions() -> TestResult {
+    let base = request(8443, ConversationDialect::OpenaiChatCompletions)?;
+    let base_digest = base.payload_digest()?;
+    // ExternalCloud default rejects with_enable_thinking.
+    assert!(base.with_enable_thinking(false).is_err());
+
+    // SelfHostedPrivate accepts and updates both request_body and encoded/digest.
+    let self_hosted = request(8443, ConversationDialect::OpenaiChatCompletions)?
+        .with_placement(PlacementClass::SelfHostedPrivate)?
+        .with_enable_thinking(false)?;
+    assert_eq!(
+        self_hosted.request_body().get("chat_template_kwargs"),
+        Some(&json!({ "enable_thinking": false }))
+    );
+    assert!(
+        std::str::from_utf8(&self_hosted.encoded)?
+            .contains("\"chat_template_kwargs\":{\"enable_thinking\":false}")
+    );
+    assert_ne!(self_hosted.payload_digest()?, base_digest);
+
+    // Switching back to ExternalCloud after enabling fails closed.
+    assert!(
+        self_hosted
+            .with_placement(PlacementClass::ExternalCloud)
+            .is_err()
+    );
+
+    // Non-chat-completions dialect fails closed even on SelfHostedPrivate.
+    assert!(
+        request(8443, ConversationDialect::OpenaiResponses)?
+            .with_placement(PlacementClass::SelfHostedPrivate)?
+            .with_enable_thinking(false)
+            .is_err()
+    );
+    Ok(())
+}

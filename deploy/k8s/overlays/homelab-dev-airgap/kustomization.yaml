@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Overlay Kubernetes DEV — Stack 2 « Airgap B2B » 100 % isolée (`namespace: unleash-airgap`).
+# Adossée au pod IA local `ovtp-local-llm` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`, mTLS TLS 1.3).
+# Zéro partage de persistance, secrets ou sessions avec la Stack 1 Cloud (`namespace: unleash`).
+# Référence normative : `ovpt.airgap-llm.v1` (ARB-1..ARB-7, Mandat Actif 88).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash-airgap
+
+resources:
+  - ../../base
+  - networkpolicy-airgap.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/environment: dev-airgap
+      ovtp.io/stack: airgap
+    includeSelectors: false
+    includeTemplates: true
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: unleash-web-config
+    files:
+      - unleash-web.toml
+  - name: unleash-airgap-config
+    files:
+      - provider-nemotron.json
+      - settings-airgap.json
+      - bootstrap-airgap-provider.sh
+
+patches:
+  - path: patches-dev-airgap.yaml
+
+images:
+  - name: ghcr.io/needdoliprane/unleash
+    # Digest OCI immuable linux/amd64 épinglé (mis à jour vers F_m88 après mono-build ASTRA-120).
+    newName: registry.k8s.home.arpa/dev/unleash
+    newTag: sha-c4f3fdf0
+    digest: sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809

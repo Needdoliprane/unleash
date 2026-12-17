@@ -700,6 +700,12 @@ pub struct SetProviderProfilePayload {
     tls: Option<ProviderTlsConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     extra_headers: BTreeMap<String, String>,
+    /// Préférence explicite `chat_template_kwargs.enable_thinking` pour les moteurs
+    /// `openai_chat_completions` locaux ou auto-hébergés (ex. `llama.cpp`, vLLM, `SGLang`).
+    /// Omise par défaut afin de préserver les empreintes existantes ; refusée fail-closed sur le
+    /// cloud public et sur tout autre dialecte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -721,6 +727,8 @@ struct RawProviderProfile {
     tls: Option<ProviderTlsConfig>,
     #[serde(default)]
     extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
 }
 
 fn bounded_text(s: &str, max: usize) -> bool {
@@ -1198,6 +1206,13 @@ impl TryFrom<RawProviderProfile> for SetProviderProfilePayload {
             validate_tls_config(tls)?;
         }
         validate_extra_headers(&raw.extra_headers)?;
+        if raw.enable_thinking.is_some()
+            && (raw.dialect.kind != ProviderDialectKind::OpenaiChatCompletions
+                || raw.provider_kind.is_external_cloud_provider()
+                || effective_placement == PlacementClass::ExternalCloud)
+        {
+            return Err(ProviderProfilePayloadError::InvalidDialect);
+        }
         let limits = &raw.limits;
         if [
             limits.max_inflight,
@@ -1237,6 +1252,7 @@ impl TryFrom<RawProviderProfile> for SetProviderProfilePayload {
             placement_class: raw.placement_class,
             tls,
             extra_headers: raw.extra_headers,
+            enable_thinking: raw.enable_thinking,
         })
     }
 }
@@ -1356,6 +1372,11 @@ impl SetProviderProfilePayload {
     pub const fn extra_headers(&self) -> &BTreeMap<String, String> {
         &self.extra_headers
     }
+    /// Préférence explicite `chat_template_kwargs.enable_thinking` (`openai_chat_completions` non-cloud).
+    #[must_use]
+    pub const fn enable_thinking(&self) -> Option<bool> {
+        self.enable_thinking
+    }
 }
 
 #[cfg(test)]
@@ -1409,5 +1430,188 @@ mod tests {
                 "OPUS-190 : l'adresse légitime {allowed} ne doit pas être interdite"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers allow/deny matrix and remote_probe_body_with_thinking parity"
+    )]
+    fn t_m88_02_enable_thinking_requires_non_cloud_chat_completions() {
+        let base = |provider_kind: &str,
+                    dialect: &str,
+                    endpoint: &str,
+                    placement: &str,
+                    enable: serde_json::Value| {
+            serde_json::json!({
+                "provider_kind": provider_kind,
+                "dialect": { "kind": dialect, "version": 1 },
+                "endpoint": endpoint,
+                "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+                "locality": "approved_remote",
+                "placement_class": placement,
+                "server_management": "user_managed",
+                "auth": if placement == "external_cloud" {
+                    serde_json::json!({ "kind": "secret_ref", "secret_ref": "os-secret:unleash/test" })
+                } else {
+                    serde_json::json!({ "kind": "none" })
+                },
+                "limits": {
+                    "max_inflight": 2,
+                    "connect_timeout_ms": 2000,
+                    "queue_timeout_ms": 1000,
+                    "load_timeout_ms": 10000,
+                    "first_token_timeout_ms": 30000,
+                    "generation_timeout_ms": 60000
+                },
+                "declared_capabilities": ["text"],
+                "pricing": { "kind": "user_declared", "entry": {
+                    "currency": "USD",
+                    "input_micros_per_million": 0,
+                    "cached_input_micros_per_million": null,
+                    "cache_write_micros_per_million": null,
+                    "output_micros_per_million": 0,
+                    "observed_at_ms": 1_700_000_000_000_u64,
+                    "valid_until_ms": 4_102_444_800_000_u64,
+                    "source_url": null
+                }, "stale_policy": "warn" },
+                "enable_thinking": enable
+            })
+        };
+
+        let ok_llama: SetProviderProfilePayload = serde_json::from_value(base(
+            "llama_cpp",
+            "openai_chat_completions",
+            "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1",
+            "self_hosted_private",
+            serde_json::json!(false),
+        ))
+        .expect("self-hosted llama_cpp with enable_thinking=false must deserialize");
+        let serialized = serde_json::to_value(&ok_llama).expect("serialize");
+        assert_eq!(
+            serialized.get("enable_thinking"),
+            Some(&serde_json::json!(false))
+        );
+
+        let ok_compat: SetProviderProfilePayload = serde_json::from_value(base(
+            "openai_compatible",
+            "openai_chat_completions",
+            "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1",
+            "self_hosted_private",
+            serde_json::json!(true),
+        ))
+        .expect("self-hosted openai_compatible with enable_thinking=true must deserialize");
+        assert_eq!(
+            serde_json::to_value(&ok_compat)
+                .expect("serialize")
+                .get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+
+        // External cloud and non-chat-completions dialects MUST fail closed.
+        for (pk, dial, ep, pl) in [
+            (
+                "openai",
+                "openai_responses",
+                "https://api.openai.com/v1",
+                "external_cloud",
+            ),
+            (
+                "openrouter",
+                "openai_chat_completions",
+                "https://openrouter.ai/api/v1",
+                "external_cloud",
+            ),
+            (
+                "openai_compatible",
+                "openai_chat_completions",
+                "https://llm.example.com/v1",
+                "external_cloud",
+            ),
+            (
+                "openai_compatible",
+                "openai_responses",
+                "https://llm.internal/v1",
+                "self_hosted_private",
+            ),
+            (
+                "anthropic_compatible",
+                "anthropic_messages",
+                "https://llm.internal/v1",
+                "self_hosted_private",
+            ),
+        ] {
+            let err = serde_json::from_value::<SetProviderProfilePayload>(base(
+                pk,
+                dial,
+                ep,
+                pl,
+                serde_json::json!(false),
+            ));
+            assert!(
+                err.is_err(),
+                "enable_thinking MUST be rejected for ({pk}, {dial}, {pl})"
+            );
+        }
+
+        // Omitting enable_thinking keeps serialized JSON byte-compatible (key omitted).
+        let mut omitted = base(
+            "openai_compatible",
+            "openai_chat_completions",
+            "https://llm.internal/v1",
+            "self_hosted_private",
+            serde_json::json!(false),
+        );
+        omitted
+            .as_object_mut()
+            .expect("obj")
+            .remove("enable_thinking");
+        let parsed_omitted: SetProviderProfilePayload =
+            serde_json::from_value(omitted).expect("omitted must deserialize");
+        assert!(
+            serde_json::to_value(&parsed_omitted)
+                .expect("serialize")
+                .get("enable_thinking")
+                .is_none()
+        );
+        assert_eq!(parsed_omitted.enable_thinking(), None);
+        assert_eq!(ok_llama.enable_thinking(), Some(false));
+        assert_eq!(ok_compat.enable_thinking(), Some(true));
+
+        let probe_default = crate::provider_probe::remote_probe_body(
+            RemoteProbeDialect::OpenaiChatCompletions,
+            "m",
+            "hi",
+            16,
+        );
+        assert_eq!(
+            probe_default,
+            crate::provider_probe::remote_probe_body_with_thinking(
+                RemoteProbeDialect::OpenaiChatCompletions,
+                "m",
+                "hi",
+                16,
+                None,
+            )
+        );
+        let probe_off = crate::provider_probe::remote_probe_body_with_thinking(
+            RemoteProbeDialect::OpenaiChatCompletions,
+            "m",
+            "hi",
+            16,
+            Some(false),
+        );
+        assert_eq!(
+            probe_off.get("chat_template_kwargs"),
+            Some(&serde_json::json!({ "enable_thinking": false }))
+        );
+        let probe_resp = crate::provider_probe::remote_probe_body_with_thinking(
+            RemoteProbeDialect::OpenaiResponses,
+            "m",
+            "hi",
+            16,
+            Some(false),
+        );
+        assert!(probe_resp.get("chat_template_kwargs").is_none());
     }
 }

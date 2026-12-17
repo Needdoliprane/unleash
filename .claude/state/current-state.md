@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0047-m88-airgap-stack2 — Mandat Actif 88 : Stack 2 « Airgap B2B » 100 % Isolée (`unleash-airgap` DEV & QA, `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`) — En cours
+
+[Fiche](goals/g0047-m88-airgap-stack2/goal.md) · [Journal](goals/g0047-m88-airgap-stack2/journal.md)
+
 ## Travaux à venir

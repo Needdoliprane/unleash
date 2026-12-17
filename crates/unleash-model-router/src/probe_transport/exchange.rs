@@ -69,8 +69,8 @@ pub(super) struct FrozenExchange<'a> {
     pub(super) dialect: RemoteProbeDialect,
     /// Octets canoniques du corps natif.
     pub(super) body: &'a [u8],
-    /// En-tête d'authentification du dialecte, marqué sensible.
-    pub(super) credential: HeaderValue,
+    /// En-tête d'authentification du dialecte, marqué sensible, ou `None` sans clé API (mTLS).
+    pub(super) credential: Option<HeaderValue>,
     /// En-tête d'authentification personnalisé optionnel (`ProviderAuthentication::CustomHeader`).
     pub(super) custom_auth_header: Option<&'a str>,
     /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`, `CDX-UNL-020`).
@@ -91,13 +91,20 @@ fn apply_probe_auth(
     request: reqwest::RequestBuilder,
     url: &reqwest::Url,
     dialect: RemoteProbeDialect,
-    credential: HeaderValue,
+    credential: Option<HeaderValue>,
     custom_auth_header: Option<&str>,
     use_bearer_auth: bool,
 ) -> Result<reqwest::RequestBuilder, ExchangeFailure> {
     if dialect == RemoteProbeDialect::GoogleGeminiNative && !is_allowed_gemini_query(url) {
         return Err(ExchangeFailure::Unknown);
     }
+    let Some(credential) = credential else {
+        return Ok(if dialect == RemoteProbeDialect::AnthropicMessages {
+            request.header("anthropic-version", ANTHROPIC_VERSION)
+        } else {
+            request
+        });
+    };
     if let Some(header_name) = custom_auth_header {
         let name = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
             .map_err(|_| ExchangeFailure::Unknown)?;

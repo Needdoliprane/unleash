@@ -26,7 +26,7 @@ use unleash_domain::{
 use unleash_protocol::{
     CommandEnvelope, ProviderAuthentication, ProviderDialectKind, ProviderTestPhase, ReceiptState,
     TestProviderProfilePayload, canonical_sha256, canonicalize_to_vec, compute_command_digest_v2,
-    provider_probe::{ollama_chat_body, remote_probe_body},
+    provider_probe::{ollama_chat_body, remote_probe_body_with_thinking},
 };
 
 const PREPARATION_OWNER: &str = "provider_generation_preparation";
@@ -215,11 +215,12 @@ fn build_probe_request_payload(
     {
         // REQ-MODEL-015 : un transport distant qualifié fige son corps natif exact, lui aussi
         // exclusivement issu de la fixture ; le placement se décide après Authorizing.
-        remote_probe_body(
+        remote_probe_body_with_thinking(
             remote.dialect,
             profile.model(),
             FIXTURE_PROMPT,
             effective.max_output_tokens,
+            profile.enable_thinking(),
         )
     } else {
         json!({
