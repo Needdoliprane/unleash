@@ -1,6 +1,6 @@
 # g0048-m91-continuite-cont012 — Mandat Actif 91 : Reprise Campagne « Continuité OVPT » (`RES-014` + `CONT-012`)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-17T12:46:00Z par l'utilisateur ; outil : Antigravity (`/goal /boost`)
 - Branche : `fix/m91-continuite-cont012` ; base : `dev@776cf731a48ceb263e52d64bf7894acc53f51a95`
 - Worktree : `.claude/worktrees/g0048-m91-continuite`
@@ -22,10 +22,10 @@
 - [x] **Vérification clôture Mandat 83** : contre-vérification `ASTRA-030` (`1/1`), `OPUS-001` (`2/2`), `OPUS-002` (`1/1`), `OPUS-031 U1` (`5/5`), `OPUS-031 U2` (`4/4`), `PREC-003/013/014`, `BARB-008`, `OPUS-102/105/106` (inclus dans la passe workspace `371` suites / `2 797` passés).
 - [x] **Portes locales complètes** : `cargo fmt --all -- --check` OK, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` OK, `cargo test --workspace --all-features --locked` **`371` suites / `2 797 passed` / `0 failed` / `113 ignored`**, `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` OK, `cargo deny check` OK, GUI (`format:check`, `typecheck`, `lint`, `vitest` **`75/75` / `601/601`**, `vite build` `3.30s`), `pnpm run test:e2e` sur `F_m91` (Compose `17/18` `50.6s`, K8s DEV `05-clumsy` `2/3` `7.0s` — échec `strictFixture` test #1 : `4× 429 HTTP_TOO_MANY_REQUESTS` / `0× 5xx` préexistant sur rafale HTTP/2, consigné dans `V1-SIGN-OFF-REPORT.md` §5), Python `tools/` (`test_docs_and_examples.py` + `test_container_hardening.py` + `test_k8s_persistence.py` OK, repli sans `PyYAML` `14/14` OK), `generate_sbom.py --check-spdx --check` (`1 329/1 329`), `validate.py` (`0 errors`), `current_state.py --check` OK.
 - [x] **Revue indépendante lecture seule** : sous-agent `research` à contexte neuf (`36c5efa5`, **`PASS`**, `0` P0 / `0` P1 / `0` P2 dans `776cf731..bae62a3c` ; 2 dettes P2 préexistantes hors diff consignées pour `v1.0.1`).
-- [ ] **CI NAS + Mono-Build OCI `ASTRA-120` (`DEV == QA`, `0C/0H`)** :
+- [x] **CI NAS + Mono-Build OCI `ASTRA-120` (`DEV == QA`, `0C/0H`)** :
   - [x] `container-image.yml` `#50069181731` **`6/6 success`** (tentative 1), Docker Scout **`0C/0H` fixable** sur `M_m91 = sha256:2f7339f3…`, index immuable **`F_m91 = sha256:f02270a3fc802a58fec2f56b9eec61d09b65b3a62df6d85a50b20cc296484338`** (`sha-bae62a3c`, reçu `oci-promotion-receipt-50069181731-1`) miroité bit-à-bit sur Harbor DEV (`HARBOR_PARITY=OK`).
   - [x] Épinglage `F_m91` sur les 5 overlays (`dev`, `qa`, `prod-ha`, `homelab-dev-airgap`, `homelab-qa-airgap`) + fix `BUG-M91-01` (`chmod a-s,u=rwx,go=` récursif sur `/var/lib/unleash/data` dans `init-unleashd-dirs`), déploiement & qualification live DEV (`verify_k8s_unleash.py` `10/10+10b PASS`, `verify_k8s_unleash_airgap.py` `PASS`, `verify-k8s-interconnect.py --require-worker-v2` `14/14 PASS`, `verify-k8s-logs.py` `ns=unleash` `2 033` lignes `100 %` JSON `0` fuite).
-  - [ ] Merge PR → `dev`, déploiement & qualification live QA (`--compare-dev`, `verify-k8s-ha.py --audit-only --env qa` `GAP=0`, `verify-k8s-interconnect.py --require-worker-v2`, `verify-k8s-logs.py`).
-- [ ] **Clôture, documentation, promotion `dev → main` & nettoyage Git** :
+  - [x] Merge PR #17 (`#50090875487` `5/5` → `dev@112a8f27`), déploiement & qualification live QA (`verify_k8s_unleash.py --compare-dev` `11/11+10b PASS`, `verify_k8s_unleash_airgap.py --compare-dev` `PASS`, `verify-k8s-interconnect.py --require-worker-v2` `14/14 PASS`, `verify-k8s-ha.py --audit-only --env qa` `GAP=0`, `verify-k8s-logs.py` `ns=unleash` `2 146` lignes `100 %` JSON `0` fuite).
+- [x] **Clôture, documentation, promotion `dev → main` & nettoyage Git** :
   - Mise à jour `docs/audit-closure-matrix.md` (+ miroir identique dans `$UNLEASH_DEMO_DIR/audit-closure-matrix.md`), `docs/V1-SIGN-OFF-REPORT.md`, `HANDOFF.md`, `current-state.md`.
-  - PR → `dev` (`--delete-branch`), promotion `--ff-only` `dev → main`, suppression branche locale + worktree + `git fetch --prune`, `0` tag `v*`.
+  - PR #17 → `dev` (`--delete-branch`), promotion `--ff-only` `dev → main` après CI `dev` verte, suppression branche locale + worktree + `git fetch --prune`, `0` tag `v*`.
