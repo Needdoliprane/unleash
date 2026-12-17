@@ -616,7 +616,7 @@ async fn authorize_and_execute(
     };
     // Pour une sonde managée, un échec générique laisse l'admission tenue pour réconciliation ;
     // pour une sonde distante, tout échec avant marqueur de dispatch est libéré par le writer.
-    let secrets = secrets_for(state, &transport);
+    let secrets = secrets_for(state, &transport, &writer);
     let dispatch = BrokerDispatch {
         broker: &broker,
         action: decision.action_id,
@@ -740,12 +740,18 @@ async fn execute_route(
 fn secrets_for(
     state: &DaemonRuntimeState,
     transport: &GenerationTransport,
+    writer: &GenerationWriter,
 ) -> PlatformKeyringSecretStore<dyn KeyringPort> {
-    let keyring: Arc<dyn KeyringPort> = if matches!(transport.route, GenerationRoute::Remote) {
+    let requires_secret = matches!(transport.route, GenerationRoute::Remote)
+        && matches!(
+            &writer.admission,
+            GenerationAdmission::Remote(remote) if remote.inputs.transport.secret_ref.is_some()
+        );
+    let keyring: Arc<dyn KeyringPort> = if requires_secret {
         Arc::clone(&state.provider_transport.keyring)
     } else {
         Arc::new(UnavailableOsKeyring::new(
-            "Secrets interdits pour la génération managée",
+            "Secrets interdits pour une génération sans référence secrète",
         ))
     };
     PlatformKeyringSecretStore::new(keyring)

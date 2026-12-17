@@ -1,0 +1,47 @@
+{
+  "provider_kind": "openai_compatible",
+  "dialect": {
+    "kind": "openai_chat_completions",
+    "version": 1
+  },
+  "endpoint": "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1",
+  "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+  "locality": "approved_remote",
+  "placement_class": "self_hosted_private",
+  "server_management": "user_managed",
+  "auth": {
+    "kind": "none"
+  },
+  "tls": {
+    "ca_cert_file": "/run/unleashd/llm-tls/ca.crt",
+    "client_cert_file": "/run/unleashd/llm-tls/tls.crt",
+    "client_key_file": "/run/unleashd/llm-tls/tls.key"
+  },
+  "enable_thinking": false,
+  "limits": {
+    "max_inflight": 2,
+    "connect_timeout_ms": 5000,
+    "queue_timeout_ms": 5000,
+    "load_timeout_ms": 15000,
+    "first_token_timeout_ms": 30000,
+    "generation_timeout_ms": 120000
+  },
+  "declared_capabilities": [
+    "text",
+    "structured_output"
+  ],
+  "pricing": {
+    "kind": "user_declared",
+    "entry": {
+      "currency": "USD",
+      "input_micros_per_million": 0,
+      "cached_input_micros_per_million": null,
+      "cache_write_micros_per_million": null,
+      "output_micros_per_million": 0,
+      "observed_at_ms": 1700000000000,
+      "valid_until_ms": 4102444800000,
+      "source_url": null
+    },
+    "stale_policy": "warn"
+  }
+}

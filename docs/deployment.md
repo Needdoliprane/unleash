@@ -10,6 +10,7 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 | **Docker Compose local** | `make up-web-docker` | Volume Docker `unleash_local_data` | `127.0.0.1:17433` (`unleashd` `network_mode: none`) | Isolation conteneur sans Keycloak |
 | **Docker Compose OIDC** | `make up-oidc` | Volume dédié + réseau `ovtp-identity` | `https://unleash.ovpt.localhost:17432` | Recette SSO Keycloak multi-comptes |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | XFS local WAL + sync NFS (`PVC`) | Ingress TLS (`cert-manager` + Keycloak) | Environnement partagé DEV/QA |
+| **Kubernetes Airgap B2B (Stack 2)** | `kubectl apply -k deploy/k8s/overlays/homelab-{dev,qa}-airgap` | XFS local WAL + sync NFS dédié (`unleash-airgap`) | Ingress TLS + mTLS `ovtp-local-llm` (`0` egress Internet) | Stack isolée adossée à `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` |
 
 ### Jobs éphémères AI-Guard
 
@@ -47,7 +48,7 @@ make up-nats
 
 ## 5. Kubernetes DEV / QA & Haute Disponibilité (`HA-Warm-Recovery` / `HA-Active`)
 
-Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL (`HA-Warm-Recovery`). **Production HA non qualifiée.** L’[overlay prod-ha](../deploy/k8s/overlays/prod-ha/kustomization.yaml) n’est pas exploitable en actif-passif. Le daemon refuse le mode `active_lease`. Voir les [prérequis et limites](deployment-ha.md). Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
+Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL (`HA-Warm-Recovery`). Les overlays isolés Stack 2 « Airgap B2B » [`homelab-dev-airgap`](../deploy/k8s/overlays/homelab-dev-airgap/kustomization.yaml) et [`homelab-qa-airgap`](../deploy/k8s/overlays/homelab-qa-airgap/kustomization.yaml) déploient une instance distincte dans `namespace: unleash-airgap` sans egress Internet ni partage de persistance avec `namespace: unleash`. **Production HA non qualifiée.** L’[overlay prod-ha](../deploy/k8s/overlays/prod-ha/kustomization.yaml) n’est pas exploitable en actif-passif. Le daemon refuse le mode `active_lease`. Voir les [prérequis et limites](deployment-ha.md). Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
 
 La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 exige au moins quatre réussites, dont le refus explicite du backend MySQL, zéro échec, zéro test ignoré et un inventaire MySQL non vide. Elle ne qualifie pas un serveur MySQL.
 

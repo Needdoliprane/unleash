@@ -575,6 +575,11 @@ fn prepare_remote_request(
     .map_err(|_| invalid("conversation_remote_request_invalid"))?
     .with_placement(payload.effective_placement_class())
     .map_err(|_| invalid("conversation_remote_request_invalid"))?;
+    if let Some(enable_thinking) = payload.enable_thinking() {
+        request = request
+            .with_enable_thinking(enable_thinking)
+            .map_err(|_| invalid("conversation_remote_request_invalid"))?;
+    }
     if let Some(header_name) = custom_header {
         request = request
             .with_custom_auth_header(header_name)

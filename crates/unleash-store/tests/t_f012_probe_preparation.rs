@@ -280,10 +280,18 @@ fn pose_placement_eligibility(
 
 /// Profil distant tarifié (version 2) : `approved_remote`, prix déclaré valable sur la fenêtre.
 fn configure_remote_profile(store: &UnleashStore) {
+    configure_remote_profile_with_dialect(store, 1);
+}
+
+fn configure_remote_profile_with_dialect(store: &UnleashStore, dialect_version: u64) {
     let mut preparation = generation_fixture::prepare(store, 2, None, "exact-model");
     let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
     for (field, value) in [
         ("provider_kind", json!("openai_compatible")),
+        (
+            "dialect",
+            json!({"kind": "openai_chat_completions", "version": dialect_version}),
+        ),
         ("endpoint", json!("https://fixture.invalid/v1")),
         ("locality", json!("approved_remote")),
         (
@@ -1420,14 +1428,15 @@ fn t_f012_009_legacy_probe_keeps_its_state_but_cannot_acquire_new_capacity() {
 }
 
 // T-F012-015 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : une sonde distante tarifiée est
-// préparée, mais ce profil (`openai_compatible`, dialecte Chat Completions, sans secret) n'a
+// préparée, mais ce profil (`openai_compatible`, dialecte Chat Completions v2 non qualifié,
+// `v1` + `auth=none` sur `self_hosted_private` étant désormais qualifié par `BUG-M88-03`) n'a
 // pas de transport distant qualifié : la décision du writer ne rend rien, et le fait managé
 // d'un processus local ne peut pas non plus l'attester. Elle attend, sans contexte.
 #[test]
 fn t_f012_015_remote_priced_probe_waits_for_a_placement_the_current_port_cannot_attest() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
-    configure_remote_profile(&store);
+    configure_remote_profile_with_dialect(&store, 2);
     let limits = ProviderTestLimits::new(1000, 1, 32, MicrosAmount::new(100_000));
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id: ActorId::new("profile-user").unwrap(),

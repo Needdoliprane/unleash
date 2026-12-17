@@ -105,6 +105,7 @@ cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/
 | **Temps réel SSE & Contrat `ADR-26`** | `make up-nats` | Zéro dépendance NATS dans Unleash (`INV-032`). Valide `/api/v1/events` SSE et qualifie `worker_missions_v2_batch` |
 | **Supervision AI-Guard (`GuardPort v1.1`)** | `make up-guard` | Démontre `https_mtls` + HMAC + `allow` / `deny` / `require_approval` (`approval_v1`) + kill-switch |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | Valide les overlays [`deploy/k8s/overlays/dev`](deploy/k8s/overlays/dev/kustomization.yaml) & `qa` et déploie DEV si `KUBECONFIG` est configuré |
+| **Kubernetes Airgap B2B (Stack 2)** | `kubectl apply -k deploy/k8s/overlays/homelab-dev-airgap` | Overlays isolés [`homelab-dev-airgap`](deploy/k8s/overlays/homelab-dev-airgap/kustomization.yaml) & [`homelab-qa-airgap`](deploy/k8s/overlays/homelab-qa-airgap/kustomization.yaml) (`unleash-airgap`, zéro egress Internet, `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` mTLS — voir [`deploy/k8s/README.md`](deploy/k8s/README.md)) |
 
 ---
 

@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unleash-data
+  namespace: unleash
+spec:
+  storageClassName: truenas-nfs-qa
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash
+spec:
+  template:
+    spec:
+      # Zéro secret de tirage privé en QA (image publique docker.io/dolicorp/unleash).
+      initContainers:
+        - name: init-unleashd-dirs
+          # Airgap strict : CA privée OVPT uniquement (aucune racine publique WebPKI fusionnée).
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /var/lib/unleash-persist/backups /run/unleash-rdv/rdv
+              /usr/local/bin/unleashd \
+                --hydrate-only \
+                --data-root /var/lib/unleash/data \
+                --persist-sync-dir /var/lib/unleash-persist
+              test -f /etc/ovtp-pki/ca.crt
+              rm -f /var/lib/unleash/config/ca-bundle.crt
+              cp -f /etc/ovtp-pki/ca.crt /var/lib/unleash/config/ca-bundle.crt
+              mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
+              chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+        - name: init-unleashd-llm-tls
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # INV-052 + ADR-28 : copie l'identité mTLS client (`ovtp-local-llm-client-tls`) dans un
+          # tmpfs RAM privé en fichiers réguliers mode `0400` (UID 1000) montés UNIQUEMENT dans `unleashd`.
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              rm -f /run/unleashd/llm-tls/ca.crt /run/unleashd/llm-tls/tls.crt /run/unleashd/llm-tls/tls.key
+              cp -f /var/run/local-llm-tls-src/ca.crt /run/unleashd/llm-tls/ca.crt
+              cp -f /var/run/local-llm-tls-src/tls.crt /run/unleashd/llm-tls/tls.crt
+              cp -f /var/run/local-llm-tls-src/tls.key /run/unleashd/llm-tls/tls.key
+              chmod 0400 /run/unleashd/llm-tls/ca.crt /run/unleashd/llm-tls/tls.crt /run/unleashd/llm-tls/tls.key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: local-llm-tls-src
+              mountPath: /var/run/local-llm-tls-src
+              readOnly: true
+            - name: unleashd-llm-tls-ram
+              mountPath: /run/unleashd/llm-tls
+      containers:
+        - name: unleashd
+          env:
+            - name: OVPT_STACK
+              value: airgap
+            - name: AIFM_ALLOW_EXTERNAL
+              value: "false"
+            - name: AIFM_EGRESS_CLOUD_ALLOWED
+              value: "false"
+            - name: AIFM_C14_ALLOWED_EGRESS_CLASSES
+              value: local
+            - name: UNLEASH_C14_RELAY_URL
+              value: https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - /bin/sh
+                  - /etc/unleash-airgap/bootstrap-airgap-provider.sh
+          volumeMounts:
+            - name: unleashd-llm-tls-ram
+              mountPath: /run/unleashd/llm-tls
+              readOnly: true
+            - name: unleash-airgap-config
+              mountPath: /etc/unleash-airgap
+              readOnly: true
+        - name: unleash-web
+          # unleash-web ne monte JAMAIS `unleashd-llm-tls-ram` ni `local-llm-tls-src` ni `unleash-airgap-config`.
+          env:
+            - name: OVPT_STACK
+              value: airgap
+            - name: AIFM_ALLOW_EXTERNAL
+              value: "false"
+          startupProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash-airgap.qa.k8s.home.arpa
+          readinessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash-airgap.qa.k8s.home.arpa
+          livenessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash-airgap.qa.k8s.home.arpa
+      volumes:
+        - name: unleashd-llm-tls-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: local-llm-tls-src
+          secret:
+            secretName: ovtp-local-llm-client-tls
+            defaultMode: 288
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: unleash-airgap-config
+          configMap:
+            name: unleash-airgap-config
+            defaultMode: 292
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: unleash-web-tls
+  namespace: unleash
+spec:
+  commonName: unleash-airgap.qa.k8s.home.arpa
+  dnsNames:
+    - unleash-airgap.qa.k8s.home.arpa
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: unleash-web
+  namespace: unleash
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`unleash-airgap.qa.k8s.home.arpa`)
+      kind: Rule
+      middlewares:
+        - name: unleash-web-headers
+      services:
+        - name: unleash-web
+          port: 7432
+          serversTransport: unleash-web-sse
+          responseForwarding:
+            flushInterval: 1ms
+  tls:
+    secretName: unleash-web-tls

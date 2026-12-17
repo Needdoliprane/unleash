@@ -239,7 +239,23 @@ pub fn remote_probe_body(
     prompt: &str,
     output_tokens: u64,
 ) -> Value {
-    match dialect {
+    remote_probe_body_with_thinking(dialect, model, prompt, output_tokens, None)
+}
+
+/// Construit le corps natif exact d'une sonde de génération distante avec préférence optionnelle
+/// `chat_template_kwargs.enable_thinking` (uniquement sur `OpenaiChatCompletions`).
+///
+/// Lorsque `enable_thinking` vaut `None`, la sortie est strictement identique à
+/// [`remote_probe_body`].
+#[must_use]
+pub fn remote_probe_body_with_thinking(
+    dialect: RemoteProbeDialect,
+    model: &str,
+    prompt: &str,
+    output_tokens: u64,
+    enable_thinking: Option<bool>,
+) -> Value {
+    let mut body = match dialect {
         RemoteProbeDialect::OpenaiResponses => json!({
             "model":model,"input":prompt,"stream":true,"store":false,
             "max_output_tokens":output_tokens
@@ -257,7 +273,17 @@ pub fn remote_probe_body(
             "contents":[{"role":"user","parts":[{"text":prompt}]}],
             "generationConfig":{"maxOutputTokens":output_tokens}
         }),
+    };
+    if dialect == RemoteProbeDialect::OpenaiChatCompletions
+        && let Some(flag) = enable_thinking
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "chat_template_kwargs".to_owned(),
+            json!({ "enable_thinking": flag }),
+        );
     }
+    body
 }
 
 /// Compteurs rapportés par un fournisseur pour une sonde ; absents quand non rapportés.
@@ -346,8 +372,9 @@ pub struct RemoteProbeRequestBinding<'a> {
     pub total_ms: u64,
     /// Empreinte du corps natif exact.
     pub body_digest: Sha256Digest,
-    /// Empreinte de la référence opaque du secret, jamais sa valeur.
-    pub secret_ref_digest: Sha256Digest,
+    /// Empreinte de la référence opaque du secret, ou `None` en authentification sans secret
+    /// (`self_hosted_private` / mTLS seul), jamais la valeur du secret.
+    pub secret_ref_digest: Option<Sha256Digest>,
 }
 
 impl RemoteProbeRequestBinding<'_> {

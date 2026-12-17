@@ -217,6 +217,15 @@ struct Chunk {
     /// Identifiant de fournisseur amont exposé par certaines passerelles (`OpenRouter`, `LiteLLM`).
     #[serde(default, rename = "provider")]
     _provider: Option<String>,
+    /// Métriques de latence optionnelles exposées par `llama.cpp` (`llama-server`) sur le bloc final.
+    #[serde(default, rename = "timings")]
+    _timings: Option<serde_json::Value>,
+    /// Emplacement de slot optionnel exposé par `llama.cpp` (`llama-server`).
+    #[serde(default, rename = "id_slot")]
+    _id_slot: Option<u64>,
+    /// Progression optionnelle de traitement du prompt exposée par `llama.cpp` (`llama-server`).
+    #[serde(default, rename = "prompt_progress")]
+    _prompt_progress: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

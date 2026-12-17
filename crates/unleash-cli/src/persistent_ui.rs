@@ -789,36 +789,7 @@ async fn ensure_guard_required(
     Ok(())
 }
 
-async fn ensure_c14_relay_profile(
-    client: &mut UnleashClient,
-    cfg: &PersistentUiRuntimeConfig,
-) -> Result<(), CliError> {
-    let auth_gen = client.hello().authority_generation;
-    let list_resp = client
-        .query(&QueryEnvelope {
-            protocol_version: ProtocolVersion,
-            request_id: RequestId::from_uuid(Uuid::new_v4()),
-            query_type: String::from("ListProviderProfiles"),
-            project_id: None,
-            payload: Map::new(),
-        })
-        .await?;
-    let existing_items = list_resp
-        .result
-        .get("profiles")
-        .or_else(|| list_resp.result.get("items"))
-        .and_then(Value::as_array);
-    let c14_already_present = existing_items.is_some_and(|items| {
-        items.iter().any(|item| {
-            item.get("provider_kind").and_then(Value::as_str) == Some("aifm_relay")
-                && item.get("endpoint").and_then(Value::as_str) == Some(cfg.c14_relay_url.as_str())
-                && item.get("model").and_then(Value::as_str) == Some(cfg.model_profile_id.as_str())
-        })
-    });
-    if c14_already_present {
-        return Ok(());
-    }
-
+fn build_c14_relay_profile_payload(cfg: &PersistentUiRuntimeConfig) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("provider_kind".into(), json!("aifm_relay"));
     payload.insert(
@@ -850,16 +821,50 @@ async fn ensure_c14_relay_profile(
         let key = mtls_dir.join("tls.key");
         let mut tls_obj = Map::new();
         if ca.is_file() {
-            tls_obj.insert("ca_cert_path".into(), json!(ca.to_string_lossy()));
+            tls_obj.insert("ca_cert_file".into(), json!(ca.to_string_lossy()));
         }
         if cert.is_file() && key.is_file() {
-            tls_obj.insert("client_cert_path".into(), json!(cert.to_string_lossy()));
-            tls_obj.insert("client_key_path".into(), json!(key.to_string_lossy()));
+            tls_obj.insert("client_cert_file".into(), json!(cert.to_string_lossy()));
+            tls_obj.insert("client_key_file".into(), json!(key.to_string_lossy()));
         }
         if !tls_obj.is_empty() {
             payload.insert("tls".into(), Value::Object(tls_obj));
         }
     }
+    payload
+}
+
+async fn ensure_c14_relay_profile(
+    client: &mut UnleashClient,
+    cfg: &PersistentUiRuntimeConfig,
+) -> Result<(), CliError> {
+    let auth_gen = client.hello().authority_generation;
+    let list_resp = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(Uuid::new_v4()),
+            query_type: String::from("ListProviderProfiles"),
+            project_id: None,
+            payload: Map::new(),
+        })
+        .await?;
+    let existing_items = list_resp
+        .result
+        .get("profiles")
+        .or_else(|| list_resp.result.get("items"))
+        .and_then(Value::as_array);
+    let c14_already_present = existing_items.is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("provider_kind").and_then(Value::as_str) == Some("aifm_relay")
+                && item.get("endpoint").and_then(Value::as_str) == Some(cfg.c14_relay_url.as_str())
+                && item.get("model").and_then(Value::as_str) == Some(cfg.model_profile_id.as_str())
+        })
+    });
+    if c14_already_present {
+        return Ok(());
+    }
+
+    let payload = build_c14_relay_profile_payload(cfg);
     let receipt = client
         .send_command(&CommandEnvelope {
             protocol_version: ProtocolVersion,
@@ -1123,5 +1128,33 @@ mod tests {
                 "expected Zero-Secret error for {bad_name}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn t_m88_04_c14_relay_profile_mtls_payload_matches_protocol_tls_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("ca.crt"), b"ca-fixture").expect("write ca");
+        std::fs::write(dir.path().join("tls.crt"), b"cert-fixture").expect("write cert");
+        std::fs::write(dir.path().join("tls.key"), b"key-fixture").expect("write key");
+
+        let mut cfg = sample_runtime_cfg(Uuid::from_u128(0x1234), None);
+        cfg.mtls_dir = Some(dir.path().to_path_buf());
+        let payload = build_c14_relay_profile_payload(&cfg);
+        let parsed: unleash_protocol::SetProviderProfilePayload =
+            serde_json::from_value(Value::Object(payload))
+                .expect("BUG-M88-04: mTLS C14 relay profile must use ca_cert_file/client_*_file");
+        let tls = parsed.tls().expect("tls config must be populated");
+        assert_eq!(
+            tls.ca_cert_file.as_deref(),
+            Some(dir.path().join("ca.crt").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            tls.client_cert_file.as_deref(),
+            Some(dir.path().join("tls.crt").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            tls.client_key_file.as_deref(),
+            Some(dir.path().join("tls.key").to_string_lossy().as_ref())
+        );
     }
 }

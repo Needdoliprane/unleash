@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# Politique Egress airgap stricte pour `unleash` (`namespace: unleash-airgap`).
+# Zéro CIDR Internet (pas de 0.0.0.0/0 ni ::/0), zéro flux vers la Stack 1 Cloud.
+# Strictement identique ou plus étroite que `ovtp-airgap-baseline` pré-provisionnée par `ovtp-ops`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: unleash-airgap-egress-netpol
+  namespace: unleash-airgap
+  labels:
+    app.kubernetes.io/name: unleash
+    ovtp.io/stack: airgap
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: unleash
+      app.kubernetes.io/component: remote-web-ui
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovtp-local-llm
+          podSelector:
+            matchLabels:
+              app: local-llm
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovpt-aifm-airgap
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: engine-v1
+      ports:
+        - protocol: TCP
+          port: 8447

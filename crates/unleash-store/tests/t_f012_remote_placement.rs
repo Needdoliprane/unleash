@@ -1117,7 +1117,7 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
     let transport: RemoteProbeTransport = inputs.transport;
     assert_eq!(transport.route, "https://fixture.invalid/v1/responses");
     assert_eq!(transport.dialect, RemoteProbeDialect::OpenaiResponses);
-    assert_eq!(transport.secret_ref, profile.secret_ref);
+    assert_eq!(transport.secret_ref.as_ref(), Some(&profile.secret_ref));
     assert_eq!((transport.connect_ms, transport.total_ms), (1_000, 1_000));
     assert!(admitted.lease.fence.as_u64() > 0);
 }
@@ -2134,4 +2134,108 @@ fn t_g0011_prior_epoch_undispatched_remote_probe_recovery_releases_budget_reserv
         (MicrosAmount::ZERO, MicrosAmount::ZERO),
         "reserved_micros must return to 0 after prior-epoch undispatched probe recovery"
     );
+}
+
+#[test]
+fn t_m88_03_self_hosted_private_auth_none_generation_probe_admits() {
+    for provider_kind in ["llama_cpp", "openai_compatible"] {
+        let bench = open();
+        let base = generation_fixture::prepare(
+            &bench.store,
+            1,
+            None,
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+        );
+        let mut payload = serde_json::to_value(base.configuration.payload).unwrap();
+        for (field, value) in [
+            ("provider_kind", json!(provider_kind)),
+            (
+                "dialect",
+                json!({"kind": ProviderDialectKind::OpenaiChatCompletions, "version": 1}),
+            ),
+            (
+                "endpoint",
+                json!("https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1"),
+            ),
+            ("locality", json!("approved_remote")),
+            ("server_management", json!("user_managed")),
+            ("auth", json!({"kind": "none"})),
+            (
+                "pricing",
+                json!({
+                    "kind": "user_declared",
+                    "entry": {
+                        "currency": "USD", "input_micros_per_million": 0,
+                        "cached_input_micros_per_million": null, "cache_write_micros_per_million": null,
+                        "output_micros_per_million": 0, "observed_at_ms": 0, "valid_until_ms": 120_000,
+                        "source_url": null
+                    },
+                    "stale_policy": "warn"
+                }),
+            ),
+        ] {
+            *payload.get_mut(field).unwrap() = value;
+        }
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("placement_class".into(), json!("self_hosted_private"));
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("enable_thinking".into(), json!(false));
+        let configuration = ProviderProfileConfiguration {
+            schema_version: 1,
+            profile_id: PROFILE,
+            profile_version: 1,
+            project_id: None,
+            payload: serde_json::from_value(payload).unwrap(),
+            secret_binding: None,
+            catalog_binding: None,
+        };
+        let content_object_hash = publish(&bench.store, &configuration);
+        bench
+            .store
+            .commit_command(generation_fixture::request(
+                &bench.store,
+                ProviderProfilePreparation {
+                    configuration,
+                    content_object_hash,
+                },
+                0xf012_8800,
+            ))
+            .unwrap();
+        let profile = RemoteProfile {
+            id: PROFILE,
+            secret_ref: SecretRef::new("unused-placeholder").unwrap(),
+        };
+        account(&bench.store, GLOBAL, BudgetScopeType::Global, "global", 0);
+        let grant = mandate(&bench, &profile);
+        let probe = ProviderProbeId::from_u128(0xf012_8801);
+        let (cmd, record) =
+            prepare(&bench, &profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+        assert!(
+            record.context.preparation.secret_refs.is_empty(),
+            "{provider_kind}: auth=none must record zero secret_refs"
+        );
+        decide(&bench, &cmd, probe);
+        let admitted = admit(&bench, probe).unwrap_or_else(|e| {
+            panic!("{provider_kind}: self_hosted_private auth=none probe must admit: {e:?}")
+        });
+        let inputs = bench.store.read_admitted_remote_probe(&admitted).unwrap();
+        assert_eq!(
+            inputs.transport.route,
+            "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions"
+        );
+        assert!(
+            inputs.transport.secret_ref.is_none(),
+            "{provider_kind}: self_hosted_private auth=none transport must hold no secret_ref"
+        );
+        let body_json: Value = serde_json::from_slice(&inputs.body).unwrap();
+        assert_eq!(
+            body_json.get("chat_template_kwargs"),
+            Some(&json!({ "enable_thinking": false })),
+            "{provider_kind}: enable_thinking=false must propagate into the admitted remote probe body"
+        );
+    }
 }

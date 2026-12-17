@@ -4,19 +4,25 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-17T06:32:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-17T09:52:00Z`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev@c4f3fdf08c2b9a5be102ee5564c2f4c195d186f7` (PR #15 `feat/m86-res014-full-e2e-v1@3b4e4b44` mergée & supprimée ; `main = f400c360` en attente promotion `--ff-only` post-CI `dev` ; **`0` tag `v*`**)
-- **Worktrees actifs** : `0` worktree temporaire (`.claude/worktrees/g0046-m86-v1` et `g0046-m86-demos` purgés et effacés physiquement ; seul le dépôt principal et le worktree archive lecture seule Opus hors dépôt subsistent)
-- **SHA Git de l'image OCI qualifiée & déployée (DEV = QA = prod-ha = GHCR = Docker Hub = Harbor DEV — mono-build `ASTRA-120` Mandat 86)** :
+- **Branche active** : `feat/airgap-stack2-local-llm` (worktree `.claude/worktrees/g0047-m88-airgap`, base `dev == origin/dev == main == origin/main == f90d4a63ea1070205f10105300c2932ec68f927c` ; **`0` tag `v*`**)
+- **Worktrees actifs** : `1` worktree dédié `.claude/worktrees/g0047-m88-airgap` (`feat/airgap-stack2-local-llm`, à purger après merge PR & clôture Mandat 88)
+- **SHA Git de l'image OCI Stack 2 Airgap (`unleash-airgap`, mono-build `ASTRA-120` Mandat 88, DEV qualifié live / QA en attente après merge PR)** :
+  - **Commit source** : `ad24e5350fb86c08cbbfd14e0d6ebf70f97e48a4` (`C1=724c3c4b` + `C1b=ad24e535` : `BUG-M88-01..04` Nemotron/mTLS + overlays `homelab-{dev,qa}-airgap`)
+  - **Index OCI immuable `F_m88` (Docker Hub public, GHCR, Harbor DEV — parité bit-à-bit vérifiée)** : **`sha256:fc27f0ffbf9d61782db14efa0ac65fbb2710c71a7f9d288dddca6da5a78c96ef`** (`sha-ad24e535`)
+  - **Manifeste `linux/amd64` scanné (`M_m88`)** : `sha256:129211f0a6725c463a15d534e0e1195cc924764746a692e75391a91b2cb009eb` ; **Attestation SBOM SPDX + SLSA v1 `mode=max`** : `sha256:29fa206587219dbef413c7a82717afc1190218580e3accc4eb732005cee84c0b` (80 paquets) ; **Docker Scout (pré-promotion sur `M_m88`)** : **`PASS` (`0C / 0H / 0M / 0L` fixable)** · Reçu : `oci-promotion-receipt-50011607231-1` (run `50011607231` `6/6 success`)
+- **SHA Git de l'image OCI Stack 1 Cloud (intouchée — DEV = QA = prod-ha = `F_m86`)** :
   - **Commit source** : `c4f3fdf08c2b9a5be102ee5564c2f4c195d186f7` (PR #15 M86 `3b4e4b44` : `RES-014` + `BUG-M86-01/02` + `ASTRA-030` C12 + `Obs-M76-05` + `CVE-2026-150246` + `PREC-003/013/014` + `OPUS-031 U1/U2` + `BARB-008` + `31/31` Opus 5.5 + `32/32` Astra 6.3 + schéma SQLite v36)
   - **Index OCI immuable `F_m86` (Docker Hub public, `0` `imagePullSecret`)** : **`docker.io/dolicorp/unleash:sha-c4f3fdf0@sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809`**
   - **Miroir GHCR (identique)** : `ghcr.io/needdoliprane/unleash:sha-c4f3fdf0@sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809`
   - **Miroir bit-à-bit Harbor DEV (identique)** : `registry.k8s.home.arpa/dev/unleash:sha-c4f3fdf0@sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809`
   - **Manifeste `linux/amd64` scanné (`M_m86`)** : `sha256:85ccfe0824a8f720520e24dbb99f0b7152a167ff2b1a10789b8c45803c3c3685` ; **Attestation SBOM SPDX + SLSA v1 `mode=max`** : `sha256:e1d329e15bd377fead56094da1ed46f766f1682004f7515849dd55186715b8b7` ; **Docker Scout (pré-promotion sur exact `oci-dir` `M_m86`)** : **`PASS` (`0C / 0H` fixable)** · Reçu : `oci-promotion-receipt-49971979240-1`
-- **État `git status`** : **`[DONE — CO-SIGNÉ @m86-verifier · EN ATTENTE CI DEV & PROMOTION main · MANDAT ACTIF 86 g0046-m86-v1-ultimate · 0 tag v*]`** — pins K8s `F_m86` (`dev`/`qa`/`prod-ha`), docs V1 Sign-Off/matrices assainies et `g0046` clos ; `0` modification `.github/workflows/` ; `56/56` vidéos 1080p `PASS` ; `DEV == QA == F_m86` vérifié live (`4c4mj` / `kzflb`).
+- **État `git status`** : **`[EN ATTENTE CI PR — DEV AIRGAP 100 % PASS SUR F_m88 · MANDAT ACTIF 88 g0047-m88-airgap-stack2 · 0 tag v*]`** — `F_m88` épinglé dans `homelab-{dev,qa}-airgap/kustomization.yaml` (`C2`), Stack 1 Cloud intacte (`F_m86`), `0` modification `.github/workflows/`.
 
 ### Runs CI / Pipelines asynchrones
+- `container-image` (`feat/airgap-stack2-local-llm@ad24e535`, **Mandat Actif 88 mono-build `ASTRA-120`**) : https://github.com/Needdoliprane/unleash/actions/runs/50011607231 — **`DONE`** (**`6/6 success`** : `CI Gate` `5/5` + `Container Image` Docker Scout **`0C/0H/0M/0L` fixable** sur `M_m88` + promotion exact **`F_m88 = sha256:fc27f0ffbf9d61782db14efa0ac65fbb2710c71a7f9d288dddca6da5a78c96ef`** GHCR & Docker Hub + miroir Harbor DEV bit-à-bit).
+- `container-image` (`feat/airgap-stack2-local-llm@724c3c4b`, Mandat Actif 88) : https://github.com/Needdoliprane/unleash/actions/runs/50010238925 — **`SUPERSEDED`** (annulé à 6 min : repli sans `PyYAML` dans `tools/test_container_hardening.py:752`, corrigé dans `ad24e535`).
 - `container-image` (`dev@c4f3fdf0`, **Mandat Actif 86 mono-build `ASTRA-120`**) : https://github.com/Needdoliprane/unleash/actions/runs/49971979240 — **`DONE`** (**`6/6 success` tentative 1** : `CI Gate` `5/5` + `Container Image` Docker Scout **`0C/0H` fixable** sur `M_m86` + promotion exact **`F_m86 = sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809`** GHCR & Docker Hub).
 - `ci` (`dev@c4f3fdf0`, parallèle à `container-image` `#49971979240`) : https://github.com/Needdoliprane/unleash/actions/runs/49971979051 — **`SUPERSEDED`** (`4/5 success`, échec transitoire `Rust (ubuntu-latest)` par course runner `ENOTEMPTY: rmdir '/home/ci-unleash/setup-pnpm'` pendant l'exécution simultanée de `CI Gate` qui a réussi `5/5` sur le même SHA `c4f3fdf0`).
 - `ci` (PR #15 `feat/m86-res014-full-e2e-v1 → dev`, `3b4e4b44`, **Mandat Actif 86**) : https://github.com/Needdoliprane/unleash/actions/runs/49962974043 — **`DONE`** (**`5/5 success` tentative 1** : `Dossier` `31s`, `cargo-deny` `1m09s`, `GUI Renderer` `2m55s`, `Rust (ubuntu-latest)` `28m30s`, `Rust (macos-latest)` `59m33s` → mergée `c4f3fdf0`).

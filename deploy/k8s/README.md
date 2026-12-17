@@ -176,8 +176,8 @@ Il n'y a pas de DNS wildcard local. Les commandes ci-dessous modifient le poste 
 
    ```bash
    sudo sh -c 'cat <<EOF >> /etc/hosts
-   192.168.1.215 unleash.dev.k8s.home.arpa sso.dev.k8s.home.arpa
-   192.168.1.230 unleash.qa.k8s.home.arpa sso.qa.k8s.home.arpa
+   192.168.1.215 unleash.dev.k8s.home.arpa unleash-airgap.dev.k8s.home.arpa sso.dev.k8s.home.arpa
+   192.168.1.230 unleash.qa.k8s.home.arpa unleash-airgap.qa.k8s.home.arpa sso.qa.k8s.home.arpa
    EOF'
    ```
 
@@ -199,3 +199,31 @@ Il n'y a pas de DNS wildcard local. Les commandes ci-dessous modifient le poste 
      --resolve unleash.qa.k8s.home.arpa:443:192.168.1.230 \
      https://unleash.qa.k8s.home.arpa/api/v1/auth/status
    ```
+
+## 7. Stack 2 « Airgap B2B » (`namespace: unleash-airgap`, `ovpt.airgap-llm.v1`)
+
+Les overlays [`overlays/homelab-dev-airgap`](overlays/homelab-dev-airgap/kustomization.yaml) et [`overlays/homelab-qa-airgap`](overlays/homelab-qa-airgap/kustomization.yaml) déploient une instance autonome 100 % isolée de la Stack 1 Cloud (`namespace: unleash`) :
+
+- **URLs** : `https://unleash-airgap.dev.k8s.home.arpa` (DEV, MetalLB `192.168.1.215`) et `https://unleash-airgap.qa.k8s.home.arpa` (QA, MetalLB `192.168.1.230`).
+- **Isolation stricte** : PVC dédié (`unleash-data` dans `unleash-airgap`), CA privée OVPT uniquement (aucune fusion de racines WebPKI publiques), `NetworkPolicy/unleash-airgap-egress-netpol` sans `ipBlock` ni CIDR Internet (`0` `0.0.0.0/0`, `0` `::/0`, `0` flux vers la Stack 1 Cloud), `0` secret de tirage privé en QA (`docker.io/dolicorp/unleash`), même index OCI `@sha256:…` entre DEV et QA.
+- **Identité OIDC** : Keycloak mutualisé `ovtp-identity` (`client_id = unleash-web`, realm `unleash`, origines `*-airgap.{dev,qa}.k8s.home.arpa`). Les sessions `__Host-unleash_session` sont strictement étanches entre `unleash-airgap` et `unleash`.
+- **Modèle IA local (`ovtp-local-llm`) & chemin C14 (`ARB-1`)** :
+  - `init-unleashd-llm-tls` copie `Secret/ovtp-local-llm-client-tls` vers un tmpfs RAM privé (`0400`, `/run/unleashd/llm-tls/`) monté **uniquement** dans `unleashd` (jamais dans `unleash-web`).
+  - `bootstrap-airgap-provider.sh` (hook `postStart` idempotent, zéro secret) enregistre le profil `a17a8800-0000-4000-8000-000000000001` (`openai_compatible` / `openai_chat_completions`, `https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1`, modèle `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`, `auth: none` + mTLS, `enable_thinking: false`, tarif `0` USD déclaré) et initialise le compte budgétaire global `0` USD + le profil chat par défaut.
+  - `UNLEASH_C14_RELAY_URL=https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447` documente et expose le relais souverain Stack 2 pour les ateliers persistants confinés (`ARB-1`).
+
+Déploiement et qualification :
+
+```bash
+source ~/homelab-k8s/env.sh
+kubectl --context dev apply --dry-run=server -k deploy/k8s/overlays/homelab-dev-airgap
+kubectl --context dev apply -k deploy/k8s/overlays/homelab-dev-airgap
+kubectl --context dev -n unleash-airgap rollout status deploy/unleash --timeout=240s
+python3 -B tools/e2e/verify_k8s_unleash_airgap.py --env dev --expected-digest sha256:<digest-oci-index>
+
+# QA (même digest OCI immuable, zéro secret de tirage privé)
+kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/homelab-qa-airgap
+kubectl --context qa apply -k deploy/k8s/overlays/homelab-qa-airgap
+kubectl --context qa -n unleash-airgap rollout status deploy/unleash --timeout=240s
+python3 -B tools/e2e/verify_k8s_unleash_airgap.py --env qa --compare-dev --expected-digest sha256:<digest-oci-index>
+```

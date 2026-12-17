@@ -334,12 +334,43 @@ impl FrozenRemoteConversationRequest {
     /// # Errors
     /// Rejects an IP literal outside the network class of `self_hosted_private`.
     pub fn with_placement(mut self, placement: PlacementClass) -> Result<Self, TransportError> {
+        if placement == PlacementClass::ExternalCloud
+            && self.body.get("chat_template_kwargs").is_some()
+        {
+            return Err(TransportError::InvalidRequest);
+        }
         if placement == PlacementClass::SelfHostedPrivate
             && !crate::tls::url_literal_ip_allowed(&self.endpoint, placement, cfg!(test))
         {
             return Err(TransportError::InvalidRequest);
         }
         self.placement = placement;
+        Ok(self)
+    }
+
+    /// Configure `chat_template_kwargs.enable_thinking` for non-cloud `OpenAI` Chat Completions
+    /// engines (e.g. `llama.cpp`, vLLM, `SGLang`), recomputing the canonical encoded body.
+    ///
+    /// # Errors
+    /// Rejects external cloud placements, non-chat-completions dialects, and oversized bodies.
+    pub fn with_enable_thinking(mut self, enable_thinking: bool) -> Result<Self, TransportError> {
+        if self.dialect != ConversationDialect::OpenaiChatCompletions
+            || self.placement == PlacementClass::ExternalCloud
+        {
+            return Err(TransportError::InvalidRequest);
+        }
+        let Some(obj) = self.body.as_object_mut() else {
+            return Err(TransportError::InvalidRequest);
+        };
+        obj.insert(
+            "chat_template_kwargs".to_owned(),
+            json!({ "enable_thinking": enable_thinking }),
+        );
+        let encoded = canonicalize_to_vec(&self.body).map_err(|_| TransportError::Digest)?;
+        if encoded.len() > crate::transport::MAX_EXPLICIT_BODY {
+            return Err(TransportError::InvalidRequest);
+        }
+        self.encoded = encoded;
         Ok(self)
     }
 

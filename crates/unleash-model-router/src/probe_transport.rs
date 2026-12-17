@@ -69,8 +69,8 @@ pub struct AdmittedProbe<'a> {
     pub limits: ProbeLimits,
     /// Octets canoniques du corps natif.
     pub body: Vec<u8>,
-    /// Référence opaque du secret, jamais sa valeur.
-    pub secret_ref: SecretRef,
+    /// Référence opaque du secret, ou `None` en mode `self_hosted_private` sans secret (mTLS).
+    pub secret_ref: Option<SecretRef>,
 }
 
 impl fmt::Debug for AdmittedProbe<'_> {
@@ -89,7 +89,7 @@ pub struct FrozenProbeRequest {
     body: Vec<u8>,
     body_digest: Sha256Digest,
     dialect: RemoteProbeDialect,
-    secret_ref: SecretRef,
+    secret_ref: Option<SecretRef>,
     custom_auth_header: Option<String>,
     use_bearer_auth: bool,
     tls: Option<ProviderTlsConfig>,
@@ -165,7 +165,9 @@ impl FrozenProbeRequest {
             connect_ms: limits.connect_ms,
             total_ms: limits.total_ms,
             body_digest,
-            secret_ref_digest: Sha256Digest::from_bytes(secret_ref.as_opaque_str().as_bytes()),
+            secret_ref_digest: secret_ref
+                .as_ref()
+                .map(|r| Sha256Digest::from_bytes(r.as_opaque_str().as_bytes())),
         }
         .digest()
         .map_err(|_| TransportError::Digest)?;
@@ -569,8 +571,10 @@ impl ProbeExecutor<'_> {
             && intent.resource_refs.len() == 2
             && targets == 1
             && endpoints == 1
-            && secrets.len() == 1
-            && intent.secret_refs.as_slice() == std::slice::from_ref(&self.request.secret_ref)
+            && (self.request.secret_ref.is_some()
+                || self.request.placement == PlacementClass::SelfHostedPrivate)
+            && intent.secret_refs.as_slice() == self.request.secret_ref.as_slice()
+            && secrets.len() == intent.secret_refs.len()
             && self.clock.now_ms() < intent.action_deadline
             && decision
                 .expiry
@@ -689,7 +693,7 @@ impl ProbeExecutor<'_> {
         dispatch_id: DispatchId,
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
-        secret: &ResolvedSecret,
+        secret: Option<&ResolvedSecret>,
     ) -> Result<Exchanged, ActionExecutionFailure> {
         let denied = || ActionExecutionFailure::ConfirmedFailureNoEffect {
             dispatch_id,
@@ -701,10 +705,13 @@ impl ProbeExecutor<'_> {
         };
         let mut attempt = 1_u32;
         loop {
-            if !self.bound(intent, decision, std::slice::from_ref(secret)) {
+            if !self.bound(intent, decision, secret.map_or(&[], std::slice::from_ref)) {
                 return Err(denied());
             }
-            let credential = self.credential(secret).ok_or_else(denied)?;
+            let credential = match secret {
+                Some(resolved) => Some(self.credential(resolved).ok_or_else(denied)?),
+                None => None,
+            };
             let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
             match exchange(
                 FrozenExchange {
@@ -791,10 +798,16 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 request_digest: self.digest,
             })
             .map_err(|_| refused())?;
-            let secret = secrets.first().ok_or_else(denied)?;
-            if secret.expose_for_transport().is_empty() {
-                return Err(denied());
-            }
+            let secret = match secrets.first() {
+                Some(resolved) => {
+                    if resolved.expose_for_transport().is_empty() {
+                        return Err(denied());
+                    }
+                    Some(resolved)
+                }
+                None if self.request.secret_ref.is_none() => None,
+                None => return Err(denied()),
+            };
 
             let Exchanged {
                 body_digest,
