@@ -108,14 +108,35 @@ test.describe("Demo 06 — Providers Multi-Modèles ADR-28 & Sondes", () => {
         "Comparatif des coûts (0,00 $ local vs cloud) & politique local_only",
       );
 
+      // 5. Rechargement dur F5 + sonde SQLite vérifiant la persistance du profil Ollama ajouté manuellement
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-settings")).toBeVisible({ timeout: 25_000 });
+      await demo.goToSpace("settings");
+      await expect(page.getByText("Ollama Souverain Démo").first()).toBeVisible({
+        timeout: 15_000,
+      });
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        6,
+        "ollama-persisted-after-f5",
+        "Persistance F5 confirmée — profil Ollama Souverain Démo intact depuis SQLite",
+      );
+
+      await demo.probeBackend("post-ollama-manual-add", {
+        notes:
+          "Vérification Oracle 2 après ajout manuel d'Ollama via ProviderSetupWizard et rechargement dur F5",
+      });
+
       await demo.finalize(context, {
         title: "06 — Providers Multi-Modèles ADR-28 & Sondes",
         promise:
-          "Gestion unifiée des profils OpenAI, Anthropic, Ollama et LM Studio, statut de qualification fiable (2/4 sur generation_probe), détection live des modèles Ollama locaux, règle local_only sans repli cloud et comparaison visuelle des coûts.",
+          "Gestion unifiée des profils OpenAI, Anthropic, Ollama et LM Studio, statut de qualification fiable (2/4 sur generation_probe), détection live des modèles Ollama locaux, règle local_only sans repli cloud, comparaison visuelle des coûts et persistance F5.",
         deploymentMode: "Local natif (unleashd + Ollama loopback + APIs Cloud)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [manifest.openaiModel, manifest.anthropicModel, manifest.ollamaModel],
         specFile: "06-providers-multi-modeles-et-probes.spec.ts",
+        manualCreationProof:
+          "Honnêteté transparente : la flotte de démonstration initiale (2/4 qualifiés : OpenAI + Anthropic + Ollama + LM Studio) est déjà provisionnée dans l'instance principale pour démontrer le tableau de bord et le comparateur de coûts ; cette démo ajoute ensuite manuellement le profil « Ollama Souverain Démo » clic par clic via ProviderSetupWizard (détection live des modèles) puis prouve sa persistance après F5 et sonde SQLite. Pour l'ajout 100 % manuel depuis un daemon vierge à 0 profil (OpenAI, Anthropic, OpenRouter 401 et Ollama), voir la Démo 49.",
       });
     } finally {
       await context.close();

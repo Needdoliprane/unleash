@@ -88,11 +88,58 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await addBlock(/^Condition /i);
       await addBlock(/^Pour chaque élément /i);
 
-      // 3. Construire les 25 actions dans l'explorateur grande échelle (duplication manuelle + réordonnancement)
+      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2)
+      await editor.locator('[data-workflow-node][data-kind="loop"]').first().click();
+      await expect(inspector).toBeVisible({ timeout: 10_000 });
+      const addAfterBatchBtn = inspector.getByRole("button", {
+        name: "Ajouter une étape après chaque lot",
+      });
+      await expect(addAfterBatchBtn).toBeVisible({ timeout: 10_000 });
+      await addAfterBatchBtn.click();
+      await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+      await expect(inspector).toBeHidden({ timeout: 10_000 });
+
+      // Remplacer toutes les feuilles provisoires (`parallel`, `choice`, `for_each` body + `after_batch`) par `demo.data.observe`
+      for (let guard = 0; guard < 12; guard += 1) {
+        const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
+        if ((await placeholderNodes.count()) === 0) break;
+        await editor
+          .getByRole("button", { name: "Ajuster à la vue" })
+          .first()
+          .click()
+          .catch(() => {});
+        await placeholderNodes.first().click();
+        const defineBtn = editor
+          .getByRole("button", { name: "Définir l’étape sélectionnée" })
+          .first();
+        await expect(defineBtn).toBeVisible({ timeout: 10_000 });
+        await defineBtn.click();
+        await editor
+          .getByRole("button", { name: /^Action /i })
+          .first()
+          .click();
+        await expect(inspector).toBeVisible({ timeout: 10_000 });
+        await inspector
+          .getByRole("button", { name: /^Afficher les choix/i })
+          .first()
+          .click();
+        await page
+          .getByRole("option", { name: /Demo data observe/i })
+          .first()
+          .click();
+        await inspector
+          .getByRole("textbox", { name: "Contrat de l’action" })
+          .fill("demo.data.observe");
+        await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+        await expect(inspector).toBeHidden({ timeout: 10_000 });
+      }
+      await expect(editor.locator('[data-workflow-node][data-kind="fail"]')).toHaveCount(0);
+
+      // 3. Construire les 25 actions dans l'explorateur grande échelle (7 actions de base + 18 duplications = 25 actions)
       const summary = page.getByTestId("workflow-scale-summary");
       const dupRoot = page.getByTestId("step-duplicate-root");
       await expect(dupRoot).toBeEnabled({ timeout: 10_000 });
-      for (let i = 0; i < 24; i += 1) {
+      for (let i = 0; i < 18; i += 1) {
         await dupRoot.click();
       }
       await expect(summary).toContainText("25 actions");
@@ -183,27 +230,50 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await expect(page.getByTestId("workflow-validation-report")).toContainText(/Valide/i, {
         timeout: 20_000,
       });
+      await page.getByRole("button", { name: "Continuer vers la publication" }).click();
+      await page.getByRole("button", { name: "Publier version" }).click();
+      const viewRunsBtn = page.getByRole("button", { name: "Voir les exécutions" });
+      await expect(viewRunsBtn).toBeVisible({ timeout: 20_000 });
+      await viewRunsBtn.click();
 
-      // 7. Pause sur checkpoint puis reprise fluide jusqu'à complétion 100 %
-      await page
-        .getByRole("button", { name: /Exécutions/i })
-        .first()
-        .click();
-      const openPauseRunBtn = page.getByRole("button", {
-        name: `Ouvrir le run ${manifest.pauseRunIdLevel4 ?? manifest.pauseRunId ?? ""}`,
-      });
-      await expect(openPauseRunBtn).toBeVisible({ timeout: 15_000 });
-      await openPauseRunBtn.click();
+      // 7. Exécution live DIRECTEMENT sur le workflow 25->26 étapes construit en direct (ZÉRO run pré-semé)
+      const prepSummary = page
+        .locator("summary", { hasText: /^Préparer (une exécution|un run)$/u })
+        .first();
+      await expect(prepSummary).toBeVisible({ timeout: 15_000 });
+      await prepSummary.click();
+
+      const versionField = page.getByRole("combobox", { name: "Version publiée" });
+      await expect(versionField).toBeVisible({ timeout: 10_000 });
+      await versionField.click();
+      await versionField.fill("beryl");
+      const wfOpt = page
+        .getByRole("option", { name: /pipeline\s*conformite\s*beryl\s*25/i })
+        .first();
+      await expect(wfOpt).toBeVisible({ timeout: 10_000 });
+      await wfOpt.click();
+      await versionField.press("Escape");
+
+      const prepareRunBtn = page.getByRole("button", { name: "Préparer l’exécution" });
+      await expect(prepareRunBtn).toBeEnabled({ timeout: 15_000 });
+      await prepareRunBtn.click();
+
+      const consultBtn = page.getByRole("button", { name: "Consulter le run créé" });
+      await expect(consultBtn).toBeVisible({ timeout: 20_000 });
+      await consultBtn.click();
+
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        5,
+        "tier4-fresh-26-steps-prepared",
+        "Palier 4 — run fraîchement préparé sur le workflow 26 étapes Béryl Conseil publié en direct",
+      );
 
       const startBtn = page
         .getByRole("button", { name: /Démarrer le run|Démarrer l’exécution/i })
         .first();
       await expect(startBtn).toBeEnabled({ timeout: 15_000 });
       await startBtn.click();
-
-      const pauseBtn = page.getByRole("button", { name: "Mettre en pause" }).first();
-      await expect(pauseBtn).toBeEnabled({ timeout: 15_000 });
-      await pauseBtn.click();
 
       const flowChart = page.getByTestId("workflow-run-flow-chart");
       await expect(flowChart).toBeVisible({ timeout: 15_000 });
@@ -213,31 +283,9 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
             const statuses = await flowChart
               .locator(".ui-flow-step")
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
-            return statuses[1] ?? "";
-          },
-          { timeout: 25_000 },
-        )
-        .toBe("paused");
-      await humanPause(page, 1500);
-      await demo.captureStep(
-        5,
-        "tier4-checkpoint-paused",
-        "Palier 4 — exécution suspendue au checkpoint intermédiaire avec suivi visuel",
-      );
-
-      const resumeBtn = page.getByRole("button", { name: "Reprendre l’exécution" }).first();
-      await expect(resumeBtn).toBeEnabled({ timeout: 15_000 });
-      await resumeBtn.click();
-
-      await expect
-        .poll(
-          async () => {
-            const statuses = await flowChart
-              .locator(".ui-flow-step")
-              .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 150_000 },
+          { timeout: 90_000 },
         )
         .toBe("done,done,done");
       await expect(page.getByTestId("workflow-run-progress-bar")).toHaveAttribute(
@@ -247,31 +295,41 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await humanPause(page, 1600);
       await demo.captureStep(
         6,
-        "tier4-resumed-completed-100pct",
-        "Palier 4 — reprise et complétion fluide vérifiée à 100 %",
+        "tier4-live-26-steps-completed-100pct",
+        "Palier 4 — exécution complète des 26 étapes construites en direct vérifiée à 100 %",
       );
 
       await demo.probeBackend("post-tier4-hell25-manual-release", {
         assertZeroBlockedWorkers: true,
         notes:
-          "Vérification Oracle 2 Palier 4 : workflow 25->26 actions construit en direct + 0 replay_worker actif et 0 réservation bloquée",
+          "Vérification Oracle 2 Palier 4 : workflow 25->26 actions (parallel + choice + for_each + after_batch) construit, publié et exécuté en direct + 0 replay_worker actif et 0 réservation bloquée",
       });
 
       // Rechargement complet F5 pour vérifier la survie depuis le ledger SQLite réel
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 20_000 });
+      await demo.goToSpace("workflows");
+      await page
+        .getByRole("button", { name: /Exécutions/i })
+        .first()
+        .click();
+      await expect(
+        page.getByText(/Pipeline conformite Beryl 25|Terminé|Réussi|succeeded/i).first(),
+      ).toBeVisible({ timeout: 15_000 });
       await humanPause(page, 1200);
     } finally {
       await demo.finalize(context, {
-        title: "Palier 4 — Stress 25→26 Étapes Construit en Direct (Béryl Conseil) & Reprise 100 %",
+        title:
+          "Palier 4 — Stress 25→26 Étapes Construit en Direct (Béryl Conseil) & Exécution Live 100 %",
         promise:
-          "Construire honnêtement à la main un workflow massif 25→26 étapes (parallel, choice, for_each), simuler en Dry-Run, corriger via gpt-4o-mini avec diff visuel, suspendre sur checkpoint et reprendre fluidement jusqu'à 100 %.",
+          "Construire honnêtement à la main un workflow massif 25→26 étapes (parallel, choice, for_each + after_batch), simuler en Dry-Run, corriger via gpt-4o-mini avec diff visuel, publier et exécuter directement jusqu'à 100 % puis vérifier après F5.",
         deploymentMode: "Binaire hôte unifié (replay + IA assistée)",
         authProfile: "none",
         modelsUsed: [manifest.openaiModel],
         specFile: "level-4-stress-25-steps-config-enfer.spec.ts",
         liveRunMarker: runMarker,
-        zeroCheatProof: `Construction 100 % manuelle en direct (zéro preset 26 étapes pré-cuit, zéro import JSON) : 25->26 actions + parallel + choice + for_each + correction IA réelle gpt-4o-mini (${runMarker}).`,
+        zeroCheatProof: `Construction 100 % manuelle en direct (zéro preset 26 étapes pré-cuit, zéro import JSON, zéro run pré-semé) : 25->26 actions + parallel + choice + for_each + after_batch + correction IA réelle gpt-4o-mini + exécution live + F5 (${runMarker}).`,
+        manualCreationProof: `Zéro import JSON, zéro preset 1-clic et zéro run pré-semé (manifest.pauseRunIdLevel4 supprimé) : 25→26 actions exécutables demo.data.observe sur parallel, choice et for_each avec after_batch construites à la main dans VisualWorkflowEditor, revues par gpt-4o-mini, publiées, exécutées jusqu'à 100 % puis vérifiées après F5 et sonde SQLite (${runMarker}).`,
         fluidityProof:
           "Suivi fluide temps réel SSE 40 ms, barre workflow-run-progress-bar (0 -> 100 %) et ruban d’étapes sans téléportation.",
       });

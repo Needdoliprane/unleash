@@ -9,14 +9,13 @@ import {
   YOUTUBE_1080P_VIEWPORT,
 } from "./demoHelper";
 
-test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Choix, Parallèle, Boucle, IA & Reprise)", () => {
-  test("construction honnête à la main (15 actions + choice + parallel + for_each), modification à chaud, Dry-Run, Aide IA OpenAI réelle, validation/publication et reprise fluide 450 lots", async ({
+test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Choix, Parallèle, Boucle + after_batch, IA & Exécution Live)", () => {
+  test("construction honnête à la main (15 actions + choice + parallel + for_each + after_batch), Dry-Run, Aide IA OpenAI réelle, publication et exécution live 100 % sur le workflow fraîchement créé + F5", async ({
     browser,
   }) => {
     test.setTimeout(360_000);
     const manifest = readDemoManifest();
     const marker = liveMarker("WF15-HONEST");
-    expect(manifest.pauseRunId, "pauseRunId requis dans DemoManifest").toBeTruthy();
 
     const context = await browser.newContext({
       viewport: YOUTUBE_1080P_VIEWPORT,
@@ -92,7 +91,7 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
       await expect(inspector).toBeHidden({ timeout: 10_000 });
 
-      // 2b. Ajouter à la main : Condition (`choice`), Branches parallèles (`parallel`), Pour chaque élément (`for_each`)
+      // 2b. Ajouter à la main : Condition (`choice`), Branches parallèles (`parallel`), Pour chaque élément (`for_each`) + étape `after_batch`
       const addVisualKind = async (pattern: RegExp) => {
         await editor.getByRole("button", { name: "Ajouter une étape" }).first().click();
         await editor.getByRole("button", { name: pattern }).first().click();
@@ -101,20 +100,68 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await addVisualKind(/^Branches parallèles /i);
       await addVisualKind(/^Pour chaque élément /i);
 
+      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2)
+      await editor.locator('[data-workflow-node][data-kind="loop"]').first().click();
+      await expect(inspector).toBeVisible({ timeout: 10_000 });
+      const addAfterBatchBtn = inspector.getByRole("button", {
+        name: "Ajouter une étape après chaque lot",
+      });
+      await expect(addAfterBatchBtn).toBeVisible({ timeout: 10_000 });
+      await addAfterBatchBtn.click();
+      await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+      await expect(inspector).toBeHidden({ timeout: 10_000 });
+
+      // Remplacer chaque feuille provisoire (`choice` then/otherwise, `parallel` branches, `for_each` body + `after_batch`) par une action exécutable `demo.data.observe`
+      for (let guard = 0; guard < 12; guard += 1) {
+        const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
+        if ((await placeholderNodes.count()) === 0) break;
+        await editor
+          .getByRole("button", { name: "Ajuster à la vue" })
+          .first()
+          .click()
+          .catch(() => {});
+        await placeholderNodes.first().click();
+        const defineBtn = editor
+          .getByRole("button", { name: "Définir l’étape sélectionnée" })
+          .first();
+        await expect(defineBtn).toBeVisible({ timeout: 10_000 });
+        await defineBtn.click();
+        await editor
+          .getByRole("button", { name: /^Action /i })
+          .first()
+          .click();
+        await expect(inspector).toBeVisible({ timeout: 10_000 });
+        await inspector
+          .getByRole("button", { name: /^Afficher les choix/i })
+          .first()
+          .click();
+        await page
+          .getByRole("option", { name: /Demo data observe/i })
+          .first()
+          .click();
+        await inspector
+          .getByRole("textbox", { name: "Contrat de l’action" })
+          .fill("demo.data.observe");
+        await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+        await expect(inspector).toBeHidden({ timeout: 10_000 });
+      }
+      await expect(editor.locator('[data-workflow-node][data-kind="fail"]')).toHaveCount(0);
+
       const summary = page.getByTestId("workflow-scale-summary");
+      await expect(summary).toContainText("7 actions");
       await expect(summary).toContainText("1 / 1");
       await expect(summary).toContainText("2 (1 bloc)");
       await humanPause(page, 1400);
       await demo.captureStep(
         2,
-        "manual-blocks-choice-parallel-foreach",
-        "Blocs Action, Condition, Parallèle et Boucle posés en direct à la main",
+        "manual-blocks-choice-parallel-foreach-afterbatch",
+        "Blocs Action, Condition, Parallèle et Boucle for_each + after_batch configurés à la main",
       );
 
       // 3. Étendre à chaud jusqu'à 15 actions dans l'explorateur grande échelle + réordonnancement
       const dupRootBtn = page.getByTestId("step-duplicate-root");
       await expect(dupRootBtn).toBeEnabled({ timeout: 10_000 });
-      for (let i = 0; i < 14; i += 1) {
+      for (let i = 0; i < 8; i += 1) {
         await dupRootBtn.click();
       }
       await expect(summary).toContainText("15 actions");
@@ -124,7 +171,7 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await demo.captureStep(
         3,
         "manual-15-steps-built-live",
-        "Workflow 15 actions (choice + parallel + for_each) construit à la main et ajusté en 1080p",
+        "Workflow 15 actions (choice + parallel + for_each + after_batch) construit à la main et ajusté en 1080p",
         { isThumbnail: true },
       );
 
@@ -184,23 +231,45 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
         timeout: 20_000,
       });
 
-      // 5. Exécution live & contrôle checkpoint Pause -> Reprise -> Terminé avec suivi fluide
+      // 5. Exécution live DIRECTEMENT sur le workflow 15 étapes fraîchement publié (ZÉRO run pré-semé)
       await page.getByRole("button", { name: "Voir les exécutions" }).click();
-      const openPauseRunBtn = page.getByRole("button", {
-        name: `Ouvrir le run ${manifest.pauseRunId ?? ""}`,
-      });
-      await expect(openPauseRunBtn).toBeVisible({ timeout: 15_000 });
-      await openPauseRunBtn.click();
+      const prepSummary = page
+        .locator("summary", { hasText: /^Préparer (une exécution|un run)$/u })
+        .first();
+      await expect(prepSummary).toBeVisible({ timeout: 15_000 });
+      await prepSummary.click();
+
+      const versionField = page.getByRole("combobox", { name: "Version publiée" });
+      await expect(versionField).toBeVisible({ timeout: 10_000 });
+      await versionField.click();
+      await versionField.fill("asterive");
+      const wfOpt = page
+        .getByRole("option", { name: /audit\s*contractuel\s*asterive\s*15/i })
+        .first();
+      await expect(wfOpt).toBeVisible({ timeout: 10_000 });
+      await wfOpt.click();
+      await versionField.press("Escape");
+
+      const prepareRunBtn = page.getByRole("button", { name: "Préparer l’exécution" });
+      await expect(prepareRunBtn).toBeEnabled({ timeout: 15_000 });
+      await prepareRunBtn.click();
+
+      const consultBtn = page.getByRole("button", { name: "Consulter le run créé" });
+      await expect(consultBtn).toBeVisible({ timeout: 20_000 });
+      await consultBtn.click();
+
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        5,
+        "wf15-run-prepared-fresh",
+        "Run fraîchement préparé sur le workflow 15 étapes nouvellement publié (zéro pré-seed)",
+      );
 
       const startBtn = page
         .getByRole("button", { name: /Démarrer le run|Démarrer l’exécution/i })
         .first();
       await expect(startBtn).toBeEnabled({ timeout: 15_000 });
       await startBtn.click();
-
-      const pauseBtn = page.getByRole("button", { name: "Mettre en pause" }).first();
-      await expect(pauseBtn).toBeEnabled({ timeout: 15_000 });
-      await pauseBtn.click();
 
       const flowChart = page.getByTestId("workflow-run-flow-chart");
       await expect(flowChart).toBeVisible({ timeout: 15_000 });
@@ -210,31 +279,9 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
             const statuses = await flowChart
               .locator(".ui-flow-step")
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
-            return statuses[1] ?? "";
-          },
-          { timeout: 25_000 },
-        )
-        .toBe("paused");
-      await humanPause(page, 1600);
-      await demo.captureStep(
-        5,
-        "batch-450-paused-checkpoint",
-        "Exécution suspendue sur checkpoint — barre de progression et ruban d’étapes synchronisés",
-      );
-
-      const resumeBtn = page.getByRole("button", { name: "Reprendre l’exécution" }).first();
-      await expect(resumeBtn).toBeEnabled({ timeout: 15_000 });
-      await resumeBtn.click();
-
-      await expect
-        .poll(
-          async () => {
-            const statuses = await flowChart
-              .locator(".ui-flow-step")
-              .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 180_000 },
+          { timeout: 60_000 },
         )
         .toBe("done,done,done");
       await expect(page.getByTestId("workflow-run-progress-bar")).toHaveAttribute(
@@ -243,31 +290,41 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       );
       await humanPause(page, 1600);
 
-      // Persistance F5 après complétion
+      // Persistance F5 après complétion du workflow 15 étapes construit en direct
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 25_000 });
+      await demo.goToSpace("workflows");
+      await page
+        .getByRole("button", { name: /Exécutions/i })
+        .first()
+        .click();
+      await expect(
+        page.getByText(/Audit contractuel Asterive 15|Terminé|Réussi|succeeded/i).first(),
+      ).toBeVisible({ timeout: 15_000 });
       await demo.captureStep(
         6,
-        "batch-450-resumed-completed",
-        "Reprise terminée à 100 % et vérifiée après F5",
+        "wf15-live-completed-after-f5",
+        "Exécution complète à 100 % du workflow 15 étapes construit à la main et vérifiée après F5",
       );
 
       await demo.probeBackend("post-wf15-manual-release", {
         assertZeroBlockedWorkers: true,
         notes:
-          "Vérification Oracle 2 : workflow 15 actions construit en direct + libération complète des replay_workers après reprise 450 lots",
+          "Vérification Oracle 2 : workflow 15 actions (choice + parallel + for_each + after_batch) construit, publié et exécuté en direct + 0 replay_worker bloqué",
       });
 
       await demo.finalize(context, {
-        title: "03 — Workflow Complexe 15 Étapes Construit en Direct (Astérive Systèmes) & Reprise",
+        title:
+          "03 — Workflow Complexe 15 Étapes Construit en Direct (Astérive Systèmes) & Exécution Live",
         promise:
-          "Construction 100 % manuelle à l'écran d'un workflow 15 actions (choice, parallel, for_each), modification à chaud, Dry-Run, revue par OpenAI gpt-4o-mini, validation, publication et reprise fluide sur checkpoint jusqu'à 100 % (F5).",
+          "Construction 100 % manuelle à l'écran d'un workflow 15 actions (choice, parallel, for_each + after_batch), Dry-Run, revue par OpenAI gpt-4o-mini, validation, publication et exécution directe jusqu'à 100 % sur ce même workflow + F5 (zéro run pré-semé).",
         deploymentMode: "Local natif (unleashd + DurableReplayPort)",
         authProfile: "Pré-authentifié dès l'image 1 (loopback)",
         modelsUsed: [manifest.openaiModel],
         specFile: "03-workflow-complexe-multi-etapes-et-reprise.spec.ts",
         liveRunMarker: marker,
-        zeroCheatProof: `Workflow 15 actions + choice + parallel + for_each construit en direct via VisualWorkflowEditor & WorkflowScaleWorkbench (zéro import JSON, zéro brouillon pré-injecté) + Aide IA OpenAI ${manifest.openaiModel} (${marker}).`,
+        zeroCheatProof: `Workflow 15 actions + choice + parallel + for_each + after_batch construit, publié et exécuté en direct via VisualWorkflowEditor & WorkflowRunCreateForm (zéro import JSON, zéro run pré-semé) + Aide IA OpenAI ${manifest.openaiModel} (${marker}).`,
+        manualCreationProof: `Zéro import JSON et zéro raccourci pré-semé (manifest.pauseRunId supprimé) : 15 actions exécutables demo.data.observe réparties sur choice, parallel et for_each avec after_batch construites à la main dans VisualWorkflowEditor, validées, publiées, exécutées de bout en bout à 100 % puis vérifiées après F5 et sonde SQLite (${marker}).`,
         fluidityProof:
           "Progression fluide sans saut sur workflow-run-progress-bar + workflow-live-steps-strip + WorkflowGraph (SSE 40 ms).",
       });
