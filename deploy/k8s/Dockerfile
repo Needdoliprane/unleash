@@ -95,6 +95,7 @@ LABEL org.opencontainers.image.title="OVPT Unleash Runtime" \
 #   eliminates git, expat, krb5, libcurl, and transitive Perl packages). Optional host-local Git IPCs
 #   return typed errors cleanly if invoked without a host `git` binary.
 ARG DEBIAN_SEC_EPOCH=20261217-cve-2026-150246
+ARG CVE_BASE_REFRESH=0
 RUN : "${DEBIAN_SEC_EPOCH}" \
     && apt-get update \
     && apt-get upgrade -y \
