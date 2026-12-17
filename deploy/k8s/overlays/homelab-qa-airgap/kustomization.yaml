@@ -38,8 +38,8 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Digest OCI immuable linux/amd64 épinglé (mis à jour vers F_m88 après mono-build ASTRA-120).
+    # Digest OCI immuable linux/amd64 épinglé (F_m88, mono-build ASTRA-120 run 50011607231, 0C/0H).
     # Dépôt Docker Hub public `docker.io/dolicorp/unleash` (zéro imagePullSecret requis en QA).
     newName: docker.io/dolicorp/unleash
-    newTag: sha-c4f3fdf0
-    digest: sha256:afc1f708ef38e003dafc36d9f47503ac29df59def88a2a4deb33315de7555809
+    newTag: sha-ad24e535
+    digest: sha256:fc27f0ffbf9d61782db14efa0ac65fbb2710c71a7f9d288dddca6da5a78c96ef

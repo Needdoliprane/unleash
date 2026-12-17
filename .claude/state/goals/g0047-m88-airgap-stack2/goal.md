@@ -14,11 +14,11 @@
   - `BUG-M88-02` : ajouter l'option fermée `enable_thinking: Option<bool>` (omise par défaut, refusée fail-closed hors `openai_chat_completions` ou sur `external_cloud`) pour transmettre `chat_template_kwargs: {"enable_thinking": ...}` dans les sondes de génération (`remote_probe_body_with_thinking`) et les conversations (`FrozenRemoteConversationRequest::with_enable_thinking`).
   - `BUG-M88-03` : supporter `ProviderAuthentication::None` sur `self_hosted_private` (mTLS sans clé API) dans la sonde de génération distante (`unleash-protocol`, `unleash-store`, `unleash-model-router`, `unleash-daemon`), aligné sur `inventory_transport` et `conversation_transport` (`external_cloud` reste refusé fail-closed).
   - `BUG-M88-04` : corriger les noms de clés TLS `ca_cert_file` / `client_cert_file` / `client_key_file` dans `crates/unleash-cli/src/persistent_ui.rs` pour les ateliers persistants confinés avec `UNLEASH_C14_RELAY_URL` + `UNLEASH_MTLS_DIR`.
-- [ ] **Overlays Kustomize dédiés `homelab-dev-airgap` & `homelab-qa-airgap`** :
+- [x] **Overlays Kustomize dédiés `homelab-dev-airgap` & `homelab-qa-airgap`** :
   - Ciblent exclusivement `namespace: unleash-airgap` (`https://unleash-airgap.{dev,qa}.k8s.home.arpa`).
   - CA privée uniquement (sans fusion des racines publiques), `Secret/ovtp-local-llm-client-tls` stagé en tmpfs RAM `0400` dans `unleashd` uniquement (jamais monté dans `unleash-web`), pré-configuration idempotente du profil `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` (zéro secret dans le JSON), `UNLEASH_C14_RELAY_URL=https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447`, `0` CIDR `0.0.0.0/0` ou `::/0`, `0` `imagePullSecrets` en QA.
   - Validation `verify-airgap-llm-e2e.py --mode static-manifests` PASS sur DEV & QA + tests unitaires Python durcis.
-- [ ] **Portes locales & CI NAS + Mono-Build OCI `ASTRA-120` (`DEV == QA`, `0C/0H`)** :
+- [x] **Portes locales & CI NAS + Mono-Build OCI `ASTRA-120` (`DEV == QA`, `0C/0H`)** :
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-features --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo deny check`, tests Python `tools/`, `validate.py`, `generate_sbom.py --check-spdx --check`.
   - Préservation des 8 invariants `CI_RUNS_ON` (`0` modification `.github/workflows/`), index OCI unique `F_m88` `0C/0H` fixable Docker Scout, miroité bit-à-bit sur Harbor DEV.
 - [ ] **Qualification Live DEV & QA (`unleash-airgap`) + Non-régression Stack 1 Cloud (`unleash`)** :

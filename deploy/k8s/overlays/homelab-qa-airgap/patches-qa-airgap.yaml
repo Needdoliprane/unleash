@@ -50,7 +50,6 @@ spec:
               cp -f /var/run/local-llm-tls-src/tls.crt /run/unleashd/llm-tls/tls.crt
               cp -f /var/run/local-llm-tls-src/tls.key /run/unleashd/llm-tls/tls.key
               chmod 0400 /run/unleashd/llm-tls/ca.crt /run/unleashd/llm-tls/tls.crt /run/unleashd/llm-tls/tls.key
-              chmod a-s,0700 /run/unleashd/llm-tls
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -34,3 +34,24 @@
   - `verify-airgap-llm-e2e.py --mode static-manifests` → **`[PASS] files=2 docs=24`** (`task-5415`).
   - `kubectl --context dev/qa apply --dry-run=server -k deploy/k8s/overlays/homelab-{dev,qa}-airgap` → **12/12 OK** (hash `unleash-airgap-config-4dbc26h4bh`).
   - `tools/test_container_hardening.py` → **14/14 OK** ; `tools/test_docs_and_examples.py` → **6/6 OK** ; `tools/design-package/validate.py .` → **0 errors** (1 warning `jsonschema` absent localement).
+
+## 2026-12-17T09:52Z — Mono-build OCI `F_m88` (`6/6`), miroir Harbor DEV & qualification live DEV 100 % PASS
+
+- **Commit `C1` (`724c3c4b95e27f538f1f089e7ee70eec2cf1fa34`)** : run `50010238925` annulé à 6 min après interception d'un échec dans `Dossier de conception` (`tools/design-package` `56/56 OK`, `tools` `99/100` — le repli sans `PyYAML` dans `tools/test_container_hardening.py:752` lisait un commentaire YAML).
+- **Commit `C1b` (`ad24e5350fb86c08cbbfd14e0d6ebf70f97e48a4`)** : filtrage des commentaires YAML + contrôle des 6 montages interdits dans le repli sans `PyYAML` (vérifié localement avec et sans `PyYAML`).
+- **Mono-build OCI `ASTRA-120` (`container-image.yml`, run `50011607231` sur `ad24e535`)** : **`6/6 success`** (`Dossier de conception` `36s`, `cargo-deny` `1m05s`, `GUI Renderer` `4m14s`, `Rust (ubuntu-latest)` `29m45s`, `Rust (macos-latest)` `54m11s`, `Container Image` `6m26s`).
+  - **`F_m88` (index OCI)** : `sha256:fc27f0ffbf9d61782db14efa0ac65fbb2710c71a7f9d288dddca6da5a78c96ef` (`sha-ad24e535`, `dev-ad24e535` sur GHCR & Docker Hub `docker.io/dolicorp/unleash`).
+  - **`M_m88` (manifeste `linux/amd64` scanné)** : `sha256:129211f0a6725c463a15d534e0e1195cc924764746a692e75391a91b2cb009eb`.
+  - **Attestation SBOM SPDX + SLSA v1 `mode=max`** : `sha256:29fa206587219dbef413c7a82717afc1190218580e3accc4eb732005cee84c0b` (80 paquets).
+  - **Docker Scout (pré-promotion sur `M_m88`)** : **`PASS` (`0C / 0H / 0M / 0L` fixable)** · reçu `oci-promotion-receipt-50011607231-1` (Artifact ID `17100896895`).
+- **Miroir bit-à-bit Harbor DEV** (`skopeo copy --all --preserve-digests`) : `registry.k8s.home.arpa/dev/unleash:sha-ad24e535` → **`HARBOR_PARITY=OK`** (`sha256:fc27f0ff…`).
+- **Ajustement manifeste DEV/QA (`C2`)** : retrait de `chmod` sur le point de montage `emptyDir` `/run/unleashd/llm-tls` dans `init-unleashd-llm-tls` (point de montage `root:1000` avec `fsGroup: 1000`, non modifiable par UID 1000 ; les 3 fichiers copiés restent en mode `0400` via `umask 077` + `chmod 0400`, aligné sur `init-unleash-web-secrets`). `verify-airgap-llm-e2e.py --mode static-manifests` → **`[PASS] files=2 docs=24`** ; `test_container_hardening.py` OK avec et sans `PyYAML` ; `kubectl apply --dry-run=server` 12/12 DEV & QA.
+- **Qualification live DEV `unleash-airgap` (`verify_k8s_unleash_airgap.py --env dev`, 43 s)** : **`ALL CHECKS PASSED`** :
+  - Pod `unleash-5b74576f84-gz5kw` `2/2 Running` (`0` restart), `imageID = sha256:fc27f0ff…`, `mTLS=0400`, `CA=private-only`, `Certificate/unleash-web-tls Ready`, `PVC/unleash-data Bound truenas-nfs-dev`.
+  - OIDC PKCE `S256` (`https://unleash-airgap.dev.k8s.home.arpa`), RBAC `unleash-viewer` `403`, isolation cookie cross-stack (`authenticated=false` / `401` sur `unleash.dev.k8s.home.arpa`), `4/4` CSRF/Origin `403`, SSE `106 ms`, NFS `gen-001797501037596-1-000003`.
+  - **Nemotron mTLS (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`)** : `validate=OK`, `inventory=795 ms`, `gen_probe=888 ms`, conversation streaming `acf4ad65` `turn_latency_ms=925 ms` (`in=28`, `out=11`, JSON strict `{"status":"ok","stack":"airgap"}`).
+  - **Workflow multi-étapes** (contrôle distinct de la génération Check 06) : `airgap_wf_2b639635` (`run=8b8b196a`, `state=succeeded`, `steps=3`, `model_policy=forbidden`).
+  - **Isolation egress & mTLS `TLSv1.3` + `tool_calls`** : `6/6` bloqués (`api.openai.com:443`, `huggingface.co:443`, `openrouter.ai:443`, `engine-v1.ovpt-aifm:8447`, `unleash-web.unleash:7432`, `local_llm_no_client_cert -> HTTP_400`), `engine-v1.ovpt-aifm-airgap:8447 OPEN`, `TLSv1.3`, `tool_calls` `get_time({"city":"Paris"})` (`in=65`, `out=15`).
+  - **Logout & logs** : `Clear-Site-Data`, ancien cookie rejeté (`401`), NDJSON `unleashd=37`, `unleash-web=74`, `invalid=0`, `leaks=0`.
+  - **Non-régression Stack 1 Cloud DEV** : `unleash-7498f45b89-4c4mj`, `F_m86 = sha256:afc1f708…`, `restarts=0`, HTTPS 200.
+  - **Partenaires airgap DEV** : `ovtp-local-llm` (`2` pods Running), `ovpt-aifm-airgap` (`13` pods Running ; note hors périmètre : `AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST=sha256:f0663157…` sur `engine-v1` et `c12-orchestrator`), `ai-guard-airgap` (`3` pods Running).
