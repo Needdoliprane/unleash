@@ -111,8 +111,12 @@ test.describe("Demo 06 — Providers Multi-Modèles ADR-28 & Sondes", () => {
       // 5. Rechargement dur F5 + sonde SQLite vérifiant la persistance du profil Ollama ajouté manuellement
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator("#space-tab-settings")).toBeVisible({ timeout: 25_000 });
+      if (manifest.projectName) {
+        await demo.selectProject(manifest.projectName);
+      }
       await demo.goToSpace("settings");
-      await expect(page.getByText("Ollama Souverain Démo").first()).toBeVisible({
+      // sanitizeProfileLabelHeader normalise NFD les accents en ASCII pour l'en-tête HTTP X-Unleash-Profile-Label
+      await expect(page.getByText(/Ollama Souverain D[eé]mo/i).first()).toBeVisible({
         timeout: 15_000,
       });
       await humanPause(page, 1200);

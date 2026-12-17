@@ -443,8 +443,12 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       const page = await context.newPage();
       const demo = new DemoSession(page, DEMO_ID);
 
+      await context.setExtraHTTPHeaders(launchTokenHeaders(stack1.launchToken));
+      // Arrêts SIGTERM volontaires de stack1 et stack2 (réouverture WAL & restauration à froid) :
+      // la page ouverte coupe naturellement son flux SSE (ERR_CONNECTION_REFUSED), identique à Demo 23.
+      demo.allowConsoleError(/Failed to load resource|ERR_CONNECTION_REFUSED|EventSource/i);
       await demo.attach();
-      await page.goto(`${stack1.baseUrl}/?launch_token=${encodeURIComponent(stack1.launchToken)}`, {
+      await page.goto(stack1.baseUrl, {
         waitUntil: "domcontentloaded",
       });
       await expect(page.locator("#space-tab-overview")).toBeVisible({ timeout: 25_000 });
@@ -465,15 +469,23 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       }
       await nameInput.fill("Astérive Avant-Backup");
       await page.getByRole("button", { name: /Créer le projet/i }).click();
-      await expect(nameInput).toHaveValue("", { timeout: 15_000 });
+      await expect
+        .poll(
+          async () =>
+            (await nameInput.isVisible().catch(() => false)) ? nameInput.inputValue() : "",
+          {
+            timeout: 15_000,
+          },
+        )
+        .toBe("");
       await demo.selectProject("Astérive Avant-Backup");
 
-      const projList = await webQuery(stack1.baseUrl, stack1.auth, "ListProjects", null, {
-        page_size: 20,
-      });
-      const projects = Array.isArray(projList.items)
-        ? (projList.items as Record<string, unknown>[])
-        : [];
+      const projList = await webQuery(stack1.baseUrl, stack1.auth, "ListProjects", null, {});
+      const projects = Array.isArray(projList)
+        ? (projList as Record<string, unknown>[])
+        : Array.isArray(projList.items)
+          ? (projList.items as Record<string, unknown>[])
+          : [];
       const avantProj = projects.find((p) => p.name === "Astérive Avant-Backup");
       const projectId = typeof avantProj?.project_id === "string" ? avantProj.project_id : "";
       expect(projectId, "Projet Astérive Avant-Backup introuvable").toBeTruthy();
@@ -680,7 +692,8 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       expect(draftBAfterCosmetic.text_hash).toBe(h2B);
 
       // Ouvre le stack2 redémarré WAL dans l'UI Workflows + F5
-      await page.goto(`${stack2.baseUrl}/?launch_token=${encodeURIComponent(stack2.launchToken)}`, {
+      await context.setExtraHTTPHeaders(launchTokenHeaders(stack2.launchToken));
+      await page.goto(stack2.baseUrl, {
         waitUntil: "domcontentloaded",
       });
       await expect(page.locator("#space-tab-workflows")).toBeVisible({ timeout: 25_000 });
@@ -737,7 +750,13 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       }
       await nameInput2.fill("Astérive Après-Backup");
       await page.getByRole("button", { name: /Créer le projet/i }).click();
-      await expect(nameInput2).toHaveValue("", { timeout: 15_000 });
+      await expect
+        .poll(
+          async () =>
+            (await nameInput2.isVisible().catch(() => false)) ? nameInput2.inputValue() : "",
+          { timeout: 15_000 },
+        )
+        .toBe("");
       await demo.selectProject("Astérive Après-Backup");
       await humanPause(page, 1200);
       await demo.captureStep(
@@ -796,20 +815,27 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       expect(stack3.authorityGeneration).not.toBe(initialAuthGen);
 
       // Ouvre l'UI restaurée + F5 -> seul "Astérive Avant-Backup" existe !
-      await page.goto(`${stack3.baseUrl}/?launch_token=${encodeURIComponent(stack3.launchToken)}`, {
+      await context.setExtraHTTPHeaders(launchTokenHeaders(stack3.launchToken));
+      await page.goto(stack3.baseUrl, {
         waitUntil: "domcontentloaded",
       });
       await expect(page.locator("#space-tab-overview")).toBeVisible({ timeout: 25_000 });
       await page.reload({ waitUntil: "domcontentloaded" });
       await demo.goToSpace("overview");
 
-      const restoredProjList = await webQuery(stack3.baseUrl, stack3.auth, "ListProjects", null, {
-        page_size: 20,
-      });
+      const restoredProjList = await webQuery(
+        stack3.baseUrl,
+        stack3.auth,
+        "ListProjects",
+        null,
+        {},
+      );
       const restoredNames = (
-        Array.isArray(restoredProjList.items)
-          ? (restoredProjList.items as Record<string, unknown>[])
-          : []
+        Array.isArray(restoredProjList)
+          ? (restoredProjList as Record<string, unknown>[])
+          : Array.isArray(restoredProjList.items)
+            ? (restoredProjList.items as Record<string, unknown>[])
+            : []
       ).map((p) => (typeof p.name === "string" ? p.name : ""));
       expect(restoredNames).toContain("Astérive Avant-Backup");
       expect(restoredNames).not.toContain("Astérive Après-Backup");

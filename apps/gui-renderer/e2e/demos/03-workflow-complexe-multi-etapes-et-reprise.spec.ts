@@ -100,7 +100,51 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await addVisualKind(/^Branches parallèles /i);
       await addVisualKind(/^Pour chaque élément /i);
 
-      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2)
+      // Remplacer les feuilles provisoires visibles par `demo.data.observe` afin que `WorkflowGraph`
+      // poursuive le parcours séquentiel au-delà de `choice` / `parallel` et expose le bloc `for_each` (`loop`).
+      const replacePlaceholders = async () => {
+        for (let guard = 0; guard < 12; guard += 1) {
+          const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
+          if ((await placeholderNodes.count()) === 0) break;
+          await editor
+            .getByRole("button", { name: "Ajuster à la vue" })
+            .first()
+            .click()
+            .catch(() => {});
+          await placeholderNodes.first().click();
+          const defineBtn = editor
+            .getByRole("button", { name: "Définir l’étape sélectionnée" })
+            .first();
+          await expect(defineBtn).toBeVisible({ timeout: 10_000 });
+          await defineBtn.click();
+          await editor
+            .getByRole("button", { name: /^Action /i })
+            .first()
+            .click();
+          await expect(inspector).toBeVisible({ timeout: 10_000 });
+          await inspector
+            .getByRole("button", { name: /^Afficher les choix/i })
+            .first()
+            .click();
+          await page
+            .getByRole("option", { name: /Demo data observe/i })
+            .first()
+            .click();
+          await inspector
+            .getByRole("textbox", { name: "Contrat de l’action" })
+            .fill("demo.data.observe");
+          await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+          await expect(inspector).toBeHidden({ timeout: 10_000 });
+        }
+      };
+      await replacePlaceholders();
+
+      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2), désormais visible
+      await editor
+        .getByRole("button", { name: "Ajuster à la vue" })
+        .first()
+        .click()
+        .catch(() => {});
       await editor.locator('[data-workflow-node][data-kind="loop"]').first().click();
       await expect(inspector).toBeVisible({ timeout: 10_000 });
       const addAfterBatchBtn = inspector.getByRole("button", {
@@ -110,41 +154,7 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await addAfterBatchBtn.click();
       await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
       await expect(inspector).toBeHidden({ timeout: 10_000 });
-
-      // Remplacer chaque feuille provisoire (`choice` then/otherwise, `parallel` branches, `for_each` body + `after_batch`) par une action exécutable `demo.data.observe`
-      for (let guard = 0; guard < 12; guard += 1) {
-        const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
-        if ((await placeholderNodes.count()) === 0) break;
-        await editor
-          .getByRole("button", { name: "Ajuster à la vue" })
-          .first()
-          .click()
-          .catch(() => {});
-        await placeholderNodes.first().click();
-        const defineBtn = editor
-          .getByRole("button", { name: "Définir l’étape sélectionnée" })
-          .first();
-        await expect(defineBtn).toBeVisible({ timeout: 10_000 });
-        await defineBtn.click();
-        await editor
-          .getByRole("button", { name: /^Action /i })
-          .first()
-          .click();
-        await expect(inspector).toBeVisible({ timeout: 10_000 });
-        await inspector
-          .getByRole("button", { name: /^Afficher les choix/i })
-          .first()
-          .click();
-        await page
-          .getByRole("option", { name: /Demo data observe/i })
-          .first()
-          .click();
-        await inspector
-          .getByRole("textbox", { name: "Contrat de l’action" })
-          .fill("demo.data.observe");
-        await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
-        await expect(inspector).toBeHidden({ timeout: 10_000 });
-      }
+      await replacePlaceholders();
       await expect(editor.locator('[data-workflow-node][data-kind="fail"]')).toHaveCount(0);
 
       const summary = page.getByTestId("workflow-scale-summary");
@@ -249,6 +259,11 @@ test.describe("Demo 03 — Workflow Complexe 15 Étapes Construit en Direct (Cho
       await expect(wfOpt).toBeVisible({ timeout: 10_000 });
       await wfOpt.click();
       await versionField.press("Escape");
+
+      await page.getByText("Données d’entrée (facultatif)").click();
+      await page
+        .getByTestId("workflow-run-inputs-json")
+        .fill(JSON.stringify({ items: ["lot-1", "lot-2", "lot-3"] }));
 
       const prepareRunBtn = page.getByRole("button", { name: "Préparer l’exécution" });
       await expect(prepareRunBtn).toBeEnabled({ timeout: 15_000 });

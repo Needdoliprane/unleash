@@ -822,7 +822,13 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
       writeFileSync(bearerPath, "aifm-worker-demo51-ephemeral-token");
       chmodSync(bearerPath, 0o600);
 
-      const writeCfg = (filename: string, attempt: string, stateName: string): string => {
+      const writeCfg = (
+        filename: string,
+        attempt: string,
+        stateName: string,
+        dataDirPath = workerData,
+        rdvDirPath = workerRdv,
+      ): string => {
         const cfgPath = join(workDir, filename);
         writeFileSync(
           cfgPath,
@@ -841,8 +847,8 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
               unleash_revision: UNLEASH_REVISION,
               mission_id: missionId,
               attempt_id: attempt,
-              rendezvous_dir: workerRdv,
-              data_root: workerData,
+              rendezvous_dir: rdvDirPath,
+              data_root: dataDirPath,
               state_file_path: join(workDir, stateName),
               min_free_bytes: 1024,
               allow_external: false,
@@ -926,7 +932,38 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
       expect(proxyDeniedHits).toBeGreaterThanOrEqual(1);
 
       // (c) Avec c12-and-web-permits + HTTPS_PROXY vers http://allowlisted.example.org/m86-guide -> 200 OK médié, 0 hit direct
-      const cfgAllowed = writeCfg("cfg-allowed.json", attemptAllowed, "state-allowed.json");
+      // Redémarre un démon éphémère isolé (1 tentative worker Mode 2 = 1 Pod / data-root vierge, zéro RevisionConflict)
+      await stopProcess(workerDaemonProc);
+      workerDaemonProc = null;
+      const workerDataAllowed = join(workDir, "wd2");
+      const workerRdvAllowed = join(workDir, "wr2");
+      mkdirSync(workerDataAllowed, { recursive: true, mode: 0o700 });
+      mkdirSync(workerRdvAllowed, { recursive: true, mode: 0o700 });
+      chmodSync(workerDataAllowed, 0o700);
+      chmodSync(workerRdvAllowed, 0o700);
+      workerDaemonProc = spawn(
+        unleashdBin,
+        [
+          "--data-root",
+          workerDataAllowed,
+          "--rendezvous-dir",
+          workerRdvAllowed,
+          "--foreground",
+          "--ready-json",
+        ],
+        {
+          env: { ...process.env, RUST_LOG: "info" },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      await waitForDaemonReady(workerDaemonProc);
+      const cfgAllowed = writeCfg(
+        "cfg-allowed.json",
+        attemptAllowed,
+        "state-allowed.json",
+        workerDataAllowed,
+        workerRdvAllowed,
+      );
       const runAllowed = await runCmdAsync(
         unleashBin,
         [
@@ -983,12 +1020,14 @@ test.describe("Démo 51 — Mandat 86 : Worker Éphémère OPUS-031, Parité AST
         k8sDevAudit.unleash_image_ids.length > 0 &&
         k8sQaAudit.unleash_image_ids.length > 0
       ) {
-        imageParityDevEqQa =
-          JSON.stringify(k8sDevAudit.unleash_image_ids) ===
-          JSON.stringify(k8sQaAudit.unleash_image_ids);
+        const extractDigest = (id: string): string =>
+          id.includes("@") ? id.slice(id.indexOf("@") + 1) : id;
+        const devDigests = [...new Set(k8sDevAudit.unleash_image_ids.map(extractDigest))].sort();
+        const qaDigests = [...new Set(k8sQaAudit.unleash_image_ids.map(extractDigest))].sort();
+        imageParityDevEqQa = JSON.stringify(devDigests) === JSON.stringify(qaDigests);
         expect(
           imageParityDevEqQa,
-          `Incohérence imageID DEV (${k8sDevAudit.unleash_image_ids.join(",")}) != QA (${k8sQaAudit.unleash_image_ids.join(",")})`,
+          `Incohérence digest imageID DEV (${devDigests.join(",")}) != QA (${qaDigests.join(",")})`,
         ).toBe(true);
       } else if (manifest.k8sDevImageDigest && manifest.k8sQaImageDigest) {
         imageParityDevEqQa = manifest.k8sDevImageDigest === manifest.k8sQaImageDigest;

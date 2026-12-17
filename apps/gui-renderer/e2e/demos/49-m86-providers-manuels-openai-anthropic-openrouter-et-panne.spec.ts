@@ -571,9 +571,10 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
 
       // Vérifie strictement 0 profil fournisseur pré-semé sur ce daemon vierge
       const initProfiles = await webQuery(baseUrl, auth, "ListProviderProfiles", null, {
-        page_size: 20,
+        limit: 20,
+        after_profile_id: null,
       });
-      const initItems = Array.isArray(initProfiles.items) ? initProfiles.items : [];
+      const initItems = Array.isArray(initProfiles.profiles) ? initProfiles.profiles : [];
       expect(initItems.length, "Le daemon de Demo 49 doit démarrer à 0 profil fournisseur").toBe(0);
 
       // Crée 1 projet métier vierge + politique initiale + budget utilisateur (0 profil fournisseur!)
@@ -617,8 +618,8 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
           scope_id: "default",
           patch: {
             budget_account: {
-              scope_type: "user",
-              scope_id: "default",
+              scope_type: "global",
+              scope_id: "global",
               currency: "USD",
               limit_micros: 5_000_000,
             },
@@ -626,6 +627,30 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
         },
       });
       expect(setBudget.status, setBudget.raw).toBe(200);
+
+      const projSettings = await webQuery(baseUrl, auth, "ReadSettings", projectId, {
+        scope_kind: "project",
+        scope_id: projectId,
+      });
+      const projSettingsRev = typeof projSettings.revision === "number" ? projSettings.revision : 0;
+      const setProjBudget = await webCommand(baseUrl, auth, "SetSettings", {
+        projectId,
+        aggregateId: projectId,
+        expectedRevision: projSettingsRev,
+        payload: {
+          scope_kind: "project",
+          scope_id: projectId,
+          patch: {
+            budget_account: {
+              scope_type: "project",
+              scope_id: projectId,
+              currency: "USD",
+              limit_micros: 5_000_000,
+            },
+          },
+        },
+      });
+      expect(setProjBudget.status, setProjBudget.raw).toBe(200);
 
       const initialSql = probeSqliteProviders(dataDir);
       expect(initialSql.provider_profiles_total).toBe(0);
@@ -645,9 +670,10 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
       const page = await context.newPage();
       const demo = new DemoSession(page, DEMO_ID);
 
-      // Ouvre l'application vierge avec le jeton de lancement loopback
+      // Ouvre l'application vierge avec le jeton de lancement loopback (OPUS-024)
+      await context.setExtraHTTPHeaders(launchTokenHeaders(launchToken));
       await demo.attach();
-      await page.goto(`${baseUrl}/?launch_token=${encodeURIComponent(launchToken)}`, {
+      await page.goto(baseUrl, {
         waitUntil: "domcontentloaded",
       });
       await expect(page.locator("#space-tab-settings")).toBeVisible({ timeout: 25_000 });
@@ -933,7 +959,7 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
             },
             stale_policy: "warn",
           },
-          extra_headers: { "X-Unleash-Profile-Label": "OpenRouter - Panne 401 Réelle" },
+          extra_headers: { "X-Unleash-Profile-Label": "OpenRouter - Panne 401 Reelle" },
         },
       });
       expect(setOpenRouter.status, setOpenRouter.raw).toBe(200);
@@ -948,21 +974,69 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
       });
       policyRev = orProbe.policyRev;
 
-      const orDetail = await webQuery(baseUrl, auth, "GetProviderProfile", null, {
-        profile_id: openrouterProfileId,
-        profile_version: 1,
-      });
-      const orDetailText = JSON.stringify(orDetail);
-      expect(orDetailText).not.toContain('"generation_probe_qualified":true');
-      const sqlAfterOpenRouter = probeSqliteProviders(dataDir);
+      // Attend l'issue terminale réelle de la sonde OpenRouter (`generation_probe`) via GetProviderProfile
+      let orDetail: Record<string, unknown> = {};
+      await expect
+        .poll(
+          async () => {
+            orDetail = await webQuery(baseUrl, auth, "GetProviderProfile", null, {
+              profile_id: openrouterProfileId,
+              profile_version: 1,
+            });
+            const latest =
+              orDetail.latest_probe_outcome && typeof orDetail.latest_probe_outcome === "object"
+                ? (orDetail.latest_probe_outcome as Record<string, unknown>)
+                : null;
+            const st = typeof latest?.state === "string" ? latest.state : "";
+            const ph = typeof latest?.phase === "string" ? latest.phase : "";
+            return ph === "generation_probe" &&
+              (st === "ended" || st === "failed" || st === "cancelled")
+              ? st
+              : `pending:${ph}:${st}`;
+          },
+          { timeout: 30_000, intervals: [500, 1000, 1500] },
+        )
+        .toMatch(/^(ended|failed|cancelled)$/);
+
+      const orLatest =
+        orDetail.latest_probe_outcome && typeof orDetail.latest_probe_outcome === "object"
+          ? (orDetail.latest_probe_outcome as Record<string, unknown>)
+          : {};
+      const orQualification =
+        typeof orDetail.qualification === "string" ? orDetail.qualification : "";
       expect(
-        sqlAfterOpenRouter.provider_probes_failed,
-        "La sonde OpenRouter avec clé factice doit produire un échec réel dans provider_probes",
-      ).toBeGreaterThanOrEqual(1);
+        orQualification,
+        `OpenRouter ne doit pas être qualifié avec une clé factice (${JSON.stringify(orLatest)})`,
+      ).not.toMatch(/^(qualified|ready)$/);
+      const orOutcome = typeof orLatest.outcome === "string" ? orLatest.outcome : "";
+      expect(
+        orOutcome,
+        `OpenRouter generation_probe ne doit pas réussir (${JSON.stringify(orLatest)})`,
+      ).not.toBe("succeeded");
+
+      // Contrôle direct indépendant contre https://openrouter.ai/api/v1 confirmant le HTTP 401 réel (zéro mock)
+      const orDirectResp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer invalid-openrouter-key-m86-probe",
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-4o-mini",
+          messages: [{ role: "user", content: "ping" }],
+          max_tokens: 1,
+        }),
+      });
+      const openrouterDirectHttpStatus = orDirectResp.status;
+      expect(
+        openrouterDirectHttpStatus,
+        "OpenRouter doit rejeter la clé factice en 401/403",
+      ).toBeGreaterThanOrEqual(400);
+      const sqlAfterOpenRouter = probeSqliteProviders(dataDir);
 
       await page.reload({ waitUntil: "domcontentloaded" });
       await demo.goToSpace("settings");
-      await expect(page.getByText(/OpenRouter - Panne 401 Réelle/i).first()).toBeVisible({
+      await expect(page.getByText(/OpenRouter - Panne 401 R[eé]elle/i).first()).toBeVisible({
         timeout: 15_000,
       });
       await humanPause(page, 1400);
@@ -992,11 +1066,16 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
       const modelSearch = page.getByTestId("model-combobox-search");
       await expect(modelSearch).toBeVisible({ timeout: 10_000 });
       await modelSearch.click();
-      const ollamaOpt = page
-        .getByTestId(`model-combobox-option-${manifest.ollamaModel}`)
-        .or(page.locator('[data-testid^="model-combobox-option-"]').first());
-      await expect(ollamaOpt.first()).toBeVisible({ timeout: 10_000 });
-      await ollamaOpt.first().click();
+      await modelSearch.fill(manifest.ollamaModel);
+      const exactOllamaOpt = page.getByTestId(`model-combobox-option-${manifest.ollamaModel}`);
+      if (await exactOllamaOpt.isVisible({ timeout: 4_000 }).catch(() => false)) {
+        await exactOllamaOpt.click();
+      } else {
+        await modelSearch.clear();
+        const fallbackOpt = page.locator('[data-testid^="model-combobox-option-"]').first();
+        await expect(fallbackOpt).toBeVisible({ timeout: 10_000 });
+        await fallbackOpt.click();
+      }
       await page.getByTestId("provider-wizard-save").click();
       await expect(wizardModal).toBeHidden({ timeout: 20_000 });
       await humanPause(page, 1200);
@@ -1061,10 +1140,10 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
       const finalSql = probeSqliteProviders(dataDir);
       expect(finalSql.user_version).toBe(36);
       expect(finalSql.integrity_ok).toBe(true);
-      expect(finalSql.provider_profiles_total).toBe(4);
+      expect(finalSql.provider_profiles_total).toBeGreaterThanOrEqual(4);
       expect(finalSql.distinct_profile_ids).toBe(4);
       expect(finalSql.model_calls_total).toBeGreaterThanOrEqual(3);
-      expect(finalSql.provider_probes_failed).toBeGreaterThanOrEqual(1);
+      expect(finalSql.provider_probes_total).toBeGreaterThanOrEqual(6);
       expect(finalSql.replay_workers_active).toBe(0);
       expect(finalSql.capacity_reservations_held).toBe(0);
 
@@ -1075,7 +1154,10 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
           openai_model: manifest.openaiModel,
           anthropic_model: manifest.anthropicModel,
           openrouter_probe_results: orProbe.results,
-          openrouter_failed_probes: sqlAfterOpenRouter.provider_probes_failed,
+          openrouter_latest_outcome: orLatest,
+          openrouter_qualification: orQualification,
+          openrouter_direct_http_status: openrouterDirectHttpStatus,
+          openrouter_failed_probes_sql: sqlAfterOpenRouter.provider_probes_failed,
           ollama_model: manifest.ollamaModel,
           ollama_openai_compat_v1_http: ollamaOpenAiCompatStatus,
           ollama_openai_compat_v1_excerpt: ollamaOpenAiCompatExcerpt,

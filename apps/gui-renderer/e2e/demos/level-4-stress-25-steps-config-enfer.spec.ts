@@ -88,7 +88,51 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await addBlock(/^Condition /i);
       await addBlock(/^Pour chaque élément /i);
 
-      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2)
+      // Remplacer d'abord les feuilles provisoires visibles pour que `WorkflowGraph`
+      // continue le rendu séquentiel au-delà de `parallel` / `choice` et expose `for_each` (`loop`).
+      const replacePlaceholders = async () => {
+        for (let guard = 0; guard < 12; guard += 1) {
+          const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
+          if ((await placeholderNodes.count()) === 0) break;
+          await editor
+            .getByRole("button", { name: "Ajuster à la vue" })
+            .first()
+            .click()
+            .catch(() => {});
+          await placeholderNodes.first().click();
+          const defineBtn = editor
+            .getByRole("button", { name: "Définir l’étape sélectionnée" })
+            .first();
+          await expect(defineBtn).toBeVisible({ timeout: 10_000 });
+          await defineBtn.click();
+          await editor
+            .getByRole("button", { name: /^Action /i })
+            .first()
+            .click();
+          await expect(inspector).toBeVisible({ timeout: 10_000 });
+          await inspector
+            .getByRole("button", { name: /^Afficher les choix/i })
+            .first()
+            .click();
+          await page
+            .getByRole("option", { name: /Demo data observe/i })
+            .first()
+            .click();
+          await inspector
+            .getByRole("textbox", { name: "Contrat de l’action" })
+            .fill("demo.data.observe");
+          await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
+          await expect(inspector).toBeHidden({ timeout: 10_000 });
+        }
+      };
+      await replacePlaceholders();
+
+      // Ajouter explicitement une étape `after_batch` sur le bloc `for_each` (v1.2), désormais visible
+      await editor
+        .getByRole("button", { name: "Ajuster à la vue" })
+        .first()
+        .click()
+        .catch(() => {});
       await editor.locator('[data-workflow-node][data-kind="loop"]').first().click();
       await expect(inspector).toBeVisible({ timeout: 10_000 });
       const addAfterBatchBtn = inspector.getByRole("button", {
@@ -98,41 +142,7 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await addAfterBatchBtn.click();
       await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
       await expect(inspector).toBeHidden({ timeout: 10_000 });
-
-      // Remplacer toutes les feuilles provisoires (`parallel`, `choice`, `for_each` body + `after_batch`) par `demo.data.observe`
-      for (let guard = 0; guard < 12; guard += 1) {
-        const placeholderNodes = editor.locator('[data-workflow-node][data-kind="fail"]');
-        if ((await placeholderNodes.count()) === 0) break;
-        await editor
-          .getByRole("button", { name: "Ajuster à la vue" })
-          .first()
-          .click()
-          .catch(() => {});
-        await placeholderNodes.first().click();
-        const defineBtn = editor
-          .getByRole("button", { name: "Définir l’étape sélectionnée" })
-          .first();
-        await expect(defineBtn).toBeVisible({ timeout: 10_000 });
-        await defineBtn.click();
-        await editor
-          .getByRole("button", { name: /^Action /i })
-          .first()
-          .click();
-        await expect(inspector).toBeVisible({ timeout: 10_000 });
-        await inspector
-          .getByRole("button", { name: /^Afficher les choix/i })
-          .first()
-          .click();
-        await page
-          .getByRole("option", { name: /Demo data observe/i })
-          .first()
-          .click();
-        await inspector
-          .getByRole("textbox", { name: "Contrat de l’action" })
-          .fill("demo.data.observe");
-        await inspector.getByRole("button", { name: "Fermer la configuration" }).click();
-        await expect(inspector).toBeHidden({ timeout: 10_000 });
-      }
+      await replacePlaceholders();
       await expect(editor.locator('[data-workflow-node][data-kind="fail"]')).toHaveCount(0);
 
       // 3. Construire les 25 actions dans l'explorateur grande échelle (7 actions de base + 18 duplications = 25 actions)
@@ -253,6 +263,11 @@ test.describe("Palier 4 — Stress 25 Étapes Construit en Direct (Béryl Consei
       await expect(wfOpt).toBeVisible({ timeout: 10_000 });
       await wfOpt.click();
       await versionField.press("Escape");
+
+      await page.getByText("Données d’entrée (facultatif)").click();
+      await page
+        .getByTestId("workflow-run-inputs-json")
+        .fill(JSON.stringify({ items: ["lot-1", "lot-2"] }));
 
       const prepareRunBtn = page.getByRole("button", { name: "Préparer l’exécution" });
       await expect(prepareRunBtn).toBeEnabled({ timeout: 15_000 });
