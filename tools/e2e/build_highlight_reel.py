@@ -42,6 +42,9 @@ REEL_CLIPS: list[tuple[str, float, float]] = [
     ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", 4.0, 8.0),
     ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", 4.0, 8.0),
     ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", 4.0, 8.0),
+    ("49-m86-providers-manuels-openai-anthropic-openrouter-et-panne", 4.0, 8.0),
+    ("50-m86-res014-rejeu-normalisation-wal-et-crash-restore", 4.0, 8.0),
+    ("51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa", 4.0, 8.0),
     ("20-kubernetes-qa-live-sso-keycloak-et-survie-cluster", 4.0, 7.0),
 ]
 
@@ -107,7 +110,16 @@ def build_reel() -> Path:
                     f"{dur:.2f}",
                     "-i",
                     str(mp4),
-                    "-an",
+                    "-f",
+                    "lavfi",
+                    "-t",
+                    f"{dur:.2f}",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
                     "-vf",
                     vf,
                     "-c:v",
@@ -122,6 +134,13 @@ def build_reel() -> Path:
                     "medium",
                     "-pix_fmt",
                     "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
                     str(seg),
                 ]
             )
@@ -151,31 +170,36 @@ def build_reel() -> Path:
             ]
         )
 
-        # Vérification ffprobe stricte (1920x1080, h264, yuv420p)
+        # Vérification ffprobe stricte (1920x1080, h264 High, yuv420p, audio AAC 48 kHz)
         probe = run_cmd(
             [
                 "ffprobe",
                 "-v",
                 "error",
-                "-select_streams",
-                "v:0",
                 "-show_entries",
-                "stream=codec_name,width,height,pix_fmt:format=duration",
+                "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_rate:format=duration",
                 "-of",
                 "json",
                 str(tmp_out),
             ]
         )
         info = json.loads(probe.stdout)
-        stream = info["streams"][0]
-        assert stream["codec_name"] == "h264", stream
-        assert int(stream["width"]) == 1920 and int(stream["height"]) == 1080, stream
-        assert stream["pix_fmt"] == "yuv420p", stream
+        streams = info.get("streams") or []
+        v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+        a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        assert v_stream is not None, f"flux vidéo v:0 absent : {streams}"
+        assert a_stream is not None, f"flux audio a:0 absent : {streams}"
+        assert v_stream["codec_name"] == "h264", v_stream
+        assert v_stream.get("profile") == "High", v_stream
+        assert int(v_stream["width"]) == 1920 and int(v_stream["height"]) == 1080, v_stream
+        assert v_stream["pix_fmt"] == "yuv420p", v_stream
+        assert a_stream["codec_name"] == "aac", a_stream
+        assert int(a_stream.get("sample_rate") or 0) == 48000, a_stream
         dur_total = float(info["format"]["duration"])
         OUTPUT_MP4.write_bytes(tmp_out.read_bytes())
         print(
             f"[PASS] Highlight Reel généré : {OUTPUT_MP4} "
-            f"({len(selected)} clips, {dur_total:.1f}s, 1920x1080 h264 yuv420p +faststart)"
+            f"({len(selected)} clips, {dur_total:.1f}s, 1920x1080 h264 High yuv420p AAC 48kHz +faststart)"
         )
     return OUTPUT_MP4
 

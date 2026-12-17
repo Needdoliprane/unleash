@@ -18,6 +18,7 @@ pré-authentifie les sessions Playwright (`storageState`), exécute les 15 vidé
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import html
@@ -161,6 +162,9 @@ CATALOGUE_DEMOS = [
     ("46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees", "46 — Décisions Gouvernées, Déclassification, Garde Épistémique `INV-029` & Parité (`UX-M58-10` · M58 v5)", "46-m58-decisions-mission-declassification-garde-epistemique-et-parite-commandes-avancees.spec.ts", "Garde épistémique `INV-029` (`403 FORBIDDEN_GUI_OPERATIONS` sur `RecordClaim`/`RecordObservation`/`RecordJudgment`), `RecordDeclassificationDecision` (F012), `UX-M58-10` (`État · En attente`), `ReviseMission` + `RecordMissionDecision` confirmé en UI + `Commandes avancées` (`ParityOperationDrawer`) + `F5` SQLite v36"),
     ("47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e", "47 — Studio Rôle Canonique Guidé (`N+2`), Zéro UUID & Délégation Directe (`UX-M74-01..03` · M74)", "47-m74-studio-role-canonique-niveau-et-delegation-agent-e2e.spec.ts", "Fermeture `UX-M58-08` (`UX-M74-02`) : création guidée `N+2` `unleash.role.v1` dans `Atelier Compétences`, aperçu sans UUID brut (`UX-M74-01`), délégation directe d'agent `N+2` + `F5` + 2e session & sauvegarde affichant `Lignée : Courante` (`UX-M74-03`)"),
     ("48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36", "48 — Clôture M75 Opus 5.5 + Astra 6.3 : SQLite v36, HA Sessions v2, Révocation Confirmée/Dégradée & Persist-Sync", "48-m75-opus-astra-closure-ha-sessions-revocation-and-schema-v36.spec.ts", "Preuve E2E Mandat 75 : SQLite v36 (`ASTRA-023`/`035` PK composite `for_each_cursors(step_id, loop_id)` + `data_revision_ref`/`item_results_ref`), `persist-sync` `COMPLETE.json` (`ASTRA-135`), registre partagé v2 `last_activity` entre Pod A & Pod B (`ASTRA-143`), déconnexion confirmée (`401` Pod B) vs panne registre dégradée avec notice UI honnête & vidange auto (`ASTRA-144`) + `SIGTERM` gracieux (`ASTRA-134`)"),
+    ("49-m86-providers-manuels-openai-anthropic-openrouter-et-panne", "49 — Configuration Manuelle Fournisseurs depuis 0 Profil : OpenAI, Anthropic, OpenRouter `401` & Ollama (M86)", "49-m86-providers-manuels-openai-anthropic-openrouter-et-panne.spec.ts", "Daemon vierge (`0` profil pré-semé) : ajout manuel OpenAI + vrai Chat, ajout manuel Anthropic Claude + vrai Chat, ajout manuel OpenRouter avec clé invalide prouvant le rejet réel HTTP `401` (zéro mock), puis ajout manuel Ollama `smollm2:135m` + bascule après panne + `F5` + SQLite v36"),
+    ("50-m86-res014-rejeu-normalisation-wal-et-crash-restore", "50 — Résilience `RES-014` (`NormalizeWorkflowDraft` WAL) & Crash/Backup/Validate/Restore SQLite (M86)", "50-m86-res014-rejeu-normalisation-wal-et-crash-restore.spec.ts", "Preuve `RES-014` après arrêt `SIGTERM` et réouverture disque WAL (`EvidenceUnavailable` sur rejeu `command_id` après mutation `rev 3`, restitution `H2`/`rev 2` sur édition cosmétique) + cycle complet Sauvegarde → `ValidateBackup` → `RestoreBackup` (`read_only_recovery`) → bascule à froid `restored/<cmd_id>` + `F5` SQLite v36"),
+    ("51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa", "51 — Worker Éphémère `OPUS-031` (`c12-and-web-permits`), Parité `ASTRA-030` & K8s Live DEV ↔ QA (M86)", "51-m86-worker-ephemere-opus031-astra030-et-k8s-dev-qa.spec.ts", "Preuve `OPUS-031` Phase 2 (`U1`+`U2`) en conditions réelles (`0` hit direct, blocage fail-closed hors profil, artefact `egress_denied` via proxy local), parité `ASTRA-030` (`0` Pod worker résiduel DEV/QA) et parcours Live K8s DEV (`unleash.dev.k8s.home.arpa`) ↔ QA (`unleash.qa.k8s.home.arpa`) avec égalité stricte `imageID` `DEV == QA`"),
 ]
 
 
@@ -770,7 +774,7 @@ def build_store_probe_fn(data_dir: Path, daemon: Any, web: Any, guard: DemoGuard
 
 
 class DemoControlServer:
-    """API HTTP locale de contrôle des démos (GuardPort mode, PTY spawn, OIDC viewer frais, sondes Store Oracle 2)."""
+    """API HTTP locale de contrôle des démos (GuardPort mode, PTY spawn, OIDC viewer frais, sondes Store Oracle 2, provision clé Zero-Secret)."""
 
     def __init__(
         self,
@@ -779,6 +783,7 @@ class DemoControlServer:
         prepare_viewer_fn: Any = None,
         probe_store_fn: Any = None,
         k8s_isolation_fn: Any = None,
+        provision_provider_key_fn: Any = None,
     ):
         self.port = free_port()
         self.guard = guard
@@ -786,6 +791,7 @@ class DemoControlServer:
         self.prepare_viewer_fn = prepare_viewer_fn
         self.probe_store_fn = probe_store_fn
         self.k8s_isolation_fn = k8s_isolation_fn
+        self.provision_provider_key_fn = provision_provider_key_fn
 
         srv = self
 
@@ -859,6 +865,18 @@ class DemoControlServer:
                             return
                         res = srv.prepare_viewer_fn()
                         self._send(200, res)
+                    except Exception as exc:
+                        self._send(500, {"error": str(exc)})
+                    return
+                if self.path == "/demo/provision-provider-key":
+                    try:
+                        if not srv.provision_provider_key_fn:
+                            self._send(404, {"error": "provision_provider_key_not_configured"})
+                            return
+                        res = srv.provision_provider_key_fn(body)
+                        self._send(200, res)
+                    except ValueError as exc:
+                        self._send(400, {"error": str(exc)})
                     except Exception as exc:
                         self._send(500, {"error": str(exc)})
                     return
@@ -1952,6 +1970,162 @@ def export_k8s_qa_oidc_storage_state(
     return st_k8s_qa, meta, _check_cross_env_isolation, [qa_password, qa_session_token]
 
 
+def export_k8s_dev_oidc_storage_state(
+    tmp_root: Path,
+) -> tuple[Path | None, dict[str, Any], list[str]]:
+    """Pré-authentifie en TLS strict (Keycloak 26.8.2 PKCE S256) contre le cluster K8s DEV live.
+
+    Symétrique à `export_k8s_qa_oidc_storage_state`, non bloquant si DEV ou son handoff est absent.
+    """
+    dev_cfg = K8S_ENV_DEFAULTS["dev"]
+    dev_ca = DEFAULT_HOMELAB_DIR / dev_cfg["ca_rel"]
+    dev_handoff = DEFAULT_OVTP_OPS_DIR / ".state" / "k8s-dev" / "clients" / "unleash" / "handoff.json"
+    if not dev_ca.is_file() or not dev_handoff.is_file():
+        return None, {}, []
+
+    try:
+        dev_users, _ = load_k8s_handoff_in_memory(DEFAULT_OVTP_OPS_DIR, "dev")
+        dev_password = dev_users["unleash-operator"]
+        dev_web_host = dev_cfg["web_host"]
+        dev_sso_host = dev_cfg["sso_host"]
+        dev_ip = dev_cfg["default_ip"]
+        dev_web_base = f"https://{dev_web_host}"
+        dev_sso_issuer = f"https://{dev_sso_host}/realms/unleash"
+        dev_ssl_ctx = make_k8s_ssl_context(dev_ca)
+        dev_host_map = {dev_web_host: dev_ip, dev_sso_host: dev_ip}
+        dev_opener, dev_jar = make_k8s_opener(dev_ssl_ctx, dev_host_map)
+        dev_session_token, _dev_csrf, _dev_oauth_code = verify_operator_oidc_login(
+            dev_opener,
+            dev_jar,
+            dev_web_base,
+            dev_web_host,
+            dev_sso_issuer,
+            dev_password,
+        )
+    except Exception as exc:
+        print(f"[WARN] Pré-authentification K8s DEV ignorée (cluster ou Keycloak DEV indisponible) : {exc}")
+        return None, {}, []
+
+    cookies = []
+    for c in dev_jar:
+        if c.domain.lstrip(".") != dev_web_host:
+            continue
+        cookies.append(
+            {
+                "name": c.name,
+                "value": c.value,
+                "domain": dev_web_host,
+                "path": c.path or "/",
+                "expires": float(c.expires) if c.expires else -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Strict",
+            }
+        )
+    st_k8s_dev = tmp_root / "storage-k8s-dev.json"
+    st_k8s_dev.write_text(
+        json.dumps(
+            {
+                "cookies": cookies,
+                "origins": [
+                    {
+                        "origin": dev_web_base,
+                        "localStorage": [
+                            {"name": "unleash.theme", "value": "light"},
+                            {"name": "unleash.locale", "value": "fr"},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(st_k8s_dev, 0o600)
+
+    pod_name = ""
+    image_digest = ""
+    try:
+        pod_name, digests = get_pod_container_digests(DEFAULT_HOMELAB_DIR, "dev")
+        image_digest = digests.get("unleash-web") or digests.get("unleashd") or ""
+    except Exception:
+        pass
+
+    meta = {
+        "k8sDevUrl": dev_web_base,
+        "k8sDevPodName": pod_name,
+        "k8sDevImageDigest": image_digest,
+    }
+    return st_k8s_dev, meta, [dev_password, dev_session_token]
+
+
+def build_provision_provider_key_fn(
+    llm_keys: dict[str, str],
+    default_keychain_path: Path | None,
+    bins_dir: Path,
+) -> Any:
+    """Construit le gestionnaire Zero-Secret (`INV-052`) pour `POST /demo/provision-provider-key`.
+
+    Écrit la clé réelle OpenAI/Anthropic (lue en RAM uniquement) ou la clé factice OpenRouter
+    (`invalid-openrouter-key-m86-probe`) dans le trousseau macOS isolé demandé, sans jamais
+    retourner ni journaliser la valeur secrète.
+    """
+    opaque_re = re.compile(r"^os-secret:[A-Za-z0-9._:/-]{4,160}$")
+
+    def _provision(body: dict[str, Any]) -> dict[str, Any]:
+        provider = str(body.get("provider") or "").strip().lower()
+        if provider == "openai":
+            secret_val = str(llm_keys.get("OPENAI_API_KEY") or "").strip()
+            if not secret_val:
+                raise RuntimeError("OPENAI_API_KEY indisponible en RAM")
+        elif provider == "anthropic":
+            secret_val = str(llm_keys.get("ANTHROPIC_API_KEY") or "").strip()
+            if not secret_val:
+                raise RuntimeError("ANTHROPIC_API_KEY indisponible en RAM")
+        elif provider == "openrouter":
+            secret_val = "invalid-openrouter-key-m86-probe"
+        else:
+            raise ValueError(f"provider non supporté : {provider!r} (attendu: openai|anthropic|openrouter)")
+
+        raw_ref = str(body.get("opaque_ref") or "").strip()
+        if raw_ref:
+            if not opaque_re.match(raw_ref):
+                raise ValueError("opaque_ref invalide (format attendu: os-secret:…)")
+            opaque_ref = raw_ref
+        else:
+            opaque_ref = f"os-secret:unleash/demo/{uuid.uuid4()}"
+
+        req_kc = str(body.get("keychain_path") or "").strip()
+        target_kc: Path | None
+        if req_kc:
+            cand = Path(req_kc).resolve()
+            allowed_roots = (Path("/tmp").resolve(), Path("/private/tmp").resolve())
+            if not any(str(cand).startswith(f"{r}/") for r in allowed_roots) or not cand.name.endswith(".keychain-db"):
+                raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+            if not cand.is_file():
+                raise ValueError("keychain_path introuvable")
+            target_kc = cand
+        else:
+            target_kc = default_keychain_path
+
+        b64 = base64.b64encode(secret_val.encode("utf-8")).decode("ascii")
+        wrapped_hex = ("ovpt-b64v1:" + b64).encode("ascii").hex()
+        kc_suffix = f' "{target_kc}"' if target_kc is not None else ""
+        apps = (str((bins_dir / "unleashd").resolve()), "/usr/bin/security")
+        t_flags = " ".join(f'-T "{app}"' for app in apps if app and Path(app).exists())
+        cmd = f"add-generic-password -U -a {opaque_ref} -s ovpt.unleash {t_flags} -X {wrapped_hex}{kc_suffix}\n"
+        subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=cmd,
+            text=True,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return {"ok": True, "provider": provider, "opaque_ref": opaque_ref}
+
+    return _provision
+
+
 def scan_zero_leak(secrets_to_check: list[str]) -> None:
     literal_needles = [s for s in secrets_to_check if len(s) >= 8]
     regexes = [
@@ -2641,9 +2815,9 @@ def _parse_chapters_txt(chapters_path: Path) -> list[dict[str, Any]]:
 def _demo_category(slug: str) -> str:
     if slug.startswith("level-"):
         return "paliers"
-    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-", "34-", "35-", "36-", "41-", "42-", "46-")):
+    if slug.startswith(("08-", "10-", "12-", "19-", "22-", "24-", "25-", "31-", "34-", "35-", "36-", "41-", "42-", "46-", "51-")):
         return "securite"
-    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-", "38-", "39-", "43-", "45-")):
+    if slug.startswith(("14-", "15-", "17-", "20-", "21-", "23-", "26-", "28-", "30-", "33-", "38-", "39-", "43-", "45-", "50-")):
         return "resilience"
     return "socle"
 
@@ -2686,8 +2860,8 @@ def generate_youtube_playlist_md() -> None:
         "",
         f"- **Date** : `{now_iso}`",
         f"- **Catalogue complet** : **`{len(all_demos)}` vidéos Full HD `1920×1080`** · Durée cumulée **`{mins} min {secs:02d} s`** · Volume total **`{total_bytes / (1024 * 1024):.1f} MiB`**",
-        "- **Encodage** : H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `+faststart` (`ffprobe` vérifié) · Zéro secret (`INV-052`).",
-        "- **Lecteur interactif local offline** : [gallery.html](./gallery.html)",
+        "- **Encodage** : H.264 High 4.1, CRF 18, `30 fps`, `yuv420p`, `AAC 48 kHz`, `+faststart` (`ffprobe` vérifié) · Zéro secret (`INV-052`).",
+        "- **Lecteur interactif local offline** : [SHOWCASE.html](./SHOWCASE.html) · [gallery.html](./gallery.html)",
         "",
         "| # | Titre YouTube | Spécification 1080p | Chapitres | Kit YouTube |",
         "| :---: | :--- | :--- | :---: | :--- |",
@@ -2979,6 +3153,7 @@ render();
 </html>
 """
     (DEMO_OUTPUT_ROOT / "gallery.html").write_text(html_doc, encoding="utf-8")
+    (DEMO_OUTPUT_ROOT / "SHOWCASE.html").write_text(html_doc, encoding="utf-8")
 
 
 def main() -> int:
@@ -4081,13 +4256,16 @@ def main() -> int:
 
         st_a, st_b, st_v, viewer_url, prepare_viewer_fn = export_oidc_storage_state(tmp_root)
         st_k8s_qa, k8s_qa_meta, k8s_isolation_fn, k8s_secret_canaries = export_k8s_qa_oidc_storage_state(tmp_root)
+        st_k8s_dev, k8s_dev_meta, k8s_dev_secret_canaries = export_k8s_dev_oidc_storage_state(tmp_root)
         store_probe_fn = build_store_probe_fn(data_dir, daemon, web, guard)
+        provision_provider_key_fn = build_provision_provider_key_fn(llm_keys, demo_kc_path, args.bins_dir)
         ctrl = DemoControlServer(
             guard,
             spawn_live_pty,
             prepare_viewer_fn,
             probe_store_fn=store_probe_fn,
             k8s_isolation_fn=k8s_isolation_fn,
+            provision_provider_key_fn=provision_provider_key_fn,
         )
 
         manifest = {
@@ -4133,6 +4311,9 @@ def main() -> int:
         if st_k8s_qa and k8s_qa_meta:
             manifest["k8sQaStorageState"] = str(st_k8s_qa)
             manifest.update(k8s_qa_meta)
+        if st_k8s_dev and k8s_dev_meta:
+            manifest["k8sDevStorageState"] = str(st_k8s_dev)
+            manifest.update(k8s_dev_meta)
 
         manifest_path = tmp_root / "demo-manifest.json"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4190,6 +4371,7 @@ def main() -> int:
                 bearer_tok,
                 hmac_tok,
                 *k8s_secret_canaries,
+                *k8s_dev_secret_canaries,
             ]
         )
         print(f"[PASS] Suite démos Playwright terminée -> {DEMO_OUTPUT_ROOT / 'INDEX.md'}")
