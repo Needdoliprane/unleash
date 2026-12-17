@@ -63,6 +63,17 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         self.assertNotIn("sync_to_persist()", text)
         self.assertNotIn("mv /var/lib/unleash-persist/data", text)
 
+        # BUG-M91-01: under fsGroup=1000 (S_ISGID on emptyDir), hydrated/created subdirs under
+        # /var/lib/unleash/data (artifacts, maintenance) must be stripped to exact 0700 to satisfy
+        # unleash-store fs_sync.rs (mode & 0o7777 == 0o700) on restart.
+        expected_strip = "find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +"
+        self.assertIn(expected_strip, text)
+        for rel in (
+            "deploy/k8s/overlays/homelab-dev-airgap/patches-dev-airgap.yaml",
+            "deploy/k8s/overlays/homelab-qa-airgap/patches-qa-airgap.yaml",
+        ):
+            self.assertIn(expected_strip, (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
+
         # AUD-UNL-020: unleashd probes run real RPC status, unleash-web probes hit /api/v1/healthz.
         self.assertIn("/usr/local/bin/unleash", text)
         self.assertIn("path: /api/v1/healthz", text)

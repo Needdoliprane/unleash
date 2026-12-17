@@ -34,6 +34,7 @@ spec:
               cp -f /etc/ovtp-pki/ca.crt /var/lib/unleash/config/ca-bundle.crt
               mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
               chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+              find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +
         - name: init-unleashd-llm-tls
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
