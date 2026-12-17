@@ -2381,3 +2381,148 @@ async fn t_audit_w2a_project_sources_context_provenance_redaction_and_restart() 
         .await
         .expect("stop");
 }
+
+// CONT-012 / REQ-PERSIST-004 / REQ-COMP-010 : propagation exacte du reçu de création (rev 1)
+// face à la lecture courante (rev 3) sur vrai daemon IPC, après redémarrage à froid, conflit
+// d'idempotence et purge/tombstone du reçu expiré.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_cont_012_daemon_ipc_creation_replay_vs_current_draft_after_restart() {
+    let data = local_test_dir("cont-012-daemon-data").expect("data");
+    let rdv = local_test_dir("cont-012-daemon-rdv").expect("rdv");
+    let seq = IdGen::new(0x0C12_0000);
+    let pid = ProjectId::from_u128(0xAA0C_0001);
+    let draft_id = DraftId::from_u128(0xAA0C_0101);
+
+    let (daemon, mut client) = start_daemon(data.path(), rdv.path()).await;
+    let auth = client.hello().authority_generation;
+    create_project(&mut client, auth, &seq, pid, "CONT-012 IPC").await;
+
+    let create_cmd = cmd_env(
+        auth,
+        &seq,
+        Some(pid),
+        draft_id.as_uuid(),
+        Revision::INITIAL,
+        "DraftWorkflowFromIntent",
+        json!({
+            "intent_text": "Classer les factures fournisseurs par date",
+            "target_workflow_id": "wf.cont012.factures"
+        }),
+    );
+    let rcpt_v1 = client
+        .send_command(&create_cmd)
+        .await
+        .expect("DraftWorkflowFromIntent initial");
+    assert_eq!(rcpt_v1.state, ReceiptState::Completed);
+    assert_eq!(rcpt_v1.new_revision, Revision::new(1));
+    let draft_v1 = get_draft(&mut client, &seq, pid, draft_id).await;
+    assert_eq!(draft_v1.revision, Revision::new(1));
+
+    let norm_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            draft_id.as_uuid(),
+            Revision::new(1),
+            "NormalizeWorkflowDraft",
+            json!({ "draft_id": draft_id, "draft_revision": 1 }),
+        ))
+        .await
+        .expect("NormalizeWorkflowDraft rev 2");
+    assert_eq!(norm_rcpt.new_revision, Revision::new(2));
+
+    let mut doc_v3: Value = serde_json::from_str(&draft_v1.text).expect("json v1");
+    doc_v3
+        .as_object_mut()
+        .expect("objet v1")
+        .insert("name".to_owned(), json!("Factures révision trois"));
+    let text_v3 = serde_json::to_string_pretty(&doc_v3).expect("serialize v3");
+    assert_ne!(text_v3, draft_v1.text);
+    let save_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            draft_id.as_uuid(),
+            Revision::new(2),
+            "SaveWorkflowDraft",
+            json!({ "text": text_v3 }),
+        ))
+        .await
+        .expect("SaveWorkflowDraft rev 3");
+    assert_eq!(save_rcpt.new_revision, Revision::new(3));
+
+    drop(client);
+    daemon
+        .shutdown_graceful("cont-012 restart 1")
+        .await
+        .expect("stop 1");
+    drop(daemon);
+
+    let (daemon_2, mut client_2) = start_daemon(data.path(), rdv.path()).await;
+    let mut replay_cmd = create_cmd.clone();
+    replay_cmd.request_id = RequestId::from_u128(0xAA0C_9001);
+    let replay_rcpt = client_2
+        .send_command(&replay_cmd)
+        .await
+        .expect("rejeu DraftWorkflowFromIntent");
+    assert_eq!(replay_rcpt, rcpt_v1);
+    assert_eq!(replay_rcpt.new_revision, Revision::new(1));
+
+    let current = get_draft(&mut client_2, &seq, pid, draft_id).await;
+    assert_eq!(current.revision, Revision::new(3));
+    assert_eq!(current.text, text_v3);
+
+    let mut conflict_cmd = create_cmd.clone();
+    conflict_cmd.request_id = RequestId::from_u128(0xAA0C_9002);
+    conflict_cmd.payload.insert(
+        "intent_text".to_owned(),
+        json!("Intention différente sur même command_id"),
+    );
+    let conflict_err = remote_err(client_2.send_command(&conflict_cmd).await);
+    assert_eq!(conflict_err.code, ErrorCode::IdempotencyConflict);
+
+    drop(client_2);
+    daemon_2
+        .shutdown_graceful("cont-012 restart 2")
+        .await
+        .expect("stop 2");
+    drop(daemon_2);
+
+    // Simuler l'expiration/tombstone du reçu après purge Q-12 (transition full -> tombstone).
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .expect("ouverture SQLite read-write");
+    let tombstoned = db
+        .execute(
+            "UPDATE command_receipts
+             SET response_state = 'tombstone', response_json = NULL
+             WHERE command_id = ?1 AND response_state = 'full'",
+            rusqlite::params![create_cmd.command_id.to_string()],
+        )
+        .expect("tombstone reçu");
+    assert_eq!(tombstoned, 1);
+    drop(db);
+
+    let (daemon_3, mut client_3) = start_daemon(data.path(), rdv.path()).await;
+    let mut expired_cmd = create_cmd;
+    expired_cmd.request_id = RequestId::from_u128(0xAA0C_9003);
+    let expired_err = remote_err(client_3.send_command(&expired_cmd).await);
+    assert_eq!(expired_err.code, ErrorCode::ContractViolation);
+    assert_eq!(
+        expired_err.reason_code,
+        Some(ReasonCode::IdempotencyWindowExpired)
+    );
+    let current_after_purge = get_draft(&mut client_3, &seq, pid, draft_id).await;
+    assert_eq!(current_after_purge.revision, Revision::new(3));
+    assert_eq!(current_after_purge.text, text_v3);
+
+    drop(client_3);
+    daemon_3
+        .shutdown_graceful("cont-012 done")
+        .await
+        .expect("stop 3");
+}

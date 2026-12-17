@@ -944,4 +944,72 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
       payload: { draft_id: submittedDraftId },
     });
   });
+
+  it("refuse de présenter une révision ultérieure comme résultat du reçu de création", async () => {
+    const user = userEvent.setup();
+    let commandId = "";
+    let submittedDraftId = "";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: response([{ project_id: projectId, name: "Atlas" }]),
+        ListRuns: response({ items: [], project_id: projectId, coverage: { status: "complete" } }),
+        ListWorkflows: response({ items: [] }),
+        GetCommandReceipt: ({ payload }) => {
+          expect(payload.command_id).toBe(commandId);
+          return Promise.resolve(
+            response({
+              lineage_status: "current",
+              receipt: {
+                receipt_id: reportId,
+                command_id: commandId,
+                aggregate_id: submittedDraftId,
+                accepted_at: "2026-12-04T12:00:00Z",
+                new_revision: 1,
+                operation_id: null,
+                state: "completed",
+                event_cursor: { stream_id: projectId, sequence: 10 },
+                result_ref: `workflow-draft:${submittedDraftId}`,
+              },
+            }),
+          );
+        },
+        GetWorkflowDraft: () =>
+          Promise.resolve(
+            response({
+              project_id: projectId,
+              draft_id: submittedDraftId,
+              revision: 3,
+              text: JSON.stringify({ ...projection, name: "Factures modifiées v3" }),
+            }),
+          ),
+      },
+      commands: {
+        DraftWorkflowFromIntent: ({ aggregate_id, command_id }) => {
+          submittedDraftId = aggregate_id;
+          commandId = command_id;
+          return Promise.reject(
+            Object.assign(new Error("Reçu non reçu"), {
+              code: "OutcomeUnknown",
+              retry_class: "after_reconciliation",
+            }),
+          );
+        },
+      },
+    });
+    render(<WorkflowsSpace transport={transport} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Décrire ce que je veux automatiser/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "Classer des factures par date" }));
+    await user.click(screen.getByRole("button", { name: "Créer le brouillon" }));
+    await user.click(await screen.findByRole("button", { name: /Inspecter le reçu/i }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(
+      alerts.some((el) =>
+        el.textContent.includes("Le brouillon relu ne correspond pas à la révision demandée."),
+      ),
+    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "Continuer vers la vérification" })).toBeNull();
+    expect(transport.commands("DraftWorkflowFromIntent")).toHaveLength(1);
+  });
 });

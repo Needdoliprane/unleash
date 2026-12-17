@@ -136,4 +136,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 
 [Fiche](goals/g0039-astra63-p1-remediation/goal.md)
 
+### g0048-m91-continuite-cont012 — Mandat Actif 91 : Reprise Campagne « Continuité OVPT » (`RES-014` + `CONT-012`) — En cours
+
+[Fiche](goals/g0048-m91-continuite-cont012/goal.md) · [Journal](goals/g0048-m91-continuite-cont012/journal.md)
+
 ## Travaux à venir

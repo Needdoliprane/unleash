@@ -1328,3 +1328,226 @@ fn t_res_014_normalize_replay_after_wal_reopen_and_edit() {
     assert_eq!(snap_after.value.text, cosmetic_text);
     store.shutdown().unwrap();
 }
+
+fn cont_012_intent_request(
+    authority: unleash_domain::AuthorityGeneration,
+    actor: &ActorId,
+    command: u128,
+    text: &str,
+) -> unleash_store::workflow_simulations::DraftWorkflowFromIntentRequest {
+    unleash_store::workflow_simulations::DraftWorkflowFromIntentRequest {
+        command_id: CommandId::from_u128(command),
+        request_id: RequestId::from_u128(command),
+        actor_id: actor.clone(),
+        authority_generation: authority,
+        draft_id: DRAFT.to_string(),
+        project_id: PROJECT,
+        intent_text: "Préparer la clôture mensuelle".to_owned(),
+        initial_text_utf8: text.to_owned(),
+        assumptions: vec!["Exécution chaque lundi".to_owned()],
+        open_questions: vec!["Destinataire final ?".to_owned()],
+    }
+}
+
+fn assert_cont_012_replay(
+    store: &UnleashStore,
+    base: &unleash_store::workflow_simulations::DraftWorkflowFromIntentRequest,
+    first: &unleash_store::workflow_simulations::WorkflowDraftCommit,
+    request_seed: u128,
+    expected_current_rev: u64,
+    expected_current_text: &str,
+) {
+    let mut req = base.clone();
+    req.request_id = RequestId::from_u128(request_seed);
+    let replay = store.draft_workflow_from_intent(req).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt, first.receipt);
+    assert_eq!(replay.draft.revision, Revision::new(1));
+    assert_eq!(replay.draft, first.draft);
+    assert_eq!(replay.assumptions, first.assumptions);
+    assert_eq!(replay.open_questions, first.open_questions);
+    let snap = store
+        .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+        .unwrap();
+    assert_eq!(snap.value.revision, Revision::new(expected_current_rev));
+    assert_eq!(snap.value.text, expected_current_text);
+}
+
+// CONT-012 / REQ-PERSIST-004 / REQ-COMP-010 : rejeu création sur disque après éditions,
+// redémarrages à froid du writer et appels concurrents (42 reprises séquentielles + 4 concurrentes).
+#[test]
+fn t_cont_012_creation_replay_across_disk_restart_and_edits() {
+    use std::sync::Barrier;
+    use unleash_store::workflow_simulations::NormalizeWorkflowDraftRequest;
+    use unleash_testkit::ManualClock;
+
+    let dir = local_test_dir("cont-012-disk-restart").unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let make_config = || {
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.clock = clock.clone();
+        cfg
+    };
+
+    let store = seeded_with_config(make_config());
+    let actor = ActorId::new(OWNER).unwrap();
+    let authority = store.active_authority_generation().unwrap();
+    let initial_text = "{ \"nom\": \"Clôture été\", \"version\": 1 }";
+    let base = cont_012_intent_request(authority, &actor, 0x8120, initial_text);
+    let first = store.draft_workflow_from_intent(base.clone()).unwrap();
+    assert!(!first.replayed);
+    assert_eq!(first.receipt.new_revision, Revision::new(1));
+    assert_eq!(first.draft.updated_at_ms, first.draft.created_at_ms);
+
+    clock.advance_ms(1_500);
+    let norm_req = NormalizeWorkflowDraftRequest {
+        command_id: CommandId::from_u128(0x8121),
+        request_id: RequestId::from_u128(0x8121),
+        actor_id: actor.clone(),
+        authority_generation: authority,
+        draft_id: DRAFT.to_string(),
+        expected_revision: Revision::new(1),
+    };
+    let norm = store.normalize_workflow_draft(norm_req.clone()).unwrap();
+    assert_eq!(norm.draft.revision, Revision::new(2));
+    store.shutdown().unwrap();
+
+    let store = UnleashStore::open(make_config()).unwrap();
+    let revisions = [
+        (
+            3_u64,
+            0x8122_u128,
+            "{\"nom\":\"Clôture été\",\"version\":2}",
+        ),
+        (
+            4_u64,
+            0x8123_u128,
+            "{\"nom\":\"Clôture été\",\"version\":9}",
+        ),
+        (5_u64, 0x8124_u128, initial_text),
+    ];
+    let mut seed = 0x8200_u128;
+    for (rev, cmd, text) in revisions {
+        clock.advance_ms(2_000);
+        save_workflow_draft_text(&store, &actor, cmd, Revision::new(rev - 1), text);
+        for _ in 0..14 {
+            seed += 1;
+            assert_cont_012_replay(&store, &base, &first, seed, rev, text);
+        }
+        if rev == 3 {
+            let mut norm_replay = norm_req.clone();
+            norm_replay.request_id = RequestId::from_u128(0x8125);
+            assert!(matches!(
+                store.normalize_workflow_draft(norm_replay),
+                Err(StoreError::EvidenceUnavailable(_))
+            ));
+        }
+    }
+    store.shutdown().unwrap();
+
+    let store = Arc::new(UnleashStore::open(make_config()).unwrap());
+    let mut conflict = base.clone();
+    conflict.request_id = RequestId::from_u128(0x8126);
+    conflict.initial_text_utf8 = "{\"nom\":\"altéré\"}".to_owned();
+    assert!(matches!(
+        store.draft_workflow_from_intent(conflict),
+        Err(StoreError::IdempotencyConflict { command_id }) if command_id == base.command_id
+    ));
+
+    let barrier = Arc::new(Barrier::new(4));
+    std::thread::scope(|scope| {
+        for idx in 0..4_u128 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let req = &base;
+            let orig = &first;
+            scope.spawn(move || {
+                b.wait();
+                assert_cont_012_replay(&s, req, orig, 0x8300 + idx, 5, initial_text);
+            });
+        }
+    });
+    Arc::into_inner(store).unwrap().shutdown().unwrap();
+}
+
+// CONT-012 / REQ-PERSIST-004 / REQ-REC-010 : rejeu création après purge des événements puis
+// expiration/tombstone du reçu de commande (redémarrages à froid du writer inclus).
+#[test]
+fn t_cont_012_creation_replay_across_history_and_retention_purge() {
+    use std::time::Duration;
+    use unleash_domain::TimestampMs;
+    use unleash_store::RetentionPurgeRequest;
+    use unleash_testkit::ManualClock;
+
+    let dir = local_test_dir("cont-012-purge").unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let make_config = || {
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.clock = clock.clone();
+        cfg
+    };
+
+    let store = seeded_with_config(make_config());
+    let actor = ActorId::new(OWNER).unwrap();
+    let authority = store.active_authority_generation().unwrap();
+    let base = cont_012_intent_request(authority, &actor, 0x8140, "{ \"k\": 1 }");
+    let first = store.draft_workflow_from_intent(base.clone()).unwrap();
+    clock.advance_ms(1_000);
+    let updated = "{\"k\":2,\"etat\":\"courant\"}";
+    save_workflow_draft_text(&store, &actor, 0x8141, Revision::new(1), updated);
+
+    // 1. Purge historique (events >= 7 j tombstonés, reçu encore complet).
+    clock.advance(Duration::from_secs(8 * 86_400));
+    let purge_stats = store
+        .purge_history(TimestampMs::new(clock.utc_ms()))
+        .unwrap();
+    assert!(purge_stats.wal_truncated && purge_stats.affected_rows >= 1);
+    let ev_state: String = store
+        .read_snapshot({
+            let rid = first.receipt.receipt_id.to_string();
+            move |conn, _| {
+                conn.query_row(
+                    "SELECT payload_state FROM events WHERE causation_receipt_id = ?1 LIMIT 1",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from_rusqlite)
+            }
+        })
+        .unwrap();
+    assert_eq!(ev_state, "tombstone");
+    store.shutdown().unwrap();
+
+    let store = UnleashStore::open(make_config()).unwrap();
+    assert_cont_012_replay(&store, &base, &first, 0x8142, 2, updated);
+
+    // 2. Purge de rétention Q-12 (reçu expiré -> tombstone, aucun doublon ni lecture rev 2).
+    clock.advance(Duration::from_secs(400 * 86_400));
+    let retention = store
+        .execute_retention_purge(RetentionPurgeRequest {
+            scope_kind: "user".to_owned(),
+            scope_id: "default".to_owned(),
+            requested_by_actor: OWNER.to_owned(),
+            reason: "cont-012 retention purge proof".to_owned(),
+            older_than_override_ms: None,
+            is_automatic_sweep: false,
+        })
+        .unwrap();
+    assert!(retention.receipts_tombstoned_count >= 1);
+    store.shutdown().unwrap();
+
+    let store = UnleashStore::open(make_config()).unwrap();
+    let mut expired = base.clone();
+    expired.request_id = RequestId::from_u128(0x8143);
+    assert!(matches!(
+        store.draft_workflow_from_intent(expired),
+        Err(StoreError::IdempotencyWindowExpired { command_id, receipt_id })
+            if command_id == base.command_id && receipt_id == first.receipt.receipt_id
+    ));
+    let snap = store
+        .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+        .unwrap();
+    assert_eq!(snap.value.revision, Revision::new(2));
+    assert_eq!(snap.value.text, updated);
+    store.shutdown().unwrap();
+}
