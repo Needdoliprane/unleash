@@ -53,8 +53,9 @@ test.describe("M132 Scénario 03 — Workflows Complexes à la Main & Progressio
       "03-workflows-complexes-a-la-main-et-progression-fluide",
     );
     const operator = loadHandoffUser(profile, "unleash", "unleash-operator");
-    const wfSimpleName = `e2e-${session.runId}-wf-5-etapes`;
-    const wfComplexName = `e2e-${session.runId}-wf-15-etapes`;
+    const uniqueTag = Date.now().toString(36).slice(-4);
+    const wfSimpleName = `e2e-${session.runId}-${uniqueTag}-wf-5-etapes`;
+    const wfComplexName = `e2e-${session.runId}-${uniqueTag}-wf-15-etapes`;
 
     const { page } = await session.openBrowserContext(browser);
 
@@ -84,11 +85,10 @@ test.describe("M132 Scénario 03 — Workflows Complexes à la Main & Progressio
     }
     const wfNameInput = page
       .getByTestId("workflow-wizard-modal")
-      .locator('input[type="text"]')
+      .getByLabel("Nom du workflow")
       .first();
-    if (await wfNameInput.isVisible({ timeout: 5_000 }).catch(() => false)) {
-      await wfNameInput.fill(wfSimpleName);
-    }
+    await expect(wfNameInput).toBeVisible({ timeout: 5_000 });
+    await wfNameInput.fill(wfSimpleName);
     await humanPause(page, 900);
 
     const saveWizardResp = page

@@ -143,23 +143,62 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
     let chaosProof: Record<string, unknown> = { mode: "none" };
 
     if (profile.campaign === "dev-airgap" && profile.localLlmNamespace) {
-      // Arrêt temporaire réel de ovtp-local-llm sur DEV Airgap -> preuve 503/échec propre + 0 repli cloud -> rétablissement !
+      // Arrêt temporaire réel de ovtp-local-llm sur DEV Airgap -> vraie tentative Chat Nemotron échouée proprement + 0 repli cloud -> rétablissement !
+      let outageChatFailedCleanly = false;
       try {
         runKubectl(profile, ["-n", profile.localLlmNamespace, "scale", "deploy", "local-llm", "--replicas=0"]);
-        await page.waitForTimeout(4_000);
+        // Attendre que le pod local-llm soit effectivement terminé
+        runKubectl(
+          profile,
+          ["-n", profile.localLlmNamespace, "wait", "--for=delete", "pod", "-l", "app=local-llm", "--timeout=60s"],
+          true,
+        );
+        await page.waitForTimeout(2_000);
 
-        // Tenter une sonde sur Nemotron dans Paramètres -> doit échouer proprement sans aucun appel externe
+        // Vérifier d'abord dans Paramètres que carte + tiroir affichent Auto-hébergé privé (0 mention cloud)
         await navigateSpace(page, /Paramètres/i);
-        const testBtn = page.getByRole("button", { name: /Tester .*Nemotron|Reprendre .*Nemotron/i }).first();
-        if (await testBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
-          await testBtn.click();
-          await humanPause(page, 3000);
+        const detailBtn = page.locator('[data-testid^="provider-profile-actions-"]').first();
+        if (await detailBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
+          await detailBtn.click();
+          const detailsMenuItem = page.getByRole("menuitem", { name: /^Détails$/i }).first();
+          if (await detailsMenuItem.isVisible({ timeout: 4_000 }).catch(() => false)) {
+            await detailsMenuItem.click();
+            await humanPause(page, 900);
+          }
         }
+        await expect(page.getByText(/cloud possible/i)).toHaveCount(0);
+
+        // Envoyer une vraie question dans Poser une question pendant que ovtp-local-llm est arrêté -> échec propre sans repli cloud !
+        await navigateSpace(page, /Discussion|Chat/i);
+        const composer = page
+          .locator('#space-panel-chat [data-testid="chat-composer-input"]')
+          .or(page.getByPlaceholder(/Écrivez votre question/i));
+        await expect(composer.first()).toBeVisible({ timeout: 10_000 });
+        await composer.first().fill(`[${session.runId}] Test panne réelle ovtp-local-llm (replicas=0)`);
+        const sendBtn = page
+          .locator('#space-panel-chat [data-testid="chat-composer-send"]')
+          .or(page.locator("#space-panel-chat").getByRole("button", { name: /Envoyer/i }).first());
+        await expect(sendBtn.first()).toBeEnabled({ timeout: 5_000 });
+        await sendBtn.first().click();
+
+        // Attendre l'état d'échec/outcome_unknown propre retourné par unleashd (connexion refusée vers ovtp-local-llm:8443)
+        const failureText = page
+          .getByText(/Résultat de génération inconnu|n’a pas terminé cette génération|n’a pas pu être produite/i)
+          .first();
+        await expect(failureText).toBeVisible({ timeout: 45_000 });
+        outageChatFailedCleanly = true;
+        await humanPause(page, 1400);
         await session.captureStep(
           "06-chaos-local-llm-down-no-cloud-fallback",
-          "Chaos DEV Airgap : ovtp-local-llm arrêté (0 repli cloud, erreur propre)",
+          "Chaos DEV Airgap : ovtp-local-llm arrêté -> échec Chat propre, 0 repli cloud",
         );
-        chaosProof = { mode: "dev-airgap-local-llm-outage", scaledDownToZero: true, restored: false };
+        chaosProof = {
+          mode: "dev-airgap-local-llm-outage",
+          scaledDownToZero: true,
+          realInferenceAttemptedWhileDown: true,
+          outageChatFailedCleanly,
+          restored: false,
+        };
       } finally {
         runKubectl(profile, ["-n", profile.localLlmNamespace, "scale", "deploy", "local-llm", "--replicas=1"]);
         runKubectl(profile, [
