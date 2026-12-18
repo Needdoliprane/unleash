@@ -2591,7 +2591,20 @@
                     "$ref": "urn:ovpt:unleash:ipc-command:2#/$defs/set_provider_profile/properties/locality",
                     "description": "Contrainte de localité déclarée pour la version listée."
                   },
-                  "qualification": { "const": "required" }
+                  "placement_class": {
+                    "enum": ["local_loopback", "self_hosted_private", "external_cloud"],
+                    "description": "Classe de placement explicitement déclarée pour le profil (ADR-28)."
+                  },
+                  "qualification": { "const": "required" },
+                  "subject_status": {
+                    "enum": ["revoked", "suspended"],
+                    "description": "Statut de gouvernance optionnel du profil."
+                  },
+                  "extra_headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "En-têtes non secrets déclarés sur le profil."
+                  }
                 }
               }
             }

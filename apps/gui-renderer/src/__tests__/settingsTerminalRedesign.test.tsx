@@ -357,7 +357,8 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
     expect(screen.queryByText("Prêt")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
+    await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Ajouter un profil local" }));
     const provider = screen.getByRole("combobox", { name: "Fournisseur" });
     const endpoint = screen.getByLabelText("Adresse du serveur");
     expect(endpoint).toHaveValue("http://127.0.0.1:11434");
@@ -412,7 +413,8 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
       );
       transport.hold("GetProviderProfile");
       const { container } = render(<SettingsSpace transport={transport} />);
-      await user.click(screen.getByRole("button", { name: "Ajouter un profil cloud" }));
+      await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Ajouter un profil cloud" }));
       expect(container.querySelector('input[type="password"]')).toBeNull();
 
       const date = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);

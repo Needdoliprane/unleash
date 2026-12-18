@@ -116,9 +116,9 @@ export function WorkflowRunFlowChart({
   const progressPercent = isTerminalSuccess
     ? 100
     : hasLiveSteps
-      ? Math.round((completedLiveSteps / Math.max(1, totalLiveSteps)) * 100)
+      ? Math.min(95, Math.round((completedLiveSteps / Math.max(1, totalLiveSteps)) * 100))
       : hasBatch
-        ? Math.round((completed / Math.max(1, batchTotal)) * 100)
+        ? Math.min(95, Math.round((completed / Math.max(1, batchTotal)) * 100))
         : currentIdx === 1
           ? 50
           : 0;

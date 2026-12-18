@@ -81,3 +81,75 @@
 .provider-tls-section {
   margin-block: var(--space-3);
 }
+
+/* Overflow action menu (WAI-ARIA Menu via react-aria-components) */
+.ui-overflow-trigger {
+  min-width: 34px;
+  padding-inline: var(--space-2);
+}
+
+.ui-overflow-popover {
+  min-width: 210px;
+  max-width: min(88vw, 280px);
+  padding: 5px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel, 10px);
+  background: var(--surface-elevated, var(--color-surface));
+  box-shadow: var(--shadow-overlay, 0 8px 24px rgb(0 0 0 / 0.12));
+  z-index: 60;
+}
+
+[data-theme="dark"] .ui-overflow-popover {
+  box-shadow: none;
+}
+
+.ui-overflow-menu {
+  display: grid;
+  gap: 2px;
+  outline: none;
+}
+
+.ui-overflow-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-control, 7px);
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  line-height: 1.3;
+  cursor: pointer;
+  outline: none;
+}
+
+.ui-overflow-item[data-hovered],
+.ui-overflow-item[data-focused] {
+  background: var(--color-surface-subtle);
+}
+
+.ui-overflow-item[data-focus-visible] {
+  outline: 2px solid var(--ovpt-focus, var(--color-focus-ring));
+  outline-offset: -2px;
+}
+
+.ui-overflow-item[data-destructive="true"] {
+  color: var(--color-danger);
+}
+
+.ui-overflow-item[data-disabled] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ui-overflow-item-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ui-overflow-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-border);
+}

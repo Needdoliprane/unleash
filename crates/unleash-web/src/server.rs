@@ -1214,11 +1214,40 @@ fn build_auth_status_with_workspaces(
         capabilities: WebCapabilities {
             secret_write_only: state.config.allow_web_secret_write_only && !read_only,
             remote_oauth: false,
+            local_only_enforced: resolve_local_only_enforced(),
         },
         persistent_workspace,
         scribe_public_url,
         data_workspace_scope,
     }
+}
+
+fn is_local_only_enforced_from(
+    ovpt_stack: Option<&str>,
+    allow_external: Option<&str>,
+    egress_cloud_allowed: Option<&str>,
+) -> bool {
+    let airgap_stack = ovpt_stack.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("airgap"));
+    let flag_false = |raw: Option<&str>| {
+        raw.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
+    };
+    airgap_stack || flag_false(allow_external) || flag_false(egress_cloud_allowed)
+}
+
+fn resolve_local_only_enforced() -> bool {
+    let ovpt_stack = std::env::var("OVPT_STACK").ok();
+    let allow_external = std::env::var("AIFM_ALLOW_EXTERNAL").ok();
+    let egress_cloud_allowed = std::env::var("AIFM_EGRESS_CLOUD_ALLOWED").ok();
+    is_local_only_enforced_from(
+        ovpt_stack.as_deref(),
+        allow_external.as_deref(),
+        egress_cloud_allowed.as_deref(),
+    )
 }
 
 fn humanize_workspace_slug(slug: &str) -> String {
@@ -2875,6 +2904,22 @@ mod tests {
             .await
             .expect("server task exits")
             .expect("no panic");
+    }
+
+    #[test]
+    fn m132_local_only_enforced_detects_airgap_env_flags() {
+        assert!(!is_local_only_enforced_from(None, None, None));
+        assert!(!is_local_only_enforced_from(
+            Some("cloud"),
+            Some("true"),
+            Some("true")
+        ));
+        assert!(is_local_only_enforced_from(Some("airgap"), None, None));
+        assert!(is_local_only_enforced_from(Some("AIRGAP"), None, None));
+        assert!(is_local_only_enforced_from(None, Some("false"), None));
+        assert!(is_local_only_enforced_from(None, Some("0"), None));
+        assert!(is_local_only_enforced_from(None, None, Some("false")));
+        assert!(is_local_only_enforced_from(None, None, Some("no")));
     }
 
     #[test]

@@ -102,8 +102,8 @@ export function PersistentWorkspaceBanner({
           <span>
             {workspace.c14_relay_configured
               ? workspace.model_profile_id
-                ? `Relais AIFM C14 · ${workspace.model_profile_id}`
-                : "Relais AIFM C14"
+                ? `Relais IA AIFM · ${workspace.model_profile_id}`
+                : "Relais IA AIFM"
               : "Modèles organisation"}
           </span>
         </span>

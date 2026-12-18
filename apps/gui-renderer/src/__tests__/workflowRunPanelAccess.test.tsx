@@ -103,7 +103,7 @@ it("V2-40 place préparation et consultation avant les titres longs et le détai
 it("V2-40 garde les actions repliables disponibles dans un projet sans run", async () => {
   const transport = setup({ empty: true });
   const user = userEvent.setup();
-  await screen.findByText("Aucun run sur cette page.");
+  await screen.findByText("Aucune exécution sur cette page.");
   const summary = screen.getByText("Préparer une exécution", { exact: true });
   await user.click(summary);
   expect(summary.closest("details")).toHaveAttribute("open");

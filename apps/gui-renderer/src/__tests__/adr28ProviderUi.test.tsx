@@ -385,7 +385,8 @@ describe("ADR-28 — badges de placement, TLS et sondes dans ProviderProfilesPan
     expect(screen.getByText("CA privée + mTLS")).toBeVisible();
     expect(await screen.findByText(/certificat CA privé/)).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: "Détails de Qwen/Qwen3-32B" }));
+    await user.click(screen.getByRole("button", { name: "Actions pour Qwen/Qwen3-32B" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Détails" }));
     expect(
       await screen.findByRole("button", { name: "Choisir un mandat de connexion" }),
     ).toBeVisible();

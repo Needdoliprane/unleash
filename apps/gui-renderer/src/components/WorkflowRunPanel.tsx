@@ -992,16 +992,15 @@ function WorkflowRunList({
           compact
           icon={<GitBranch size={18} strokeWidth={1.75} />}
           title={
-            showActive ? "Aucune exécution active sur cette page." : "Aucun run sur cette page."
+            showActive
+              ? "Aucune exécution active sur cette page."
+              : "Aucune exécution sur cette page."
           }
           description="Décrivez un workflow à automatiser ou lancez une procédure préparée pour suivre ses étapes ici."
           {...(onCreateWorkflow
             ? {
                 action: (
-                  <Button
-                    className="control-button control-button-primary"
-                    onPress={onCreateWorkflow}
-                  >
+                  <Button className="control-button" onPress={onCreateWorkflow}>
                     Créer un workflow guidé
                   </Button>
                 ),

@@ -1050,7 +1050,7 @@ export function App({
       allowLocalApiKeys,
       hasNativeSecretChannel: Boolean(transport.completeNativeSecretImport),
       hasAifmConfigured: Boolean(persistentWorkspace?.c14_relay_configured),
-      localOnlyEnforced: false,
+      localOnlyEnforced: webAuthStatus?.capabilities.local_only_enforced === true,
       sseConnected: !transportDisconnectDetected && connectionState === "connected",
       openProviderWizard,
       openWorkflowWizard,

@@ -2,6 +2,7 @@
 
 import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import type { ProviderProfileRow } from "../../ipc/providerProfileViews";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import { estimateModelUsdPerMillion } from "../ui/modelCatalog";
 import { resolveSovereigntyTier } from "../ui/PlacementBadge";
 import { ChartFrame } from "./ChartFrame";
@@ -32,6 +33,7 @@ const REFERENCE_COMPARISON: readonly CostRow[] = [
 
 function compactModelChartLabel(modelId: string): string {
   const lower = modelId.toLowerCase();
+  if (lower.includes("nemotron-3.5")) return "Nemotron 3.5";
   if (lower.startsWith("claude-haiku-4-5")) return "Haiku 4.5";
   if (lower.startsWith("claude-haiku")) return "Claude Haiku";
   if (lower.startsWith("qwen2.5-coder")) return "Qwen2.5 Coder";
@@ -45,6 +47,8 @@ export function ModelCostComparisonChart({
   readonly profiles?: readonly ProviderProfileRow[];
 }) {
   const animate = !prefersReducedMotion();
+  const runtime = useRuntimeContext();
+  const localOnly = runtime.localOnlyEnforced;
 
   const activeProfiles = profiles.filter((p) => p.subjectStatus !== "revoked");
   const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
@@ -63,8 +67,10 @@ export function ModelCostComparisonChart({
     profileRows.length > 0 && profileRows.every((r) => r.inputUsd === 0 && r.outputUsd === 0);
   const rows: CostRow[] =
     profileRows.length === 0
-      ? [...REFERENCE_COMPARISON]
-      : allLocalZero
+      ? localOnly
+        ? [{ model: "Modèle local", inputUsd: 0, outputUsd: 0, tier: "local" }]
+        : [...REFERENCE_COMPARISON]
+      : allLocalZero && !localOnly
         ? [...profileRows.slice(0, 3), ...CLOUD_REFERENCE_BARS]
         : profileRows;
 
@@ -87,10 +93,14 @@ export function ModelCostComparisonChart({
             </strong>
             <span className="ui-chart-metric-unit">
               {allLocalZero
-                ? "en local vs modèles cloud de référence"
+                ? localOnly
+                  ? "sans frais API cloud (mode souverain)"
+                  : "en local vs modèles cloud de référence"
                 : profileRows.length > 0
                   ? "modèles locaux ou internes sans frais API"
-                  : "en local (références cloud affichées)"}
+                  : localOnly
+                    ? "en local (mode souverain)"
+                    : "en local (références cloud affichées)"}
             </span>
           </div>
         </div>

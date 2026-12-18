@@ -190,7 +190,8 @@ describe("F-05 actions directes des profils", () => {
     const profiles = within(await screen.findByRole("list", { name: "Profils configurés" }));
     expect(await profiles.findByText("Sonde refusée")).toBeVisible();
     expect(profiles.getByText(explanation)).toBeVisible();
-    await user.click(profiles.getByRole("button", { name: "Détails de Fixture locale" }));
+    await user.click(profiles.getByRole("button", { name: "Actions pour Fixture locale" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Détails" }));
 
     const latestProbe = within(await screen.findByRole("region", { name: "Dernière sonde" }));
     expect(await latestProbe.findByText(explanation)).toBeVisible();

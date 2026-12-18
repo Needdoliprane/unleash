@@ -196,9 +196,7 @@ describe("Mandat 42 — Mode Workspace Persistant Confiné (AI-Guard / AIFM)", (
     expect(screen.getByTestId("persistent-workspace-guard-pill")).toHaveTextContent(
       "GuardPort v1.1 actif",
     );
-    expect(screen.getByTestId("persistent-workspace-c14-pill")).toHaveTextContent(
-      "Relais AIFM C14",
-    );
+    expect(screen.getByTestId("persistent-workspace-c14-pill")).toHaveTextContent("Relais IA AIFM");
     const link = screen.getByTestId("persistent-workspace-return-link");
     expect(link).toHaveAttribute("href", "https://hector.qa.k8s.home.arpa/workspaces");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
