@@ -171,13 +171,6 @@ pub(crate) fn budget_proposal(
             pricing_version: context.profile_version_ref.clone(),
         });
     }
-    if !accounts.iter().any(|a| a.1 == "global")
-        || context.project_id.is_some() && !accounts.iter().any(|a| a.1 == "project")
-    {
-        return Err(StoreError::BudgetExhausted {
-            account_id: "required_conversation_budget".into(),
-        });
-    }
     let input_bytes = unleash_protocol::canonicalize_to_vec(&context.messages)?.len() as u128;
     let rate = [
         Some(input),
@@ -194,6 +187,14 @@ pub(crate) fn budget_proposal(
     let max_micros = MicrosAmount::new(
         u64::try_from(amount).map_err(|_| invalid("conversation_budget_overflow"))?,
     );
+    if !accounts.iter().any(|a| a.1 == "global")
+        || (requires_project_budget_account(context.project_id, max_micros)
+            && !accounts.iter().any(|a| a.1 == "project"))
+    {
+        return Err(StoreError::BudgetExhausted {
+            account_id: "required_conversation_budget".into(),
+        });
+    }
     if context
         .source_policy
         .as_ref()
@@ -309,6 +310,13 @@ pub(crate) fn on_admitted(
     Ok(())
 }
 
+const fn requires_project_budget_account(
+    project_id: Option<unleash_domain::ProjectId>,
+    max_micros: MicrosAmount,
+) -> bool {
+    project_id.is_some() && max_micros.as_u64() > 0
+}
+
 fn integer(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("integer_overflow"))
 }
@@ -370,5 +378,28 @@ impl crate::UnleashStore {
             };
             Ok((admitted,report))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requires_project_budget_account;
+    use unleash_domain::{MicrosAmount, ProjectId};
+
+    #[test]
+    fn zero_cost_project_chat_does_not_require_separate_project_budget() {
+        let project = ProjectId::from_u128(0x132);
+        assert!(!requires_project_budget_account(
+            Some(project),
+            MicrosAmount::new(0)
+        ));
+        assert!(requires_project_budget_account(
+            Some(project),
+            MicrosAmount::new(1)
+        ));
+        assert!(!requires_project_budget_account(
+            None,
+            MicrosAmount::new(500)
+        ));
     }
 }

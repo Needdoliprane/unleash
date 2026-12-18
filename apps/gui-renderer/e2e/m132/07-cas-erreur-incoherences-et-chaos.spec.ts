@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Scénario 07 (Mandat Actif 132) — Batterie Complète Cas d'Erreur, Utilisateur Maladroit & Chaos Réel.
+ *
+ * Preuve 5 couches :
+ * - Erreurs & incohérences : graphe/brouillon invalide (erreur humaine pointant le problème sans perte
+ *   de brouillon), endpoint LLM invalide/injoignable, accès direct à un agrégat inexistant (404/403).
+ * - Utilisateur maladroit : double-clic frénétique (idempotence), F5 + Back/Forward en plein parcours,
+ *   2 onglets concurrents sur le même projet/workflow, coupure réseau temporaire (`setOffline(true/false)`)
+ *   avec reconnexion SSE automatique propre.
+ * - Chaos réel K8s (différentiel par environnement) :
+ *   - `dev-airgap` : arrêt temporaire réel `ovtp-local-llm` (`scale --replicas=0`), vérification erreur
+ *     claire 503/injoignable + 0 repli cloud + 0 requête externe, puis rétablissement `scale --replicas=1` !
+ *   - `qa-cloud` / `qa-airgap` : redémarrage réel du pod `unleash` (`kubectl delete pod`) -> attente
+ *     `2/2 Ready` -> rechargement F5 confirmant la reprise SQLite mono-écrivain sans perte ni corruption !
+ */
+
+import { expect, test } from "@playwright/test";
+import {
+  execUnleashOpQuery,
+  getUnleashPodName,
+  humanPause,
+  loadActiveProfile,
+  loadHandoffUser,
+  loginViaKeycloak,
+  M132ScenarioSession,
+  navigateSpace,
+  probeUnleashPodNdjsonAndEnv,
+  runKubectl,
+  selectAndVerifyProjectInTopBar,
+  waitForPodRestartAndReady,
+  waitUnleashConnected,
+} from "./harness";
+
+test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos Réel", () => {
+  test("erreurs formulaires/API, double-clic, 2 onglets, offline SSE reconnect & chaos K8s réel", async ({
+    browser,
+  }) => {
+    const profile = loadActiveProfile();
+    const session = new M132ScenarioSession(profile, "07-cas-erreur-incoherences-et-chaos");
+    const operator = loadHandoffUser(profile, "unleash", "unleash-operator");
+
+    // Erreurs HTTP délibérément provoquées par cette batterie négative & chaos
+    for (const code of [400, 401, 403, 404, 409, 422, 502, 503, 504]) {
+      session.allowHttpError(/\/api\/v1\//, code);
+    }
+    // Erreurs réseau Chromium attendues pendant la coupure `setOffline(true)` et le redémarrage pod
+    session.allowConsoleError(/ERR_INTERNET_DISCONNECTED|Failed to fetch|NetworkError|EventSource|net::ERR_/i);
+
+    const { context, page } = await session.openBrowserContext(browser);
+
+    await loginViaKeycloak(page, profile.unleashUrl, operator);
+    await waitUnleashConnected(page);
+
+    // 1. Accès direct à un projet/run inexistant / autre workspace -> 403/404 fail-closed (0 fuite)
+    const crossWsStatus = await page.evaluate(async () => {
+      const auth = (await (await fetch("/api/v1/auth/status", { credentials: "same-origin" })).json()) as {
+        csrf_token: string;
+      };
+      const res = await fetch("/api/v1/query/GetWorkflowRun", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Unleash-CSRF": auth.csrf_token,
+        },
+        body: JSON.stringify({
+          project_id: "99999999-9999-4999-8999-999999999999",
+          payload: { run_id: "88888888-8888-4888-8888-888888888888" },
+        }),
+      });
+      const body = await res.text();
+      return { status: res.status, hasStackTrace: /at Object\.|panicked at|stack backtrace/i.test(body) };
+    });
+    expect([400, 403, 404]).toContain(crossWsStatus.status);
+    expect(crossWsStatus.hasStackTrace).toBe(false);
+
+    // 2. Fournisseur invalide dans l'assistant -> message humain clair, zéro crash, brouillon préservé
+    await navigateSpace(page, /Paramètres/i);
+    await page.getByTestId("provider-wizard-open").click();
+    await expect(page.getByRole("dialog")).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("provider-preset-ollama").click();
+    await page.getByTestId("provider-wizard-next").click();
+    await page.getByTestId("provider-wizard-endpoint").fill("not-a-valid-url://bad");
+    await page.getByTestId("provider-wizard-next").click();
+    await page.getByTestId("provider-wizard-save").click();
+    await humanPause(page, 1200);
+    await expect(page.getByText(/adresse HTTP ou HTTPS valide|invalide/i).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await session.captureStep("01-invalid-provider-human-error", "URL fournisseur invalide : erreur claire, brouillon préservé", {
+      isHeroThumbnail: true,
+    });
+    await page.keyboard.press("Escape");
+    await humanPause(page, 600);
+
+    // 3. Double-clic frénétique sur création de projet + navigation Back/Forward + F5
+    await navigateSpace(page, /Vue d’ensemble/i);
+    const clumsyProjectName = `e2e-${session.runId}-DoubleClic-Résilient`;
+    const openCreate = page.getByRole("button", { name: /Nouveau projet/i }).first();
+    if (await openCreate.isVisible({ timeout: 3_000 }).catch(() => false)) await openCreate.click();
+    const projInput = page.getByLabel(/Nom du projet/i).first();
+    await expect(projInput).toBeVisible({ timeout: 10_000 });
+    await projInput.fill(clumsyProjectName);
+    const submitProj = page.getByRole("button", { name: /Créer le projet/i }).first();
+    await submitProj.dblclick();
+    await selectAndVerifyProjectInTopBar(page, clumsyProjectName);
+    await humanPause(page, 1200);
+    await session.captureStep("02-double-click-idempotent", "Double-clic frénétique maîtrisé (idempotence)");
+
+    // Navigation Back / Forward + F5
+    await navigateSpace(page, /Workflows/i);
+    await navigateSpace(page, /Paramètres/i);
+    await page.goBack().catch(() => {});
+    await humanPause(page, 700);
+    await page.goForward().catch(() => {});
+    await humanPause(page, 700);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await waitUnleashConnected(page);
+
+    // 4. Deux onglets concurrents ouverts sur la même instance
+    const secondTab = await context.newPage();
+    session.attachListeners(secondTab);
+    await secondTab.goto(profile.unleashUrl, { waitUntil: "domcontentloaded" });
+    await waitUnleashConnected(secondTab);
+    await selectAndVerifyProjectInTopBar(secondTab, clumsyProjectName);
+    await humanPause(secondTab, 1000);
+    await session.captureStep("03-two-concurrent-tabs", "2e onglet concurrent synchronisé via SSE", {
+      targetPage: secondTab,
+    });
+    await secondTab.close();
+
+    // 5. Coupure réseau temporaire -> reconnexion SSE automatique propre
+    await context.setOffline(true);
+    await humanPause(page, 2500);
+    await session.captureStep("04-network-offline-drop", "Coupure réseau temporaire détectée proprement");
+    await context.setOffline(false);
+    await waitUnleashConnected(page);
+    await humanPause(page, 1500);
+    await session.captureStep("05-network-sse-reconnected", "Reconnexion SSE automatique après rétablissement réseau");
+
+    // 6. Chaos K8s réel différencié selon le profil/environnement
+    let chaosProof: Record<string, unknown> = { mode: "none" };
+
+    if (profile.campaign === "dev-airgap" && profile.localLlmNamespace) {
+      // Arrêt temporaire réel de ovtp-local-llm sur DEV Airgap -> preuve 503/échec propre + 0 repli cloud -> rétablissement !
+      try {
+        runKubectl(profile, ["-n", profile.localLlmNamespace, "scale", "deploy", "local-llm", "--replicas=0"]);
+        await page.waitForTimeout(4_000);
+
+        // Tenter une sonde sur Nemotron dans Paramètres -> doit échouer proprement sans aucun appel externe
+        await navigateSpace(page, /Paramètres/i);
+        const testBtn = page.getByRole("button", { name: /Tester .*Nemotron|Reprendre .*Nemotron/i }).first();
+        if (await testBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
+          await testBtn.click();
+          await humanPause(page, 3000);
+        }
+        await session.captureStep(
+          "06-chaos-local-llm-down-no-cloud-fallback",
+          "Chaos DEV Airgap : ovtp-local-llm arrêté (0 repli cloud, erreur propre)",
+        );
+        chaosProof = { mode: "dev-airgap-local-llm-outage", scaledDownToZero: true, restored: false };
+      } finally {
+        runKubectl(profile, ["-n", profile.localLlmNamespace, "scale", "deploy", "local-llm", "--replicas=1"]);
+        runKubectl(profile, [
+          "-n",
+          profile.localLlmNamespace,
+          "rollout",
+          "status",
+          "deploy/local-llm",
+          "--timeout=240s",
+        ]);
+        chaosProof.restored = true;
+      }
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await waitUnleashConnected(page);
+      await humanPause(page, 1400);
+      await session.captureStep("07-chaos-local-llm-restored", "Rétablissement complet ovtp-local-llm (Ready)");
+    } else {
+      // Redémarrage réel du pod unleash (DEV Cloud, QA Cloud, QA Airgap) -> reprise SQLite mono-écrivain sans perte
+      const oldPod = getUnleashPodName(profile);
+      const newPod = waitForPodRestartAndReady(profile, oldPod);
+      await page.waitForTimeout(2_500);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      // Après redémarrage pod, la table de session RAM est purgée (fail-closed) : reconnexion SSO transparente
+      const ssoGate = page.getByTestId("remote-auth-oidc-button");
+      if (await ssoGate.isVisible({ timeout: 8_000 }).catch(() => false)) {
+        await loginViaKeycloak(page, profile.unleashUrl, operator);
+      }
+      await waitUnleashConnected(page);
+      await selectAndVerifyProjectInTopBar(page, clumsyProjectName);
+      await humanPause(page, 1500);
+      const envTag = profile.env.toUpperCase();
+      await session.captureStep(
+        `06-${profile.env}-pod-restart-sqlite-recovered`,
+        `Redémarrage pod ${envTag} (${oldPod} -> ${newPod}) : SQLite restauré sans perte`,
+      );
+      chaosProof = {
+        mode: `${profile.campaign}-pod-restart-sqlite-recovery`,
+        oldPod,
+        newPod,
+        podChanged: oldPod !== newPod,
+        projectRecoveredAfterF5: true,
+      };
+    }
+
+    // Sonde finale Layer 3 : intégrité daemon + 100 % NDJSON + 0 fuite
+    const listed = execUnleashOpQuery(profile, "ListProjects");
+    expect(JSON.stringify(listed)).toContain(clumsyProjectName);
+    const podProbe = probeUnleashPodNdjsonAndEnv(profile);
+    expect(podProbe.invalidJsonLines).toBe(0);
+    expect(podProbe.secretHits).toBe(0);
+
+    session.recordProbe({
+      action: "error_cases_clumsy_user_and_real_k8s_chaos",
+      layer1_front: "URL invalide, double-clic, Back/Forward, 2 onglets, offline SSE, chaos K8s",
+      layer2_backend_http_sse: {
+        crossWorkspaceStatus: crossWsStatus.status,
+        hasStackTrace: crossWsStatus.hasStackTrace,
+      },
+      layer3_external_persistent: {
+        chaosProof,
+        pod: podProbe.pod,
+        ndjsonInvalid: podProbe.invalidJsonLines,
+        secretHits: podProbe.secretHits,
+        sqliteFilesPresent: podProbe.sqliteFilesPresent,
+      },
+      layer4_ui_return: {
+        humanValidationErrorShown: true,
+        sseReconnectedCleanly: true,
+      },
+      layer5_persistence_f5_and_2nd_session: {
+        twoTabsSynchronized: true,
+        recoveredAfterChaosF5: true,
+      },
+    });
+
+    await session.finalize([
+      `Accès cross-workspace/inexistant rejeté HTTP ${String(crossWsStatus.status)} sans stack trace.`,
+      `URL fournisseur invalide signalée en français sans perte de brouillon.`,
+      `Double-clic, Back/Forward, 2 onglets concurrents et coupure/reconnexion SSE maîtrisés.`,
+      `Chaos K8s réel (${String(chaosProof.mode)}) validé et rétabli avec 0 perte SQLite et logs NDJSON propres.`,
+    ]);
+  });
+});

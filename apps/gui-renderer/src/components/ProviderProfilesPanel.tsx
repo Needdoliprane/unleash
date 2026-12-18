@@ -503,7 +503,13 @@ function SelectedProfile({
       ) : null}
       {read.state === "ready" ? (
         <div className="provider-readiness">
-          <span>{providerCaption(profile.provider, read.data.dataLocality)}</span>
+          <span>
+            {providerCaption(
+              profile.provider,
+              read.data.dataLocality,
+              read.data.placementClass ?? profile.placementClass,
+            )}
+          </span>
           <span className="provider-badges">
             <PlacementBadge
               placementClass={read.data.placementClass ?? profile.placementClass}
