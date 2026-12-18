@@ -710,8 +710,14 @@ class ContainerHardeningTests(unittest.TestCase):
             self.assertNotIn("ipBlock", netpol_code)
             self.assertNotIn("0.0.0.0/0", netpol_code)
             self.assertNotIn("::/0", netpol_code)
+            # CLD-011: DNS egress for `unleash-airgap` is enforced exclusively at L7 by
+            # `CiliumClusterwideNetworkPolicy/ovtp-airgap-dns-l7` (`**.cluster.local`,
+            # `*.*.k8s.home.arpa`). Keeping an L4 port 53 rule here would bypass Cilium L7 DNS.
+            self.assertNotIn("kube-dns", netpol_code)
+            self.assertNotIn("kube-system", netpol_code)
+            self.assertNotRegex(netpol_code, r"\bport:\s*['\"]?53['\"]?\b")
             ns_matches = re.findall(r"kubernetes\.io/metadata\.name:\s*['\"]?([a-z0-9-]+)['\"]?", netpol_code)
-            self.assertEqual(set(ns_matches), {"kube-system", "traefik", "ovtp-local-llm", "ovpt-aifm-airgap"})
+            self.assertEqual(set(ns_matches), {"traefik", "ovtp-local-llm", "ovpt-aifm-airgap"})
             self.assertNotIn("ovpt-aifm", ns_matches)
             self.assertNotIn("unleash", ns_matches)
 

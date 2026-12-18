@@ -658,7 +658,7 @@ def verify_workflow_run(opener: Any, web_base: str, csrf_token: str, project_id:
 
 
 def verify_egress_isolation(homelab_dir: Path, env: str, probe_image: str | None) -> dict[str, Any]:
-    # Verify live NetworkPolicy specs exist and contain no ipBlock / empty to
+    # Verify live NetworkPolicy specs exist and contain no ipBlock / empty to / L4 port 53 (CLD-011)
     for np_name in ("ovtp-airgap-baseline", "unleash-airgap-egress-netpol"):
         np = json.loads(base.kubectl(homelab_dir, env, "-n", AIRGAP_NAMESPACE, "get", "netpol", np_name, "-o", "json").stdout)
         assert "Egress" in (np.get("spec", {}).get("policyTypes") or []), f"[{env}] {np_name} missing Egress policyType"
@@ -666,6 +666,10 @@ def verify_egress_isolation(homelab_dir: Path, env: str, probe_image: str | None
             assert rule.get("to"), f"[{env}] {np_name} has unrestricted egress rule: {rule}"
             for peer in rule["to"]:
                 assert "ipBlock" not in peer, f"[{env}] {np_name} has ipBlock egress: {peer}"
+            for port_spec in rule.get("ports") or []:
+                assert str(port_spec.get("port")) != "53", (
+                    f"[{env}] CLD-011: {np_name} must not open L4 port 53 (bypasses ovtp-airgap-dns-l7): {rule}"
+                )
 
     if not probe_image:
         if env == "qa":
@@ -748,9 +752,10 @@ print(json.dumps(out))
     b64 = base64.b64encode(inner_py.encode("utf-8")).decode("ascii")
     pod_name = f"unleash-m88-egress-{uuid.uuid4().hex[:6]}"
     # Note: intentionally omits Service/unleash-web selector labels to avoid routing live traffic
-    # to the probe pod; exercises namespace-wide ovtp-airgap-baseline (while both live NetPols are
-    # checked above for Egress policyType, non-empty `to`, and zero `ipBlock`, and
-    # test_container_hardening.py statically enforces the exact 4-namespace allowlist).
+    # to the probe pod; exercises namespace-wide ovtp-airgap-baseline + ovtp-airgap-dns-l7 (while
+    # both live NetPols are checked above for Egress policyType, non-empty `to`, zero `ipBlock`,
+    # and zero L4 port 53 per CLD-011, and test_container_hardening.py statically enforces the
+    # exact 3-namespace allowlist).
     pod_spec: dict[str, Any] = {
         "apiVersion": "v1",
         "kind": "Pod",
