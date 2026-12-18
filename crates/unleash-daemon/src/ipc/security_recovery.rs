@@ -589,6 +589,7 @@ fn validate_external_guard_config(
     config: &mut unleash_store::GuardConfigInput,
     http_transport_alias: bool,
     allow_loopback: bool,
+    has_pinned_mtls_dir: bool,
     command_id: CommandId,
 ) -> Result<(), IpcError> {
     let invalid = || invalid_security_admin_command(command_id);
@@ -606,11 +607,12 @@ fn validate_external_guard_config(
         || trimmed_ep.len() > 1024
         || (config.transport == unleash_store::GuardTransport::HttpsMtls
             && (!trimmed_ep.starts_with("https://")
-                || config
-                    .secret_ref_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)))
+                || (!has_pinned_mtls_dir
+                    && config
+                        .secret_ref_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty))))
         || (http_transport_alias && !trimmed_ep.starts_with("http://"))
     {
         return Err(invalid());
@@ -704,10 +706,12 @@ fn prepare_guard_mutation(
         }
         unleash_store::GuardPolicyMode::GuardRequired
         | unleash_store::GuardPolicyMode::GuardOptional => {
+            let has_pinned_mtls_dir = crate::guard_runtime::pinned_guard_mtls_dir(state).is_some();
             validate_external_guard_config(
                 &mut config,
                 http_transport_alias,
                 allow_loopback,
+                has_pinned_mtls_dir,
                 cmd.command_id,
             )?;
         }

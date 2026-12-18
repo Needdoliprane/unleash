@@ -974,6 +974,10 @@ impl UnleashDaemon {
             config.terminal_canary_secrets.clone(),
             Arc::clone(&config.provider_keyring),
         );
+        crate::guard_runtime::register_pinned_guard_mtls_dir(
+            recovery_row.daemon_instance_id,
+            config.pinned_guard_mtls_dir.clone(),
+        );
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),

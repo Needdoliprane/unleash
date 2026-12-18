@@ -67,6 +67,9 @@ struct Args {
     /// Pin `guard_required` towards this AI-Guard endpoint for the whole process lifetime.
     #[arg(long)]
     pinned_guard_endpoint: Option<String>,
+    /// Pin read-only mTLS directory (`tls.crt`, `tls.key`, optional `ca.crt`) for `HttpsMtls` `GuardPort`.
+    #[arg(long)]
+    pinned_guard_mtls_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -161,6 +164,7 @@ async fn main() -> ExitCode {
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
         pinned_guard_endpoint: args.pinned_guard_endpoint,
+        pinned_guard_mtls_dir: args.pinned_guard_mtls_dir,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
         allow_loopback_http_guard: parse_allow_loopback_http_guard(
             std::env::var_os("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD").as_deref(),

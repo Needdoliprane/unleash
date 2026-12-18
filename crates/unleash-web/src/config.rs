@@ -1516,31 +1516,67 @@ fn raw_mode_to_u32(raw_mode: rustix::fs::RawMode) -> u32 {
 #[cfg(target_os = "linux")]
 fn open_confined_secret_fd(
     dir_fd: &rustix::fd::OwnedFd,
-    _parent: &Path,
+    parent: &Path,
     file_name: &OsStr,
-    _full_path: &Path,
+    full_path: &Path,
     field: &'static str,
 ) -> Result<rustix::fd::OwnedFd, WebError> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use rustix::io::Errno;
 
-    openat2(
+    let base_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    match openat2(
         dir_fd,
         file_name,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        base_flags,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(|err| WebError::SecretFile {
-        field,
-        reason: format!(
-            "ouverture confinée openat2 refusée : {}",
-            std::io::Error::from(err)
-        ),
-    })
+    ) {
+        Ok(fd) => Ok(fd),
+        // Montage Kubernetes `Secret` via `subPath` : fichier unique monté par bind-mount
+        // franchissant une frontière de montage (`EXDEV`). On réessaie sans `NO_XDEV` tout en
+        // imposant `O_NOFOLLOW` + `BENEATH | NO_MAGICLINKS` (aucun lien symbolique ni évasion).
+        Err(Errno::XDEV) => openat2(
+            dir_fd,
+            file_name,
+            base_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|err| WebError::SecretFile {
+            field,
+            reason: format!(
+                "ouverture confinée openat2 refusée : {}",
+                std::io::Error::from(err)
+            ),
+        }),
+        // Noyaux confinés (ex. gVisor ancien) sans `openat2` (`ENOSYS`) : repli vérifié canonique.
+        Err(Errno::NOSYS) => {
+            open_confined_secret_fd_fallback(dir_fd, parent, file_name, full_path, field)
+        }
+        Err(err) => Err(WebError::SecretFile {
+            field,
+            reason: format!(
+                "ouverture confinée openat2 refusée : {}",
+                std::io::Error::from(err)
+            ),
+        }),
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn open_confined_secret_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    parent: &Path,
+    file_name: &OsStr,
+    full_path: &Path,
+    field: &'static str,
+) -> Result<rustix::fd::OwnedFd, WebError> {
+    open_confined_secret_fd_fallback(dir_fd, parent, file_name, full_path, field)
+}
+
+#[cfg(unix)]
+fn open_confined_secret_fd_fallback(
     dir_fd: &rustix::fd::OwnedFd,
     parent: &Path,
     file_name: &OsStr,

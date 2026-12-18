@@ -205,6 +205,10 @@ pub struct DaemonConfig {
     /// (`unleashd --pinned-guard-endpoint`, posé par `unleash worker persistent-ui`) : toute autre
     /// configuration Guard est refusée à la mutation et à l'autorisation. Défaut `None`.
     pub pinned_guard_endpoint: Option<String>,
+    /// Répertoire mTLS monté en lecture seule (`tls.crt`, `tls.key`, `ca.crt` optionnel) épinglé
+    /// au démarrage (`unleashd --pinned-guard-mtls-dir`, posé par `unleash worker persistent-ui`)
+    /// pour authentifier l'adaptateur `GuardTransport::HttpsMtls` sans stocker de clé dans `SQLite`.
+    pub pinned_guard_mtls_dir: Option<PathBuf>,
     /// Secrets canaris additionnels à expurger des journaux terminal et à transmettre via `canaries.secret` (`SEC-001`).
     pub terminal_canary_secrets: Vec<unleash_platform::keyring::SecretString>,
     /// Versions locales disponibles de compilateur, d'évaluateur et de catalogue (`REQ-ROLE-005`).
@@ -257,6 +261,7 @@ impl Default for DaemonConfig {
             connector_runtime: Arc::new(crate::connector_runtime::ConnectorRuntimeConfig::default()),
             allow_loopback_http_guard: false,
             pinned_guard_endpoint: None,
+            pinned_guard_mtls_dir: None,
             terminal_canary_secrets: Vec::new(),
             supported_execution_versions: ExecutionVersionsAvailability::default(),
             restore_activation_supported: true,

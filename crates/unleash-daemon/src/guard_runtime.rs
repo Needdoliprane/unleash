@@ -49,6 +49,7 @@ const MAX_RETAINED_RAW_TERMINAL_ARGS: usize = 512;
 struct DaemonGuardState {
     allow_loopback_http_guard: bool,
     pinned_guard_endpoint: Option<String>,
+    pinned_guard_mtls_dir: Option<PathBuf>,
     terminal_canary_secrets: Vec<SecretString>,
     keyring: Option<Arc<dyn KeyringPort>>,
     raw_terminal_args: BTreeMap<TerminalId, Zeroizing<Vec<String>>>,
@@ -80,6 +81,43 @@ pub(crate) fn register_daemon_options(
     entry.pinned_guard_endpoint = pinned_guard_endpoint;
     entry.terminal_canary_secrets = terminal_canary_secrets;
     entry.keyring = Some(keyring);
+}
+
+/// Registers the optional read-only mTLS directory pinned at startup (`--pinned-guard-mtls-dir`).
+pub(crate) fn register_pinned_guard_mtls_dir(
+    daemon_id: DaemonInstanceId,
+    mtls_dir: Option<PathBuf>,
+) {
+    let mut map = states_lock();
+    let entry = map.entry(daemon_id).or_default();
+    entry.pinned_guard_mtls_dir = mtls_dir;
+}
+
+/// Returns the optional read-only mTLS directory pinned at startup for `state`.
+#[must_use]
+pub(crate) fn pinned_guard_mtls_dir(state: &DaemonRuntimeState) -> Option<PathBuf> {
+    states_lock()
+        .get(&state.daemon_instance_id)
+        .and_then(|s| s.pinned_guard_mtls_dir.clone())
+}
+
+/// Resolves the startup-pinned mTLS directory associated with `store`'s active `daemon_state`.
+pub(crate) fn lookup_pinned_guard_mtls_dir_for_store(store: &UnleashStore) -> Option<PathBuf> {
+    let raw_id = store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT daemon_instance_id FROM daemon_state WHERE singleton = 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(unleash_store::StoreError::from_rusqlite)
+        })
+        .ok()??;
+    let daemon_id = raw_id.parse::<DaemonInstanceId>().ok()?;
+    states_lock()
+        .get(&daemon_id)
+        .and_then(|s| s.pinned_guard_mtls_dir.clone())
 }
 
 /// Resolves trusted daemon runtime Guard options (`allow_loopback_http_guard`, active [`KeyringPort`],
@@ -434,6 +472,61 @@ struct ResolvedGuardCredentials {
     tls_root_certs_pem: Option<Vec<u8>>,
 }
 
+const MAX_GUARD_MTLS_FILE_BYTES: usize = 256 * 1024;
+
+fn read_bounded_guard_pem(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, ActionBrokerError> {
+    unleash_platform::assert_not_under_claude(path).map_err(|_| {
+        ActionBrokerError::GuardUnavailable {
+            reason: format!("Chemin {label} AI-Guard interdit"),
+        }
+    })?;
+    let meta = std::fs::metadata(path).map_err(|_| ActionBrokerError::GuardUnavailable {
+        reason: format!("Fichier {label} AI-Guard introuvable"),
+    })?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GUARD_MTLS_FILE_BYTES as u64 {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: format!("Fichier {label} AI-Guard invalide ou hors taille"),
+        });
+    }
+    let bytes = std::fs::read(path).map_err(|_| ActionBrokerError::GuardUnavailable {
+        reason: format!("Lecture impossible du fichier {label} AI-Guard"),
+    })?;
+    Ok(Zeroizing::new(bytes))
+}
+
+fn load_pinned_guard_mtls_credentials(
+    dir: &Path,
+) -> Result<ResolvedGuardCredentials, ActionBrokerError> {
+    unleash_platform::assert_not_under_claude(dir).map_err(|_| {
+        ActionBrokerError::GuardUnavailable {
+            reason: "Répertoire mTLS AI-Guard interdit".into(),
+        }
+    })?;
+    let cert = read_bounded_guard_pem(&dir.join("tls.crt"), "tls.crt")?;
+    let key = read_bounded_guard_pem(&dir.join("tls.key"), "tls.key")?;
+    let mut combined = Zeroizing::new(Vec::with_capacity(cert.len() + key.len() + 2));
+    combined.extend_from_slice(&cert);
+    if !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(&key);
+    let ca_path = dir.join("ca.crt");
+    let tls_root_certs_pem = if ca_path.is_file() {
+        Some((*read_bounded_guard_pem(&ca_path, "ca.crt")?).clone())
+    } else {
+        None
+    };
+    Ok(ResolvedGuardCredentials {
+        bearer_token: None,
+        hmac_key: None,
+        client_identity_pem: Some(combined),
+        tls_root_certs_pem,
+    })
+}
+
 async fn resolve_guard_secret(
     store: &Arc<UnleashStore>,
     keyring: &Arc<dyn KeyringPort>,
@@ -713,9 +806,18 @@ async fn build_http_guard_adapter(
             builder = builder.tls_root_certs_pem(ca);
         }
     } else if is_mtls {
-        return Err(ActionBrokerError::GuardUnavailable {
-            reason: "mTLS AI-Guard exige secret_ref_id portant l'identité TLS cliente".into(),
-        });
+        let mtls_dir = lookup_pinned_guard_mtls_dir_for_store(store).ok_or_else(|| {
+            ActionBrokerError::GuardUnavailable {
+                reason: "mTLS AI-Guard exige secret_ref_id portant l'identité TLS cliente".into(),
+            }
+        })?;
+        let mut creds = load_pinned_guard_mtls_credentials(&mtls_dir)?;
+        if let Some(mut ident) = creds.client_identity_pem.take() {
+            builder = builder.client_identity_pem(std::mem::take(&mut *ident));
+        }
+        if let Some(ca) = creds.tls_root_certs_pem.take() {
+            builder = builder.tls_root_certs_pem(ca);
+        }
     }
 
     let adapter_cfg = builder
@@ -2026,5 +2128,35 @@ mod tests {
             ),
             "RequireApproval doit être refusé quand supports_remote_approval=false, obtenu {err:?}"
         );
+    }
+
+    #[test]
+    fn pinned_guard_mtls_dir_loads_client_identity_and_optional_ca() {
+        let dir = tempfile::tempdir().expect("mtls tempdir");
+        std::fs::write(
+            dir.path().join("tls.crt"),
+            b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write cert");
+        std::fs::write(
+            dir.path().join("tls.key"),
+            b"-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n",
+        )
+        .expect("write key");
+        std::fs::write(
+            dir.path().join("ca.crt"),
+            b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca");
+
+        let creds = load_pinned_guard_mtls_credentials(dir.path()).expect("load pinned mtls");
+        let ident = creds.client_identity_pem.expect("client identity");
+        let ident_str = std::str::from_utf8(&ident).expect("utf8");
+        assert!(ident_str.contains("CERT") && ident_str.contains("KEY"));
+        let ca = creds.tls_root_certs_pem.expect("ca pem");
+        assert!(std::str::from_utf8(&ca).expect("ca utf8").contains("CA"));
+
+        let missing = tempfile::tempdir().expect("empty tempdir");
+        assert!(load_pinned_guard_mtls_credentials(missing.path()).is_err());
     }
 }
