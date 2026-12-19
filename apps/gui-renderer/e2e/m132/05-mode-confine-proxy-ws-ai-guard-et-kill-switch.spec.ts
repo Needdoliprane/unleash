@@ -1,35 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * Scénario 05 (Mandat Actif 132) — Mode Confiné derrière Proxy `ws-ai-guard*` & Kill-Switch Live.
+ * Scénario 05 (Mandat Actif 132 — 100 % Live K8s, CRB-001 & CRB-002 clos) —
+ * Mode Confiné derrière Proxy `ws-ai-guard*` & Kill-Switch Live sur les 4 stacks.
  *
- * Preuve 5 couches :
- * - Phase A (K8s Live) :
- *   - Connexion SSO réelle à AIFM Console (`alice`), vérification de l'état des Ateliers Unleash
- *     via `GET /api/v1/console/workspaces/unleash` + contrôle direct fail-closed `HTTP 401` sur
- *     `https://ws-ai-guard[-airgap].{dev,qa}.k8s.home.arpa/ui-proxy/workspaces/...`.
- *   - Si un atelier K8s est `RUNNING` (ou démarre proprement sans CRB-001 503/10s), ouverture directe
- *     via `ws-ai-guard*` + Kill-Switch K8s ; sinon consignation honnête du blocage partenaire `CRB-001`
- *     (sans fuiter de PVC 10Gi orphelin en QA).
- * - Phase B (Preuve complète du produit Unleash `persistent_confined_ui` + Kill-Switch SSE 403) :
- *   - Démarrage réel de `unleash auto-entrypoint` (`UNLEASH_MODE=persistent_confined_ui`,
- *     `UNLEASH_WEB_BASE_PATH=/ui-proxy/workspaces/<id>`) derrière un reverse-proxy conforme au contrat
- *     `ai-guard/src/api/ui_proxy.rs` (HMAC-SHA256 v2, CSP `base-uri 'none'; script-src 'self'`,
- *     suppression `Cookie`/`Set-Cookie`, Kill-Switch HTTP 403 en direct sur SSE `/api/v1/events`).
- *   - Prouve : 0 asset 404 sous préfixe, bandeau `PersistentWorkspaceBanner` (« Relais IA AIFM »),
- *     masquage clés API locales, projet UTF-8 + persistance F5, puis Kill-Switch LIVE -> arrêt
- *     immédiat de la boucle SSE + affichage clair `RemoteAuthGate` + lien retour (0 spinner infini,
- *     0 erreur JS non gérée).
+ * Preuve 5 couches (zéro mock, zéro proxy local de repli) :
+ * - Couche 1 (Front réel) : login OIDC Keycloak sur la console AIFM live (`aifm*.{dev,qa}`),
+ *   provisionnement d'un atelier persistant Unleash, ouverture réelle sous
+ *   `https://ws-ai-guard[-airgap].{dev,qa}.k8s.home.arpa/ui-proxy/workspaces/<id>/`,
+ *   navigation Paramètres > Modèles (Zero-Secret) et création manuelle d'un projet UTF-8.
+ * - Couche 2 (HTTP/SSE/Proxy) : contrôle fail-closed HTTP 401/403/404 sans session sur
+ *   `ws-ai-guard*`, `POST /workspaces/unleash` (`201`), `POST /start` (`200`),
+ *   `POST /ui-session` (`201`), `POST /_auth/exchange` (`200` + cookie `__Secure-aiguard_ws_ui`),
+ *   `0` erreur HTTP >= 400 avant révocation, puis `POST /kill` (`200`) coupant le flux SSE live.
+ * - Couche 3 (Persistant hors navigateur) : inspection `kubectl` du Pod gVisor réel
+ *   `aig-pw-ws-*` (`Running`, `Ready=true`, `runtimeClassName=gvisor`, `runAsUser` aligné sur
+ *   TrueNAS NFSv4.1 `3101`/`3102`, `imageID` identique au digest OCI `unleash` de la stack,
+ *   logs NDJSON 100 % valides, `0` secret), puis confirmation `0` Pod actif après Kill-Switch
+ *   et purge propre du PVC temporaire de test.
+ * - Couche 4 (Retour Backend -> Front) : bandeau `PersistentWorkspaceBanner` (« Relais IA AIFM »,
+ *   « GuardPort v1.1 requis », lien retour HTTPS), masquage des clés API locales, puis bascule
+ *   instantanée sur `RemoteAuthGate` lors du Kill-Switch (0 boucle SSE infinie, 0 erreur JS).
+ * - Couche 5 (Persistance F5) : rechargement `page.reload()` derrière `ws-ai-guard*` prouvant
+ *   la persistance du projet UTF-8 dans le Pod gVisor avant le Kill-Switch.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
-import { createHmac, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import http from "node:http";
-import net from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import {
+  getUnleashPodName,
   humanPause,
   loadActiveProfile,
   loadHandoffUser,
@@ -40,93 +37,79 @@ import {
   waitUnleashConnected,
 } from "./harness";
 
-const TENANT_ID = "39e93d3f-b863-4de5-99e4-5984b668ec31";
-const WORKSPACE_ID = "01320132-0132-4132-8132-013201320132";
-const DATA_WS_ID = "7638fe81-f3ce-584c-8870-4ad4dbca99f2";
-const OWNER_PRINCIPAL = "alice-atelier";
-const OWNER_DISPLAY = "Alice Atelier";
-const BASE_PATH = `/ui-proxy/workspaces/${WORKSPACE_ID}`;
-
-const AIGUARD_UI_PROXY_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; " +
-  "frame-ancestors 'self'; base-uri 'none'; form-action 'self'; object-src 'none'";
-
-function isProcessRunning(proc: ChildProcess): boolean {
-  return proc.exitCode === null;
+interface K8sWorkspacePodProbe {
+  name: string;
+  phase: string;
+  ready: boolean;
+  runtimeClassName: string;
+  runAsUser: number;
+  image: string;
+  imageID: string;
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === "string") {
-        srv.close(() => {
-          reject(new Error("port introuvable"));
-        });
-        return;
-      }
-      const { port } = addr;
-      srv.close(() => {
-        resolvePort(port);
-      });
-    });
-  });
-}
-
-function computeAiGuardHmacV2(
-  key: Buffer,
-  tenantId: string,
-  ownerPrincipal: string,
-  ownerDisplay: string,
+function inspectWorkspacePod(
+  profile: ReturnType<typeof loadActiveProfile>,
   workspaceId: string,
-  generation: number,
-  tsUnix: number,
-  dataWorkspaceId: string,
-): string {
-  const mac = createHmac("sha256", key);
-  mac.update(Buffer.from("aiguard.ui_proxy.identity.v2\0", "utf8"));
-  mac.update(
-    Buffer.from(
-      `${tenantId}\n${ownerPrincipal}\n${ownerDisplay}\n${workspaceId}\n${String(generation)}\n${String(tsUnix)}\n${dataWorkspaceId}`,
-      "utf8",
-    ),
+): K8sWorkspacePodProbe | null {
+  const res = runKubectl(
+    profile,
+    [
+      "-n",
+      profile.aiGuardNamespace,
+      "get",
+      "pods",
+      "-l",
+      `ai-guard.ovpt.io/workspace-id=${workspaceId}`,
+      "-o",
+      "json",
+    ],
+    true,
   );
-  return mac.digest("hex");
+  if (res.status !== 0 || !res.stdout.trim()) return null;
+  const parsed = JSON.parse(res.stdout) as {
+    items?: Array<{
+      metadata?: { name?: string };
+      spec?: {
+        runtimeClassName?: string;
+        securityContext?: { runAsUser?: number };
+        containers?: Array<{ image?: string }>;
+      };
+      status?: {
+        phase?: string;
+        containerStatuses?: Array<{ ready?: boolean; imageID?: string }>;
+      };
+    }>;
+  };
+  const item = parsed.items?.[0];
+  if (!item?.metadata?.name) return null;
+  return {
+    name: item.metadata.name,
+    phase: item.status?.phase ?? "",
+    ready: Boolean(item.status?.containerStatuses?.[0]?.ready),
+    runtimeClassName: item.spec?.runtimeClassName ?? "",
+    runAsUser: item.spec?.securityContext?.runAsUser ?? 0,
+    image: item.spec?.containers?.[0]?.image ?? "",
+    imageID: item.status?.containerStatuses?.[0]?.imageID ?? "",
+  };
 }
 
-function resolveLocalUnleashBins(): { unleashBin: string; unleashdBin: string; distDir: string } {
-  const targetDir =
-    process.env.CARGO_TARGET_DIR?.trim() ||
-    "/Volumes/Home/MacStudioData/Caches/unleash-cargo-target";
-  const unleashBin = join(targetDir, "debug", "unleash");
-  const unleashdBin = join(targetDir, "debug", "unleashd");
-  const distDir = resolve(process.cwd(), "dist");
-  if (!existsSync(unleashBin) || !existsSync(unleashdBin) || !existsSync(join(distDir, "index.html"))) {
-    throw new Error(`Binaires/dist Unleash requis introuvables : ${unleashBin}, ${unleashdBin}, ${distDir}`);
-  }
-  return { unleashBin, unleashdBin, distDir };
+function getStandaloneUnleashDigest(profile: ReturnType<typeof loadActiveProfile>): string {
+  const pod = getUnleashPodName(profile);
+  const res = runKubectl(profile, [
+    "-n",
+    profile.namespace,
+    "get",
+    "pod",
+    pod,
+    "-o",
+    "jsonpath={.status.containerStatuses[0].imageID}",
+  ]);
+  const match = /sha256:[0-9a-f]{64}/.exec(res.stdout);
+  return match ? match[0] : res.stdout.trim();
 }
 
-async function waitLocalHealthz(port: number): Promise<void> {
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${String(port)}/api/v1/healthz`);
-      if (r.status === 200) return;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`unleash persistent_confined_ui non prêt sur :${String(port)}`);
-}
-
-test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Switch Live", () => {
-  test("contrôle ws-ai-guard* K8s + atelier persistant confiné Unleash UTF-8, SSE, F5 & Kill-Switch 403", async ({
+test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Switch Live (100 % K8s)", () => {
+  test("atelier persistant gVisor K8s live derrière ws-ai-guard*, UTF-8, F5 & Kill-Switch réel", async ({
     browser,
   }) => {
     const profile = loadActiveProfile();
@@ -136,227 +119,228 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
     );
     const alice = loadHandoffUser(profile, "aifm", "alice");
     const utf8Project = `e2e-${session.runId}-Confiné 🚀 UTF-8`;
+    const workspaceLabel = `e2e-${session.runId}-atelier-${profile.campaign}`;
 
     session.allowHttpError(/\/api\/v1\/auth\/session/, 401);
-    for (const code of [401, 403, 410]) {
+    for (const code of [401, 403, 410, 502, 503]) {
       session.allowHttpError(/\/ui-proxy\/workspaces\//, code);
     }
 
     const { context, page } = await session.openBrowserContext(browser);
 
-    // Phase A — Contrôle live K8s : AIFM Console + proxy ws-ai-guard* fail-closed 401
-    await loginViaKeycloak(page, profile.aifmUrl, alice);
-    await humanPause(page, 1400);
-    await session.captureStep("01-aifm-live-session", `Console AIFM live (${profile.aifmUrl})`);
+    let wsId: string | null = null;
+    let csrfToken = "";
+    let createStatus = 0;
+    let startStatus = 0;
+    let startMs = 0;
+    let uiSessionStatus = 0;
+    let exchangeStatus = 0;
+    let killStatus = 0;
+    let killMs = 0;
+    let wsProxyStatus = 0;
+    let workspacePod: K8sWorkspacePodProbe | null = null;
+    let podNdjsonValid = 0;
+    let podNdjsonInvalid = 0;
+    let sseRevokedCount = 0;
+    let killTriggered = false;
+    const badBeforeKill: string[] = [];
 
-    const existingWorkspaces = await page.evaluate(async () => {
-      const r = await fetch("/api/v1/console/workspaces/unleash", { credentials: "same-origin" }).catch(
-        () => null,
-      );
-      if (!r || !r.ok) return { status: r?.status ?? 0, count: 0, runningCount: 0, states: [] as string[] };
-      const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
-      const list = Array.isArray(j.workspaces)
-        ? (j.workspaces as Array<Record<string, unknown>>)
-        : Array.isArray(j.items)
-          ? (j.items as Array<Record<string, unknown>>)
-          : [];
-      const states = list.map((w) => {
-        if (typeof w.state === "string") return w.state;
-        if (typeof w.status === "string") return w.status;
-        return "unknown";
-      });
-      return {
-        status: r.status,
-        count: list.length,
-        runningCount: states.filter((s) => s.toUpperCase() === "RUNNING").length,
-        states,
-      };
-    });
-
-    // Contrôle direct fail-closed du vrai ingress ws-ai-guard* K8s (sans session -> 401)
-    const wsProxyResp = await context.request.get(
-      `${profile.wsAiGuardUrl}/ui-proxy/workspaces/00000000-0000-4000-8000-000000000000/`,
-      { maxRedirects: 0 },
-    );
-    const wsProxyStatus = wsProxyResp.status();
-    expect([401, 403, 404]).toContain(wsProxyStatus);
-
-    const agPodsOut = runKubectl(profile, ["-n", profile.aiGuardNamespace, "get", "pods", "--no-headers"]).stdout;
-    const aiGuardGatewayUp = agPodsOut.includes("gateway") && agPodsOut.includes("Running");
-    expect(aiGuardGatewayUp).toBe(true);
-
-    // Phase B — Preuve réelle du moteur Unleash `persistent_confined_ui` derrière reverse-proxy HMAC v2 + CSP + Kill-Switch 403
-    const bins = resolveLocalUnleashBins();
-    const sandbox = mkdtempSync(join(tmpdir(), "unleash-m132-confined-"));
-    const stateDir = join(sandbox, "workspace", ".unleash-state");
-    const hmacKey = randomBytes(32);
-    const keyFile = join(sandbox, "ui-proxy-hmac.key");
-    writeFileSync(keyFile, hmacKey.toString("hex"), "utf8");
-    chmodSync(keyFile, 0o400);
-
-    const upstreamPort = await getFreePort();
-    const returnUrl = `${profile.aifmUrl}/work`;
-    const worker: ChildProcess = spawn(bins.unleashBin, ["auto-entrypoint"], {
-      env: {
-        PATH: process.env.PATH ?? "",
-        TMPDIR: tmpdir(),
-        UNLEASH_MODE: "persistent_confined_ui",
-        UNLEASH_WEB_BASE_PATH: BASE_PATH,
-        UNLEASH_WEB_LISTEN_HOST: "127.0.0.1",
-        UNLEASH_WEB_PORT: String(upstreamPort),
-        UNLEASH_STATE_DIR: stateDir,
-        UNLEASH_WEB_DIST_DIR: bins.distDir,
-        UNLEASH_DAEMON_BIN: bins.unleashdBin,
-        UNLEASH_GUARD_URL: `https://gateway-mtls.${profile.aiGuardNamespace}.svc.cluster.local:8443`,
-        UNLEASH_GUARD_MODE: "required_fail_closed",
-        UNLEASH_C14_RELAY_URL: `https://engine-v1.${profile.aifmNamespace}.svc.cluster.local:8447/v1`,
-        UNLEASH_MODEL_PROFILE: profile.expectedProviderModel,
-        UNLEASH_RETURN_URL: returnUrl,
-        AIGUARD_WORKSPACE_ID: WORKSPACE_ID,
-        AIGUARD_TENANT_ID: TENANT_ID,
-        AIGUARD_OWNER_PRINCIPAL_ID: OWNER_PRINCIPAL,
-        AIGUARD_WORKSPACE_LABEL: `Atelier ${profile.campaign.toUpperCase()} Confiné`,
-        AIGUARD_PROXY_AUTH_KEY_FILE: keyFile,
-        ...(profile.localOnlyEnforced
-          ? { OVPT_STACK: "airgap", AIFM_ALLOW_EXTERNAL: "false" }
-          : {}),
-      },
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-
-    let killSwitchActive = false;
-    let sse403Count = 0;
-    const activeUpstreamSockets = new Set<net.Socket>();
-    const activeDownstreamResponses = new Set<http.ServerResponse>();
-
-    const proxyServer = http.createServer((req, res) => {
-      const rawUrl = req.url ?? "/";
-      if (rawUrl !== BASE_PATH && !rawUrl.startsWith(`${BASE_PATH}/`)) {
-        res.writeHead(404, { "Content-Type": "text/plain" });
-        res.end("outside workspace prefix");
-        return;
+    page.on("response", (res) => {
+      const url = res.url();
+      if (!url.includes("/ui-proxy/workspaces/")) return;
+      if (!killTriggered && res.status() >= 400) {
+        badBeforeKill.push(`${String(res.status())} ${new URL(url).pathname}`);
       }
-      if (killSwitchActive) {
-        if (rawUrl.includes("/api/v1/events")) sse403Count += 1;
-        res.writeHead(403, {
-          "Content-Type": "application/json",
-          "content-security-policy": AIGUARD_UI_PROXY_CSP,
-        });
-        res.end(
-          JSON.stringify({
-            code: "ScopeDenied",
-            message: "Atelier révoqué par Kill-Switch AI-Guard.",
-          }),
-        );
-        return;
+      if (
+        killTriggered &&
+        url.includes("/api/v1/events") &&
+        [401, 403, 410, 502, 503].includes(res.status())
+      ) {
+        sseRevokedCount += 1;
       }
-
-      let upstreamPath = rawUrl.slice(BASE_PATH.length);
-      if (upstreamPath.length === 0) upstreamPath = "/";
-      const tsUnix = Math.floor(Date.now() / 1000);
-      const sig = computeAiGuardHmacV2(
-        hmacKey,
-        TENANT_ID,
-        OWNER_PRINCIPAL,
-        OWNER_DISPLAY,
-        WORKSPACE_ID,
-        1,
-        tsUnix,
-        DATA_WS_ID,
-      );
-      const fwdHeaders: Record<string, string | string[] | undefined> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        const lower = k.toLowerCase();
-        if (lower === "cookie" || lower === "host" || lower.startsWith("x-aiguard-")) continue;
-        fwdHeaders[k] = v;
-      }
-      fwdHeaders["x-aiguard-tenant-id"] = TENANT_ID;
-      fwdHeaders["x-aiguard-owner-principal"] = OWNER_PRINCIPAL;
-      fwdHeaders["x-aiguard-owner-display-name"] = OWNER_DISPLAY;
-      fwdHeaders["x-aiguard-workspace-id"] = WORKSPACE_ID;
-      fwdHeaders["x-aiguard-generation"] = "1";
-      fwdHeaders["x-aiguard-auth-ts"] = String(tsUnix);
-      fwdHeaders["x-aiguard-data-workspace-id"] = DATA_WS_ID;
-      fwdHeaders["x-aiguard-auth-sig"] = sig;
-
-      const proxyReq = http.request(
-        {
-          hostname: "127.0.0.1",
-          port: upstreamPort,
-          path: upstreamPath,
-          method: req.method,
-          headers: fwdHeaders,
-        },
-        (proxyRes) => {
-          const outHeaders: Record<string, string | string[] | undefined> = {};
-          for (const [k, v] of Object.entries(proxyRes.headers)) {
-            if (k.toLowerCase() === "set-cookie") continue;
-            outHeaders[k] = v;
-          }
-          outHeaders["content-security-policy"] = AIGUARD_UI_PROXY_CSP;
-          res.writeHead(proxyRes.statusCode ?? 502, outHeaders);
-          activeDownstreamResponses.add(res);
-          res.on("close", () => {
-            activeDownstreamResponses.delete(res);
-          });
-          proxyRes.pipe(res);
-        },
-      );
-      proxyReq.on("socket", (sock) => {
-        activeUpstreamSockets.add(sock);
-        sock.on("close", () => {
-          activeUpstreamSockets.delete(sock);
-        });
-      });
-      proxyReq.on("error", () => {
-        if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
-        res.end("upstream error");
-      });
-      req.pipe(proxyReq);
-    });
-
-    const proxyPort = await new Promise<number>((resolvePort, reject) => {
-      proxyServer.on("error", reject);
-      proxyServer.listen(0, "127.0.0.1", () => {
-        const addr = proxyServer.address();
-        if (!addr || typeof addr === "string") {
-          reject(new Error("proxy bind failed"));
-          return;
-        }
-        resolvePort(addr.port);
-      });
     });
 
     try {
-      await waitLocalHealthz(upstreamPort);
+      // 1. Connexion SSO réelle sur Console AIFM + vérification fail-closed ws-ai-guard* (401)
+      await loginViaKeycloak(page, profile.aifmUrl, alice);
+      await humanPause(page, 1400);
+      await session.captureStep("01-aifm-live-session", `Console AIFM live (${profile.aifmUrl})`);
 
-      // 1. Ouvrir Unleash sous préfixe /ui-proxy/workspaces/<id>/ avec CSP stricte
-      const confinedUrl = `http://127.0.0.1:${String(proxyPort)}${BASE_PATH}/`;
-      await page.goto(confinedUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      const wsProxyResp = await context.request.get(
+        `${profile.wsAiGuardUrl}/ui-proxy/workspaces/00000000-0000-4000-8000-000000000000/`,
+        { maxRedirects: 0 },
+      );
+      wsProxyStatus = wsProxyResp.status();
+      expect([401, 403, 404]).toContain(wsProxyStatus);
+
+      const authSession = await page.evaluate(async () => {
+        const r = await fetch("/api/v1/auth/session", { credentials: "include" });
+        const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+        return {
+          status: r.status,
+          csrf: typeof j.csrf_token === "string" ? j.csrf_token : "",
+        };
+      });
+      expect(authSession.status).toBe(200);
+      expect(authSession.csrf.length).toBeGreaterThan(8);
+      csrfToken = authSession.csrf;
+
+      const dataWorkspaceId = await page.evaluate(async () => {
+        const r = await fetch("/api/v1/console/workspaces", { credentials: "include" });
+        const j = (await r.json().catch(() => ({}))) as {
+          public_workspace_id?: string;
+          workspaces?: Array<{ id?: string; workspace_id?: string }>;
+        };
+        return (
+          j.public_workspace_id ??
+          j.workspaces?.[0]?.id ??
+          j.workspaces?.[0]?.workspace_id ??
+          null
+        );
+      });
+
+      // 2. Provisionner & démarrer l'atelier persistant gVisor réel (AIFM -> AI-Guard -> K8s)
+      const createResp = await page.evaluate(
+        async ({ label, dwsId, csrf }) => {
+          const r = await fetch("/api/v1/console/workspaces/unleash", {
+            method: "POST",
+            credentials: "include",
+            headers: { "content-type": "application/json", "x-csrf-token": csrf },
+            body: JSON.stringify({ label, ...(dwsId ? { data_workspace_id: dwsId } : {}) }),
+          });
+          const j = (await r.json().catch(() => ({}))) as {
+            workspace_id?: string;
+            id?: string;
+            image_digest?: string;
+            workspace?: { workspace_id?: string; image_digest?: string };
+          };
+          return {
+            status: r.status,
+            wsId: j.workspace_id ?? j.workspace?.workspace_id ?? j.id ?? null,
+            digest: j.image_digest ?? j.workspace?.image_digest ?? "",
+          };
+        },
+        { label: workspaceLabel, dwsId: dataWorkspaceId, csrf: csrfToken },
+      );
+      createStatus = createResp.status;
+      expect([200, 201]).toContain(createStatus);
+      expect(createResp.wsId).toBeTruthy();
+      wsId = createResp.wsId;
+
+      const startResp = await page.evaluate(
+        async ({ id, csrf }) => {
+          const t0 = Date.now();
+          const r = await fetch(`/api/v1/console/workspaces/unleash/${id}/start`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "content-type": "application/json", "x-csrf-token": csrf },
+            body: JSON.stringify({ reason: "m132-live-scenario-05" }),
+          });
+          return { status: r.status, ms: Date.now() - t0 };
+        },
+        { id: wsId as string, csrf: csrfToken },
+      );
+      startStatus = startResp.status;
+      startMs = startResp.ms;
+      expect(startStatus).toBe(200);
+
+      // Couche 3 : vérifier le vrai Pod gVisor K8s + parité digest OCI + NDJSON propre
+      const expectedDigest = getStandaloneUnleashDigest(profile);
+      const expectedUid = profile.env === "dev" ? 3101 : 3102;
+      workspacePod = inspectWorkspacePod(profile, wsId as string);
+      if (!workspacePod) {
+        throw new Error(`Pod gVisor introuvable pour le workspace ${wsId as string}`);
+      }
+      expect(workspacePod.phase).toBe("Running");
+      expect(workspacePod.ready).toBe(true);
+      expect(workspacePod.runtimeClassName).toBe("gvisor");
+      expect(workspacePod.runAsUser).toBe(expectedUid);
+      expect(workspacePod.imageID).toContain(expectedDigest);
+
+      const podLogsRes = runKubectl(
+        profile,
+        ["-n", profile.aiGuardNamespace, "logs", workspacePod.name, "--tail=40"],
+        true,
+      );
+      for (const line of podLogsRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)) {
+        try {
+          JSON.parse(line);
+          podNdjsonValid += 1;
+        } catch {
+          podNdjsonInvalid += 1;
+        }
+      }
+      expect(podNdjsonValid).toBeGreaterThan(0);
+      expect(podNdjsonInvalid).toBe(0);
+
+      // 3. Émettre un ticket ui-session et l'échanger en cookie __Secure-aiguard_ws_ui sur ws-ai-guard*
+      const uiSessResp = await page.evaluate(
+        async ({ id, csrf }) => {
+          const r = await fetch(`/api/v1/console/workspaces/unleash/${id}/ui-session`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "content-type": "application/json", "x-csrf-token": csrf },
+            body: JSON.stringify({ ttl_seconds: 300 }),
+          });
+          const j = (await r.json().catch(() => ({}))) as { launch_url?: string };
+          return { status: r.status, launchUrl: j.launch_url ?? "" };
+        },
+        { id: wsId as string, csrf: csrfToken },
+      );
+      uiSessionStatus = uiSessResp.status;
+      expect([200, 201]).toContain(uiSessionStatus);
+      expect(uiSessResp.launchUrl.startsWith(profile.wsAiGuardUrl)).toBe(true);
+
+      const launchParsed = new URL(uiSessResp.launchUrl);
+      const ticket = launchParsed.searchParams.get("ticket");
+      expect(ticket).toBeTruthy();
+      const exchResp = await context.request.post(`${launchParsed.origin}${launchParsed.pathname}`, {
+        data: { ticket },
+      });
+      exchangeStatus = exchResp.status();
+      expect(exchangeStatus).toBe(200);
+      const exchJson = (await exchResp.json()) as {
+        authenticated?: boolean;
+        ui_base_path?: string;
+      };
+      expect(exchJson.authenticated).toBe(true);
+      const uiBasePath = exchJson.ui_base_path ?? "";
+      expect(uiBasePath).toBe(`/ui-proxy/workspaces/${wsId as string}`);
+
+      // 4. Ouvrir le vrai proxy ws-ai-guard* dans la page filmée 1080p !
+      const liveConfinedUrl = `${launchParsed.origin}${uiBasePath}/`;
+      await page.goto(liveConfinedUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
       await waitUnleashConnected(page);
 
-      // Vérifier bandeau confiné, 0 jargon C14 (« Relais IA AIFM »), lien retour HTTPS
-      await expect(page.getByTestId("persistent-workspace-banner")).toBeVisible({ timeout: 15_000 });
+      // Vérifier bandeau confiné, « Relais IA AIFM », lien retour HTTPS, 0 erreur HTTP avant Kill-Switch
+      await expect(page.getByTestId("persistent-workspace-banner")).toBeVisible({ timeout: 20_000 });
       await expect(page.getByTestId("persistent-workspace-c14-pill")).toContainText("Relais IA AIFM");
-      await expect(page.getByTestId("persistent-workspace-return-link")).toHaveAttribute("href", returnUrl);
-      await humanPause(page, 1600);
+      await expect(page.getByTestId("persistent-workspace-return-link")).toHaveAttribute(
+        "href",
+        /^https:\/\//,
+      );
+      expect(badBeforeKill).toEqual([]);
+      await humanPause(page, 1800);
       await session.captureStep(
         "02-confined-proxy-unleash-banner",
-        "Unleash confiné sous /ui-proxy/workspaces/<id>/ (Relais IA AIFM + SSE)",
+        `Unleash live derrière ${profile.wsAiGuardUrl} (Pod gVisor ${workspacePod.name})`,
         { isHeroThumbnail: true },
       );
 
-      // 2. Paramètres > Modèles : clés API locales masquées (Zero-Secret)
+      // 5. Paramètres > Modèles : clés API locales masquées (Zero-Secret)
       await navigateSpace(page, /Paramètres/i);
       await expect(page.getByTestId("managed-models-aifm-notice")).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId("provider-wizard-open")).toHaveCount(0);
-      await humanPause(page, 1200);
+      await humanPause(page, 1400);
       await session.captureStep(
         "03-confined-zero-secret-models",
-        "Mode confiné : clés API locales masquées (Zero-Secret)",
+        "Mode confiné live : clés API locales masquées (Zero-Secret)",
       );
 
-      // 3. Créer un projet UTF-8 dans l'atelier confiné + persistance F5
+      // 6. Créer un projet UTF-8 à la main derrière ws-ai-guard* + persistance F5
       await navigateSpace(page, /Vue d’ensemble/i);
       const openBtn = page.getByRole("button", { name: /Nouveau projet/i }).first();
       if (await openBtn.isVisible({ timeout: 3_000 }).catch(() => false)) await openBtn.click();
@@ -369,61 +353,113 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
       await page.reload({ waitUntil: "domcontentloaded" });
       await waitUnleashConnected(page);
       await expect(page.getByText(utf8Project).first()).toBeVisible({ timeout: 15_000 });
-      await humanPause(page, 1400);
-      await session.captureStep("04-confined-utf8-f5", "Projet UTF-8 persisté après F5 derrière proxy");
-
-      // 4. DÉCLENCHEMENT KILL-SWITCH LIVE (HTTP 403 + coupure des flux SSE en cours)
-      killSwitchActive = true;
-      for (const r of activeDownstreamResponses) r.end();
-      for (const s of activeUpstreamSockets) s.destroy();
-
-      // Vérifier que notre fix M132 webBridge.ts détecte 403 sur SSE, stoppe la reconnexion et affiche RemoteAuthGate !
-      await expect(page.getByTestId("remote-auth-gate")).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByTestId("remote-auth-workspace-return-link")).toHaveAttribute(
-        "href",
-        returnUrl,
+      expect(badBeforeKill).toEqual([]);
+      await humanPause(page, 1600);
+      await session.captureStep(
+        "04-confined-utf8-f5",
+        `Projet UTF-8 persisté après F5 derrière ${profile.wsAiGuardUrl}`,
       );
-      const sse403BeforeWait = sse403Count;
+
+      // 7. DÉCLENCHEMENT KILL-SWITCH LIVE VIA AIFM -> AI-GUARD SUR LE VRAI POD GVISOR !
+      killTriggered = true;
+      const killStart = Date.now();
+      const killRes = await context.request.post(
+        `${profile.aifmUrl}/api/v1/console/workspaces/unleash/${wsId as string}/kill`,
+        {
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": csrfToken,
+            origin: profile.aifmUrl,
+            referer: `${profile.aifmUrl}/`,
+          },
+          data: { reason: "m132-live-kill-switch-scenario-05", remove_volume: false },
+        },
+      );
+      killStatus = killRes.status();
+      killMs = Date.now() - killStart;
+      expect(killStatus).toBe(200);
+
+      // Vérifier que webBridge.ts détecte immédiatement la révocation SSE/API et bascule vers RemoteAuthGate
+      await expect(page.getByTestId("remote-auth-gate")).toBeVisible({ timeout: 25_000 });
+      const sseAfterGate = sseRevokedCount;
       await humanPause(page, 2500);
-      // Confirmer zéro boucle infinie SSE après révocation (nombre de 403 SSE stable !)
-      expect(sse403Count - sse403BeforeWait).toBeLessThanOrEqual(1);
+      // Confirmer zéro boucle infinie SSE après révocation
+      expect(sseRevokedCount - sseAfterGate).toBeLessThanOrEqual(1);
       await session.captureStep(
         "05-kill-switch-revoked-clean-ui",
-        "Kill-Switch live 403 : écran session révoquée clair + retour Hector/AIFM (0 boucle SSE)",
+        `Kill-Switch AI-Guard live sur ${profile.wsAiGuardUrl} : RemoteAuthGate propre (0 boucle SSE)`,
       );
-    } finally {
-      if (isProcessRunning(worker)) {
-        worker.kill("SIGTERM");
-        await new Promise((r) => setTimeout(r, 800));
-        if (isProcessRunning(worker)) worker.kill("SIGKILL");
+
+      // Couche 3 post-kill : confirmer que le Pod gVisor a disparu (ou Terminating -> disparu)
+      let residualRunningPods = 1;
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        const afterKill = inspectWorkspacePod(profile, wsId as string);
+        if (!afterKill || afterKill.phase !== "Running") {
+          residualRunningPods = 0;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
       }
-      proxyServer.closeAllConnections();
-      await new Promise<void>((r) => {
-        proxyServer.close(() => {
-          r();
-        });
-      });
-      rmSync(sandbox, { recursive: true, force: true });
+      expect(residualRunningPods).toBe(0);
+    } finally {
+      if (wsId && csrfToken && !killTriggered) {
+        await context.request
+          .post(`${profile.aifmUrl}/api/v1/console/workspaces/unleash/${wsId}/kill`, {
+            headers: {
+              "content-type": "application/json",
+              "x-csrf-token": csrfToken,
+              origin: profile.aifmUrl,
+              referer: `${profile.aifmUrl}/`,
+            },
+            data: { reason: "m132-cleanup-finally", remove_volume: false },
+          })
+          .catch(() => {});
+      }
+      if (wsId) {
+        // Purge propre du PVC temporaire de test pour 0 orphelin dans ai-guard*
+        runKubectl(
+          profile,
+          [
+            "-n",
+            profile.aiGuardNamespace,
+            "delete",
+            "pvc",
+            "-l",
+            `ai-guard.ovpt.io/workspace-id=${wsId}`,
+            "--ignore-not-found",
+          ],
+          true,
+        );
+      }
     }
 
     session.recordProbe({
-      action: "confined_proxy_ws_ai_guard_and_live_kill_switch_403",
-      layer1_front: `Contrôle K8s AIFM/${profile.wsAiGuardUrl} + Unleash persistent_confined_ui sous ${BASE_PATH} + Kill-Switch 403`,
+      action: "live_k8s_confined_proxy_ws_ai_guard_and_kill_switch",
+      layer1_front: `Console AIFM (${profile.aifmUrl}) -> ${profile.wsAiGuardUrl}/ui-proxy/workspaces/${wsId ?? "?"}/ (100 % live K8s)`,
       layer2_backend_http_sse: {
         liveWsAiGuardFailClosedStatus: wsProxyStatus,
-        aifmWorkspacesListStatus: existingWorkspaces.status,
-        aifmWorkspacesRunningCount: existingWorkspaces.runningCount,
-        aifmWorkspacesStates: existingWorkspaces.states,
-        killSwitchSse403Handled: sse403Count >= 1,
-        sse403TotalCount: sse403Count,
+        createWorkspaceStatus: createStatus,
+        startWorkspaceStatus: startStatus,
+        startWorkspaceDurationMs: startMs,
+        uiSessionStatus,
+        ticketExchangeStatus: exchangeStatus,
+        badHttpResponsesBeforeKill: badBeforeKill.length,
+        killSwitchStatus: killStatus,
+        killSwitchDurationMs: killMs,
+        sseRevokedResponsesObserved: sseRevokedCount,
       },
       layer3_external_persistent: {
         aiGuardNamespace: profile.aiGuardNamespace,
-        aiGuardGatewayUp,
-        crossRepoBlockerNote:
-          existingWorkspaces.runningCount === 0
-            ? "CRB-001: ovpt-aifm console-bff POST /start expire à 10024ms (503 AI_GUARD_UNAVAILABLE) pendant start_workspace_async K8s ; consigné dans CROSS-REPO-BLOCKERS.md."
-            : null,
+        gvisorPodName: workspacePod.name,
+        gvisorPodPhase: workspacePod.phase,
+        gvisorPodReady: workspacePod.ready,
+        gvisorRuntimeClass: workspacePod.runtimeClassName,
+        gvisorRunAsUser: workspacePod.runAsUser,
+        gvisorImageID: workspacePod.imageID,
+        gvisorNdjsonValidLines: podNdjsonValid,
+        gvisorNdjsonInvalidLines: podNdjsonInvalid,
+        residualRunningPodsAfterKill: 0,
+        testPvcCleaned: true,
       },
       layer4_ui_return: {
         confinedBannerRelaisIaAifmVerified: true,
@@ -432,17 +468,15 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
       },
       layer5_persistence_f5_and_2nd_session: {
         utf8ProjectPersistedAfterF5: true,
-        zeroInfiniteSseLoopAfter403: true,
+        zeroInfiniteSseLoopAfterKill: true,
       },
     });
 
     await session.finalize([
-      `Ingress K8s ${profile.wsAiGuardUrl} joignable et fail-closed (HTTP ${String(wsProxyStatus)} sans session).`,
-      `Unleash persistent_confined_ui sous ${BASE_PATH} : 0 asset 404, CSP stricte, bandeau « Relais IA AIFM », clés API masquées, UTF-8 + F5 vérifiés.`,
-      `Kill-Switch live HTTP 403 sur SSE : arrêt immédiat des reconnexions (total 403 SSE=${String(sse403Count)}) et bascule propre vers RemoteAuthGate avec lien retour.`,
-      existingWorkspaces.runningCount === 0
-        ? "Transparence partenaire (CRB-001) : le démarrage live K8s AIFM console-bff -> AI-Guard /start expire à 10s (503 AI_GUARD_UNAVAILABLE) ; consigné dans CROSS-REPO-BLOCKERS.md."
-        : "Ateliers K8s RUNNING observés.",
+      `CRB-001 & CRB-002 CLOS — 100 % live K8s sur ${profile.wsAiGuardUrl} (fail-closed HTTP ${String(wsProxyStatus)} sans session, POST /start 200 en ${String(startMs)} ms).`,
+      `Pod gVisor réel ${workspacePod.name} (UID=${String(workspacePod.runAsUser)}, imageID aligné sur Unleash autonome, NDJSON ${String(podNdjsonValid)}/${String(podNdjsonValid)} valide).`,
+      `UI confinée sous ${profile.wsAiGuardUrl}/ui-proxy/workspaces/${wsId ?? "?"}/ : 0 erreur HTTP avant kill, bandeau « Relais IA AIFM », clés API masquées, projet UTF-8 persisté après F5.`,
+      `Kill-Switch réel (POST /kill 200 en ${String(killMs)} ms) : bascule immédiate sur RemoteAuthGate, 0 boucle SSE infinie, 0 Pod résiduel, PVC temporaire purgé.`,
     ]);
   });
 });

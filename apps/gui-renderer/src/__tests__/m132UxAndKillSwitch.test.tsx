@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
 import { ModelCostComparisonChart } from "../components/charts/ModelCostComparisonChart";
 import { WorkflowRunFlowChart } from "../components/charts/WorkflowRunFlowChart";
@@ -209,6 +210,10 @@ describe("M132 — Simplification UI, souveraineté Airgap, fluidité & Kill-Swi
     expect(fill?.getAttribute("data-status")).toBe("active");
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("rend ModelCostComparisonChart sans références cloud lorsque localOnlyEnforced est actif", () => {
     render(
       <RuntimeContext.Provider value={AIRGAP_RUNTIME}>
@@ -217,5 +222,199 @@ describe("M132 — Simplification UI, souveraineté Airgap, fluidité & Kill-Swi
     );
     expect(screen.getByText(/mode souverain/i)).toBeVisible();
     expect(screen.queryByText(/références cloud affichées/i)).not.toBeInTheDocument();
+  });
+
+  it("déclenche onAuthRequired et ferme le SSE sur 403 proxy AI-Guard (GetDaemonStatus) sans révoquer sur 403 métier CapabilityDenied", async () => {
+    const onAuthRequired = vi.fn();
+    const cancelReconnect = vi.fn();
+    let sseOpenCalls = 0;
+
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/v1/events")) {
+        sseOpenCalls += 1;
+        return Promise.resolve(
+          new Response(
+            'id: s1:1\ndata: {"kind":"snapshot_loaded","watermark":{"stream_id":"s1","sequence":1}}\n\n',
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          ),
+        );
+      }
+      if (url.endsWith("/api/v1/command/CreateProject")) {
+        // 403 métier unleash-web (ex. viewer) : ne doit JAMAIS déclencher onAuthRequired
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "CapabilityDenied",
+              reason_code: null,
+              retry_class: "never",
+              message: "Action refusée en lecture seule",
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      // 403 proxy AI-Guard après Kill-Switch (corps proxy sans GuiErrorPayload Unleash)
+      return Promise.resolve(
+        new Response(JSON.stringify({ error: "forbidden", reason: "workspace_revoked" }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const adapter = createWebTransportAdapter({
+      fetchImpl: fetchMock,
+      onAuthRequired,
+      reconnectDelaysMs: [10_000],
+      cancelReconnect,
+    });
+
+    const sub = await adapter.subscribeEvents(
+      { project_id: null, aggregate_id: null, batch_limit: 10 },
+      () => {},
+    );
+    expect(sseOpenCalls).toBe(1);
+
+    // 1. 403 métier Unleash sur une commande : pas de révocation de session
+    await expect(
+      adapter.submitCommand("CreateProject", {
+        project_id: null,
+        aggregate_id: "00000000-0000-4000-8000-000000000132",
+        expected_revision: 0,
+        command_id: "00000000-0000-4000-8000-000000000133",
+        payload: { name: "Refusé" },
+      }),
+    ).rejects.toThrow("Action refusée en lecture seule");
+    expect(onAuthRequired).not.toHaveBeenCalled();
+
+    // 2. 403 proxy AI-Guard sur GetDaemonStatus : déclenche onAuthRequired immédiatement
+    await expect(
+      adapter.executeQuery("GetDaemonStatus", { project_id: null, payload: {} }),
+    ).rejects.toThrow(/Accès refusé/);
+    expect(onAuthRequired).toHaveBeenCalledOnce();
+    sub.close();
+  });
+
+  it("affiche RemoteAuthGate avec retour Hector/AIFM et stoppe le polling après Kill-Switch 403 en mode persistent_confined_ui", async () => {
+    let killed = false;
+    let statusPollsAfterKill = 0;
+
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (killed) {
+        if (url.includes("/api/v1/query/GetDaemonStatus")) {
+          statusPollsAfterKill += 1;
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: "forbidden", reason: "workspace_revoked" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/api/v1/events")) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'id: s1:1\ndata: {"kind":"snapshot_loaded","watermark":{"stream_id":"s1","sequence":1}}\n\n',
+              ),
+            );
+            init?.signal?.addEventListener("abort", () => {
+              try {
+                controller.close();
+              } catch {
+                // Stream already closed
+              }
+            });
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+        );
+      }
+      if (url.endsWith("/api/v1/auth/status")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              auth_mode: "persistent_confined_ui",
+              authenticated: true,
+              actor_label: "alice@example.com",
+              csrf_token: "csrf-confined-132",
+              unauthenticated_remote_warning: false,
+              remote_mode: true,
+              secure_context_required_for_clipboard: true,
+              capabilities: {
+                secret_write_only: false,
+                remote_oauth: false,
+                local_only_enforced: false,
+              },
+              persistent_workspace: {
+                workspace_id: "00000000-0000-4000-8000-000000000132",
+                tenant_id: "tenant-alpha",
+                label: "Atelier M132",
+                return_url: "https://aifm.dev.k8s.home.arpa/workspaces",
+                guardport_mode: "approval_v1",
+                c14_relay_configured: true,
+                model_profile_id: null,
+                allow_local_api_keys: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/api/v1/query/GetDaemonStatus")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              request_id: "r-ds",
+              watermark: null,
+              result: {
+                mode: "ready",
+                authority_generation: "00000000-0000-4000-8000-000000000001",
+                pool: { active_slots: 0, configured_limit: 5, hard_max_limit: 50 },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ request_id: "r-empty", watermark: null, result: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // 1. L'atelier confiné est monté et connecté (toutes les requêtes initiales terminées)
+    expect(await screen.findByTestId("persistent-workspace-banner")).toBeVisible();
+    await waitFor(() => {
+      expect(
+        within(screen.getByRole("banner")).getByTestId("connection-status-badge"),
+      ).toHaveTextContent(/connecté/i);
+    });
+
+    // 2. Kill-Switch AI-Guard : toutes les requêtes suivantes renvoient HTTP 403 proxy
+    killed = true;
+
+    // 3. Le prochain sondage GetDaemonStatus bascule proprement vers RemoteAuthGate
+    const gate = await screen.findByTestId("remote-auth-gate", {}, { timeout: 6000 });
+    expect(gate).toBeVisible();
+    expect(within(gate).getByTestId("remote-auth-workspace-return-link")).toHaveAttribute(
+      "href",
+      "https://aifm.dev.k8s.home.arpa/workspaces",
+    );
+    expect(statusPollsAfterKill).toBeGreaterThanOrEqual(1);
+    expect(statusPollsAfterKill).toBeLessThanOrEqual(2);
   });
 });
