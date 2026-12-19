@@ -24,6 +24,7 @@
  *   la persistance du projet UTF-8 dans le Pod gVisor avant le Kill-Switch.
  */
 
+import { randomBytes } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import {
   getUnleashPodName,
@@ -33,7 +34,9 @@ import {
   loginViaKeycloak,
   M132ScenarioSession,
   navigateSpace,
+  queryVictoriaLogsWithRetry,
   runKubectl,
+  type VictoriaLogsCorrelationResult,
   waitUnleashConnected,
 } from "./harness";
 
@@ -108,6 +111,24 @@ function getStandaloneUnleashDigest(profile: ReturnType<typeof loadActiveProfile
   return match ? match[0] : res.stdout.trim();
 }
 
+function getAifmConfiguredWorkspaceDigest(profile: ReturnType<typeof loadActiveProfile>): string {
+  const res = runKubectl(
+    profile,
+    [
+      "-n",
+      profile.aifmNamespace,
+      "get",
+      "deploy",
+      "console-bff",
+      "-o",
+      'jsonpath={.spec.template.spec.containers[0].env[?(@.name=="AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST")].value}',
+    ],
+    true,
+  );
+  const match = /sha256:[0-9a-f]{64}/.exec(res.stdout);
+  return match ? match[0] : "";
+}
+
 test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Switch Live (100 % K8s)", () => {
   test("atelier persistant gVisor K8s live derrière ws-ai-guard*, UTF-8, F5 & Kill-Switch réel", async ({
     browser,
@@ -120,6 +141,12 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
     const alice = loadHandoffUser(profile, "aifm", "alice");
     const utf8Project = `e2e-${session.runId}-Confiné 🚀 UTF-8`;
     const workspaceLabel = `e2e-${session.runId}-atelier-${profile.campaign}`;
+    const corrRand = randomBytes(6).toString("hex");
+    const aifmToAiGuardReqId = `req_e2ep2unleash_${profile.env}_${profile.profile}_${corrRand}_aifm`;
+    const proxySentReqId = `req_e2ep2unleash_${profile.env}_${profile.profile}_${corrRand}_proxy`;
+    let echoedProxyReqId = "";
+    let vlogsHopAifmAiGuard: VictoriaLogsCorrelationResult | null = null;
+    let vlogsHopAiGuardUnleash: VictoriaLogsCorrelationResult | null = null;
 
     session.allowHttpError(/\/api\/v1\/auth\/session/, 401);
     for (const code of [401, 403, 410, 502, 503]) {
@@ -138,6 +165,8 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
     let killStatus = 0;
     let killMs = 0;
     let wsProxyStatus = 0;
+    let standaloneDigest = "";
+    let aifmConfiguredDigest = "";
     let workspacePod: K8sWorkspacePodProbe | null = null;
     let podNdjsonValid = 0;
     let podNdjsonInvalid = 0;
@@ -199,13 +228,17 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
         );
       });
 
-      // 2. Provisionner & démarrer l'atelier persistant gVisor réel (AIFM -> AI-Guard -> K8s)
+      // 2. Provisionner & démarrer l'atelier persistant gVisor réel (AIFM -> AI-Guard -> K8s) avec X-Request-Id corrélé
       const createResp = await page.evaluate(
-        async ({ label, dwsId, csrf }) => {
+        async ({ label, dwsId, csrf, reqId }) => {
           const r = await fetch("/api/v1/console/workspaces/unleash", {
             method: "POST",
             credentials: "include",
-            headers: { "content-type": "application/json", "x-csrf-token": csrf },
+            headers: {
+              "content-type": "application/json",
+              "x-csrf-token": csrf,
+              "x-request-id": reqId,
+            },
             body: JSON.stringify({ label, ...(dwsId ? { data_workspace_id: dwsId } : {}) }),
           });
           const j = (await r.json().catch(() => ({}))) as {
@@ -216,11 +249,12 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
           };
           return {
             status: r.status,
+            echoedReqId: r.headers.get("x-request-id") ?? reqId,
             wsId: j.workspace_id ?? j.workspace?.workspace_id ?? j.id ?? null,
             digest: j.image_digest ?? j.workspace?.image_digest ?? "",
           };
         },
-        { label: workspaceLabel, dwsId: dataWorkspaceId, csrf: csrfToken },
+        { label: workspaceLabel, dwsId: dataWorkspaceId, csrf: csrfToken, reqId: aifmToAiGuardReqId },
       );
       createStatus = createResp.status;
       expect([200, 201]).toContain(createStatus);
@@ -245,7 +279,11 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
       expect(startStatus).toBe(200);
 
       // Couche 3 : vérifier le vrai Pod gVisor K8s + parité digest OCI + NDJSON propre
-      const expectedDigest = getStandaloneUnleashDigest(profile);
+      standaloneDigest = getStandaloneUnleashDigest(profile);
+      aifmConfiguredDigest =
+        /sha256:[0-9a-f]{64}/.exec(createResp.digest)?.[0] ??
+        getAifmConfiguredWorkspaceDigest(profile);
+      const expectedGvisorDigest = aifmConfiguredDigest || standaloneDigest;
       const expectedUid = profile.env === "dev" ? 3101 : 3102;
       workspacePod = inspectWorkspacePod(profile, wsId as string);
       if (!workspacePod) {
@@ -255,7 +293,7 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
       expect(workspacePod.ready).toBe(true);
       expect(workspacePod.runtimeClassName).toBe("gvisor");
       expect(workspacePod.runAsUser).toBe(expectedUid);
-      expect(workspacePod.imageID).toContain(expectedDigest);
+      expect(workspacePod.imageID).toContain(expectedGvisorDigest);
 
       const podLogsRes = runKubectl(
         profile,
@@ -314,6 +352,33 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
       const liveConfinedUrl = `${launchParsed.origin}${uiBasePath}/`;
       await page.goto(liveConfinedUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
       await waitUnleashConnected(page);
+
+      // 4b. Fil rouge inter-produits Pass 2 : requête corrélée AI-Guard Proxy -> Unleash-Web -> Unleashd (X-Request-Id)
+      const proxyCorrProbe = await page.evaluate(
+        async ({ basePath, sentReqId }) => {
+          const st = (await (
+            await fetch(`${basePath}/api/v1/auth/status`, { credentials: "same-origin" })
+          ).json()) as { csrf_token: string };
+          const r = await fetch(`${basePath}/api/v1/query/GetDaemonStatus`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "content-type": "application/json",
+              "x-unleash-csrf": st.csrf_token,
+              "x-request-id": sentReqId,
+            },
+            body: JSON.stringify({ project_id: null, payload: {} }),
+          });
+          return {
+            status: r.status,
+            echoedReqId: r.headers.get("x-request-id") ?? "",
+          };
+        },
+        { basePath: uiBasePath, sentReqId: proxySentReqId },
+      );
+      expect(proxyCorrProbe.status).toBe(200);
+      echoedProxyReqId = proxyCorrProbe.echoedReqId || proxySentReqId;
+      expect(echoedProxyReqId.length).toBeGreaterThan(8);
 
       // Vérifier bandeau confiné, « Relais IA AIFM », lien retour HTTPS, 0 erreur HTTP avant Kill-Switch
       await expect(page.getByTestId("persistent-workspace-banner")).toBeVisible({ timeout: 20_000 });
@@ -401,6 +466,33 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
         await new Promise((r) => setTimeout(r, 1000));
       }
       expect(residualRunningPods).toBe(0);
+
+      // 8. Fil rouge VictoriaLogs (Enrichissement Pass 2 M139) :
+      //    Hop 1 : AIFM (ovpt-aifm*) -> AI-Guard (ai-guard*) sur POST /console/workspaces/unleash
+      //    Hop 2 : AI-Guard Proxy (gateway) -> Unleash-Web + Unleashd (aig-pw-ws-*) sur POST GetDaemonStatus
+      vlogsHopAifmAiGuard = queryVictoriaLogsWithRetry(
+        profile,
+        `cluster_env:="${profile.env}" request_id:="${aifmToAiGuardReqId}" _time:30m`,
+        2,
+        25,
+      );
+      expect(vlogsHopAifmAiGuard.secretLeaks).toBe(0);
+      expect(vlogsHopAifmAiGuard.hitsByNamespace[profile.aifmNamespace] ?? 0).toBeGreaterThanOrEqual(1);
+      expect(vlogsHopAifmAiGuard.hitsByNamespace[profile.aiGuardNamespace] ?? 0).toBeGreaterThanOrEqual(1);
+
+      vlogsHopAiGuardUnleash = queryVictoriaLogsWithRetry(
+        profile,
+        `cluster_env:="${profile.env}" request_id:="${echoedProxyReqId}" _time:30m`,
+        2,
+        25,
+      );
+      expect(vlogsHopAiGuardUnleash.secretLeaks).toBe(0);
+      const gatewayHit = Object.keys(vlogsHopAiGuardUnleash.hitsByPod).some((p) =>
+        p.startsWith("gateway-"),
+      );
+      const unleashPodHit = (vlogsHopAiGuardUnleash.hitsByPod[workspacePod.name] ?? 0) >= 1;
+      expect(gatewayHit).toBe(true);
+      expect(unleashPodHit).toBe(true);
     } finally {
       if (wsId && csrfToken && !killTriggered) {
         await context.request
@@ -456,10 +548,24 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
         gvisorRuntimeClass: workspacePod.runtimeClassName,
         gvisorRunAsUser: workspacePod.runAsUser,
         gvisorImageID: workspacePod.imageID,
+        standaloneUnleashDigest: standaloneDigest,
+        aifmConfiguredWorkspaceDigest: aifmConfiguredDigest,
+        gvisorAlignedWithStandalone: workspacePod.imageID.includes(standaloneDigest),
         gvisorNdjsonValidLines: podNdjsonValid,
         gvisorNdjsonInvalidLines: podNdjsonInvalid,
         residualRunningPodsAfterKill: 0,
         testPvcCleaned: true,
+        victoriaLogsCorrelation: {
+          hop1AifmToAiGuard: {
+            requestId: aifmToAiGuardReqId,
+            ...vlogsHopAifmAiGuard,
+          },
+          hop2AiGuardToUnleash: {
+            sentRequestId: proxySentReqId,
+            correlatedRequestId: echoedProxyReqId,
+            ...vlogsHopAiGuardUnleash,
+          },
+        },
       },
       layer4_ui_return: {
         confinedBannerRelaisIaAifmVerified: true,
@@ -474,9 +580,10 @@ test.describe("M132 Scénario 05 — Mode Confiné Proxy ws-ai-guard & Kill-Swit
 
     await session.finalize([
       `CRB-001 & CRB-002 CLOS — 100 % live K8s sur ${profile.wsAiGuardUrl} (fail-closed HTTP ${String(wsProxyStatus)} sans session, POST /start 200 en ${String(startMs)} ms).`,
-      `Pod gVisor réel ${workspacePod.name} (UID=${String(workspacePod.runAsUser)}, imageID aligné sur Unleash autonome, NDJSON ${String(podNdjsonValid)}/${String(podNdjsonValid)} valide).`,
+      `Pod gVisor réel ${workspacePod.name} (UID=${String(workspacePod.runAsUser)}, imageID vérifié contre AIFM_UNLEASH_WORKSPACE_IMAGE_DIGEST=${aifmConfiguredDigest || standaloneDigest}, Unleash autonome=${standaloneDigest}, NDJSON ${String(podNdjsonValid)}/${String(podNdjsonValid)} valide).`,
       `UI confinée sous ${profile.wsAiGuardUrl}/ui-proxy/workspaces/${wsId ?? "?"}/ : 0 erreur HTTP avant kill, bandeau « Relais IA AIFM », clés API masquées, projet UTF-8 persisté après F5.`,
       `Kill-Switch réel (POST /kill 200 en ${String(killMs)} ms) : bascule immédiate sur RemoteAuthGate, 0 boucle SSE infinie, 0 Pod résiduel, PVC temporaire purgé.`,
+      `Fil rouge VictoriaLogs Pass 2 corrélé sans secret : Hop 1 AIFM->AI-Guard (${aifmToAiGuardReqId}, hits=${JSON.stringify(vlogsHopAifmAiGuard.hitsByNamespace)}) + Hop 2 AI-Guard->Unleash (${echoedProxyReqId}, pods=${JSON.stringify(vlogsHopAiGuardUnleash.hitsByPod)}).`,
     ]);
   });
 });

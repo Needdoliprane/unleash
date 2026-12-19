@@ -179,6 +179,7 @@ export function WorkflowCreationWizard({
   readonly initialProjectId: string | null;
   readonly onCreated: (draftId: string, source: string) => void;
 }) {
+  const [wasOpen, setWasOpen] = useState(isOpen);
   const [step, setStep] = useState<1 | 2>(1);
   const [selectedTemplateId, setSelectedTemplateId] =
     useState<WorkflowTemplateSpec["id"]>("code-review");
@@ -192,6 +193,21 @@ export function WorkflowCreationWizard({
   const [customSource, setCustomSource] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) {
+      const initialTemplate = WORKFLOW_TEMPLATES[0];
+      setStep(1);
+      setSelectedTemplateId(initialTemplate.id);
+      setName(initialTemplate.title);
+      setDescription(initialTemplate.summary);
+      setPolicy(initialTemplate.defaultPolicy);
+      setCustomSource(null);
+      setSaveError(null);
+      setSaving(false);
+    }
+  }
 
   const projectsDir = useProjectDirectory(transport, initialProjectId, 0, isOpen);
   const [chosenProjectId, setChosenProjectId] = useState<string | null>(initialProjectId);

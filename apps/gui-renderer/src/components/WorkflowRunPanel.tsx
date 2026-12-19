@@ -384,6 +384,10 @@ function RunDetail({
   const [controlStatus, setControlStatus] = useState<RunControlFeedbackState | null>(null);
   const [controlling, setControlling] = useState(false);
   const [inspectingRun, setInspectingRun] = useState(false);
+  const [plannedSteps, setPlannedSteps] = useState<{
+    readonly versionId: string;
+    readonly count: number;
+  } | null>(null);
   const sending = useRef(false);
   const lastConfirmedStart = useRef<number | null>(null);
   const controls = useRef<HTMLDivElement>(null);
@@ -592,8 +596,15 @@ function RunDetail({
       </div>
       {detail !== null ? (
         <WorkflowRunFlowChart
+          runId={detail.runId}
           state={detail.rawState}
-          stepCount={Math.max(detail.liveSteps.length, detail.forEachCursors.length)}
+          stepCount={Math.max(
+            plannedSteps !== null && plannedSteps.versionId === detail.workflowVersion
+              ? plannedSteps.count
+              : 0,
+            detail.liveSteps.length,
+            detail.forEachCursors.length,
+          )}
           liveSteps={detail.liveSteps}
           {...(detail.forEachCursors[0]
             ? {
@@ -820,6 +831,13 @@ function RunDetail({
             digest={detail.definitionHash}
             title="Graphe de l’exécution"
             runSnapshot={detail.snapshot}
+            onPlannedStepCount={(count) => {
+              setPlannedSteps((prev) =>
+                prev?.versionId === detail.workflowVersion && prev.count === count
+                  ? prev
+                  : { versionId: detail.workflowVersion, count },
+              );
+            }}
             actionsForNode={(node) =>
               (node.kind === "run" || node.kind === "input") &&
               (canStart || detail.rawState === "running" || detail.rawState === "paused") ? (

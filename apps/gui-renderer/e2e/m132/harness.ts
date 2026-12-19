@@ -106,7 +106,7 @@ export function getRunId(): string {
   if (fromEnv && fromEnv.length > 0) return fromEnv;
   const now = new Date();
   const stamp = now.toISOString().replace(/[-:TZ.]/g, "").slice(0, 12);
-  return `m132-${stamp}`;
+  return `p2-unleash-${stamp}`;
 }
 
 export function loadHandoffUser(
@@ -345,6 +345,357 @@ export function probeUnleashPodNdjsonAndEnv(profile: CampaignProfile): {
     secretHits,
     forbiddenEnvKeys,
     sqliteFilesPresent,
+  };
+}
+
+export interface Cld059KeycloakProbe {
+  readonly env: "dev" | "qa";
+  readonly unleashRealm: {
+    readonly updatePasswordEnabled: boolean;
+    readonly verifyProfileEnabled: boolean;
+    readonly unregisteredRequiredActions: readonly string[];
+    readonly postLogoutRedirectUris: string;
+    readonly postLogoutMatchesTarget: boolean;
+  };
+  readonly loaRealms: ReadonlyArray<{
+    readonly realm: string;
+    readonly updatePasswordEnabled: boolean;
+    readonly verifyProfileEnabled: boolean;
+    readonly configureTotpEnabled: boolean;
+    readonly configureTotpDefault: boolean;
+    readonly unregisteredRequiredActions: readonly string[];
+  }>;
+  readonly totpSelfEnrollBlocked: boolean;
+  readonly totpProbeStatus: number;
+}
+
+export function verifyCld059Keycloak(profile: CampaignProfile): Cld059KeycloakProbe {
+  const py = `
+import json, ssl, socket, http.client, urllib.parse
+from pathlib import Path
+
+env = ${JSON.stringify(profile.env)}
+target_origin = ${JSON.stringify(profile.unleashUrl)}
+ingress_ip = "192.168.1.215" if env == "dev" else "192.168.1.230"
+sso_host = f"sso.{env}.k8s.home.arpa"
+sso_admin_host = f"sso-admin.{env}.k8s.home.arpa"
+ca_file = Path.home() / "homelab-k8s" / "config" / env / "ca" / f"homelab-{env}-ca.crt"
+state_dir = Path("/Volumes/personal_folder/ovtp-ops/.state") / f"k8s-{env}"
+
+class SNIConn(http.client.HTTPSConnection):
+    def __init__(self, ip, host, ctx):
+        super().__init__(ip, 443, context=ctx, timeout=15)
+        self._sni = host
+    def connect(self):
+        s = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(s, server_hostname=self._sni)
+
+def req(host, path, method="GET", headers=None, body=None):
+    ctx = ssl.create_default_context(cafile=str(ca_file))
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    c = SNIConn(ingress_ip, host, ctx)
+    try:
+        h = {"Host": host}
+        if headers:
+            h.update(headers)
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        c.close()
+
+creds = json.loads((state_dir / "admin-credentials.json").read_text(encoding="utf-8"))
+form = urllib.parse.urlencode({
+    "client_id": "admin-cli",
+    "username": creds["username"],
+    "password": creds["password"],
+    "grant_type": "password",
+}).encode()
+st, _, body = req(sso_admin_host, "/realms/master/protocol/openid-connect/token", "POST", {"Content-Type": "application/x-www-form-urlencoded"}, form)
+assert st == 200, f"Keycloak admin token failed HTTP {st}"
+tok = json.loads(body)["access_token"]
+hdrs = {"Authorization": f"Bearer {tok}"}
+
+def inspect_realm(realm):
+    s1, _, b1 = req(sso_admin_host, f"/admin/realms/{realm}/authentication/required-actions", headers=hdrs)
+    s2, _, b2 = req(sso_admin_host, f"/admin/realms/{realm}/authentication/unregistered-required-actions", headers=hdrs)
+    assert s1 == 200 and s2 == 200, f"required-actions lookup failed for {realm}: {s1}/{s2}"
+    ra = {x["alias"]: x for x in json.loads(b1)}
+    unreg = [x.get("providerId", "") for x in json.loads(b2)]
+    return ra, unreg
+
+ra_u, unreg_u = inspect_realm("unleash")
+s3, _, b3 = req(sso_admin_host, "/admin/realms/unleash/clients?clientId=unleash-web", headers=hdrs)
+assert s3 == 200
+u_attrs = (json.loads(b3)[0].get("attributes") or {})
+post_logout = u_attrs.get("post.logout.redirect.uris", "")
+
+loa_out = []
+for rname in ("aifm", "hector"):
+    ra_l, unreg_l = inspect_realm(rname)
+    loa_out.append({
+        "realm": rname,
+        "updatePasswordEnabled": bool((ra_l.get("UPDATE_PASSWORD") or {}).get("enabled")),
+        "verifyProfileEnabled": bool((ra_l.get("VERIFY_PROFILE") or {}).get("enabled")),
+        "configureTotpEnabled": bool((ra_l.get("CONFIGURE_TOTP") or {}).get("enabled")),
+        "configureTotpDefault": bool((ra_l.get("CONFIGURE_TOTP") or {}).get("defaultAction")),
+        "unregisteredRequiredActions": unreg_l,
+    })
+
+# Verify live kc_action=CONFIGURE_TOTP cannot self-enrol on LoA 2 realm aifm
+q = urllib.parse.urlencode({
+    "client_id": "aifm-bff",
+    "redirect_uri": f"https://aifm.{env}.k8s.home.arpa/api/v1/auth/callback",
+    "response_type": "code",
+    "scope": "openid",
+    "kc_action": "CONFIGURE_TOTP",
+})
+st_totp, hdrs_totp, body_totp = req(sso_host, f"/realms/aifm/protocol/openid-connect/auth?{q}")
+body_str = body_totp.decode("utf-8", errors="ignore").lower()
+totp_blocked = ("totp-secret" not in body_str and "kc-totp-secret-key" not in body_str)
+
+out = {
+    "env": env,
+    "unleashRealm": {
+        "updatePasswordEnabled": bool((ra_u.get("UPDATE_PASSWORD") or {}).get("enabled")),
+        "verifyProfileEnabled": bool((ra_u.get("VERIFY_PROFILE") or {}).get("enabled")),
+        "unregisteredRequiredActions": unreg_u,
+        "postLogoutRedirectUris": post_logout,
+        "postLogoutMatchesTarget": f"{target_origin}/" in post_logout.split("##"),
+    },
+    "loaRealms": loa_out,
+    "totpSelfEnrollBlocked": totp_blocked,
+    "totpProbeStatus": st_totp,
+}
+print(json.dumps(out))
+`;
+  const res = spawnSync("python3", ["-c", py], {
+    encoding: "utf8",
+    env: kubectlEnv(),
+    timeout: 45_000,
+  });
+  if (res.status !== 0) {
+    throw new Error(`verifyCld059Keycloak failed (${String(res.status)}): ${res.stderr}`);
+  }
+  const parsed = JSON.parse(res.stdout.trim()) as Cld059KeycloakProbe;
+  assertNoSecretLeak(JSON.stringify(parsed), "verifyCld059Keycloak");
+  return parsed;
+}
+
+export interface VictoriaLogsExcerpt {
+  readonly time: string;
+  readonly namespace: string;
+  readonly pod: string;
+  readonly container: string;
+  readonly requestId: string;
+  readonly parentSpanId: string | null;
+  readonly traceId: string | null;
+  readonly message: string;
+  readonly httpMethod: string | null;
+  readonly httpPath: string | null;
+  readonly httpStatus: number | null;
+}
+
+export interface VictoriaLogsCorrelationResult {
+  readonly query: string;
+  readonly env: "dev" | "qa";
+  readonly queriedAtUtc: string;
+  readonly totalHits: number;
+  readonly hitsByNamespace: Record<string, number>;
+  readonly hitsByPod: Record<string, number>;
+  readonly secretLeaks: number;
+  readonly excerpts: readonly VictoriaLogsExcerpt[];
+}
+
+export function queryVictoriaLogsWithRetry(
+  profile: CampaignProfile,
+  logsqlQuery: string,
+  minHits = 1,
+  timeoutSec = 25,
+): VictoriaLogsCorrelationResult {
+  const py = `
+import json, os, re, socket, subprocess, time, urllib.parse, urllib.request
+from datetime import datetime, timezone
+
+ctx = ${JSON.stringify(profile.kubeContext)}
+query = ${JSON.stringify(logsqlQuery)}
+min_hits = int(${String(minHits)})
+timeout_s = float(${String(timeoutSec)})
+
+SECRET_PATTERNS = [
+    re.compile(r"Bearer\\s+[A-Za-z0-9._\\-]{20,}"),
+    re.compile(r"\\bsk-[A-Za-z0-9_\\-]{16,}"),
+    re.compile(r"BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY"),
+    re.compile(r"\\beyJ[A-Za-z0-9_\\-]{10,}\\.eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\b"),
+]
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    port = int(s.getsockname()[1])
+
+proc = subprocess.Popen(
+    ["kubectl", "--context", ctx, "-n", "ovtp-logging", "port-forward", "svc/victoria-logs", f"{port}:9428"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    base = f"http://127.0.0.1:{port}"
+    ready = False
+    for _ in range(40):
+        if proc.poll() is not None:
+            raise RuntimeError(f"port-forward exited early: {(proc.stderr.read() if proc.stderr else '')[:300]}")
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                if r.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.25)
+    if not ready:
+        raise RuntimeError("Timed out waiting for VictoriaLogs port-forward")
+
+    deadline = time.monotonic() + timeout_s
+    rows = []
+    while True:
+        qs = urllib.parse.urlencode({"query": query, "limit": "50"})
+        with urllib.request.urlopen(f"{base}/select/logsql/query?{qs}", timeout=15) as r:
+            raw = r.read().decode("utf-8")
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if len(rows) >= min_hits or time.monotonic() >= deadline:
+            break
+        time.sleep(1.5)
+
+    by_ns = {}
+    by_pod = {}
+    leaks = 0
+    excerpts = []
+    for row in rows:
+        ns = str(row.get("namespace") or "")
+        pod = str(row.get("pod") or "")
+        ctr = str(row.get("container") or "")
+        raw_line = str(row.get("raw_line") or "")
+        by_ns[ns] = by_ns.get(ns, 0) + 1
+        by_pod[pod] = by_pod.get(pod, 0) + 1
+        blob = raw_line + "\\n" + str(row.get("_msg") or "")
+        if any(p.search(blob) for p in SECRET_PATTERNS):
+            leaks += 1
+        parsed_raw = {}
+        try:
+            obj = json.loads(raw_line)
+            if isinstance(obj, dict):
+                parsed_raw = obj
+        except Exception:
+            pass
+        if len(excerpts) < 12:
+            excerpts.append({
+                "time": str(row.get("_time") or ""),
+                "namespace": ns,
+                "pod": pod,
+                "container": ctr,
+                "requestId": str(row.get("request_id") or parsed_raw.get("request_id") or ""),
+                "parentSpanId": parsed_raw.get("parent_span_id"),
+                "traceId": parsed_raw.get("trace_id") or row.get("trace_id"),
+                "message": str(parsed_raw.get("message") or parsed_raw.get("event") or row.get("_msg") or "")[:140],
+                "httpMethod": parsed_raw.get("http_method"),
+                "httpPath": str(parsed_raw.get("http_path"))[:120] if parsed_raw.get("http_path") else None,
+                "httpStatus": parsed_raw.get("http_status"),
+            })
+
+    print(json.dumps({
+        "query": query,
+        "env": ctx,
+        "queriedAtUtc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "totalHits": len(rows),
+        "hitsByNamespace": by_ns,
+        "hitsByPod": by_pod,
+        "secretLeaks": leaks,
+        "excerpts": excerpts,
+    }))
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+`;
+  const res = spawnSync("python3", ["-c", py], {
+    encoding: "utf8",
+    env: kubectlEnv(),
+    timeout: (timeoutSec + 25) * 1000,
+  });
+  if (res.status !== 0) {
+    throw new Error(`queryVictoriaLogsWithRetry failed (${String(res.status)}): ${res.stderr}`);
+  }
+  const parsed = JSON.parse(res.stdout.trim()) as VictoriaLogsCorrelationResult;
+  assertNoSecretLeak(JSON.stringify(parsed), "queryVictoriaLogsWithRetry");
+  return parsed;
+}
+
+export function verifyMp4Faststart(mp4Path: string): {
+  moovOffset: number;
+  mdatOffset: number;
+  faststartOk: boolean;
+} {
+  const buf = readFileSync(mp4Path);
+  let offset = 0;
+  let moovOffset = -1;
+  let mdatOffset = -1;
+  while (offset + 8 <= buf.length) {
+    const size32 = buf.readUInt32BE(offset);
+    const kind = buf.subarray(offset + 4, offset + 8).toString("ascii");
+    if (kind === "moov" && moovOffset < 0) moovOffset = offset;
+    if (kind === "mdat" && mdatOffset < 0) mdatOffset = offset;
+    let atomSize = size32;
+    if (size32 === 1 && offset + 16 <= buf.length) {
+      atomSize = Number(buf.readBigUInt64BE(offset + 8));
+    } else if (size32 === 0) {
+      break;
+    }
+    if (atomSize < 8) break;
+    offset += atomSize;
+  }
+  return {
+    moovOffset,
+    mdatOffset,
+    faststartOk: moovOffset >= 0 && mdatOffset >= 0 && moovOffset < mdatOffset,
+  };
+}
+
+export function probeLocalLlmReady(profile: CampaignProfile): {
+  replicas: number;
+  readyReplicas: number;
+  runningPods: number;
+  readyContainers: string;
+  podName: string;
+} {
+  const ns = profile.localLlmNamespace ?? "ovtp-local-llm";
+  const depRes = runKubectl(profile, ["-n", ns, "get", "deploy", "local-llm", "-o", "json"]);
+  const dep = JSON.parse(depRes.stdout) as {
+    spec?: { replicas?: number };
+    status?: { readyReplicas?: number };
+  };
+  const podRes = runKubectl(profile, ["-n", ns, "get", "pods", "-l", "app=local-llm", "-o", "json"]);
+  const pods = (
+    JSON.parse(podRes.stdout) as {
+      items?: Array<{
+        metadata?: { name?: string };
+        status?: { phase?: string; containerStatuses?: Array<{ ready?: boolean }> };
+      }>;
+    }
+  ).items ?? [];
+  const running = pods.filter((p) => p.status?.phase === "Running");
+  const first = running[0];
+  const cs = first?.status?.containerStatuses ?? [];
+  const readyCount = cs.filter((c) => c.ready).length;
+  return {
+    replicas: dep.spec?.replicas ?? 0,
+    readyReplicas: dep.status?.readyReplicas ?? 0,
+    runningPods: running.length,
+    readyContainers: `${String(readyCount)}/${String(cs.length)}`,
+    podName: first?.metadata?.name ?? "",
   };
 }
 
@@ -839,6 +1190,13 @@ export class M132ScenarioSession {
       );
     }
 
+    const faststart = verifyMp4Faststart(mp4Path);
+    if (!faststart.faststartOk) {
+      throw new Error(
+        `Contrôle faststart (moov < mdat) échoué pour ${this.scenarioSlug}: ${JSON.stringify(faststart)}`,
+      );
+    }
+
     // 5. Thumbnail 1080p
     const thumbDest = join(this.scenarioDir, "thumbnail.png");
     if (this.thumbnailPath && existsSync(this.thumbnailPath)) {
@@ -896,6 +1254,9 @@ export class M132ScenarioSession {
           codec: vStream.codec_name,
           pixFmt: vStream.pix_fmt,
           audioCodec: aStream.codec_name,
+          faststartMoovBeforeMdat: faststart.faststartOk,
+          moovOffset: faststart.moovOffset,
+          mdatOffset: faststart.mdatOffset,
         },
         consoleErrors: this.consoleErrors,
         pageErrors: this.pageErrors,

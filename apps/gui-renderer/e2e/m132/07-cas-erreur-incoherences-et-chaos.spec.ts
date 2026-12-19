@@ -25,6 +25,7 @@ import {
   loginViaKeycloak,
   M132ScenarioSession,
   navigateSpace,
+  probeLocalLlmReady,
   probeUnleashPodNdjsonAndEnv,
   runKubectl,
   selectAndVerifyProjectInTopBar,
@@ -39,6 +40,8 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
     const profile = loadActiveProfile();
     const session = new M132ScenarioSession(profile, "07-cas-erreur-incoherences-et-chaos");
     const operator = loadHandoffUser(profile, "unleash", "unleash-operator");
+    const secondOperator = loadHandoffUser(profile, "unleash", "user1-a");
+    const viewer = loadHandoffUser(profile, "unleash", "unleash-viewer");
 
     // Erreurs HTTP délibérément provoquées par cette batterie négative & chaos
     for (const code of [400, 401, 403, 404, 409, 422, 502, 503, 504]) {
@@ -118,17 +121,146 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitUnleashConnected(page);
 
-    // 4. Deux onglets concurrents ouverts sur la même instance
+    // 4. Enrichissement Pass 2 — Concurrence réelle 2 onglets + 2 utilisateurs simultanés (Promise.all)
+    //    + preuve live que `403 CapabilityDenied` structuré (BrowseResources) n'invalide PAS la session !
     const secondTab = await context.newPage();
     session.attachListeners(secondTab);
-    await secondTab.goto(profile.unleashUrl, { waitUntil: "domcontentloaded" });
-    await waitUnleashConnected(secondTab);
-    await selectAndVerifyProjectInTopBar(secondTab, clumsyProjectName);
-    await humanPause(secondTab, 1000);
-    await session.captureStep("03-two-concurrent-tabs", "2e onglet concurrent synchronisé via SSE", {
-      targetPage: secondTab,
+    const secondUserCtx = await browser.newContext({
+      viewport: { width: 1920, height: 1080 },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
     });
-    await secondTab.close();
+    const viewerConcCtx = await browser.newContext({
+      viewport: { width: 1920, height: 1080 },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
+    });
+    const secondUserPage = await secondUserCtx.newPage();
+    const viewerConcPage = await viewerConcCtx.newPage();
+    const concurrentTag = Date.now().toString(36).slice(-4);
+    const userBProjectName = `e2e-${session.runId}-${concurrentTag}-ConcurrentUserB`;
+    let concurrentUserBCreated = false;
+    let viewerConcCallbackStatus: number | null = null;
+    let viewerConcApiStatus = 0;
+    let capabilityDeniedHttpStatus = 0;
+    let capabilityDeniedCode = "";
+    let sessionPreservedAfter403 = false;
+
+    try {
+      // Connexion simultanée : 2e onglet (Opérateur A) + 2e utilisateur réel (`user1-a`) + Lecteur (`unleash-viewer`)
+      const [, , viewerConcRes] = await Promise.all([
+        (async () => {
+          await secondTab.goto(profile.unleashUrl, { waitUntil: "domcontentloaded" });
+          await waitUnleashConnected(secondTab);
+        })(),
+        (async () => {
+          await loginViaKeycloak(secondUserPage, profile.unleashUrl, secondOperator);
+          await waitUnleashConnected(secondUserPage);
+        })(),
+        loginViaKeycloak(viewerConcPage, profile.unleashUrl, viewer, { expectSuccess: false }),
+      ]);
+      viewerConcCallbackStatus = viewerConcRes.status;
+
+      // Actions concurrentes simultanées (Promise.all) :
+      // - User B (`user1-a`) crée un projet réel via l'API authentifiée
+      // - Onglet 2 (Opérateur A) rafraîchit et sélectionne le projet
+      // - Viewer (`unleash-viewer`) tente une mutation (401/403, 0 fuite)
+      const [userBRes, , viewerMutResp] = await Promise.all([
+        secondUserPage.evaluate(async (pName) => {
+          const auth = (await (await fetch("/api/v1/auth/status", { credentials: "same-origin" })).json()) as {
+            csrf_token: string;
+          };
+          const res = await fetch("/api/v1/command/CreateProject", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Unleash-CSRF": auth.csrf_token,
+            },
+            body: JSON.stringify({
+              command_id: crypto.randomUUID(),
+              aggregate_id: crypto.randomUUID(),
+              project_id: null,
+              expected_revision: 0,
+              payload: { name: pName },
+            }),
+          });
+          return { status: res.status };
+        }, userBProjectName),
+        selectAndVerifyProjectInTopBar(secondTab, clumsyProjectName),
+        viewerConcCtx.request.post(`${profile.unleashUrl}/api/v1/command/CreateProject`, {
+          headers: { "Content-Type": "application/json" },
+          data: {
+            command_id: "00000000-0000-4000-8000-000000000707",
+            aggregate_id: "00000000-0000-4000-8000-000000000708",
+            project_id: null,
+            expected_revision: 0,
+            payload: { name: "e2e-viewer-concurrent-blocked" },
+          },
+        }),
+      ]);
+      expect(userBRes.status).toBe(200);
+      concurrentUserBCreated = true;
+      viewerConcApiStatus = viewerMutResp.status();
+      expect([401, 403]).toContain(viewerConcApiStatus);
+
+      // Vérifier la propagation SSE temps réel du projet créé par User B dans l'onglet 2 d'Opérateur A
+      await selectAndVerifyProjectInTopBar(secondTab, userBProjectName);
+      await humanPause(secondTab, 900);
+      await session.captureStep(
+        "03-two-concurrent-users-and-tabs",
+        "Concurrence 2 onglets / 2 utilisateurs simultanés (unleash-operator + user1-a vs viewer 403)",
+        { targetPage: secondTab },
+      );
+
+      // Prouver en live que `403 CapabilityDenied` structuré (KnowledgeSpace > Documents connectés -> BrowseResources)
+      // s'affiche proprement dans l'UI SANS invalider la session ni ouvrir RemoteAuthGate !
+      await navigateSpace(page, /Connaissance|Knowledge/i);
+      const browseRespPromise = page.waitForResponse(
+        (r) => r.url().includes("/api/v1/query/BrowseResources") && r.request().method() === "POST",
+        { timeout: 20_000 },
+      );
+      const connectedDocsSummary = page.locator("summary", { hasText: "Documents connectés" }).first();
+      await expect(connectedDocsSummary).toBeVisible({ timeout: 10_000 });
+      await connectedDocsSummary.click();
+      const browseResp = await browseRespPromise;
+      capabilityDeniedHttpStatus = browseResp.status();
+      const browseBody = (await browseResp.json().catch(() => ({}))) as { code?: string };
+      capabilityDeniedCode = browseBody.code ?? "";
+      expect(capabilityDeniedHttpStatus).toBe(403);
+      expect(capabilityDeniedCode).toBe("CapabilityDenied");
+      await expect(
+        page.getByText(/Aucun connecteur documentaire actif ou accès restreint/i).first(),
+      ).toBeVisible({ timeout: 10_000 });
+      // Vérifier que la session reste 100 % active (zéro RemoteAuthGate, SSE toujours connecté, GetDaemonStatus=200)
+      await expect(page.getByTestId("remote-auth-gate")).toHaveCount(0);
+      await expect(page.getByTestId("connection-status-badge")).toContainText(/connecté/i);
+      const after403Check = await page.evaluate(async () => {
+        const auth = (await (await fetch("/api/v1/auth/status", { credentials: "same-origin" })).json()) as {
+          authenticated: boolean;
+          csrf_token: string;
+        };
+        const ds = await fetch("/api/v1/query/GetDaemonStatus", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Unleash-CSRF": auth.csrf_token },
+          body: JSON.stringify({ project_id: null, payload: {} }),
+        });
+        return { authenticated: auth.authenticated, daemonStatusHttp: ds.status };
+      });
+      expect(after403Check.authenticated).toBe(true);
+      expect(after403Check.daemonStatusHttp).toBe(200);
+      sessionPreservedAfter403 = true;
+      await humanPause(page, 900);
+      await session.captureStep(
+        "03b-403-capability-denied-session-preserved",
+        "403 CapabilityDenied structuré : session préservée (0 RemoteAuthGate, SSE connecté)",
+      );
+    } finally {
+      await secondTab.close().catch(() => {});
+      await secondUserCtx.close().catch(() => {});
+      await viewerConcCtx.close().catch(() => {});
+    }
 
     // 5. Coupure réseau temporaire -> reconnexion SSE automatique propre
     await context.setOffline(true);
@@ -209,7 +341,13 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
           "deploy/local-llm",
           "--timeout=240s",
         ]);
+        const localLlmPostRestore = probeLocalLlmReady(profile);
+        expect(localLlmPostRestore.replicas).toBe(1);
+        expect(localLlmPostRestore.readyReplicas).toBe(1);
+        expect(localLlmPostRestore.runningPods).toBeGreaterThanOrEqual(1);
+        expect(localLlmPostRestore.readyContainers).toBe("3/3");
         chaosProof.restored = true;
+        chaosProof.localLlmPostRestore = localLlmPostRestore;
       }
       await page.reload({ waitUntil: "domcontentloaded" });
       await waitUnleashConnected(page);
@@ -267,9 +405,19 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
       layer4_ui_return: {
         humanValidationErrorShown: true,
         sseReconnectedCleanly: true,
+        structured403CapabilityDenied: {
+          httpStatus: capabilityDeniedHttpStatus,
+          code: capabilityDeniedCode,
+          sessionPreservedAfter403,
+          remoteAuthGateShown: false,
+        },
       },
       layer5_persistence_f5_and_2nd_session: {
         twoTabsSynchronized: true,
+        concurrentTwoUsersVerified: concurrentUserBCreated,
+        concurrentSecondUser: secondOperator.username,
+        concurrentViewerCallbackStatus: viewerConcCallbackStatus,
+        concurrentViewerMutationHttp: viewerConcApiStatus,
         recoveredAfterChaosF5: true,
       },
     });
@@ -277,7 +425,8 @@ test.describe("M132 Scénario 07 — Cas d'Erreur, Utilisateur Maladroit & Chaos
     await session.finalize([
       `Accès cross-workspace/inexistant rejeté HTTP ${String(crossWsStatus.status)} sans stack trace.`,
       `URL fournisseur invalide signalée en français sans perte de brouillon.`,
-      `Double-clic, Back/Forward, 2 onglets concurrents et coupure/reconnexion SSE maîtrisés.`,
+      `Concurrence réelle 2 onglets + 2 utilisateurs (${operator.username} + ${secondOperator.username} vs ${viewer.username} 403/401) vérifiée en Promise.all sans fuite ni race UI.`,
+      `Preuve live 403 CapabilityDenied (BrowseResources) : session préservée (0 RemoteAuthGate, SSE connecté, GetDaemonStatus=200).`,
       `Chaos K8s réel (${String(chaosProof.mode)}) validé et rétabli avec 0 perte SQLite et logs NDJSON propres.`,
     ]);
   });

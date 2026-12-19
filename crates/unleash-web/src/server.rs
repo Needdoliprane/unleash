@@ -45,6 +45,7 @@ use unleash_platform::KeyringPort;
 use unleash_platform::keyring::OsNativeKeyring;
 use unleash_platform::logging::{TraceContext, scope_trace_context, strip_query_string};
 use unleash_protocol::{OperationKind, OperationName};
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::assets::StaticAssets;
@@ -1214,7 +1215,12 @@ fn build_auth_status_with_workspaces(
         capabilities: WebCapabilities {
             secret_write_only: state.config.allow_web_secret_write_only && !read_only,
             remote_oauth: false,
-            local_only_enforced: resolve_local_only_enforced(),
+            local_only_enforced: resolve_local_only_enforced(
+                state,
+                persistent_workspace
+                    .as_ref()
+                    .and_then(|pw| pw.return_url.as_deref()),
+            ),
         },
         persistent_workspace,
         scribe_public_url,
@@ -1222,10 +1228,26 @@ fn build_auth_status_with_workspaces(
     }
 }
 
+fn host_has_airgap_label(host: &str) -> bool {
+    host.split('.').any(|label| {
+        label
+            .split(['-', '_'])
+            .any(|token| token.eq_ignore_ascii_case("airgap"))
+    })
+}
+
+fn url_host_is_airgap(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(host_has_airgap_label))
+        .unwrap_or(false)
+}
+
 fn is_local_only_enforced_from(
     ovpt_stack: Option<&str>,
     allow_external: Option<&str>,
     egress_cloud_allowed: Option<&str>,
+    confined_urls: &[Option<&str>],
 ) -> bool {
     let airgap_stack = ovpt_stack.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("airgap"));
     let flag_false = |raw: Option<&str>| {
@@ -1236,17 +1258,33 @@ fn is_local_only_enforced_from(
             )
         })
     };
-    airgap_stack || flag_false(allow_external) || flag_false(egress_cloud_allowed)
+    let airgap_endpoint = confined_urls
+        .iter()
+        .flatten()
+        .any(|raw| url_host_is_airgap(raw));
+    airgap_stack
+        || flag_false(allow_external)
+        || flag_false(egress_cloud_allowed)
+        || airgap_endpoint
 }
 
-fn resolve_local_only_enforced() -> bool {
+fn resolve_local_only_enforced(state: &WebAppState, return_url: Option<&str>) -> bool {
     let ovpt_stack = std::env::var("OVPT_STACK").ok();
     let allow_external = std::env::var("AIFM_ALLOW_EXTERNAL").ok();
     let egress_cloud_allowed = std::env::var("AIFM_EGRESS_CLOUD_ALLOWED").ok();
+    let c14_relay_url = std::env::var("UNLEASH_C14_RELAY_URL").ok();
+    let guard_url = std::env::var("UNLEASH_GUARD_URL").ok();
+    let public_origin = state.public_origin.as_ref().map(|o| o.serialized.as_str());
     is_local_only_enforced_from(
         ovpt_stack.as_deref(),
         allow_external.as_deref(),
         egress_cloud_allowed.as_deref(),
+        &[
+            c14_relay_url.as_deref(),
+            guard_url.as_deref(),
+            return_url,
+            public_origin,
+        ],
     )
 }
 
@@ -2908,18 +2946,64 @@ mod tests {
 
     #[test]
     fn m132_local_only_enforced_detects_airgap_env_flags() {
-        assert!(!is_local_only_enforced_from(None, None, None));
+        assert!(!is_local_only_enforced_from(None, None, None, &[]));
         assert!(!is_local_only_enforced_from(
             Some("cloud"),
             Some("true"),
-            Some("true")
+            Some("true"),
+            &[]
         ));
-        assert!(is_local_only_enforced_from(Some("airgap"), None, None));
-        assert!(is_local_only_enforced_from(Some("AIRGAP"), None, None));
-        assert!(is_local_only_enforced_from(None, Some("false"), None));
-        assert!(is_local_only_enforced_from(None, Some("0"), None));
-        assert!(is_local_only_enforced_from(None, None, Some("false")));
-        assert!(is_local_only_enforced_from(None, None, Some("no")));
+        assert!(is_local_only_enforced_from(Some("airgap"), None, None, &[]));
+        assert!(is_local_only_enforced_from(Some("AIRGAP"), None, None, &[]));
+        assert!(is_local_only_enforced_from(None, Some("false"), None, &[]));
+        assert!(is_local_only_enforced_from(None, Some("0"), None, &[]));
+        assert!(is_local_only_enforced_from(None, None, Some("false"), &[]));
+        assert!(is_local_only_enforced_from(None, None, Some("no"), &[]));
+    }
+
+    #[test]
+    fn m139_local_only_enforced_detects_confined_airgap_endpoints() {
+        // Endpoints Cloud ou chemin contenant "airgap" : jamais classés Airgap
+        assert!(!is_local_only_enforced_from(
+            None,
+            None,
+            None,
+            &[
+                Some("https://engine-v1.ovpt-aifm.svc.cluster.local:8447"),
+                Some("https://gateway.ai-guard.svc.cluster.local:8443"),
+                Some("https://aifm.dev.k8s.home.arpa/airgap-docs"),
+                Some("https://myairgap.example.com"),
+            ]
+        ));
+        // Endpoints confinés Airgap (C14, GuardPort, return_url ou public_origin)
+        assert!(is_local_only_enforced_from(
+            None,
+            None,
+            None,
+            &[Some(
+                "https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447"
+            )]
+        ));
+        assert!(is_local_only_enforced_from(
+            None,
+            None,
+            None,
+            &[Some(
+                "https://gateway.ai-guard-airgap.svc.cluster.local:8443"
+            )]
+        ));
+        assert!(is_local_only_enforced_from(
+            None,
+            None,
+            None,
+            &[Some("https://aifm-airgap.qa.k8s.home.arpa/")]
+        ));
+        assert!(is_local_only_enforced_from(
+            None,
+            None,
+            None,
+            &[Some("https://ws-ai-guard-airgap.dev.k8s.home.arpa")]
+        ));
     }
 
     #[test]
