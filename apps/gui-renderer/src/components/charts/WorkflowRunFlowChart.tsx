@@ -142,7 +142,10 @@ export function WorkflowRunFlowChart({
 
   if (runId !== undefined) {
     if (currentIdx === 0) {
-      if (monotoneFloor !== null && (monotoneFloor.runId !== runId || monotoneFloor.percent !== 0)) {
+      if (
+        monotoneFloor !== null &&
+        (monotoneFloor.runId !== runId || monotoneFloor.percent !== 0)
+      ) {
         setMonotoneFloor({ runId, percent: 0 });
       }
     } else if (

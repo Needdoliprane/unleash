@@ -575,7 +575,9 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     }
 
     // 5. Changement de runId : remise propre à 0 %
-    rerender(<WorkflowRunFlowChart runId={runIdB} state="prepared" stepCount={25} liveSteps={[]} />);
+    rerender(
+      <WorkflowRunFlowChart runId={runIdB} state="prepared" stepCount={25} liveSteps={[]} />,
+    );
     expect(readPct()).toBe(0);
   });
 });
