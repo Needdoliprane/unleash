@@ -1,0 +1,51 @@
+{
+  "schema": "ovpt.release.v1",
+  "product_name": "OVPT Unleash",
+  "slug": "unleash",
+  "github_repository": "Needdoliprane/unleash",
+  "visibility": "public",
+  "license": "Apache-2.0",
+  "profiles": [
+    "Autonome",
+    "OVPT Cloud (Proxy AI-Guard)",
+    "OVPT Airgap (Nemotron)"
+  ],
+  "images": [
+    {
+      "service": "unleash-dockerhub",
+      "registry": "dockerhub",
+      "repository": "dolicorp/unleash",
+      "url": "https://hub.docker.com/r/dolicorp/unleash",
+      "platforms": [
+        "linux/amd64"
+      ],
+      "optional": false
+    },
+    {
+      "service": "unleash-ghcr",
+      "registry": "ghcr",
+      "repository": "needdoliprane/unleash",
+      "url": "https://github.com/Needdoliprane/unleash/pkgs/container/unleash",
+      "platforms": [
+        "linux/amd64"
+      ],
+      "optional": false
+    }
+  ],
+  "binaries_patterns": [
+    "ovpt-unleash-*-linux-x86_64.tar.gz",
+    "ovpt-unleash_*_amd64.deb",
+    "ovpt-unleash-*-linux-aarch64.tar.gz",
+    "ovpt-unleash_*_arm64.deb",
+    "ovpt-unleash-*-macos-aarch64.tar.gz",
+    "ovpt-unleash-*-macos-aarch64.dmg",
+    "ovpt-unleash-*-source.tar.gz"
+  ],
+  "migrations_globs": [
+    "crates/unleash-store/src/schema.sql",
+    "crates/unleash-store/src/schema.rs",
+    "crates/unleash-store/src/mysql/schema.sql",
+    "crates/unleash-store/src/mysql/schema.rs",
+    "deploy/k8s/**"
+  ]
+}
