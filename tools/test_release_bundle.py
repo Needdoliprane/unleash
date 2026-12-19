@@ -740,7 +740,7 @@ class ReleaseBundleTests(unittest.TestCase):
         blocks = extract_run_blocks_from_text(workflow)
         validate = next(block for block in blocks if 'VALID_TAG="$(' in block)
         publish = next(block for block in blocks if "# Fail-closed guard:" in block)
-        publish_guard = publish.split("# Fail-closed guard:", 1)[1].split("gh_args=(", 1)[0]
+        publish_guard = publish.split("# Fail-closed guard:", 1)[1].split("exp_args=(", 1)[0]
         # The first line is the rest of the comment. The publishing command is excluded.
         publish_guard = "set -euo pipefail\n" + textwrap.dedent(publish_guard.split("\n", 1)[1])
 
@@ -779,9 +779,13 @@ class ReleaseBundleTests(unittest.TestCase):
                             cwd=WORKTREE_ROOT,
                             env={
                                 "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
+                                "EVENT_NAME": "workflow_dispatch",
                                 "TAG": "v1.0.0",
                                 "INPUT_TAG": "v1.0.0",
-                                "INCLUDE_LINUX_ARM64": "false",
+                                "INPUT_DRY_RUN": "false",
+                                "INPUT_DRAFT": "false",
+                                "INPUT_PRERELEASE": "auto",
+                                "INPUT_INCLUDE_LINUX_ARM64": "false",
                                 "GITHUB_REPOSITORY": "synthetic/unleash",
                                 "GITHUB_OUTPUT": str(fixture / "output"),
                                 "TAG_STATUS": str(tag),
@@ -801,11 +805,13 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertNotIn("GITHUB_ENV", text)
 
         self.assertIn("workflow_dispatch:", text)
-        self.assertNotRegex(text, r"(?m)^\s*(push|pull_request|release):")
+        self.assertIn("push:", text)
+        self.assertIn("v[0-9]+.[0-9]+.[0-9]+*", text)
+        self.assertNotRegex(text, r"(?m)^\s*(pull_request|release):")
 
         # 100% SHA-40 pinning on every `uses:` and persist-credentials: false on every checkout.
         uses_refs = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", text)
-        self.assertGreaterEqual(len(uses_refs), 10)
+        self.assertGreaterEqual(len(uses_refs), 15)
         for ref in uses_refs:
             self.assertRegex(
                 ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned action ref: {ref}"
@@ -817,7 +823,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
         # Fallback regex check on all run blocks even when PyYAML is not installed.
         run_blocks = extract_run_blocks_from_text(text)
-        self.assertGreaterEqual(len(run_blocks), 10)
+        self.assertGreaterEqual(len(run_blocks), 15)
         bash_path = shutil.which("bash")
         for run_block in run_blocks:
             self.assertNotIn("${{ inputs.", run_block)
@@ -840,20 +846,23 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertIsInstance(parsed, dict)
             triggers = parsed.get("on") if "on" in parsed else parsed.get(True)
             self.assertIsInstance(triggers, dict)
-            self.assertEqual(set(triggers.keys()), {"workflow_dispatch"})
+            self.assertEqual(set(triggers.keys()), {"push", "workflow_dispatch"})
+            self.assertEqual(triggers["push"]["tags"], ["v[0-9]+.[0-9]+.[0-9]+*"])
 
             inputs = triggers["workflow_dispatch"]["inputs"]
             for req_input in (
                 "tag",
-                "release_name",
-                "prerelease",
+                "dry_run",
                 "draft",
+                "prerelease",
+                "release_name",
                 "include_linux_arm64",
                 "notes",
             ):
                 self.assertIn(req_input, inputs)
             self.assertTrue(inputs["tag"]["required"])
             self.assertEqual(inputs["tag"]["type"], "string")
+            self.assertEqual(inputs["dry_run"]["default"], True)
             self.assertEqual(inputs["include_linux_arm64"]["default"], True)
 
             self.assertEqual(parsed.get("permissions"), {"contents": "read"})
@@ -870,7 +879,15 @@ class ReleaseBundleTests(unittest.TestCase):
             )
             for job_name, job in jobs.items():
                 if job_name == "publish-release":
-                    self.assertEqual(job.get("permissions"), {"contents": "write"})
+                    self.assertEqual(
+                        job.get("permissions"),
+                        {
+                            "contents": "write",
+                            "packages": "write",
+                            "id-token": "write",
+                            "attestations": "write",
+                        },
+                    )
                 else:
                     self.assertEqual(
                         job.get("permissions", {"contents": "read"}),
@@ -916,7 +933,7 @@ class ReleaseBundleTests(unittest.TestCase):
         # Deliverables, binaries, smoke checks, fail-closed tag check, and platforms.
         for bname in EXPECTED_BINARIES:
             self.assertIn(bname, text)
-        for fmt in (".tar.gz", ".deb", ".dmg", "source.tar.gz", "SHA256SUMS"):
+        for fmt in (".tar.gz", ".deb", ".dmg", "source.tar.gz", "SHA256SUMS", "SHA256SUMS.txt"):
             self.assertIn(fmt, text)
         self.assertIn("./target/release/unleash --version", text)
         self.assertIn("./target/release/unleash-gui --version", text)
@@ -924,6 +941,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("hdiutil create", text)
         self.assertIn("-format UDZO", text)
         self.assertIn("sha256sum -c SHA256SUMS", text)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", text)
         self.assertIn("gh release create", text)
         self.assertIn("ubuntu-24.04-arm", text)
         self.assertIn("macos-latest", text)

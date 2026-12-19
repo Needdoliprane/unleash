@@ -1,44 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
-# Manual multi-platform release workflow with customizable tag (ADR-14 Q-06 / Q-11 / Q-16,
-# INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST).
+# Canonical Zero-AI multi-platform & OCI release workflow (`ovpt.release.v1`).
+# Authorities: ADR-14 (Q-06 / Q-11 / Q-16), INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST,
+# and OVPT release contract `ovpt.release.v1` (Mandat Actif 145).
+#
+# Guarantees:
+#   - 100% GitHub-hosted runners exclusively (public repository).
+#   - 100% SHA-40 pinned GitHub Actions, unpersisted checkout credentials,
+#     step-scoped env passing only (no expression interpolation in run blocks).
+#   - Preserves complete multi-OS native builds (Linux x86_64/arm64 tar.gz + .deb,
+#     macOS arm64 tar.gz + .dmg, reproducible source tarball, CycloneDX 1.5 SBOM).
+#   - Resolves pre-built attested OCI digests (@sha256) on GHCR & Docker Hub without rebuild
+#     (strict exact SHA in live mode; attested build-path ancestor fallback in dry_run=true only).
+#   - Enforces fail-closed 0 Critical / 0 High fixable gates (Docker Scout JSON + SARIF or
+#     unauthenticated Trivy fallback, cargo-deny, pnpm audit), CycloneDX 1.5 source + image SBOMs,
+#     canonical Zero-AI template via `.github/scripts/render_release_notes.py`, unified allowlisted
+#     `SHA256SUMS.txt`, zero-secret leak audit, and SLSA v1 Build Provenance attestation.
 #
 # External gate notice (EXT-DIST / EXT-OSS):
-#   This workflow builds unsigned multi-platform release binaries, archives, .deb packages,
-#   macOS .app/.dmg bundles, reproducible source tarballs, CycloneDX 1.5 SBOM, and SHA256SUMS
-#   using zero signing secrets. Official Developer ID signing, Apple notarization, Windows
-#   Authenticode, GPG/apt repository signing, and Ed25519 updater trust anchors remain gated
-#   under EXT-DIST / EXT-OSS.
+#   Native binaries, .deb packages, and macOS .app/.dmg bundles remain unsigned while EXT-DIST /
+#   EXT-OSS signing credentials are unprovisioned.
 name: release
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to create and publish (required, e.g. v0.1.0-rc.1; ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)"
+        description: "SemVer release tag (e.g. v1.0.0-rc.0 or v1.0.0)"
         required: true
+        default: "v1.0.0-rc.0"
         type: string
+      dry_run:
+        description: "Full dry-run qualification (builds, SBOMs, Scout, SHA256SUMS.txt, manifest, Markdown) without creating tag, OCI re-tag, attestation, or GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      draft:
+        description: "Create GitHub Release as draft (ignored when dry_run=true)"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Prerelease channel (auto detects hyphen in SemVer tag)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
       release_name:
         description: "Optional GitHub Release title (defaults to 'OVPT Unleash <tag>')"
         required: false
         default: ""
         type: string
-      prerelease:
-        description: "Mark GitHub Release as prerelease"
-        required: false
-        default: true
-        type: boolean
-      draft:
-        description: "Create GitHub Release as draft"
-        required: false
-        default: false
-        type: boolean
       include_linux_arm64:
         description: "Include Linux ARM64 (ubuntu-24.04-arm) deliverables"
         required: false
         default: true
         type: boolean
       notes:
-        description: "Optional custom Markdown release notes"
+        description: "Legacy optional note input (ovpt.release.v1 renders deterministic Zero-AI notes)"
         required: false
         default: ""
         type: string
@@ -47,7 +71,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ github.repository }}-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -55,8 +79,9 @@ env:
 
 jobs:
   validate:
-    name: Validate release parameters
-    runs-on: ubuntu-latest
+    name: Validate release parameters & canonical contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -64,6 +89,11 @@ jobs:
       deb_version: ${{ steps.params.outputs.deb_version }}
       release_name: ${{ steps.params.outputs.release_name }}
       linux_matrix: ${{ steps.params.outputs.linux_matrix }}
+      dry_run: ${{ steps.params.outputs.dry_run }}
+      draft: ${{ steps.params.outputs.draft }}
+      prerelease_mode: ${{ steps.params.outputs.prerelease_mode }}
+      is_prerelease: ${{ steps.params.outputs.is_prerelease }}
+      include_linux_arm64: ${{ steps.params.outputs.include_linux_arm64 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -75,38 +105,104 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate tag, title, tag availability, and Linux build matrix
+      - name: Validate tag, mode, canonical renderer SHA-256, and Linux build matrix
         id: params
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_RELEASE_NAME: ${{ inputs.release_name }}
-          INCLUDE_LINUX_ARM64: ${{ inputs.include_linux_arm64 }}
+          INPUT_INCLUDE_LINUX_ARM64: ${{ inputs.include_linux_arm64 }}
         run: |
           set -euo pipefail
 
-          VALID_TAG="$(python3 -B tools/release_bundle.py validate-tag "$INPUT_TAG")"
+          if [[ "${EVENT_NAME:-}" == "push" && "${REF_TYPE:-}" == "tag" ]]; then
+            RAW_TAG="${REF_NAME:-}"
+            DRY_RUN="false"
+            DRAFT="false"
+            PRERELEASE_MODE="auto"
+            INCLUDE_LINUX_ARM64="true"
+            RAW_RELEASE_NAME=""
+          else
+            RAW_TAG="${INPUT_TAG:-}"
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+            DRAFT="${INPUT_DRAFT:-false}"
+            PRERELEASE_MODE="${INPUT_PRERELEASE:-auto}"
+            INCLUDE_LINUX_ARM64="${INPUT_INCLUDE_LINUX_ARM64:-true}"
+            RAW_RELEASE_NAME="${INPUT_RELEASE_NAME:-}"
+          fi
+
+          case "$DRY_RUN" in
+            true|false) ;;
+            *) echo "::error::Invalid dry_run value: ${DRY_RUN}" >&2; exit 1 ;;
+          esac
+          case "$DRAFT" in
+            true|false) ;;
+            *) echo "::error::Invalid draft value: ${DRAFT}" >&2; exit 1 ;;
+          esac
+          case "$PRERELEASE_MODE" in
+            auto|true|false) ;;
+            *) echo "::error::Invalid prerelease value: ${PRERELEASE_MODE}" >&2; exit 1 ;;
+          esac
+          case "$INCLUDE_LINUX_ARM64" in
+            true|false) ;;
+            *) echo "::error::Invalid include_linux_arm64 value: ${INCLUDE_LINUX_ARM64}" >&2; exit 1 ;;
+          esac
+
+          if ! [[ "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag '${RAW_TAG}' (expected vX.Y.Z or vX.Y.Z-rc.N)." >&2
+            exit 1
+          fi
+          RAW_TAG_LC="$(printf '%s' "$RAW_TAG" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$RAW_TAG_LC" == *latest* ]]; then
+            echo "::error::Mutable tag containing 'latest' is forbidden." >&2
+            exit 1
+          fi
+
+          VALID_TAG="$(python3 -B tools/release_bundle.py validate-tag "$RAW_TAG")"
           DEB_VERSION="$(python3 -B tools/release_bundle.py debian-version "$VALID_TAG")"
 
-          RELEASE_TITLE="$(TAG="$VALID_TAG" python3 -B -c 'import os, sys; t = os.environ.get("INPUT_RELEASE_NAME", ""); sys.exit("release_name must not contain newlines or control characters") if any(ord(c) < 32 or ord(c) == 127 for c in t) else print(t.strip() or "OVPT Unleash " + os.environ["TAG"])')"
+          IS_PRERELEASE="false"
+          if [[ "$PRERELEASE_MODE" == "true" ]] || [[ "$PRERELEASE_MODE" == "auto" && "$VALID_TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
 
-          python3 -B tools/release_bundle.py check-release-available \
-            --tag "$VALID_TAG" --repository "$GITHUB_REPOSITORY"
+          RELEASE_TITLE="$(TAG="$VALID_TAG" INPUT_RELEASE_NAME="$RAW_RELEASE_NAME" python3 -B -c 'import os, sys; t = os.environ.get("INPUT_RELEASE_NAME", ""); sys.exit("release_name must not contain newlines or control characters") if any(ord(c) < 32 or ord(c) == 127 for c in t) else print(t.strip() or "OVPT Unleash " + os.environ["TAG"])')"
 
-          LINUX_MATRIX="$(python3 -B -c 'import json, os; rows = [{"runner": "ubuntu-latest", "target": "linux-x86_64", "deb_arch": "amd64"}]; rows.append({"runner": "ubuntu-24.04-arm", "target": "linux-aarch64", "deb_arch": "arm64"}) if os.environ.get("INCLUDE_LINUX_ARM64") == "true" else None; print(json.dumps(rows, separators=(",", ":")))')"
+          python3 -B tools/release_ovpt_v1.py verify-canonical-renderer --repo-root .
+
+          # On live workflow_dispatch (dry_run=false), fail closed if tag or release already exists.
+          # On push tag events, the Git tag already exists by definition; dry_run=true never mutates GitHub.
+          if [[ "${EVENT_NAME:-}" != "push" && "$DRY_RUN" == "false" ]]; then
+            python3 -B tools/release_bundle.py check-release-available \
+              --tag "$VALID_TAG" --repository "$GITHUB_REPOSITORY"
+          fi
+
+          LINUX_MATRIX="$(INCLUDE_LINUX_ARM64="$INCLUDE_LINUX_ARM64" python3 -B -c 'import json, os; rows = [{"runner": "ubuntu-24.04", "target": "linux-x86_64", "deb_arch": "amd64"}]; rows.append({"runner": "ubuntu-24.04-arm", "target": "linux-aarch64", "deb_arch": "arm64"}) if os.environ.get("INCLUDE_LINUX_ARM64") == "true" else None; print(json.dumps(rows, separators=(",", ":")))')"
 
           {
             printf 'tag=%s\n' "$VALID_TAG"
             printf 'deb_version=%s\n' "$DEB_VERSION"
             printf 'release_name=%s\n' "$RELEASE_TITLE"
             printf 'linux_matrix=%s\n' "$LINUX_MATRIX"
+            printf 'dry_run=%s\n' "$DRY_RUN"
+            printf 'draft=%s\n' "$DRAFT"
+            printf 'prerelease_mode=%s\n' "$PRERELEASE_MODE"
+            printf 'is_prerelease=%s\n' "$IS_PRERELEASE"
+            printf 'include_linux_arm64=%s\n' "$INCLUDE_LINUX_ARM64"
           } >> "$GITHUB_OUTPUT"
 
   source-bundle:
     name: Reproducible source & SBOM
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -123,7 +219,7 @@ jobs:
       - name: Verify committed SBOM and THIRD-PARTY-LICENSES
         run: python3 -B tools/generate_sbom.py --check
 
-      - name: Run packaging unit tests
+      - name: Run packaging and ovpt.release.v1 unit tests
         run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Assemble reproducible source archive and SBOM
@@ -162,6 +258,7 @@ jobs:
   build-linux:
     name: Build Linux (${{ matrix.target }})
     needs: validate
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
@@ -296,6 +393,7 @@ jobs:
     name: Build macOS (aarch64-apple-darwin)
     needs: validate
     runs-on: macos-latest
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -424,15 +522,21 @@ jobs:
           retention-days: 7
 
   publish-release:
-    name: Verify SHA256SUMS and publish GitHub Release
+    name: Supply chain gates, ovpt.release.v1 bundle & GitHub Release
     needs: [validate, source-bundle, build-linux, build-macos]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: write
+      packages: write
+      id-token: write
+      attestations: write
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history & tags)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
       - name: Setup Python
@@ -440,43 +544,122 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: apps/gui-renderer/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
       - name: Download all release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: release-*
           path: ${{ runner.temp }}/downloaded-artifacts
 
-      - name: Aggregate assets, compute unified SHA256SUMS, and publish release
+      - name: Validate optional Docker Hub credentials & OAT coherence
+        id: oci_auth
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.validate.outputs.tag }}
-          DEB_VERSION: ${{ needs.validate.outputs.deb_version }}
-          RELEASE_NAME: ${{ needs.validate.outputs.release_name }}
-          TARGET_SHA: ${{ github.sha }}
-          PRERELEASE: ${{ inputs.prerelease }}
-          DRAFT: ${{ inputs.draft }}
-          INCLUDE_LINUX_ARM64: ${{ inputs.include_linux_arm64 }}
-          CUSTOM_NOTES: ${{ inputs.notes }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -n "${DOCKERHUB_USERNAME:-}" && -z "${DOCKERHUB_TOKEN:-}" ]] || [[ -z "${DOCKERHUB_USERNAME:-}" && -n "${DOCKERHUB_TOKEN:-}" ]]; then
+            echo "::error::Partial Docker Hub credential configuration: set both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN, or leave both unset." >&2
+            exit 1
+          fi
+          if [[ -n "${DOCKERHUB_USERNAME:-}" && -n "${DOCKERHUB_TOKEN:-}" ]]; then
+            if [[ "$DOCKERHUB_TOKEN" == dckr_oat_* && "$DOCKERHUB_USERNAME" != "dolicorp" ]]; then
+              echo "::error::Docker Hub OAT tokens (dckr_oat_*) require DOCKERHUB_USERNAME=dolicorp." >&2
+              exit 1
+            fi
+            echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub_enabled=false" >> "$GITHUB_OUTPUT"
+          fi
 
+      - name: Install skopeo and SHA-256 pinned supply-chain tools
+        shell: bash
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+          skopeo --version
+
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          DOCKER_CFG="$RUNNER_TEMP/release-docker-cfg"
+          rm -rf "$TOOLS_DIR" "$DOCKER_CFG" "$RUNNER_TEMP/release-work" "$RUNNER_TEMP/release-reports" "$RUNNER_TEMP/release-sbom-images" "$RUNNER_TEMP/release-dry-run-bundle"
+          mkdir -p "$RUNNER_TEMP/release-work" "$RUNNER_TEMP/release-reports" "$RUNNER_TEMP/release-sbom-images" "$RUNNER_TEMP/release-dry-run-bundle"
+
+          tools_list=(syft cargo-deny)
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            tools_list+=(docker-scout)
+          else
+            tools_list+=(trivy)
+          fi
+
+          python3 -B tools/release_ovpt_v1.py ensure-tools \
+            --tools-dir "$TOOLS_DIR" \
+            --docker-config "$DOCKER_CFG" \
+            --tools "${tools_list[@]}"
+
+          "$TOOLS_DIR/syft" version
+          "$TOOLS_DIR/cargo-deny" --version
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            DOCKER_CONFIG="$DOCKER_CFG" docker scout version
+          else
+            "$TOOLS_DIR/trivy" --version
+          fi
+
+      - name: Log in to GHCR (isolated DOCKER_CONFIG)
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-cfg
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (isolated DOCKER_CONFIG, optional)
+        if: steps.oci_auth.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/release-docker-cfg
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Aggregate allowlisted multi-OS assets, verify SHA256SUMS, and collect binaries.json
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          INCLUDE_LINUX_ARM64: ${{ needs.validate.outputs.include_linux_arm64 }}
+        run: |
+          set -euo pipefail
           DOWNLOAD_DIR="$RUNNER_TEMP/downloaded-artifacts"
           ASSETS_DIR="$RUNNER_TEMP/release-assets"
-          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          rm -rf "$ASSETS_DIR" "$NOTES_FILE"
+          WORK_DIR="$RUNNER_TEMP/release-work"
+          rm -rf "$ASSETS_DIR"
 
           agg_args=(
             --download-dir "$DOWNLOAD_DIR"
             --assets-dir "$ASSETS_DIR"
             --tag "$TAG"
           )
-          exp_args=(
+          bin_args=(
+            --assets-dir "$ASSETS_DIR"
             --tag "$TAG"
-            --include-sha256sums
+            --out "$WORK_DIR/binaries.json"
           )
           if [[ "$INCLUDE_LINUX_ARM64" != "true" ]]; then
             agg_args+=(--exclude-linux-arm64)
-            exp_args+=(--exclude-linux-arm64)
+            bin_args+=(--exclude-linux-arm64)
           fi
 
           python3 -B "$GITHUB_WORKSPACE/tools/release_bundle.py" aggregate-assets "${agg_args[@]}"
@@ -485,36 +668,364 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-          CUSTOM_NOTES_FILE="$RUNNER_TEMP/custom-notes.md"
-          printf '%s' "$CUSTOM_NOTES" > "$CUSTOM_NOTES_FILE"
+          python3 -B tools/release_ovpt_v1.py collect-binaries "${bin_args[@]}"
 
-          python3 -B tools/release_bundle.py render-notes \
+          # Stage canonical ovpt.release.v1 source SBOM and third-party licenses from verified source-bundle.
+          install -m 0644 "$ASSETS_DIR/sbom.cdx.json" "$ASSETS_DIR/sbom-source-${TAG}.cdx.json"
+          install -m 0644 "$ASSETS_DIR/THIRD-PARTY-LICENSES" "$ASSETS_DIR/third-party-licenses-${TAG}.txt"
+
+      - name: Resolve attested OCI image digests without rebuild (strict SHA in live mode)
+        id: oci_resolve
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+          TARGET_SHA: ${{ github.sha }}
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
+        run: |
+          set -euo pipefail
+          resolve_args=(
+            --manifest .github/release-manifest.json
+            --commit-sha "$TARGET_SHA"
+            --tag "$TAG"
+            --repo-dir "$GITHUB_WORKSPACE"
+            --authfile "$RUNNER_TEMP/release-docker-cfg/config.json"
+            --dockerhub-enabled "$DOCKERHUB_ENABLED"
+            --out "$RUNNER_TEMP/release-work/images-digests.json"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [[ "$DRY_RUN" == "true" ]]; then
+            resolve_args+=(--dry-run)
+          fi
+          python3 -B tools/release_ovpt_v1.py resolve-oci-digests "${resolve_args[@]}"
+
+      - name: Run OCI CVE scan (Docker Scout SARIF+JSON / Trivy fallback) and enforce 0C/0H fixable gate
+        shell: bash
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_NO_TELEMETRY: "true"
+          OCI_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+          SCAN_TARGET_REF: ${{ steps.oci_resolve.outputs.scan_target_ref }}
+        run: |
+          set -euo pipefail
+          REPORTS_DIR="$RUNNER_TEMP/release-reports"
+          WORK_DIR="$RUNNER_TEMP/release-work"
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          DOCKER_CFG="$RUNNER_TEMP/release-docker-cfg"
+
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            export TMPDIR="$RUNNER_TEMP/docker-scout-tmp"
+            export DOCKER_SCOUT_CACHE_DIR="$RUNNER_TEMP/docker-scout-cache"
+            install -d -m 0700 "$TMPDIR" "$DOCKER_SCOUT_CACHE_DIR"
+
+            DOCKER_CONFIG="$DOCKER_CFG" docker scout cves \
+              --platform linux/amd64 \
+              --format sarif \
+              --output "$REPORTS_DIR/scout-unleash.sarif" \
+              "registry://${SCAN_TARGET_REF}"
+
+            gate_rc=0
+            DOCKER_CONFIG="$DOCKER_CFG" docker scout cves \
+              --platform linux/amd64 \
+              --only-severity critical,high \
+              --only-fixed \
+              --exit-code \
+              --format sarif \
+              --output "$REPORTS_DIR/scout-unleash-fixable.sarif" \
+              "registry://${SCAN_TARGET_REF}" || gate_rc=$?
+
+            python3 -B tools/release_ovpt_v1.py parse-oci-scan \
+              --manifest .github/release-manifest.json \
+              --scanner docker-scout \
+              --digest "$OCI_DIGEST" \
+              --target-ref "$SCAN_TARGET_REF" \
+              --full-sarif "$REPORTS_DIR/scout-unleash.sarif" \
+              --fixable-sarif "$REPORTS_DIR/scout-unleash-fixable.sarif" \
+              --gate-rc "$gate_rc" \
+              --out "$WORK_DIR/scout-summary.json" \
+              --report-json "$REPORTS_DIR/scout-unleash.json" \
+              --fail-on-gate
+          else
+            export TRIVY_DISABLE_TELEMETRY=true
+            DOCKER_CONFIG="$DOCKER_CFG" "$TOOLS_DIR/trivy" image \
+              --platform linux/amd64 \
+              --format sarif \
+              --output "$REPORTS_DIR/trivy-unleash.sarif" \
+              "$SCAN_TARGET_REF"
+
+            DOCKER_CONFIG="$DOCKER_CFG" "$TOOLS_DIR/trivy" image \
+              --platform linux/amd64 \
+              --format json \
+              --output "$REPORTS_DIR/trivy-unleash.json" \
+              "$SCAN_TARGET_REF"
+
+            gate_rc=0
+            DOCKER_CONFIG="$DOCKER_CFG" "$TOOLS_DIR/trivy" image \
+              --platform linux/amd64 \
+              --severity CRITICAL,HIGH \
+              --ignore-unfixed \
+              --exit-code 1 \
+              "$SCAN_TARGET_REF" || gate_rc=$?
+
+            python3 -B tools/release_ovpt_v1.py parse-oci-scan \
+              --manifest .github/release-manifest.json \
+              --scanner trivy \
+              --digest "$OCI_DIGEST" \
+              --target-ref "$SCAN_TARGET_REF" \
+              --trivy-json "$REPORTS_DIR/trivy-unleash.json" \
+              --gate-rc "$gate_rc" \
+              --out "$WORK_DIR/scout-summary.json" \
+              --report-json "$REPORTS_DIR/scout-unleash.json" \
+              --fail-on-gate
+          fi
+
+      - name: Generate CycloneDX 1.5 OCI image SBOMs and verify all SBOMs
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          SCAN_TARGET_REF: ${{ steps.oci_resolve.outputs.scan_target_ref }}
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+          SBOM_IMG_DIR="$RUNNER_TEMP/release-sbom-images"
+          DOCKER_CFG="$RUNNER_TEMP/release-docker-cfg"
+
+          DOCKER_CONFIG="$DOCKER_CFG" "$TOOLS_DIR/syft" scan "registry:${SCAN_TARGET_REF}" \
+            --platform linux/amd64 \
+            -o "cyclonedx-json@1.5=${SBOM_IMG_DIR}/unleash-dockerhub.cdx.json"
+
+          # Both registries are verified bit-for-bit digest-identical copies of the exact same OCI index.
+          install -m 0644 "${SBOM_IMG_DIR}/unleash-dockerhub.cdx.json" "${SBOM_IMG_DIR}/unleash-ghcr.cdx.json"
+
+          python3 -B tools/release_ovpt_v1.py verify-sboms \
+            --source "${ASSETS_DIR}/sbom-source-${TAG}.cdx.json" \
+            --images-dir "$SBOM_IMG_DIR" \
+            --expected-services unleash-dockerhub unleash-ghcr
+
+          (
+            cd "$SBOM_IMG_DIR"
+            LC_ALL=C tar -czf "${ASSETS_DIR}/sbom-images-${TAG}.tar.gz" unleash-dockerhub.cdx.json unleash-ghcr.cdx.json
+          )
+          tar -tzf "${ASSETS_DIR}/sbom-images-${TAG}.tar.gz" >/dev/null
+
+      - name: Audit code dependencies (cargo-deny + pnpm audit) and archive security reports
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          WORK_DIR="$RUNNER_TEMP/release-work"
+          REPORTS_DIR="$RUNNER_TEMP/release-reports"
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+
+          rustup show active-toolchain || rustup toolchain install --profile minimal
+          cargo fetch --locked
+
+          cargo_deny_rc=0
+          "$TOOLS_DIR/cargo-deny" --format json check > "$REPORTS_DIR/cargo-deny.jsonl" 2>&1 || cargo_deny_rc=$?
+
+          pnpm_audit_rc=0
+          pnpm --dir apps/gui-renderer audit --json > "$REPORTS_DIR/pnpm-audit.json" || pnpm_audit_rc=$?
+
+          python3 -B tools/release_ovpt_v1.py aggregate-deps \
+            --cargo-deny-jsonl "$REPORTS_DIR/cargo-deny.jsonl" \
+            --cargo-deny-rc "$cargo_deny_rc" \
+            --pnpm-audit-json "$REPORTS_DIR/pnpm-audit.json" \
+            --pnpm-audit-rc "$pnpm_audit_rc" \
+            --out "$WORK_DIR/deps-audit.json" \
+            --fail-on-gate
+
+          install -m 0644 "$WORK_DIR/scout-summary.json" "$REPORTS_DIR/scout-summary.json"
+          install -m 0644 "$WORK_DIR/deps-audit.json" "$REPORTS_DIR/deps-audit.json"
+
+          (
+            export LC_ALL=C
+            cd "$REPORTS_DIR"
+            tar -czf "${ASSETS_DIR}/security-reports-${TAG}.tar.gz" -- *
+          )
+          tar -tzf "${ASSETS_DIR}/security-reports-${TAG}.tar.gz" >/dev/null
+
+      - name: Render canonical ovpt.release.v1 notes & manifest, compute SHA256SUMS.txt, and audit zero-secret
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+          PRERELEASE_MODE: ${{ needs.validate.outputs.prerelease_mode }}
+          INCLUDE_LINUX_ARM64: ${{ needs.validate.outputs.include_linux_arm64 }}
+          TARGET_SHA: ${{ github.sha }}
+          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          CVE_BOT_TOKEN: ${{ secrets.CVE_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/release-work"
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+          REPORTS_DIR="$RUNNER_TEMP/release-reports"
+          SBOM_IMG_DIR="$RUNNER_TEMP/release-sbom-images"
+          BUNDLE_DIR="$RUNNER_TEMP/release-dry-run-bundle"
+          NOTES_FILE="$WORK_DIR/release-notes-${TAG}.md"
+          MANIFEST_OUT="$ASSETS_DIR/release-manifest-${TAG}.json"
+
+          python3 -B tools/release_ovpt_v1.py verify-canonical-renderer --repo-root .
+
+          python3 -B .github/scripts/render_release_notes.py \
+            --manifest .github/release-manifest.json \
             --tag "$TAG" \
-            --commit "$TARGET_SHA" \
+            --commit-sha "$TARGET_SHA" \
+            --prerelease "$PRERELEASE_MODE" \
+            --ci-run-url "$CI_RUN_URL" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --images-digests "$WORK_DIR/images-digests.json" \
+            --scout-summary "$WORK_DIR/scout-summary.json" \
+            --deps-audit "$WORK_DIR/deps-audit.json" \
+            --binaries "$WORK_DIR/binaries.json" \
             --assets-dir "$ASSETS_DIR" \
-            --notes-file "$CUSTOM_NOTES_FILE" \
-            --output "$NOTES_FILE"
+            --out-md "$NOTES_FILE" \
+            --out-json "$MANIFEST_OUT" \
+            --fail-on-gate
 
-          # Fail-closed guard: never overwrite an existing tag or release.
-          python3 -B tools/release_bundle.py check-release-available \
-            --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+          sums_args=(
+            --assets-dir "$ASSETS_DIR"
+            --tag "$TAG"
+          )
+          if [[ "$INCLUDE_LINUX_ARM64" != "true" ]]; then
+            sums_args+=(--exclude-linux-arm64)
+          fi
+          python3 -B tools/release_ovpt_v1.py write-unified-sha256sums "${sums_args[@]}"
+
+          (
+            cd "$ASSETS_DIR"
+            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS
+          )
+
+          python3 -B tools/release_ovpt_v1.py audit-secrets \
+            --paths "$NOTES_FILE" "$ASSETS_DIR" "$REPORTS_DIR" "$SBOM_IMG_DIR"
+
+          {
+            if [[ "$DRY_RUN" == "true" ]]; then
+              printf '> **Mode `dry_run=true`** — Zéro tag Git créé, zéro re-tag OCI, zéro attestation, zéro GitHub Release publiée.\n\n'
+            fi
+            cat "$NOTES_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rm -rf "$BUNDLE_DIR"
+          mkdir -p "$BUNDLE_DIR"
+          install -m 0644 "$NOTES_FILE" "$BUNDLE_DIR/release-notes-${TAG}.md"
+          cp -p "$ASSETS_DIR"/* "$BUNDLE_DIR/"
+
+      - name: Upload dry-run release bundle artifact (dry_run=true)
+        if: needs.validate.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ovpt-release-dry-run-${{ needs.validate.outputs.tag }}
+          path: ${{ runner.temp }}/release-dry-run-bundle
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Re-tag verified OCI images to release tag without rebuild (live release only)
+        if: needs.validate.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/release_ovpt_v1.py retag-oci-images \
+            --digests "$RUNNER_TEMP/release-work/images-digests.json" \
+            --tag "$TAG" \
+            --authfile "$RUNNER_TEMP/release-docker-cfg/config.json" \
+            --dockerhub-enabled "$DOCKERHUB_ENABLED"
+
+      - name: Generate SLSA v1 Build Provenance Attestation (live release only)
+        if: needs.validate.outputs.dry_run == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+
+      - name: Create or update GitHub Release (live release only)
+        if: needs.validate.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_NAME: ${{ needs.validate.outputs.release_name }}
+          TARGET_SHA: ${{ github.sha }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          DRAFT: ${{ needs.validate.outputs.draft }}
+          INCLUDE_LINUX_ARM64: ${{ needs.validate.outputs.include_linux_arm64 }}
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+          NOTES_FILE="$RUNNER_TEMP/release-work/release-notes-${TAG}.md"
+
+          # Fail-closed guard: on live workflow_dispatch never overwrite an existing tag or release;
+          # on push tag events verify the pushed tag points to TARGET_SHA.
+          if [[ "${EVENT_NAME:-}" != "push" ]]; then
+            python3 -B tools/release_bundle.py check-release-available \
+              --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+          else
+            TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "$TAG_COMMIT" != "$TARGET_SHA" ]]; then
+              echo "::error::Tag ${TAG} points to ${TAG_COMMIT}, expected ${TARGET_SHA}." >&2
+              exit 1
+            fi
+          fi
+
+          exp_args=(
+            --tag "$TAG"
+            --include-sha256sums-txt
+          )
+          if [[ "$INCLUDE_LINUX_ARM64" != "true" ]]; then
+            exp_args+=(--exclude-linux-arm64)
+          fi
+
+          release_files=()
+          while IFS= read -r asset; do
+            release_files+=("$ASSETS_DIR/$asset")
+          done < <(python3 -B "$GITHUB_WORKSPACE/tools/release_ovpt_v1.py" expected-assets "${exp_args[@]}")
 
           gh_args=(
             "$TAG"
             --repo "$GITHUB_REPOSITORY"
-            --target "$TARGET_SHA"
             --title "$RELEASE_NAME"
             --notes-file "$NOTES_FILE"
           )
-          if [[ "$PRERELEASE" == "true" ]]; then
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
             gh_args+=(--prerelease)
           fi
           if [[ "$DRAFT" == "true" ]]; then
             gh_args+=(--draft)
           fi
 
-          release_files=()
-          while IFS= read -r asset; do
-            release_files+=("$ASSETS_DIR/$asset")
-          done < <(python3 -B "$GITHUB_WORKSPACE/tools/release_bundle.py" expected-assets "${exp_args[@]}")
-          gh release create "${gh_args[@]}" "${release_files[@]}"
+          if [[ "${EVENT_NAME:-}" == "push" ]] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_NAME" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease="$IS_PRERELEASE" \
+              --draft="$DRAFT"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${release_files[@]}"
+          else
+            if [[ "${EVENT_NAME:-}" == "push" ]]; then
+              gh_args+=(--verify-tag)
+            else
+              gh_args+=(--target "$TARGET_SHA")
+            fi
+            gh release create "${gh_args[@]}" "${release_files[@]}"
+          fi
+
+      - name: Cleanup isolated Docker and Scout credentials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/release-docker-cfg" "$RUNNER_TEMP/docker-scout-tmp" "$RUNNER_TEMP/docker-scout-cache"
