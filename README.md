@@ -125,3 +125,5 @@ cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/
   - [`docs/troubleshooting.md`](docs/troubleshooting.md) — Dépannage ports, `/run/user/<uid>`, montage réseau, trousseau OS & `make reset CONFIRM=1`
 - **8 exemples exécutables** : [`examples/README.md`](examples/README.md) (`make examples-check` et `make examples-all`)
 - **Toutes les commandes `make`** : [`Makefile`](Makefile) (`make help`)
+
+- **Veille CVE automatique (CVE-Watch)** : [`.github/workflows/cve-watch.yml`](.github/workflows/cve-watch.yml) tourne via `CI_RUNS_ON` (worker local `self-hosted`/`nas`, fallback `ubuntu-24.04`) toutes les 6 h (`30 0,6,12,18 * * *` UTC) selon [`.github/cve-watch.json`](.github/cve-watch.json) (image `unleash`, Rust, `apps/gui-renderer` pnpm, binaires épinglés). Les PR externes/forks sont strictement exclues et n'accèdent à aucun secret (`CVE_BOT_TOKEN`, `DOCKERHUB_*`). Auto-tag patch via [`.github/workflows/cve-auto-tag.yml`](.github/workflows/cve-auto-tag.yml) si `CVE_AUTO_TAG=true`.

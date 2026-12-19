@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Unit tests for canonical cve_watch.py (Python 3 stdlib only, identical across all 7 repos)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cve_watch as cw  # noqa: E402
+
+
+class TestSemverAndTags(unittest.TestCase):
+    def test_next_tag_increments_patch(self) -> None:
+        self.assertEqual(cw.compute_next_tag(["v1.0.0", "v1.0.2", "v1.0.1", "v0.9.9"]), "v1.0.3")
+        self.assertEqual(cw.compute_next_tag(["v1.0.9", "v1.0.10"]), "v1.0.11")
+
+    def test_next_tag_ignores_non_matching_and_returns_no_base_tag(self) -> None:
+        self.assertEqual(cw.compute_next_tag([]), "NO_BASE_TAG")
+        self.assertEqual(cw.compute_next_tag(["V0.0.1", "1.0.0", "v1.0.0-rc1", "release-1"]), "NO_BASE_TAG")
+
+    def test_semver_compatibility_rules(self) -> None:
+        self.assertTrue(cw.is_semver_compatible("1.2.3", "1.2.4", "rust"))
+        self.assertTrue(cw.is_semver_compatible("1.2.3", "1.9.0", "rust"))
+        self.assertFalse(cw.is_semver_compatible("1.2.3", "2.0.0", "rust"))
+        # 0.x minor bump is breaking
+        self.assertTrue(cw.is_semver_compatible("0.14.2", "0.14.5", "rust"))
+        self.assertFalse(cw.is_semver_compatible("0.14.2", "0.15.0", "rust"))
+        self.assertFalse(cw.is_semver_compatible("0.0.3", "0.0.4", "rust"))
+        # OS packages remain compatible within distro release
+        self.assertTrue(cw.is_semver_compatible("3.0.11-1~deb12u2", "3.0.13-1~deb12u1", "os"))
+        self.assertTrue(cw.is_semver_compatible("1:4.13.1-1", "1:4.17.5-0+deb13u1", "os"))
+
+    def test_choose_fixed_version_prefers_minimal_compatible(self) -> None:
+        ver, is_major = cw.choose_fixed_version("1.2.0", ["2.0.0", "1.2.5", "1.3.0"], "npm")
+        self.assertEqual((ver, is_major), ("1.2.5", False))
+        ver, is_major = cw.choose_fixed_version("1.2.0", ["2.1.0", "3.0.0"], "npm")
+        self.assertEqual((ver, is_major), ("2.1.0", True))
+
+    def test_next_refresh_epoch(self) -> None:
+        fixed_now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(cw.next_refresh_epoch("epoch=2026121700\n", now=fixed_now), "2026121701")
+        self.assertEqual(cw.next_refresh_epoch("epoch=2026121705\n", now=fixed_now), "2026121706")
+        self.assertEqual(cw.next_refresh_epoch("epoch=2026121699\n", now=fixed_now), "2026121701")
+
+
+class TestParsersAndClassification(unittest.TestCase):
+    def test_trivy_image_parser(self) -> None:
+        fixture = {
+            "Results": [
+                {
+                    "Target": "debian:trixie-slim",
+                    "Class": "os-pkgs",
+                    "Type": "debian",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2026-0001",
+                            "PkgName": "openssl",
+                            "InstalledVersion": "3.5.9-1",
+                            "FixedVersion": "3.5.10-1~deb13u1",
+                            "Severity": "CRITICAL",
+                            "Title": "OpenSSL vuln",
+                            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-0001",
+                        },
+                        {
+                            "VulnerabilityID": "CVE-2026-0002",
+                            "PkgName": "glibc",
+                            "InstalledVersion": "2.41-1",
+                            "Severity": "HIGH",
+                        },
+                        {
+                            "VulnerabilityID": "CVE-2026-0003",
+                            "PkgName": "zlib",
+                            "InstalledVersion": "1.3.0",
+                            "FixedVersion": "1.3.1",
+                            "Severity": "MEDIUM",
+                        },
+                    ],
+                },
+                {
+                    "Target": "usr/local/bin/app",
+                    "Class": "lang-pkgs",
+                    "Type": "gobinary",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2026-0004",
+                            "PkgName": "golang.org/x/net",
+                            "InstalledVersion": "0.30.0",
+                            "FixedVersion": "0.31.0",
+                            "Severity": "HIGH",
+                        }
+                    ],
+                },
+            ]
+        }
+        parsed = cw.deduplicate_findings(cw.parse_trivy_json(fixture, "app-img", "trivy-image"))
+        by_id = {f.vuln_id: f for f in parsed}
+        self.assertEqual(by_id["CVE-2026-0001"].category, "fixable_critical")
+        self.assertEqual(by_id["CVE-2026-0002"].category, "unfixable_high")
+        self.assertEqual(by_id["CVE-2026-0003"].category, "medium_low")
+        self.assertEqual(by_id["CVE-2026-0004"].category, "manual_major")
+
+    def test_docker_scout_sarif_parser(self) -> None:
+        fixture = {
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "rules": [
+                                {
+                                    "id": "CVE-2026-1000",
+                                    "shortDescription": {"text": "Scout issue"},
+                                    "helpUri": "https://scout.docker.com/v/CVE-2026-1000",
+                                    "properties": {
+                                        "cvssV3_severity": "CRITICAL",
+                                        "purl": "pkg:deb/debian/openssl@3.5.9-1?os_name=debian",
+                                        "fixed_version": "3.5.10-1~deb13u1",
+                                    },
+                                }
+                            ]
+                        }
+                    },
+                    "results": [{"ruleId": "CVE-2026-1000", "message": {"text": "Vulnerable"}}],
+                }
+            ]
+        }
+        parsed = cw.deduplicate_findings(cw.parse_scout_sarif(fixture, "app-img"))
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].package, "openssl")
+        self.assertEqual(parsed[0].ecosystem, "os")
+        self.assertEqual(parsed[0].category, "fixable_critical")
+
+    def test_cargo_deny_and_audit_and_ignores(self) -> None:
+        ndjson = json.dumps({
+            "type": "diagnostic",
+            "fields": {
+                "code": "A001",
+                "severity": "error",
+                "advisory": {
+                    "id": "RUSTSEC-2026-0010",
+                    "package": "ring",
+                    "title": "Minor fix in ring",
+                    "versions": {"patched": [">=0.17.12"]},
+                },
+                "graphs": [{"Krate": {"name": "ring", "version": "0.17.10"}}],
+            },
+        })
+        audit_json = {
+            "vulnerabilities": {
+                "list": [
+                    {
+                        "advisory": {"id": "RUSTSEC-2026-0010", "package": "ring", "title": "Minor fix in ring", "cvss": "7.8"},
+                        "package": {"name": "ring", "version": "0.17.10"},
+                        "versions": {"patched": [">=0.17.12"]},
+                    },
+                    {
+                        "advisory": {"id": "RUSTSEC-2026-0099", "package": "hyper", "title": "Major fix", "cvss": "9.1"},
+                        "package": {"name": "hyper", "version": "0.14.28"},
+                        "versions": {"patched": [">=1.0.0"]},
+                    },
+                ]
+            }
+        }
+        merged = cw.deduplicate_findings(
+            cw.parse_cargo_deny_ndjson(ndjson, "Cargo.lock") + cw.parse_cargo_audit_json(audit_json, "Cargo.lock")
+        )
+        by_id = {f.vuln_id: f for f in merged}
+        self.assertEqual(by_id["RUSTSEC-2026-0010"].scanner, "cargo-deny+cargo-audit")
+        self.assertEqual(by_id["RUSTSEC-2026-0010"].category, "fixable_high")
+        self.assertEqual(by_id["RUSTSEC-2026-0099"].category, "manual_major")
+
+        with tempfile.TemporaryDirectory() as td:
+            deny = Path(td) / "deny.toml"
+            deny.write_text('[advisories]\nignore = [\n  "RUSTSEC-2026-0099", # reviewed\n]\n')
+            self.assertEqual(cw.parse_deny_toml_ignores(deny), {"RUSTSEC-2026-0099"})
+
+    def test_npm_and_pnpm_audit_parsers(self) -> None:
+        npm_fixture = {
+            "vulnerabilities": {
+                "lodash": {
+                    "severity": "high",
+                    "range": "<4.17.22",
+                    "fixAvailable": {"name": "lodash", "version": "4.17.22", "isSemVerMajor": False},
+                    "via": [{"name": "lodash", "severity": "high", "title": "Proto pollution", "url": "https://github.com/advisories/GHSA-1111"}],
+                },
+                "vite": {
+                    "severity": "critical",
+                    "range": "5.0.0",
+                    "fixAvailable": {"name": "vite", "version": "6.0.0", "isSemVerMajor": True},
+                    "via": [{"name": "vite", "severity": "critical", "title": "FS bypass", "url": "https://github.com/advisories/GHSA-2222"}],
+                },
+                "transitive": {
+                    "severity": "high",
+                    "range": "<5.0.0",
+                    "fixAvailable": True,
+                    "via": [{"name": "transitive", "severity": "high", "title": "Transitive", "url": "https://github.com/advisories/GHSA-4444"}],
+                },
+            }
+        }
+        npm_res = {f.vuln_id: f for f in cw.deduplicate_findings(cw.parse_npm_audit_json(npm_fixture, "package-lock.json"))}
+        self.assertEqual(npm_res["GHSA-1111"].category, "fixable_high")
+        self.assertEqual(npm_res["GHSA-2222"].category, "manual_major")
+        self.assertEqual(npm_res["GHSA-4444"].category, "fixable_high")
+
+        pnpm_fixture = {
+            "advisories": {
+                "123": {
+                    "module_name": "cross-spawn",
+                    "github_advisory_id": "GHSA-3333",
+                    "cves": ["CVE-2024-21538"],
+                    "severity": "high",
+                    "title": "ReDoS",
+                    "patched_versions": ">=7.0.5",
+                    "findings": [{"version": "7.0.3"}],
+                }
+            }
+        }
+        pnpm_res = cw.deduplicate_findings(cw.parse_pnpm_audit_json(pnpm_fixture, "apps/web/pnpm-lock.yaml"))
+        self.assertEqual(len(pnpm_res), 1)
+        self.assertEqual(pnpm_res[0].category, "fixable_high")
+
+    def test_pip_audit_parser_and_hashed_flag(self) -> None:
+        fixture = {
+            "dependencies": [
+                {
+                    "name": "cryptography",
+                    "version": "44.0.0",
+                    "vulns": [{"id": "PYSEC-2026-1", "fix_versions": ["44.0.2"], "aliases": ["CVE-2026-7777"]}],
+                }
+            ]
+        }
+        plain = cw.deduplicate_findings(cw.parse_pip_audit_json(fixture, "ia/requirements-qa.txt", hashed=False))
+        self.assertEqual(plain[0].category, "fixable_high")
+        hashed = cw.deduplicate_findings(cw.parse_pip_audit_json(fixture, "req.txt", hashed=True))
+        self.assertEqual(hashed[0].category, "manual_major")
+
+    def test_binary_finding_and_sarif_export(self) -> None:
+        f = cw.Finding(
+            vuln_id="BIN-DRIFT-TRIVY",
+            scanner="pinned-binaries",
+            ecosystem="binary",
+            target=".github/scripts/cve_watch.py",
+            package="trivy",
+            installed_version="0.76.0",
+            fixed_version="0.77.0",
+            severity="MEDIUM",
+        )
+        res = cw.deduplicate_findings([f])
+        self.assertEqual(res[0].category, "manual_binary")
+        sarif = cw.build_sarif(res)
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+
+
+class TestDockerfileAndGitHelpers(unittest.TestCase):
+    def test_parse_final_base_image_and_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            df = Path(td) / "Dockerfile"
+            old_sha = "sha256:" + "a" * 64
+            new_sha = "sha256:" + "b" * 64
+            df.write_text(
+                f"FROM rust:1.94-trixie@{old_sha} AS builder\n"
+                f"FROM debian:trixie-slim@{old_sha} AS runtime\n"
+                "ARG CVE_BASE_REFRESH=0\n"
+                "RUN apt-get update && apt-get upgrade -y\n"
+                "FROM runtime AS final\n"
+            )
+            self.assertEqual(cw.parse_final_base_image(df, "final"), f"debian:trixie-slim@{old_sha}")
+            changes = cw.refresh_dockerfile_base_digests(df, digest_resolver=lambda ref: new_sha)
+            self.assertEqual(len(changes), 2)
+            self.assertTrue(cw.bump_dockerfile_refresh_arg(df, "2026121701"))
+            content = df.read_text()
+            self.assertIn(f"debian:trixie-slim@{new_sha}", content)
+            self.assertIn("ARG CVE_BASE_REFRESH=2026121701", content)
+
+    def test_python_requirement_bump_skips_hashed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plain = Path(td) / "req.txt"
+            plain.write_text("cryptography==44.0.0\nidna==3.10\n")
+            self.assertTrue(cw.bump_python_requirement_line(plain, "cryptography", "44.0.2"))
+            self.assertIn("cryptography==44.0.2", plain.read_text())
+
+            hashed = Path(td) / "req-hash.txt"
+            hashed.write_text("cryptography==44.0.0 --hash=sha256:deadbeef\n")
+            self.assertFalse(cw.bump_python_requirement_line(hashed, "cryptography", "44.0.2"))
+
+    def test_diff_idempotence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("v1\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "sec/cve-watch"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("v2\n")
+            subprocess.run(["git", "commit", "-q", "-am", "fix"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "candidate"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("v2\n")
+            subprocess.run(["git", "commit", "-q", "-am", "same fix"], cwd=repo, check=True)
+            self.assertTrue(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
+            (repo / "f.txt").write_text("v3\n")
+            subprocess.run(["git", "commit", "-q", "-am", "different"], cwd=repo, check=True)
+            self.assertFalse(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
+
+    def test_select_best_tag_skips_attestations(self) -> None:
+        tags = ["sha256-abc.att", "sha256-abc.sig", "dev-12345678", "main-87654321", "v1.0.1", "v1.0.2"]
+        self.assertEqual(cw.select_best_tag(tags, ["main-", "v"]), "main-87654321")
+        self.assertEqual(cw.select_best_tag(tags, ["v", "main-"]), "v1.0.2")
+
+    def test_validate_catches_bad_workflow_and_accepts_good_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Dockerfile").write_text("FROM scratch\n")
+            (root / ".github/cve-base-refresh.txt").write_text("epoch=2026121700\n")
+            (root / ".github/cve-watch.json").write_text(json.dumps({
+                "target_branch": "main",
+                "images": [{"name": "x", "dockerfile": "Dockerfile", "context": "."}],
+                "rust": [], "node": [], "python": [], "pinned_binaries": [],
+            }))
+            good_wf = (
+                "name: test\n"
+                "on: workflow_dispatch\n"
+                "concurrency: {group: g, cancel-in-progress: false}\n"
+                "jobs:\n"
+                "  j:\n"
+                f"    runs-on: {cw.EXPECTED_RUNS_ON}\n"
+                "    timeout-minutes: 10\n"
+                "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@" + "a" * 40 + "\n"
+            )
+            (root / ".github/workflows/cve-watch.yml").write_text(good_wf)
+            (root / ".github/workflows/cve-auto-tag.yml").write_text(good_wf)
+            self.assertEqual(cw.validate_repo(root), [])
+
+            bad_wf = good_wf.replace(cw.EXPECTED_RUNS_ON, "self-hosted").replace("@" + "a" * 40, "@v4")
+            (root / ".github/workflows/cve-watch.yml").write_text(bad_wf)
+            errs = cw.validate_repo(root)
+            self.assertTrue(any("invalid runs-on" in e for e in errs))
+            self.assertTrue(any("40-hex" in e for e in errs))
+
+    def test_alias_deduplication_and_pinned_tools(self) -> None:
+        f1 = cw.Finding("RUSTSEC-2026-0050", "cargo-audit", "rust", "Cargo.lock", "foo", "1.0.0", "1.0.1", "HIGH", aliases=["CVE-2026-5050"])
+        f2 = cw.Finding("CVE-2026-5050", "trivy-fs", "rust", "Cargo.lock", "foo", "1.0.0", "1.0.1", "CRITICAL")
+        merged = cw.deduplicate_findings([f1, f2])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].vuln_id, "CVE-2026-5050")
+        self.assertEqual(merged[0].severity, "CRITICAL")
+        self.assertEqual(merged[0].scanner, "cargo-audit+trivy-fs")
+        for name, spec in cw.PINNED_TOOLS.items():
+            self.assertRegex(spec["sha256"], r"^[0-9a-f]{64}$", f"bad sha256 for {name}")
+            self.assertTrue(spec["url"].startswith("https://"), f"non-https url for {name}")
+
+    def test_remediate_reverts_when_rescan_ineffective_and_succeeds_when_fixed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "req.txt").write_text("demo==1.0.0\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+            cfg = {"images": [], "rust": [], "node": [], "python": [{"path": "req.txt"}], "pinned_binaries": []}
+            finding = cw.Finding("CVE-2026-9999", "pip-audit", "python", "req.txt", "demo", "1.0.0", "1.0.1", "HIGH")
+            cw.classify_finding(finding)
+            ephem = repo / ".ephem"
+            ephem.write_text("")
+
+            with mock.patch.object(cw, "scan_repository", return_value=([finding], {}, [], [])):
+                res = cw.remediate_and_rescan(cfg, [finding], repo, repo / ".tools", repo / ".out", ephem)
+                self.assertTrue(res["reverted"])
+                self.assertEqual((repo / "req.txt").read_text(), "demo==1.0.0\n")
+
+            with mock.patch.object(cw, "scan_repository", return_value=([], {}, [], [])):
+                res = cw.remediate_and_rescan(cfg, [finding], repo, repo / ".tools", repo / ".out", ephem)
+                self.assertFalse(res["reverted"])
+                self.assertEqual(res["after_fixable"], 0)
+                self.assertEqual(len(res["fixed_findings"]), 1)
+                self.assertEqual((repo / "req.txt").read_text(), "demo==1.0.1\n")
+
+    def test_remediate_handles_missing_binaries_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            cfg = {
+                "images": [{"name": "img", "dockerfile": "Dockerfile", "context": "."}],
+                "rust": [{"manifest": "Cargo.toml", "lockfile": "Cargo.lock"}],
+                "node": [{"lockfile": "package-lock.json", "directory": ".", "manager": "npm"}],
+                "python": [],
+                "pinned_binaries": [],
+            }
+            (repo / "Dockerfile").write_text("FROM scratch\n")
+            findings = [
+                cw.Finding("CVE-1", "trivy-image", "os", "img", "openssl", "1.0", "1.1", "HIGH"),
+                cw.Finding("RUSTSEC-1", "cargo-audit", "rust", "Cargo.lock", "foo", "1.0.0", "1.0.1", "HIGH"),
+                cw.Finding("GHSA-1", "npm-audit", "npm", "package-lock.json", "bar", "1.0.0", "1.0.1", "HIGH", trusted_compatible=True),
+            ]
+            for f in findings:
+                cw.classify_finding(f)
+            ephem = repo / ".ephem"
+            ephem.write_text("")
+            with mock.patch.object(cw.shutil, "which", return_value=None):
+                res = cw.remediate_and_rescan(cfg, findings, repo, repo / ".tools", repo / ".out", ephem)
+            self.assertEqual(len(res["failures"]), 3)
+            self.assertFalse(res["reverted"])
+
+    def test_current_repo_if_configured(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        if (repo_root / ".github/cve-watch.json").is_file():
+            self.assertEqual(cw.validate_repo(repo_root), [])
+            try:
+                import yaml  # type: ignore
+            except ImportError:
+                return
+            for wf in (".github/workflows/cve-watch.yml", ".github/workflows/cve-auto-tag.yml"):
+                parsed = yaml.safe_load((repo_root / wf).read_text())
+                self.assertIsInstance(parsed, dict)
+                for job in (parsed.get("jobs") or {}).values():
+                    self.assertIn(job.get("runs-on"), (cw.EXPECTED_RUNS_ON, "ubuntu-24.04"))
+
+
+if __name__ == "__main__":
+    unittest.main()
