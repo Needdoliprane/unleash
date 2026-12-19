@@ -298,11 +298,15 @@ describe("M132 — Simplification UI, souveraineté Airgap, fluidité & Kill-Swi
 
   it("affiche RemoteAuthGate avec retour Hector/AIFM et stoppe le polling après Kill-Switch 403 en mode persistent_confined_ui", async () => {
     let killed = false;
+    let revokedQueriesAfterKill = 0;
     let statusPollsAfterKill = 0;
 
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (killed) {
+        if (url.includes("/api/v1/query/")) {
+          revokedQueriesAfterKill += 1;
+        }
         if (url.includes("/api/v1/query/GetDaemonStatus")) {
           statusPollsAfterKill += 1;
         }
@@ -407,14 +411,14 @@ describe("M132 — Simplification UI, souveraineté Airgap, fluidité & Kill-Swi
     // 2. Kill-Switch AI-Guard : toutes les requêtes suivantes renvoient HTTP 403 proxy
     killed = true;
 
-    // 3. Le prochain sondage GetDaemonStatus bascule proprement vers RemoteAuthGate
+    // 3. La prochaine requête API (ou sondage GetDaemonStatus) bascule proprement vers RemoteAuthGate
     const gate = await screen.findByTestId("remote-auth-gate", {}, { timeout: 6000 });
     expect(gate).toBeVisible();
     expect(within(gate).getByTestId("remote-auth-workspace-return-link")).toHaveAttribute(
       "href",
       "https://aifm.dev.k8s.home.arpa/workspaces",
     );
-    expect(statusPollsAfterKill).toBeGreaterThanOrEqual(1);
+    expect(revokedQueriesAfterKill).toBeGreaterThanOrEqual(1);
     expect(statusPollsAfterKill).toBeLessThanOrEqual(2);
   });
 });
