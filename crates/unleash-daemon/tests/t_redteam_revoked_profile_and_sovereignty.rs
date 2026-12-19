@@ -133,6 +133,10 @@ async fn rt_sec_04_revoked_provider_profile_persists_status_and_blocks_calls() {
             "X-Unleash-Profile-Label": "Serveur Local (copie)"
         }),
     );
+    labeled_payload
+        .as_object_mut()
+        .unwrap()
+        .insert("placement_class".to_owned(), json!("local_loopback"));
     for (seq, pid, payload) in [
         (10, revoked_pid, local_profile_payload("qwen2.5:7b")),
         (11, active_pid, labeled_payload),
@@ -177,10 +181,19 @@ async fn rt_sec_04_revoked_provider_profile_persists_status_and_blocks_calls() {
         before_entry.get("extra_headers").is_none(),
         "profil sans extra_headers ne doit pas sérialiser extra_headers"
     );
+    assert!(
+        before_entry.get("placement_class").is_none(),
+        "profil sans placement_class explicite ne doit pas sérialiser placement_class"
+    );
     let before_active = before_profiles
         .iter()
         .find(|p| p.get("profile_id").and_then(Value::as_str) == Some(&active_pid.to_string()))
         .expect("profil actif présent");
+    assert_eq!(
+        before_active.get("placement_class").and_then(Value::as_str),
+        Some("local_loopback"),
+        "ListProviderProfiles doit exposer placement_class lorsqu'il est déclaré (UX-UNLEASH-AIRGAP-NEMOTRON-CLASS-001)"
+    );
     assert_eq!(
         before_active
             .get("extra_headers")

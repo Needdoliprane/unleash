@@ -99,7 +99,7 @@ describe("HYP-UNL-043 — secondary mutation controls disabled for read-only vie
 
     const button = screen.getByTestId("workflow-wizard-open");
     expect(button).toBeDisabled();
-    expect(await screen.findByText("Aucun run sur cette page.")).toBeVisible();
+    expect(await screen.findByText("Aucune exécution sur cette page.")).toBeVisible();
     // M58 UX fix: empty-state CTA button inside WorkflowRunPanel must also be omitted in read-only mode
     expect(screen.queryByRole("button", { name: "Créer un workflow guidé" })).toBeNull();
   });

@@ -15,6 +15,7 @@ import {
   transportProbeMandates,
   type InventoryModel,
   type ProviderDataLocality,
+  type ProviderPlacementClass,
   type ProviderProfileRow,
   type TransportProbePhase,
 } from "../ipc/providerProfileViews";
@@ -37,6 +38,7 @@ import { SmartField } from "./SmartField";
 import { ProviderProbeOutcome } from "./ProviderProbeOutcome";
 import { ModelCostComparisonChart } from "./charts/ModelCostComparisonChart";
 import { ProviderFleetChart } from "./charts/ProviderFleetChart";
+import { ActionOverflowMenu, type ActionOverflowMenuItem } from "./ui/ActionOverflowMenu";
 import { EmptyState } from "./ui/EmptyState";
 import { HumanTime } from "./ui/HumanTime";
 import { PlacementBadge, TlsSecurityBadge } from "./ui/PlacementBadge";
@@ -45,7 +47,17 @@ import { TechnicalDetails } from "./ui/TechnicalDetails";
 import { ProviderSetupWizard } from "./wizards/ProviderSetupWizard";
 import { DEFAULT_PROVIDER_LIMITS } from "./profileCreation";
 import { findPresetByIdOrKind } from "./ui/modelCatalog";
-import { CopyPlus, Cpu, FileText, PlusCircle, Trash2 } from "lucide-react";
+import {
+  Cloud,
+  CopyPlus,
+  Cpu,
+  FileText,
+  HardDrive,
+  Info,
+  PlusCircle,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import "./providerProfilesV2.css";
 
 const PHASE_LABELS = new Map([
@@ -61,8 +73,13 @@ function qualificationLabel(value: string) {
   return "Qualification non renseignée";
 }
 
-function providerCaption(provider: string, locality: ProviderDataLocality | null) {
+function providerCaption(
+  provider: string,
+  locality: ProviderDataLocality | null,
+  placement?: ProviderPlacementClass | null,
+) {
   const name = providerLabel(provider);
+  if (placement === "self_hosted_private") return name + " · Auto-hébergé privé";
   if (locality === "local_only") return name + " · Local uniquement";
   if (locality === "approved_remote") return name + " · Distant autorisé (cloud possible)";
   return name + " · Localité non renseignée";
@@ -486,7 +503,13 @@ function SelectedProfile({
       ) : null}
       {read.state === "ready" ? (
         <div className="provider-readiness">
-          <span>{providerCaption(profile.provider, read.data.dataLocality)}</span>
+          <span>
+            {providerCaption(
+              profile.provider,
+              read.data.dataLocality,
+              read.data.placementClass ?? profile.placementClass,
+            )}
+          </span>
           <span className="provider-badges">
             <PlacementBadge
               placementClass={read.data.placementClass ?? profile.placementClass}
@@ -761,7 +784,7 @@ function ProfileRow({
           <strong>{displayName}</strong>
           <span>
             {displayName !== profile.model ? `${profile.model} · ` : ""}
-            {providerCaption(profile.provider, profile.dataLocality)}
+            {providerCaption(profile.provider, effectiveLocality, effectivePlacement)}
           </span>
         </span>
         <span className="provider-badges">
@@ -799,52 +822,55 @@ function ProfileRow({
                 ? "Reprendre le test"
                 : "Tester"}
         </Button>
-        <Button
-          className="control-button"
-          aria-label={`Détails de ${displayName}`}
-          onPress={onSelect}
-        >
-          Détails
-        </Button>
-        <Button
-          className="control-button"
-          aria-label={`Fiche structurée de ${displayName}`}
-          data-testid={`structured-detail-open-provider-${profile.id}`}
-          onPress={() => {
-            setInspectOpen(true);
-          }}
-        >
-          <FileText size={14} strokeWidth={1.85} aria-hidden="true" />
-          <span>Fiche complète</span>
-        </Button>
-        <Button
-          className="control-button"
-          aria-label={`Définir ${displayName} par défaut`}
-          isDisabled={!canSetDefault || isDefault}
-          onPress={onSetDefault}
-        >
-          Définir par défaut
-        </Button>
-        <Button
-          className="control-button"
-          aria-label={`Dupliquer ${displayName}`}
-          data-testid={`provider-profile-duplicate-${profile.id}`}
-          isDisabled={mutating}
-          onPress={onDuplicate}
-        >
-          <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
-          <span>Dupliquer</span>
-        </Button>
-        <Button
-          className="control-button"
-          aria-label={`Retirer ${displayName}`}
-          data-testid={`provider-profile-delete-${profile.id}`}
-          isDisabled={mutating}
-          onPress={onDelete}
-        >
-          <Trash2 size={14} strokeWidth={1.85} aria-hidden="true" />
-          <span>Retirer</span>
-        </Button>
+        {!isDefault ? (
+          <Button
+            className="control-button"
+            aria-label={`Définir ${displayName} par défaut`}
+            isDisabled={!canSetDefault}
+            onPress={onSetDefault}
+          >
+            Définir par défaut
+          </Button>
+        ) : null}
+        <ActionOverflowMenu
+          label={`Actions pour ${displayName}`}
+          testId={`provider-profile-actions-${profile.id}`}
+          items={[
+            {
+              id: "details",
+              label: "Détails",
+              icon: <Info size={14} strokeWidth={1.85} />,
+              onAction: onSelect,
+            },
+            {
+              id: "structured-detail",
+              label: "Fiche complète",
+              icon: <FileText size={14} strokeWidth={1.85} />,
+              testId: `structured-detail-open-provider-${profile.id}`,
+              onAction: () => {
+                setInspectOpen(true);
+              },
+            },
+            {
+              id: "duplicate",
+              label: "Dupliquer",
+              icon: <CopyPlus size={14} strokeWidth={1.85} />,
+              testId: `provider-profile-duplicate-${profile.id}`,
+              disabled: mutating,
+              onAction: onDuplicate,
+            },
+            {
+              id: "delete",
+              label: "Retirer",
+              icon: <Trash2 size={14} strokeWidth={1.85} />,
+              testId: `provider-profile-delete-${profile.id}`,
+              disabled: mutating,
+              destructive: true,
+              separatorBefore: true,
+              onAction: onDelete,
+            },
+          ]}
+        />
       </div>
       {notice ? <p role="status">{notice}</p> : null}
       {probe.state === "refused" ? (
@@ -860,7 +886,7 @@ function ProfileRow({
           setInspectOpen(false);
         }}
         title={displayName}
-        subtitle={`${providerCaption(profile.provider, effectiveLocality)} · Modèle ${profile.model}`}
+        subtitle={`${providerCaption(profile.provider, effectiveLocality, effectivePlacement)} · Modèle ${profile.model}`}
         badges={[
           {
             label: qualificationLabel(effectiveQualification),
@@ -1269,7 +1295,7 @@ function ScopedProfiles({
           <span>
             <strong>Modèles gérés par votre organisation via AIFM</strong> — les clés API locales
             sont désactivées dans ce workspace persistant confiné ; sélectionnez directement un
-            profil souverain provisionné via le relais AIFM C14.
+            profil souverain provisionné via le relais IA AIFM.
           </span>
         </div>
       ) : null}
@@ -1286,29 +1312,59 @@ function ScopedProfiles({
               <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
               <span>Ajouter un fournisseur IA</span>
             </Button>
-            <Button
-              className="control-button"
-              aria-expanded={creating === "local"}
-              onPress={() => {
-                setCreating(creating === "local" ? null : "local");
-              }}
-            >
-              {creating === "local" ? "Fermer l’ajout" : "Ajouter un profil local"}
-            </Button>
-            <Button
-              className="control-button"
-              aria-expanded={creating === "cloud"}
-              onPress={() => {
-                setCreating(creating === "cloud" ? null : "cloud");
-              }}
-            >
-              {creating === "cloud" ? "Fermer l’ajout cloud" : "Ajouter un profil cloud"}
-            </Button>
+            {creating !== null ? (
+              <Button
+                className="control-button"
+                onPress={() => {
+                  setCreating(null);
+                }}
+              >
+                {creating === "cloud" ? "Fermer l’ajout cloud" : "Fermer l’ajout"}
+              </Button>
+            ) : null}
+            <ActionOverflowMenu
+              label="Plus d’actions profils"
+              triggerLabel="Plus"
+              testId="provider-settings-overflow"
+              items={((): ActionOverflowMenuItem[] => {
+                const items: ActionOverflowMenuItem[] = [
+                  {
+                    id: "manual-local",
+                    label:
+                      creating === "local" ? "Fermer l’ajout local" : "Ajouter un profil local",
+                    icon: <HardDrive size={14} strokeWidth={1.85} />,
+                    onAction: () => {
+                      setCreating(creating === "local" ? null : "local");
+                    },
+                  },
+                ];
+                if (!runtime.localOnlyEnforced) {
+                  items.push({
+                    id: "manual-cloud",
+                    label:
+                      creating === "cloud" ? "Fermer l’ajout cloud" : "Ajouter un profil cloud",
+                    icon: <Cloud size={14} strokeWidth={1.85} />,
+                    onAction: () => {
+                      setCreating(creating === "cloud" ? null : "cloud");
+                    },
+                  });
+                }
+                items.push({
+                  id: "refresh-profiles",
+                  label: "Actualiser les profils",
+                  icon: <RefreshCw size={14} strokeWidth={1.85} />,
+                  separatorBefore: true,
+                  onAction: reload,
+                });
+                return items;
+              })()}
+            />
           </>
-        ) : null}
-        <Button className="control-button" onPress={reload}>
-          Actualiser les profils
-        </Button>
+        ) : (
+          <Button className="control-button" onPress={reload}>
+            Actualiser les profils
+          </Button>
+        )}
       </div>
       {rowActionMessage ? (
         <p className="space-muted" role="status">
@@ -1366,7 +1422,11 @@ function ScopedProfiles({
                 <EmptyState
                   icon={<Cpu size={20} strokeWidth={1.75} />}
                   title="Aucun profil dans cette portée."
-                  description="Ajoutez un modèle local (Ollama, LM Studio, llama.cpp, MLX), auto-hébergé privé (vLLM, LiteLLM) ou cloud chiffré (Google Gemini, OpenAI, Anthropic, Mistral)."
+                  description={
+                    runtime.localOnlyEnforced
+                      ? "Ajoutez un modèle local (Ollama, LM Studio, llama.cpp, MLX) ou auto-hébergé privé (vLLM, LiteLLM, Nemotron)."
+                      : "Ajoutez un modèle local (Ollama, LM Studio, llama.cpp, MLX), auto-hébergé privé (vLLM, LiteLLM) ou cloud chiffré (Google Gemini, OpenAI, Anthropic, Mistral)."
+                  }
                 />
               </div>
             ) : (

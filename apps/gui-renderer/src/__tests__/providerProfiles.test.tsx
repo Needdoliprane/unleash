@@ -334,7 +334,8 @@ describe("T-F012-018 — création d’un profil local", () => {
       await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
       await screen.findByRole("region", { name: "Profils de modèles" });
       await chooseAtlas(user);
-      await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
+      await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Ajouter un profil local" }));
       await enterLocalModel(user, model);
       await user.click(screen.getByRole("button", { name: "Enregistrer le profil" }));
 
@@ -427,7 +428,8 @@ describe("T-F012-018 — création d’un profil local", () => {
     });
     await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("region", { name: "Profils de modèles" });
-    await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
+    await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Ajouter un profil local" }));
     await user.selectOptions(screen.getByLabelText("Fournisseur"), "lmstudio");
     await enterLocalModel(user, "exemple-local");
     await user.click(screen.getByRole("button", { name: "Enregistrer le profil" }));
@@ -477,7 +479,8 @@ describe("T-F012-018 — création d’un profil local", () => {
     });
     await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("region", { name: "Profils de modèles" });
-    await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
+    await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Ajouter un profil local" }));
     await user.selectOptions(screen.getByLabelText("Fournisseur"), "llama_cpp");
     await enterLocalModel(user, "exemple-local");
     await user.click(screen.getByRole("button", { name: "Enregistrer le profil" }));
@@ -545,13 +548,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
     await user.tab();
     expect(screen.getByRole("button", { name: "Tester first-v2" })).toHaveFocus();
     await user.tab();
-    expect(screen.getByRole("button", { name: "Détails de first-v2" })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Fiche structurée de first-v2" })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Dupliquer first-v2" })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Retirer first-v2" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Actions pour first-v2" })).toHaveFocus();
     await user.tab();
     expect(check).toHaveFocus();
     await user.keyboard("{Enter}");
@@ -839,7 +836,8 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
     });
     expect(screen.queryByText("Configuration validée")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^first-v2/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Actualiser les profils" }));
+    await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Actualiser les profils" }));
     expect(await profileSettings().findByRole("alert")).toHaveTextContent(
       "Impossible de lire les projets.",
     );
@@ -872,7 +870,8 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       "Impossible de lire les profils.",
     );
     expect(screen.queryByText("Aucun profil dans cette portée.")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Actualiser les profils" }));
+    await user.click(screen.getByRole("button", { name: "Plus d’actions profils" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Actualiser les profils" }));
     expect(await screen.findByText("Aucun profil dans cette portée.")).toBeVisible();
     expect(profileSettings().queryByRole("alert")).not.toBeInTheDocument();
   });

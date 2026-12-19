@@ -174,11 +174,16 @@ test.describe("02 — Wizards guidés, ModelCombobox live, Duplication, Export M
         hasText: profileLabel,
       })
       .first();
-    const inspectBtn = profileCard
-      .locator('[data-testid^="structured-detail-open-provider-"]')
-      .first();
-    if (await inspectBtn.isVisible().catch(() => false)) {
-      await inspectBtn.click();
+    const openCardActions = async (card: ReturnType<typeof page.locator>) => {
+      const overflowBtn = card.locator('[data-testid^="provider-profile-actions-"]').first();
+      await expect(overflowBtn).toBeVisible({ timeout: 10_000 });
+      await overflowBtn.click();
+    };
+
+    await openCardActions(profileCard);
+    const inspectItem = page.locator('[data-testid^="structured-detail-open-provider-"]').first();
+    if (await inspectItem.isVisible().catch(() => false)) {
+      await inspectItem.click();
       const detailModal = page.getByTestId("structured-detail-modal");
       await expect(detailModal).toBeVisible();
       await strictGuard.assertSurfaceClean({
@@ -188,12 +193,13 @@ test.describe("02 — Wizards guidés, ModelCombobox live, Duplication, Export M
       });
       await page.getByTestId("structured-detail-close").click();
       await expect(detailModal).toBeHidden();
+    } else {
+      await page.keyboard.press("Escape");
     }
 
-    // Duplication en 1 clic sur ce profil précis.
-    const duplicateBtn = profileCard
-      .locator('[data-testid^="provider-profile-duplicate-"]')
-      .first();
+    // Duplication via menu d'actions sur ce profil précis.
+    await openCardActions(profileCard);
+    const duplicateBtn = page.locator('[data-testid^="provider-profile-duplicate-"]').first();
     await expect(duplicateBtn).toBeVisible();
     await duplicateBtn.click();
     const copyLabel = `${profileLabel} (copie)`;
@@ -209,7 +215,8 @@ test.describe("02 — Wizards guidés, ModelCombobox live, Duplication, Export M
     const profilesList = page.getByRole("list", { name: "Profils configurés" });
     for (const targetLabel of [copyLabel, profileLabel]) {
       const card = profilesList.locator("li").filter({ hasText: targetLabel }).first();
-      const deleteBtn = card.locator('[data-testid^="provider-profile-delete-"]').first();
+      await openCardActions(card);
+      const deleteBtn = page.locator('[data-testid^="provider-profile-delete-"]').first();
       await expect(deleteBtn).toBeVisible({ timeout: 10_000 });
       await deleteBtn.click();
       await expect(profilesList.getByText(targetLabel, { exact: true })).toHaveCount(0, {

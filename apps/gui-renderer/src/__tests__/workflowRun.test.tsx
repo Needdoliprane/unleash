@@ -655,14 +655,14 @@ it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet",
   expect(await atlas.findByRole("status")).toHaveTextContent("Lecture des runs");
   await chooseProject(user, "Nova");
   const nova = within(await screen.findByRole("region", { name: "Runs du projet" }));
-  expect(await nova.findByText("Aucun run sur cette page.")).toBeVisible();
+  expect(await nova.findByText("Aucune exécution sur cette page.")).toBeVisible();
 
   await act(async () => {
     if (finishAtlas === undefined) throw new Error("Réponse Atlas différée indisponible");
     finishAtlas(runListPage(projectId, [run], null));
     await pendingAtlas;
   });
-  expect(nova.getByText("Aucun run sur cette page.")).toBeVisible();
+  expect(nova.getByText("Aucune exécution sur cette page.")).toBeVisible();
   expect(nova.queryByText("Workflow feature@1")).not.toBeInTheDocument();
   expect(reads).toEqual([
     { project_id: projectId, payload: { page_size: 20 } },
@@ -1066,7 +1066,7 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   const listing = await browseRuns(user);
-  expect(await listing.findByText("Aucun run sur cette page.")).toBeVisible();
+  expect(await listing.findByText("Aucune exécution sur cette page.")).toBeVisible();
   await fillRunPreparation(user);
   await user.click(screen.getByRole("button", { name: "Préparer le run" }));
   await waitFor(() => {

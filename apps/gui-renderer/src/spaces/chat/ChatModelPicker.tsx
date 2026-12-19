@@ -26,6 +26,7 @@ import {
   tlsBadgeLabel,
   transportProbeMandates,
   type ProviderDataLocality,
+  type ProviderPlacementClass,
   type ProviderProfileRow,
 } from "../../ipc/providerProfileViews";
 import { PlacementBadge } from "../../components/ui/PlacementBadge";
@@ -51,7 +52,11 @@ function qualificationLabel(value: string) {
   return value === "qualified" || value === "ready" ? "Prêt" : "À qualifier";
 }
 
-function localityLabel(value: ProviderDataLocality | null) {
+function localityLabel(
+  value: ProviderDataLocality | null,
+  placement?: ProviderPlacementClass | null,
+) {
+  if (placement === "self_hosted_private") return "Auto-hébergé privé";
   return value === "local_only"
     ? "Local uniquement"
     : value === "approved_remote"
@@ -505,7 +510,7 @@ export function ChatModelPicker({
                     return {
                       value: profile.reference,
                       label: profile.model,
-                      description: `${chatProviderLabel(profile.provider)} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}${extraSuffix}`,
+                      description: `${chatProviderLabel(profile.provider)} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality, profile.placementClass)}${extraSuffix}`,
                     };
                   })}
                   value={selected?.reference ?? ""}
@@ -533,7 +538,12 @@ export function ChatModelPicker({
               <>
                 <p className="chat-model-full-name">{selected.model}</p>
                 <p className="chat-muted">
-                  {chatProviderLabel(selected.provider)} · {localityLabel(exact.dataLocality)} ·{" "}
+                  {chatProviderLabel(selected.provider)} ·{" "}
+                  {localityLabel(
+                    exact.dataLocality,
+                    exact.placementClass ?? selected.placementClass,
+                  )}{" "}
+                  ·{" "}
                   {isProfileDetailQualified(exact)
                     ? "Prêt"
                     : qualificationLabel(exact.qualification)}
@@ -642,7 +652,12 @@ export function ChatModelPicker({
                     <dt>Empreinte</dt>
                     <dd>{exact.configurationDigest ?? "Indisponible"}</dd>
                     <dt>Politique de localité</dt>
-                    <dd>{localityLabel(exact.dataLocality)}</dd>
+                    <dd>
+                      {localityLabel(
+                        exact.dataLocality,
+                        exact.placementClass ?? selected.placementClass,
+                      )}
+                    </dd>
                   </dl>
                 </details>
               </>

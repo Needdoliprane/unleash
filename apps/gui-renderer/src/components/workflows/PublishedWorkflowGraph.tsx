@@ -31,7 +31,14 @@ import {
 type RuntimeProps = {
   runSnapshot?: Record<string, unknown>;
   actionsForNode?: ((node: WorkflowGraphNode) => ReactNode) | undefined;
+  onPlannedStepCount?: ((count: number) => void) | undefined;
 };
+
+function countPlannedSteps(graph: NonNullable<ReturnType<typeof buildWorkflowGraph>>): number {
+  return graph.nodes.filter(
+    (node) => node.kind !== "input" && node.kind !== "output" && node.kind !== "run",
+  ).length;
+}
 
 function DefinitionGraph({
   graph,
@@ -39,11 +46,18 @@ function DefinitionGraph({
   description,
   runSnapshot,
   actionsForNode,
+  onPlannedStepCount,
 }: RuntimeProps & {
   graph: NonNullable<ReturnType<typeof buildWorkflowGraph>>;
   title: string;
   description: string;
 }) {
+  const plannedSteps = countPlannedSteps(graph);
+  useEffect(() => {
+    if (plannedSteps > 0) {
+      onPlannedStepCount?.(plannedSteps);
+    }
+  }, [onPlannedStepCount, plannedSteps]);
   const coverage = runSnapshot ? asOptionalRecord(runSnapshot.steps_coverage) : null;
   return (
     <WorkflowGraph
@@ -86,6 +100,7 @@ function WorkflowExportGraph({
   visibility,
   runSnapshot,
   actionsForNode,
+  onPlannedStepCount,
 }: RuntimeProps & {
   transport: TransportAdapter;
   projectId: string;
@@ -140,6 +155,7 @@ function WorkflowExportGraph({
         graph={current.result.graph}
         {...(runSnapshot ? { runSnapshot } : {})}
         actionsForNode={actionsForNode}
+        onPlannedStepCount={onPlannedStepCount}
       />
     );
   }
@@ -225,6 +241,7 @@ export function PublishedWorkflowGraph({
   title = "Étapes de la version",
   runSnapshot,
   actionsForNode,
+  onPlannedStepCount,
 }: RuntimeProps & {
   transport: TransportAdapter;
   projectId: string;
@@ -310,6 +327,7 @@ export function PublishedWorkflowGraph({
         graph={graph}
         {...(runSnapshot ? { runSnapshot } : {})}
         actionsForNode={actionsForNode}
+        onPlannedStepCount={onPlannedStepCount}
       />
     );
   }
@@ -343,6 +361,7 @@ export function PublishedWorkflowGraph({
         visibility={readString(version, "visibility", "published")}
         {...(runSnapshot ? { runSnapshot } : {})}
         actionsForNode={actionsForNode}
+        onPlannedStepCount={onPlannedStepCount}
       />
     );
   }

@@ -144,9 +144,12 @@ export function ProviderSetupWizard({
   readonly initialDraft?: ProviderWizardInitialDraft | null;
 }) {
   const runtime = useRuntimeContext();
+  const defaultPreset = runtime.localOnlyEnforced
+    ? (PROVIDER_WIZARD_PRESETS.find((item) => item.family !== "cloud") ??
+      PROVIDER_WIZARD_PRESETS[0])
+    : PROVIDER_WIZARD_PRESETS[0];
   const initialPreset =
-    (initialDraft ? findPresetByIdOrKind(initialDraft.providerKind) : undefined) ??
-    PROVIDER_WIZARD_PRESETS[0];
+    (initialDraft ? findPresetByIdOrKind(initialDraft.providerKind) : undefined) ?? defaultPreset;
 
   const [step, setStep] = useState<1 | 2 | 3>(initialDraft ? 2 : 1);
   const [familyFilter, setFamilyFilter] = useState<"all" | ProviderFamily>("all");
@@ -196,10 +199,11 @@ export function ProviderSetupWizard({
     () =>
       PROVIDER_WIZARD_PRESETS.filter((item) => {
         if (item.enterpriseOnly && !runtime.hasAifmConfigured) return false;
+        if (runtime.localOnlyEnforced && item.family === "cloud") return false;
         if (familyFilter !== "all" && item.family !== familyFilter) return false;
         return true;
       }),
-    [familyFilter, runtime.hasAifmConfigured],
+    [familyFilter, runtime.hasAifmConfigured, runtime.localOnlyEnforced],
   );
 
   const sovereigntyTier =
@@ -731,7 +735,7 @@ export function ProviderSetupWizard({
                       ["all", "Tous"],
                       ["local", "Local (sur ce poste)"],
                       ["self_hosted", "Auto-hébergé privé"],
-                      ["cloud", "Cloud chiffré"],
+                      ...(runtime.localOnlyEnforced ? [] : ([["cloud", "Cloud chiffré"]] as const)),
                     ] as const
                   ).map(([id, label]) => (
                     <button
@@ -873,14 +877,18 @@ export function ProviderSetupWizard({
                         badgeTone: "self_hosted",
                         disabled: preset.family === "local" || !preset.supportsSelfHosted,
                       },
-                      {
-                        value: "external_cloud",
-                        label: "Cloud externe chiffré",
-                        description: "API fournisseur avec clé API isolée",
-                        badge: "Cloud",
-                        badgeTone: "cloud",
-                        disabled: preset.family === "local" || runtime.localOnlyEnforced,
-                      },
+                      ...(runtime.localOnlyEnforced
+                        ? []
+                        : [
+                            {
+                              value: "external_cloud",
+                              label: "Cloud externe chiffré",
+                              description: "API fournisseur avec clé API isolée",
+                              badge: "Cloud",
+                              badgeTone: "cloud" as const,
+                              disabled: preset.family === "local",
+                            },
+                          ]),
                     ]}
                   />
                   <FilterableSelect

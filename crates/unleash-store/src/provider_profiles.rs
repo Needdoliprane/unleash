@@ -18,8 +18,8 @@ use unleash_domain::{
     ActorId, DataLocality, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderAuthentication, ProviderKind, ProviderPricing, Sensitivity,
-    SetProviderProfilePayload, canonical_sha256,
+    EventCausationKind, PlacementClass, ProviderAuthentication, ProviderKind, ProviderPricing,
+    Sensitivity, SetProviderProfilePayload, canonical_sha256,
 };
 use uuid::Uuid;
 
@@ -163,6 +163,8 @@ struct ProviderProfileListEntry {
     provider_kind: ProviderKind,
     model: String,
     data_locality: DataLocality,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement_class: Option<PlacementClass>,
     qualification: ProviderProfileQualification,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subject_status: Option<String>,
@@ -232,6 +234,7 @@ impl UnleashStore {
                     provider_kind: payload.provider_kind(),
                     model: payload.model().to_owned(),
                     data_locality: payload.locality(),
+                    placement_class: payload.placement_class(),
                     qualification: profile.qualification,
                     subject_status,
                     extra_headers: payload.extra_headers().clone(),

@@ -244,6 +244,9 @@ impl HttpApiError {
                 ErrorCode::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::BAD_GATEWAY,
             },
+            PresentationError::Client(
+                ClientError::AlreadyTerminal { .. } | ClientError::StaleLineageLocked { .. },
+            ) => StatusCode::CONFLICT,
             PresentationError::StreamCancelled
             | PresentationError::ClientNotConnected
             | PresentationError::Client(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -254,5 +257,36 @@ impl HttpApiError {
             payload,
             retry_after_secs: (status == StatusCode::TOO_MANY_REQUESTS).then_some(5),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unleash_domain::{AuthorityGeneration, CommandId};
+
+    #[test]
+    fn unleash_web_replay_maps_already_terminal_and_stale_lineage_to_409_conflict() {
+        let already_terminal = PresentationError::Client(ClientError::AlreadyTerminal {
+            command_id: CommandId::from_u128(0x0132_0001),
+        });
+        assert_eq!(
+            HttpApiError::from_presentation(&already_terminal).status,
+            StatusCode::CONFLICT
+        );
+
+        let stale = PresentationError::Client(ClientError::StaleLineageLocked {
+            command_id: CommandId::from_u128(0x0132_0002),
+            pinned_generation: AuthorityGeneration::from_u128(0x0132_0003),
+        });
+        assert_eq!(
+            HttpApiError::from_presentation(&stale).status,
+            StatusCode::CONFLICT
+        );
+
+        assert_eq!(
+            HttpApiError::from_presentation(&PresentationError::ClientNotConnected).status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

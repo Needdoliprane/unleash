@@ -224,6 +224,57 @@ describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) &
     expect(summarizeWorkflowScale(doc).actionSteps).toBe(2);
   });
 
+  it("réinitialise WorkflowCreationWizard à l’étape 1 lors d’une réouverture après fermeture (BUG-M139-WIZARD-REOPEN-STEP)", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: { ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]) },
+      commands: {
+        CreateWorkflowDraft: (input) => okReceipt(input, 1, `workflow-draft:${input.aggregate_id}`),
+        ValidateWorkflowDraft: (input) => okReceipt(input, 1, `workflow-validation:${REPORT_ID}`),
+      },
+    });
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    const { rerender } = render(
+      <WorkflowCreationWizard
+        isOpen
+        onClose={onClose}
+        transport={transport}
+        initialProjectId={PROJECT_ID}
+        onCreated={onCreated}
+      />,
+    );
+
+    await user.click(screen.getByTestId("workflow-template-recurring-automation"));
+    await user.click(screen.getByTestId("workflow-wizard-next"));
+    const nameInput = screen.getByLabelText("Nom du workflow");
+    await user.clear(nameInput);
+    await user.type(nameInput, "e2e-p2-unleash-wf5-demo");
+
+    // Ferme puis rouvre le modal : doit revenir proprement sur l'étape 1 (choix du modèle)
+    rerender(
+      <WorkflowCreationWizard
+        isOpen={false}
+        onClose={onClose}
+        transport={transport}
+        initialProjectId={PROJECT_ID}
+        onCreated={onCreated}
+      />,
+    );
+    rerender(
+      <WorkflowCreationWizard
+        isOpen
+        onClose={onClose}
+        transport={transport}
+        initialProjectId={PROJECT_ID}
+        onCreated={onCreated}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-template-recurring-automation")).toBeVisible();
+    expect(screen.queryByLabelText("Nom du workflow")).not.toBeInTheDocument();
+  });
+
   it("aligne automatiquement la version JSON sur publishedVersion + 1 lors du rechargement d'un preset déjà publié", async () => {
     const user = userEvent.setup();
     let lastDraftId = "";

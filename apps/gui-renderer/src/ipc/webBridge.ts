@@ -22,6 +22,7 @@ export type WebAuthMode =
 export type WebCapabilities = {
   readonly secret_write_only: boolean;
   readonly remote_oauth: boolean;
+  readonly local_only_enforced?: boolean;
 };
 
 export type DataWorkspaceScopeStatus = {
@@ -438,6 +439,9 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     capabilities: {
       secret_write_only: capabilities.secret_write_only,
       remote_oauth: capabilities.remote_oauth,
+      ...(typeof capabilities.local_only_enforced === "boolean"
+        ? { local_only_enforced: capabilities.local_only_enforced }
+        : {}),
     },
     ...(persistentWorkspace !== undefined ? { persistent_workspace: persistentWorkspace } : {}),
     ...(scribePublicUrl !== null ? { scribe_public_url: scribePublicUrl } : {}),
@@ -865,7 +869,25 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
 
     if (!response.ok) {
       const payload = await readErrorPayload(response);
-      if (response.status === 401 && init.notifyOn401 !== false) {
+      // Un Kill-Switch / pause sur le proxy AI-Guard renvoie HTTP 403/410 avec un corps
+      // proxy sans `GuiErrorPayload` Unleash (`{"error":"forbidden","reason":"..."}`), y
+      // compris sur `GetDaemonStatus` (toujours autorisé en lecture seule). À l'inverse,
+      // les 403 métier Unleash (`CapabilityDenied` d'un viewer sur une commande ou
+      // `ScopeDenied` sur un objet) portent un `GuiErrorPayload` structuré et ne ferment
+      // pas la session.
+      const isSessionRevoked =
+        response.status === 401 ||
+        response.status === 410 ||
+        (response.status === 403 && (payload === null || path === "/api/v1/query/GetDaemonStatus"));
+      if (isSessionRevoked && init.notifyOn401 !== false) {
+        for (const closeStream of Array.from(activeStreamCloses)) {
+          closeStream();
+        }
+        activeStreamCloses.clear();
+        for (const pending of Array.from(pendingNonAuthControllers)) {
+          pending.abort();
+        }
+        pendingNonAuthControllers.clear();
         options?.onAuthRequired?.();
       }
       throw createHttpError(response.status, payload, defaultHttpErrorMessage(response.status));
@@ -1080,7 +1102,10 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
 
         if (!response.ok) {
           const payload = await readErrorPayload(response);
-          if (response.status === 401 && !isClosed()) {
+          if (
+            (response.status === 401 || response.status === 403 || response.status === 410) &&
+            !isClosed()
+          ) {
             options?.onAuthRequired?.();
           }
           throw createHttpError(response.status, payload, defaultHttpErrorMessage(response.status));
@@ -1223,12 +1248,15 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
             err instanceof Error && "status" in err && typeof err.status === "number"
               ? err.status
               : null;
-          if (status === 401) {
+          if (status === 401 || status === 403 || status === 410) {
             if (!disconnectedNotified) {
               disconnectedNotified = true;
               onNotification({
                 kind: "disconnected",
-                reason: "Session expirée — authentification requise.",
+                reason:
+                  status === 401
+                    ? "Session expirée — authentification requise."
+                    : "Session révoquée ou accès fermé par le contrôleur de sécurité.",
               });
             }
             return;

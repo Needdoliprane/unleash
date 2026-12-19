@@ -90,6 +90,11 @@ pub struct WebCapabilities {
     pub secret_write_only: bool,
     /// OAuth connecteurs loopback reste local (`false` en mode distant tant que non qualifié).
     pub remote_oauth: bool,
+    /// `true` lorsque l'instance impose un fonctionnement souverain/airgap sans appel cloud externe
+    /// (`OVPT_STACK=airgap`, `AIFM_ALLOW_EXTERNAL=false`, `AIFM_EGRESS_CLOUD_ALLOWED=false`,
+    /// ou endpoint confiné Airgap `UNLEASH_C14_RELAY_URL` / `UNLEASH_GUARD_URL` / `return_url` / `public_origin`).
+    #[serde(default)]
+    pub local_only_enforced: bool,
 }
 
 /// Réponse JSON canonique de `GET /api/v1/auth/status` et `POST /api/v1/auth/login`.

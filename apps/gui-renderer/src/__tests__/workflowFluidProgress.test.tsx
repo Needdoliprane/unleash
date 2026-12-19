@@ -492,4 +492,92 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     // La barre verte Réussis reste strictement dans le tiers supérieur (jamais glissée sur Échoués).
     expect(remainingY - successY).toBeGreaterThanOrEqual(40);
   });
+
+  it("garantit une progression strictement monotone sans saut 0->50->0 ni yoyo 95->50 pendant un run multi-étapes (BUG-M139-WORKFLOW-PROGRESS-YOYO)", () => {
+    const runIdA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const runIdB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const observed: number[] = [];
+    const readPct = () =>
+      Number(screen.getByTestId("workflow-run-progress-bar").getAttribute("aria-valuenow") ?? "-1");
+
+    const { rerender } = render(
+      <WorkflowRunFlowChart runId={runIdA} state="prepared" stepCount={5} liveSteps={[]} />,
+    );
+    observed.push(readPct());
+    expect(observed[observed.length - 1]).toBe(0);
+
+    // 1. Démarrage `running` avant la première action observée : pas de saut artificiel à 50 %
+    rerender(<WorkflowRunFlowChart runId={runIdA} state="running" stepCount={5} liveSteps={[]} />);
+    observed.push(readPct());
+    expect(observed[observed.length - 1]).toBeLessThanOrEqual(10);
+
+    // 2. Première action en cours (0/5) : jamais de recul par rapport au démarrage
+    rerender(
+      <WorkflowRunFlowChart
+        runId={runIdA}
+        state="running"
+        stepCount={5}
+        liveSteps={[{ id: "s1", label: "Étape 1", state: "running" }]}
+      />,
+    );
+    observed.push(readPct());
+
+    // 3. Étapes 1..5 découvertes progressivement (même si stepCount était sous-estimé)
+    rerender(
+      <WorkflowRunFlowChart
+        runId={runIdA}
+        state="running"
+        stepCount={1}
+        liveSteps={[{ id: "s1", label: "Étape 1", state: "succeeded" }]}
+      />,
+    );
+    observed.push(readPct());
+
+    rerender(
+      <WorkflowRunFlowChart
+        runId={runIdA}
+        state="running"
+        stepCount={2}
+        liveSteps={[
+          { id: "s1", label: "Étape 1", state: "succeeded" },
+          { id: "s2", label: "Étape 2", state: "running" },
+        ]}
+      />,
+    );
+    observed.push(readPct());
+
+    // Aucun saut prématuré à 100 % avant l'état terminal
+    for (const pct of observed) {
+      expect(pct).toBeLessThanOrEqual(95);
+    }
+
+    // 4. État terminal réussi -> 100 %
+    rerender(
+      <WorkflowRunFlowChart
+        runId={runIdA}
+        state="succeeded"
+        stepCount={5}
+        liveSteps={[
+          { id: "s1", label: "Étape 1", state: "succeeded" },
+          { id: "s2", label: "Étape 2", state: "succeeded" },
+          { id: "s3", label: "Étape 3", state: "succeeded" },
+          { id: "s4", label: "Étape 4", state: "succeeded" },
+          { id: "s5", label: "Étape 5", state: "succeeded" },
+        ]}
+      />,
+    );
+    observed.push(readPct());
+    expect(observed[observed.length - 1]).toBe(100);
+
+    // Vérification stricte de monotonicité (0 recul sur toute la séquence)
+    for (let i = 1; i < observed.length; i += 1) {
+      expect(observed[i]).toBeGreaterThanOrEqual(observed[i - 1] ?? 0);
+    }
+
+    // 5. Changement de runId : remise propre à 0 %
+    rerender(
+      <WorkflowRunFlowChart runId={runIdB} state="prepared" stepCount={25} liveSteps={[]} />,
+    );
+    expect(readPct()).toBe(0);
+  });
 });

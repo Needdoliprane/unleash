@@ -30,6 +30,7 @@ const TURN_REASONS = new Map([
   ],
   ["model_calls_forbidden", "La politique interdit les appels au modèle."],
   ["conversation_output_truncated", "La réponse a atteint la limite de jetons."],
+  ["budget_exhausted", "Le budget configuré pour ce modèle ou ce projet est atteint ou manquant."],
 ]);
 
 export function ChatProvenance({ turn }: { turn: AssistantTurn }) {

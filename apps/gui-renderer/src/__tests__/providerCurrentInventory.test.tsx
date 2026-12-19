@@ -64,7 +64,8 @@ async function openProfile(observations: unknown[], latestProbeOutcome: unknown)
     },
   });
   render(<ProviderProfilesPanel transport={transport} />);
-  await user.click(await screen.findByRole("button", { name: "Détails de Profil local" }));
+  await user.click(await screen.findByRole("button", { name: "Actions pour Profil local" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Détails" }));
   return within(await screen.findByRole("region", { name: "Dernière sonde" }));
 }
 

@@ -66,7 +66,7 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
       return {
         title: "Accès réservé au propriétaire du workspace",
         subtitle:
-          "Ce workspace persistant est confiné par AI-Guard. Ouvrez-le depuis Hector ou AIFM avec une identité signée valide.",
+          "Ce workspace persistant est confiné par AI-Guard. Si la session a été révoquée ou arrêtée, rouvrez-le depuis Hector ou AIFM avec une identité signée valide.",
       };
     case "none":
       return {
@@ -491,6 +491,17 @@ export function RemoteAuthGate({
                 <RefreshCw size={16} strokeWidth={2} aria-hidden="true" />
                 <span>Vérifier la session</span>
               </button>
+              {authStatus.auth_mode === "persistent_confined_ui" &&
+              authStatus.persistent_workspace?.return_url ? (
+                <a
+                  href={sanitizeHttpsUrl(authStatus.persistent_workspace.return_url) ?? undefined}
+                  rel="noopener noreferrer"
+                  className="remote-auth-secondary-action"
+                  data-testid="remote-auth-workspace-return-link"
+                >
+                  Retour vers Hector / AIFM
+                </a>
+              ) : null}
             </div>
           )}
 

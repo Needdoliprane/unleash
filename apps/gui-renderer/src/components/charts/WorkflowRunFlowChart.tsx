@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bar, BarChart, Tooltip, XAxis, YAxis } from "recharts";
 import { CheckCircle2, Circle, Clock, PauseCircle, ShieldAlert, XCircle } from "lucide-react";
 import { ChartFrame } from "./ChartFrame";
@@ -63,6 +63,7 @@ function resolveStageIndex(state: string): number {
 }
 
 export function WorkflowRunFlowChart({
+  runId,
   state,
   stepCount,
   batchCompleted,
@@ -70,6 +71,7 @@ export function WorkflowRunFlowChart({
   batchTotal,
   liveSteps = [],
 }: {
+  readonly runId?: string;
   readonly state: string;
   readonly stepCount?: number;
   readonly batchCompleted?: number;
@@ -113,15 +115,46 @@ export function WorkflowRunFlowChart({
     normalized === "succeeded" ||
     normalized === "réussi" ||
     normalized === "terminé";
-  const progressPercent = isTerminalSuccess
+  const rawProgressPercent = isTerminalSuccess
     ? 100
     : hasLiveSteps
-      ? Math.round((completedLiveSteps / Math.max(1, totalLiveSteps)) * 100)
+      ? Math.min(95, Math.round((completedLiveSteps / Math.max(1, totalLiveSteps)) * 100))
       : hasBatch
-        ? Math.round((completed / Math.max(1, batchTotal)) * 100)
+        ? Math.min(95, Math.round((completed / Math.max(1, batchTotal)) * 100))
         : currentIdx === 1
-          ? 50
+          ? 5
           : 0;
+
+  const [monotoneFloor, setMonotoneFloor] = useState<{
+    readonly runId: string;
+    readonly percent: number;
+  } | null>(null);
+
+  const sameRunFloor =
+    runId !== undefined && monotoneFloor?.runId === runId && currentIdx > 0
+      ? monotoneFloor.percent
+      : 0;
+  const progressPercent = isTerminalSuccess
+    ? 100
+    : runId !== undefined && currentIdx > 0
+      ? Math.min(95, Math.max(rawProgressPercent, sameRunFloor))
+      : rawProgressPercent;
+
+  if (runId !== undefined) {
+    if (currentIdx === 0) {
+      if (
+        monotoneFloor !== null &&
+        (monotoneFloor.runId !== runId || monotoneFloor.percent !== 0)
+      ) {
+        setMonotoneFloor({ runId, percent: 0 });
+      }
+    } else if (
+      !isTerminalSuccess &&
+      (monotoneFloor?.runId !== runId || progressPercent > monotoneFloor.percent)
+    ) {
+      setMonotoneFloor({ runId, percent: progressPercent });
+    }
+  }
 
   useEffect(() => {
     const el = activePillRef.current;

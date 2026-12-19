@@ -30,7 +30,10 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_domain::{CommandId, RequestId, Revision};
-use unleash_platform::{assert_not_under_claude, ensure_private_rendezvous_dir};
+use unleash_platform::{
+    FilesystemQualifier, OsFilesystemQualifier, assert_not_under_claude,
+    ensure_private_rendezvous_dir, qualify_local_filesystem_with,
+};
 use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope};
 use unleash_web::{
     AuthMode, PersistentConfinedUiConfig, WebAuthConfig, WebConfig, WebServer, WebServerOptions,
@@ -181,14 +184,33 @@ pub async fn run_persistent_ui(
     enforce_zero_secret_env(std::env::vars())?;
     let cfg = resolve_runtime_config(args)?;
     let data_dir = prepare_confined_state_dirs(&cfg.state_dir)?;
+    let storage_plan = resolve_confined_storage_plan(&cfg.state_dir, &data_dir)?;
+    if let Err(err) = hydrate_confined_storage(&cfg, &storage_plan, timeout).await {
+        storage_plan.cleanup_ephemeral();
+        return Err(err);
+    }
 
-    let rdv_dir = create_ephemeral_rdv_dir()?;
-    let mut daemon_child = spawn_confined_daemon(&cfg, &data_dir, &rdv_dir)?;
+    let rdv_dir = match create_ephemeral_rdv_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            storage_plan.cleanup_ephemeral();
+            return Err(err);
+        }
+    };
+    let mut daemon_child = match spawn_confined_daemon(&cfg, &storage_plan, &rdv_dir) {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&rdv_dir);
+            storage_plan.cleanup_ephemeral();
+            return Err(err);
+        }
+    };
     let socket_path = match wait_daemon_ready(&mut daemon_child, timeout).await {
         Ok(path) => path,
         Err(err) => {
             terminate_child_gracefully(&mut daemon_child).await;
             let _ = std::fs::remove_dir_all(&rdv_dir);
+            storage_plan.cleanup_ephemeral();
             return Err(err);
         }
     };
@@ -197,6 +219,7 @@ pub async fn run_persistent_ui(
     if let Err(err) = bootstrap_guard_and_c14(&socket_path, &cfg, timeout).await {
         stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
         let _ = std::fs::remove_dir_all(&rdv_dir);
+        storage_plan.cleanup_ephemeral();
         return Err(err);
     }
 
@@ -235,6 +258,7 @@ pub async fn run_persistent_ui(
         Err(err) => {
             stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
             let _ = std::fs::remove_dir_all(&rdv_dir);
+            storage_plan.cleanup_ephemeral();
             return Err(CliError::Web(err));
         }
     };
@@ -252,6 +276,7 @@ pub async fn run_persistent_ui(
             Err(err) => {
                 stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
                 let _ = std::fs::remove_dir_all(&rdv_dir);
+                storage_plan.cleanup_ephemeral();
                 return Err(CliError::Web(err));
             }
         };
@@ -277,6 +302,7 @@ pub async fn run_persistent_ui(
         stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
     }
     let _ = std::fs::remove_dir_all(&rdv_dir);
+    storage_plan.cleanup_ephemeral();
     let shutdown_ms = shutdown_started.elapsed().as_millis();
     tracing::info!(
         shutdown_ms = u64::try_from(shutdown_ms).unwrap_or(u64::MAX),
@@ -582,8 +608,196 @@ pub(crate) fn prepare_confined_state_dirs(state_dir: &Path) -> Result<PathBuf, C
     Ok(data_dir)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfinedStoragePlan {
+    DirectLocal {
+        data_root: PathBuf,
+    },
+    LocalWithPersistSync {
+        local_data_root: PathBuf,
+        persist_sync_dir: PathBuf,
+        backups_dir: PathBuf,
+    },
+}
+
+impl ConfinedStoragePlan {
+    fn data_root(&self) -> &Path {
+        match self {
+            Self::DirectLocal { data_root } => data_root,
+            Self::LocalWithPersistSync {
+                local_data_root, ..
+            } => local_data_root,
+        }
+    }
+
+    fn cleanup_ephemeral(&self) {
+        if let Self::LocalWithPersistSync {
+            local_data_root, ..
+        } = self
+        {
+            let _ = std::fs::remove_dir_all(local_data_root);
+        }
+    }
+}
+
+fn ensure_private_dir_0700(dir: &Path) -> Result<(), CliError> {
+    std::fs::create_dir_all(dir).map_err(|err| {
+        CliError::InvalidArgument(format!(
+            "impossible de créer le répertoire {} : {err}",
+            dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            CliError::InvalidArgument(format!(
+                "chmod 0700 impossible sur {} : {err}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn select_local_ephemeral_root_with(
+    candidates: &[PathBuf],
+    qualifier: &dyn FilesystemQualifier,
+) -> Result<PathBuf, CliError> {
+    for candidate in candidates {
+        if candidate.is_dir() && qualify_local_filesystem_with(candidate, qualifier).is_ok() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(CliError::InvalidArgument(String::from(
+        "aucun répertoire temporaire local qualifié disponible (TMPDIR, temp_dir, /dev/shm)",
+    )))
+}
+
+fn select_local_ephemeral_root() -> Result<PathBuf, CliError> {
+    let mut candidates = Vec::new();
+    if let Some(tmpdir) = read_env_trimmed("TMPDIR") {
+        candidates.push(PathBuf::from(tmpdir));
+    }
+    let std_tmp = std::env::temp_dir();
+    if !candidates.contains(&std_tmp) {
+        candidates.push(std_tmp);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dev_shm = PathBuf::from("/dev/shm");
+        if !candidates.contains(&dev_shm) {
+            candidates.push(dev_shm);
+        }
+    }
+    select_local_ephemeral_root_with(&candidates, &OsFilesystemQualifier)
+}
+
+fn resolve_confined_storage_plan(
+    state_dir: &Path,
+    data_dir: &Path,
+) -> Result<ConfinedStoragePlan, CliError> {
+    resolve_confined_storage_plan_with(
+        state_dir,
+        data_dir,
+        &OsFilesystemQualifier,
+        select_local_ephemeral_root,
+    )
+}
+
+fn resolve_confined_storage_plan_with<F>(
+    state_dir: &Path,
+    data_dir: &Path,
+    qualifier: &dyn FilesystemQualifier,
+    local_root_fn: F,
+) -> Result<ConfinedStoragePlan, CliError>
+where
+    F: FnOnce() -> Result<PathBuf, CliError>,
+{
+    if qualify_local_filesystem_with(data_dir, qualifier).is_ok() {
+        return Ok(ConfinedStoragePlan::DirectLocal {
+            data_root: data_dir.to_path_buf(),
+        });
+    }
+    // Sous gVisor (`9p`) ou PVC NFS, `SQLite` WAL tourne sur un volume local qualifié (ex. `/dev/shm`)
+    // avec hydratation fail-closed au démarrage et synchronisation atomique périodique + finale vers `persist`.
+    let persist_sync_dir = state_dir.join("persist");
+    let backups_dir = state_dir.join("backups");
+    ensure_private_dir_0700(&persist_sync_dir)?;
+    ensure_private_dir_0700(&backups_dir)?;
+    let local_root = local_root_fn()?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let local_data_root = local_root.join(format!(
+        "unleash-pui-data-{}-{}",
+        std::process::id(),
+        suffix.get(..8).unwrap_or(&suffix)
+    ));
+    ensure_private_dir_0700(&local_data_root)?;
+    tracing::info!(
+        local_data_root = %local_data_root.display(),
+        persist_sync_dir = %persist_sync_dir.display(),
+        "persistent-ui.storage.local_with_persist_sync"
+    );
+    Ok(ConfinedStoragePlan::LocalWithPersistSync {
+        local_data_root,
+        persist_sync_dir,
+        backups_dir,
+    })
+}
+
+async fn hydrate_confined_storage(
+    cfg: &PersistentUiRuntimeConfig,
+    storage_plan: &ConfinedStoragePlan,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let ConfinedStoragePlan::LocalWithPersistSync {
+        local_data_root,
+        persist_sync_dir,
+        ..
+    } = storage_plan
+    else {
+        return Ok(());
+    };
+    if !cfg.daemon_bin.is_file() {
+        return Err(CliError::InvalidArgument(format!(
+            "binaire unleashd introuvable : {}",
+            cfg.daemon_bin.display()
+        )));
+    }
+    let mut cmd = Command::new(&cfg.daemon_bin);
+    cmd.arg("--hydrate-only")
+        .arg("--data-root")
+        .arg(local_data_root)
+        .arg("--persist-sync-dir")
+        .arg(persist_sync_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(timeout, cmd.status())
+        .await
+        .map_err(|_| {
+            CliError::InvalidArgument(format!(
+                "hydratation SQLite persistent-ui expirée après {} ms",
+                timeout.as_millis()
+            ))
+        })?
+        .map_err(|err| {
+            CliError::InvalidArgument(format!(
+                "impossible d'exécuter unleashd --hydrate-only : {err}"
+            ))
+        })?;
+    if !status.success() {
+        return Err(CliError::InvalidArgument(format!(
+            "hydratation SQLite persistent-ui refusée (code {:?})",
+            status.code()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn create_ephemeral_rdv_dir() -> Result<PathBuf, CliError> {
-    let base_tmp = read_env_trimmed("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base_tmp = select_local_ephemeral_root()?;
     let suffix = Uuid::new_v4().simple().to_string();
     let rdv = base_tmp.join(format!(
         "unleash-pui-{}-{}",
@@ -594,9 +808,48 @@ pub(crate) fn create_ephemeral_rdv_dir() -> Result<PathBuf, CliError> {
     Ok(rdv)
 }
 
+fn build_confined_daemon_args(
+    cfg: &PersistentUiRuntimeConfig,
+    storage_plan: &ConfinedStoragePlan,
+    rdv_dir: &Path,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--data-root".into(),
+        storage_plan.data_root().as_os_str().to_os_string(),
+        "--rendezvous-dir".into(),
+        rdv_dir.as_os_str().to_os_string(),
+        "--foreground".into(),
+        "--ready-json".into(),
+        "--verify-integrity-on-boot".into(),
+        "--pinned-guard-endpoint".into(),
+        cfg.guard_url.as_str().into(),
+    ];
+    if let ConfinedStoragePlan::LocalWithPersistSync {
+        persist_sync_dir,
+        backups_dir,
+        ..
+    } = storage_plan
+    {
+        args.push("--backups-dir".into());
+        args.push(backups_dir.as_os_str().to_os_string());
+        args.push("--persist-sync-dir".into());
+        args.push(persist_sync_dir.as_os_str().to_os_string());
+        args.push("--persist-sync-interval-secs".into());
+        args.push("3".into());
+    }
+    if let Some(ref mtls_dir) = cfg.mtls_dir
+        && mtls_dir.join("tls.crt").is_file()
+        && mtls_dir.join("tls.key").is_file()
+    {
+        args.push("--pinned-guard-mtls-dir".into());
+        args.push(mtls_dir.as_os_str().to_os_string());
+    }
+    args
+}
+
 fn spawn_confined_daemon(
     cfg: &PersistentUiRuntimeConfig,
-    data_dir: &Path,
+    storage_plan: &ConfinedStoragePlan,
     rdv_dir: &Path,
 ) -> Result<Child, CliError> {
     if !cfg.daemon_bin.is_file() {
@@ -606,13 +859,7 @@ fn spawn_confined_daemon(
         )));
     }
     let mut cmd = Command::new(&cfg.daemon_bin);
-    cmd.arg("--data-root")
-        .arg(data_dir)
-        .arg("--rendezvous-dir")
-        .arg(rdv_dir)
-        .args(["--foreground", "--ready-json", "--verify-integrity-on-boot"])
-        .arg("--pinned-guard-endpoint")
-        .arg(&cfg.guard_url)
+    cmd.args(build_confined_daemon_args(cfg, storage_plan, rdv_dir))
         .env("HOME", cfg.state_dir.join("home"))
         .env("XDG_CONFIG_HOME", cfg.state_dir.join("config"))
         .env("XDG_STATE_HOME", cfg.state_dir.join("state"))
@@ -938,7 +1185,7 @@ pub(crate) async fn stop_daemon_gracefully(socket_path: &Path, child: &mut Child
 }
 
 async fn terminate_child_gracefully(child: &mut Child) {
-    if tokio::time::timeout(Duration::from_millis(2_200), child.wait())
+    if tokio::time::timeout(Duration::from_millis(3_500), child.wait())
         .await
         .is_ok()
     {
@@ -1156,5 +1403,69 @@ mod tests {
             tls.client_key_file.as_deref(),
             Some(dir.path().join("tls.key").to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn gvisor_non_local_state_dir_switches_to_local_storage_with_persist_sync_and_mtls_args() {
+        let state_root = tempfile::tempdir().expect("state tempdir");
+        let local_root = tempfile::tempdir().expect("local tempdir");
+        let mtls_dir = tempfile::tempdir().expect("mtls tempdir");
+        std::fs::write(mtls_dir.path().join("tls.crt"), b"cert").expect("cert");
+        std::fs::write(mtls_dir.path().join("tls.key"), b"key").expect("key");
+
+        let data_dir = state_root.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+
+        let local_plan = resolve_confined_storage_plan_with(
+            state_root.path(),
+            &data_dir,
+            &unleash_platform::SimulatedFilesystemQualifier::local("ext4", "/workspace"),
+            || Ok(local_root.path().to_path_buf()),
+        )
+        .expect("local plan");
+        assert_eq!(
+            local_plan,
+            ConfinedStoragePlan::DirectLocal {
+                data_root: data_dir.clone()
+            }
+        );
+
+        let gvisor_plan = resolve_confined_storage_plan_with(
+            state_root.path(),
+            &data_dir,
+            &unleash_platform::SimulatedFilesystemQualifier::network("9p", "/workspace"),
+            || Ok(local_root.path().to_path_buf()),
+        )
+        .expect("gvisor persist-sync plan");
+        match &gvisor_plan {
+            ConfinedStoragePlan::LocalWithPersistSync {
+                local_data_root,
+                persist_sync_dir,
+                backups_dir,
+            } => {
+                assert!(local_data_root.starts_with(local_root.path()));
+                assert!(local_data_root.is_dir());
+                assert_eq!(persist_sync_dir, &state_root.path().join("persist"));
+                assert_eq!(backups_dir, &state_root.path().join("backups"));
+            }
+            ConfinedStoragePlan::DirectLocal { data_root } => {
+                panic!("expected LocalWithPersistSync, got DirectLocal({data_root:?})")
+            }
+        }
+
+        let mut cfg = sample_runtime_cfg(Uuid::from_u128(0x5678), None);
+        cfg.mtls_dir = Some(mtls_dir.path().to_path_buf());
+        let args = build_confined_daemon_args(&cfg, &gvisor_plan, Path::new("/dev/shm/rdv"));
+        let joined: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(joined.contains(&String::from("--persist-sync-dir")));
+        assert!(joined.contains(&String::from("--backups-dir")));
+        assert!(joined.contains(&String::from("--pinned-guard-mtls-dir")));
+        assert!(joined.contains(&mtls_dir.path().to_string_lossy().into_owned()));
+
+        gvisor_plan.cleanup_ephemeral();
+        assert!(!gvisor_plan.data_root().exists());
     }
 }

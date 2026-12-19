@@ -213,7 +213,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 cb0bfb00563d4d7f2509201c22fd5eb325b566ecd43a4b81c93a3caded080301  .claude/catalog/design-catalog.json
 a315a92a18c8b9883e0e046db309139a31e6de1b21b74c94f291b312994a6995  .claude/catalog/operations.json
-0a8df9f9012bb9fcfee8a82c84dbe546812f65d708e013518f02c9b6938e37d0  .claude/catalog/package-manifest.json
+dc07fde489fad5ad86e61f1ab28bbc27c6ffb4c144cf8a4cb323603f9ce52e60  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -528,7 +528,7 @@ aa92d205cdecb94568aba7dd81bc8aff146eb7fdcaed9a0c6c7ec8a72269927b  .claude/schema
 ff974aae569f549fcb8212d659e79942815628e7602ccdff4a9c798740193b61  .claude/schemas/ipc-command.schema.json
 d3b118d24928142054b108194e3706e221f4d7f18b2b35d2574eca7aa6caaa5f  .claude/schemas/ipc-error.schema.json
 a63ee5b8b43d130fa67e86aeb165b95f84688784d7be5b3d586a095a55038929  .claude/schemas/ipc-hello.schema.json
-fe991dad55e7dba3e6557976c7e686987404a0ae0600ae71a9321f7507cd0a57  .claude/schemas/ipc-query-response.schema.json
+19b22e12e7b8d6b395062c8709e43fdb46d8b26645f975b99fdd345ed879a825  .claude/schemas/ipc-query-response.schema.json
 dffea5138c77196bec6fd13b5f386720ac5b5485de9cdd826fb05f710f8adf9e  .claude/schemas/ipc-query.schema.json
 c133138e6f82a8e616e956b4e62f75cc80c6d52330c10f976d89426a61b126c6  .claude/schemas/ipc-receipt.schema.json
 353ef163f338a5fa52415c1c691a572e849ddd8757c1fd6f375a12d7efc4d9e2  .claude/schemas/ipc-subscribe-events.schema.json
