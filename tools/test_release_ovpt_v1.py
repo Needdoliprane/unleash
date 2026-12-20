@@ -30,7 +30,7 @@ RENDERER_PATH = REPO_ROOT / ".github" / "scripts" / "render_release_notes.py"
 MANIFEST_PATH = REPO_ROOT / ".github" / "release-manifest.json"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
-EXPECTED_RENDERER_SHA256 = "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031"
+EXPECTED_RENDERER_SHA256 = "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
 GITHUB_HOSTED_RUNNERS = frozenset({
     "ubuntu-latest",
     "ubuntu-24.04",
@@ -145,7 +145,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
 
     def test_render_release_notes_end_to_end_unleash_manifest_pass_and_fail_closed(self) -> None:
         helper = load_helper()
-        tag = "v1.0.0-rc.0"
+        tag = "v26.12.20.0-rc.0"
         commit_sha = "ea28e0fc6a500ecf6dd4617036f2ae3453294dc3"
         digest = "sha256:e72e431ee416f2835f1f40411aa5ab272f1a52932f97735813083f5d9a879110"
 
@@ -296,14 +296,14 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             md = out_md.read_text(encoding="utf-8")
             receipt = json.loads(out_json.read_text(encoding="utf-8"))
 
-            self.assertIn("# OVPT Unleash — `v1.0.0-rc.0`", md)
+            self.assertIn("# OVPT Unleash — `v26.12.20.0-rc.0`", md)
             self.assertIn("`Autonome` · `OVPT Cloud (Proxy AI-Guard)` · `OVPT Airgap (Nemotron)`", md)
             self.assertIn("https://hub.docker.com/r/dolicorp/unleash", md)
             self.assertIn("https://github.com/Needdoliprane/unleash/pkgs/container/unleash", md)
             self.assertIn(digest, md)
-            self.assertIn("ovpt-unleash-v1.0.0-rc.0-linux-x86_64.tar.gz", md)
-            self.assertIn("ovpt-unleash_1.0.0~rc.0_amd64.deb", md)
-            self.assertIn("ovpt-unleash-v1.0.0-rc.0-macos-aarch64.dmg", md)
+            self.assertIn("ovpt-unleash-v26.12.20.0-rc.0-linux-x86_64.tar.gz", md)
+            self.assertIn("ovpt-unleash_26.12.20.0~rc.0_amd64.deb", md)
+            self.assertIn("ovpt-unleash-v26.12.20.0-rc.0-macos-aarch64.dmg", md)
             self.assertIn("`PASS — 0 Critique · 0 Élevée corrigeable`", md)
             self.assertIn(f"`sbom-source-{tag}.cdx.json`", md)
             self.assertIn(f"`sbom-images-{tag}.tar.gz`", md)
@@ -358,7 +358,9 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                     "--manifest",
                     str(MANIFEST_PATH),
                     "--tag",
-                    "v1.0.0",
+                    "v26.12.20.0",
+                    "--previous-tag",
+                    "v1.0.2",
                     "--commit-sha",
                     commit_sha,
                     "--repo-dir",
@@ -380,10 +382,35 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(fail_proc.returncode, 2)
-            self.assertEqual(
-                json.loads((work / "fail.json").read_text(encoding="utf-8"))["security_gate"],
-                "FAIL",
+            fail_receipt = json.loads((work / "fail.json").read_text(encoding="utf-8"))
+            self.assertEqual(fail_receipt["security_gate"], "FAIL")
+            self.assertEqual(fail_receipt["previous_tag"], "v1.0.2")
+
+            # Legacy SemVer as target tag is rejected fail-closed by v1.1 CalVer renderer.
+            bad_tag_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(RENDERER_PATH),
+                    "--manifest",
+                    str(MANIFEST_PATH),
+                    "--tag",
+                    "v1.0.0",
+                    "--commit-sha",
+                    real_sha,
+                    "--repo-dir",
+                    str(repo),
+                    "--out-md",
+                    str(work / "bad.md"),
+                    "--out-json",
+                    str(work / "bad.json"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            self.assertNotEqual(bad_tag_proc.returncode, 0)
+            self.assertIn("CalVer", bad_tag_proc.stderr)
 
     def test_resolve_oci_digests_strict_live_and_dry_run_ancestor_fallback(self) -> None:
         helper = load_helper()
@@ -412,7 +439,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             helper.resolve_oci_digests(
                 manifest,
                 commit_sha=head_sha,
-                tag="v1.0.0",
+                tag="v26.12.20.0",
                 repo_dir=REPO_ROOT,
                 dry_run=False,
                 inspect_raw_fn=inspect_raw_ancestor_only,
@@ -424,7 +451,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         resolved = helper.resolve_oci_digests(
             manifest,
             commit_sha=head_sha,
-            tag="v1.0.0-rc.0",
+            tag="v26.12.20.0-rc.0",
             repo_dir=REPO_ROOT,
             dry_run=True,
             inspect_raw_fn=inspect_raw_ancestor_only,
@@ -740,10 +767,12 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         for ref in uses_refs:
             self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned action: {ref}")
 
-        # 3. Required triggers & ovpt.release.v1 components.
-        self.assertIn("v[0-9]+.[0-9]+.[0-9]+*", text)
+        # 3. Required triggers & ovpt.release.v1 components (CalVer vYY.MM.DD.FIX).
+        self.assertIn("- 'v*'", text)
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("dry_run:", text)
+        self.assertIn("previous_tag:", text)
+        self.assertIn("v26.12.20.0-rc.0", text)
         self.assertIn(".github/scripts/render_release_notes.py", text)
         self.assertIn(".github/release-manifest.json", text)
         self.assertIn("docker scout cves", text)

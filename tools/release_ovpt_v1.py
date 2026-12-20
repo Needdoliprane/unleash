@@ -32,9 +32,13 @@ if str(TOOLS_DIR) not in sys.path:
 import release_bundle  # noqa: E402
 
 CANONICAL_RENDERER_REL = Path(".github/scripts/render_release_notes.py")
-CANONICAL_RENDERER_SHA256 = "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031"
+CANONICAL_RENDERER_SHA256 = "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
 
-SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+CALVER_TAG_RE = re.compile(
+    r"^v[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+)
+LEGACY_SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+SEMVER_TAG_RE = LEGACY_SEMVER_TAG_RE
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -178,15 +182,22 @@ def normalize_severity(raw: Any) -> str:
     return SEVERITY_ALIASES.get(text.upper(), "UNKNOWN")
 
 
-def validate_semver_tag(tag: str) -> str:
+def validate_release_tag(tag: str, *, allow_legacy_semver: bool = True) -> str:
     cleaned = tag.strip()
-    if not SEMVER_TAG_RE.fullmatch(cleaned):
+    is_calver = bool(CALVER_TAG_RE.fullmatch(cleaned))
+    is_legacy = allow_legacy_semver and bool(LEGACY_SEMVER_TAG_RE.fullmatch(cleaned))
+    if not (is_calver or is_legacy):
         raise ValueError(
-            f"invalid SemVer release tag {tag!r}: expected ^v[0-9]+.[0-9]+.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+            f"invalid CalVer release tag {tag!r}: expected vYY.MM.DD.FIX (e.g. v26.12.20.0 or v26.12.20.0-rc.0)"
         )
     if "latest" in cleaned.lower():
         raise ValueError(f"forbidden mutable tag containing 'latest': {tag!r}")
     return release_bundle.validate_tag(cleaned)
+
+
+def validate_semver_tag(tag: str) -> str:
+    """Validate an OVPT CalVer tag (vYY.MM.DD.FIX) or legacy SemVer tag (vX.Y.Z)."""
+    return validate_release_tag(tag, allow_legacy_semver=True)
 
 
 def verify_canonical_renderer(repo_root: Path) -> str:

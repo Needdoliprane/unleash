@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OVPT Canonical Zero-AI Release Renderer (ovpt.release.v1).
+"""OVPT Canonical Zero-AI Release Renderer (ovpt.release.v1 · v1.1 CalVer vYY.MM.DD.FIX).
 
 Strict Python 3 stdlib only. Identical SHA-256 across all 7 OVPT repositories.
 Generates:
@@ -20,7 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+CALVER_TAG_RE = re.compile(
+    r"^v[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+)
+LEGACY_SEMVER_TAG_RE = re.compile(
+    r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+)
+VALID_RELEASE_TAG_RE = CALVER_TAG_RE
+ACCEPTED_MANIFEST_SCHEMAS = ("ovpt.release.v1", "ovpt.release-manifest.v1")
 CONVENTIONAL_RE = re.compile(
     r"^(?P<type>[a-zA-Z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?:\s*(?P<desc>.+)$"
 )
@@ -48,6 +55,10 @@ def _run_git(args: list[str], cwd: Path) -> str:
     return proc.stdout.strip()
 
 
+def _is_known_previous_tag(cand: str) -> bool:
+    return bool(CALVER_TAG_RE.match(cand) or LEGACY_SEMVER_TAG_RE.match(cand))
+
+
 def _detect_previous_tag(tag: str, commit_sha: str, repo_dir: Path) -> str:
     out = _run_git(
         ["tag", "--merged", commit_sha, "--sort=-v:refname", "v*"],
@@ -55,7 +66,7 @@ def _detect_previous_tag(tag: str, commit_sha: str, repo_dir: Path) -> str:
     )
     for line in out.splitlines():
         cand = line.strip()
-        if cand and cand != tag and SEMVER_TAG_RE.match(cand):
+        if cand and cand != tag and _is_known_previous_tag(cand):
             return cand
     return ""
 
@@ -205,14 +216,29 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     manifest_cfg = _load_json(args.manifest, {})
     if not manifest_cfg:
         raise SystemExit(f"Manifest introuvable ou vide : {args.manifest}")
+    manifest_schema = manifest_cfg.get("schema")
+    if manifest_schema is not None and manifest_schema not in ACCEPTED_MANIFEST_SCHEMAS:
+        raise SystemExit(
+            f"Schéma de manifeste non supporté : {manifest_schema!r} "
+            f"(attendu : {', '.join(ACCEPTED_MANIFEST_SCHEMAS)})"
+        )
 
     tag = args.tag.strip()
-    if not SEMVER_TAG_RE.match(tag):
-        raise SystemExit(f"Tag SemVer invalide : {tag!r}")
+    if not VALID_RELEASE_TAG_RE.match(tag):
+        raise SystemExit(
+            f"Tag CalVer invalide (attendu vYY.MM.DD.FIX, ex. v26.12.19.0) : {tag!r}"
+        )
 
     commit_sha = args.commit_sha or _run_git(["rev-parse", "HEAD"], repo_dir) or "0000000000000000000000000000000000000000"
     short_sha = commit_sha[:8]
-    prev_tag = args.previous_tag if args.previous_tag is not None else _detect_previous_tag(tag, commit_sha, repo_dir)
+    if args.previous_tag is not None:
+        prev_tag = args.previous_tag.strip()
+        if prev_tag and not _is_known_previous_tag(prev_tag):
+            raise SystemExit(
+                f"Tag précédent invalide (attendu CalVer vYY.MM.DD.FIX ou legacy SemVer vX.Y.Z) : {prev_tag!r}"
+            )
+    else:
+        prev_tag = _detect_previous_tag(tag, commit_sha, repo_dir)
     released_at = args.released_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     prerelease = args.prerelease == "true" or (args.prerelease == "auto" and "-" in tag)
 
@@ -492,7 +518,7 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="OVPT Canonical Zero-AI Release Renderer")
     parser.add_argument("--manifest", required=True, help="Path to .github/release-manifest.json")
-    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.0.0)")
+    parser.add_argument("--tag", required=True, help="Release tag CalVer (e.g. v26.12.19.0)")
     parser.add_argument("--commit-sha", default="", help="Full commit SHA")
     parser.add_argument("--previous-tag", default=None, help="Optional previous tag override")
     parser.add_argument("--released-at", default="", help="Optional UTC ISO8601 timestamp")
