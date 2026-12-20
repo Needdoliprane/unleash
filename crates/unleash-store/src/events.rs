@@ -514,23 +514,60 @@ where
     Ok(InboxApplyOutcome::Applied { result_hash })
 }
 
+fn outbox_delivery_state(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    destination: &str,
+) -> Result<(String, i64), StoreError> {
+    tx.query_row(
+        "SELECT state, delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
+        rusqlite::params![event_id.to_string(), destination],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "entrée outbox introuvable : ({event_id}, {destination})"
+        ))
+    })
+}
+
+fn closed_delivery(state: &str) -> StoreError {
+    StoreError::InvalidArgument {
+        reason: None,
+        message: format!("livraison outbox déjà close ({state})"),
+    }
+}
+
+fn open_delivery_attempts(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    destination: &str,
+) -> Result<i64, StoreError> {
+    let (state, attempts) = outbox_delivery_state(tx, event_id, destination)?;
+    match state.as_str() {
+        "pending" | "leased" => Ok(attempts),
+        _ => Err(closed_delivery(&state)),
+    }
+}
+
 pub(crate) fn tx_ack_outbox(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
     event_id: Uuid,
     destination: &str,
 ) -> Result<(), StoreError> {
-    let updated = tx
-        .execute(
-            "UPDATE outbox SET state = 'acked', acked_at_ms = ?1, lease_epoch = NULL
-             WHERE event_id = ?2 AND destination = ?3",
-            rusqlite::params![now_ms.as_i64(), event_id.to_string(), destination],
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let updated = tx.execute(
+        "UPDATE outbox SET state = 'acked', acked_at_ms = ?1, lease_epoch = NULL
+         WHERE event_id = ?2 AND destination = ?3 AND state IN ('pending', 'leased')",
+        rusqlite::params![now_ms.as_i64(), event_id.to_string(), destination],
+    )?;
     if updated == 0 {
-        return Err(StoreError::NotFound(format!(
-            "entrée outbox introuvable : ({event_id}, {destination})"
-        )));
+        // Une confirmation répétée garde la date du premier acquittement.
+        let (state, _) = outbox_delivery_state(tx, event_id, destination)?;
+        if state != "acked" {
+            return Err(closed_delivery(&state));
+        }
     }
     Ok(())
 }
@@ -543,13 +580,7 @@ pub(crate) fn tx_record_transient_failure(
     error_message: &str,
     jitter_bps: i16,
 ) -> Result<TimestampMs, StoreError> {
-    let attempt: i64 = tx
-        .query_row(
-            "SELECT delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
-            rusqlite::params![event_id.to_string(), destination],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let attempt = open_delivery_attempts(tx, event_id, destination)?;
     let next_attempt = attempt.saturating_add(1);
     let shift = u32::try_from(attempt.clamp(0, 10)).unwrap_or(10);
     let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(60_000);
@@ -582,13 +613,7 @@ pub(crate) fn tx_record_non_transient_failure(
     error_message: &str,
     aggregate_blocking_target: Option<(&str, Uuid)>,
 ) -> Result<bool, StoreError> {
-    let cur_attempts: i64 = tx
-        .query_row(
-            "SELECT delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
-            rusqlite::params![event_id.to_string(), destination],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let cur_attempts = open_delivery_attempts(tx, event_id, destination)?;
     let next_attempts = cur_attempts.saturating_add(1);
     let is_dead = next_attempts >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
     let new_state = if is_dead { "dead_letter" } else { "pending" };
