@@ -412,6 +412,10 @@ function RunDetail({
       : null;
   const submitting = feedback?.kind === "submitting";
   const rawState = detail?.rawState ?? null;
+  const readPending = useRef(read.state === "loading");
+  useLayoutEffect(() => {
+    readPending.current = read.state === "loading";
+  }, [read.state]);
 
   useEffect(() => {
     if (confirmedStart === null || lastConfirmedStart.current === confirmedStart) return;
@@ -438,7 +442,9 @@ function RunDetail({
       }
       timer = setTimeout(() => {
         timer = null;
-        if (active) {
+        // A new attempt invalidates the response still in flight. Let it settle
+        // before polling again, even if several events arrived in the meantime.
+        if (active && !readPending.current) {
           refresh();
         }
       }, 40);
