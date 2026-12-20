@@ -93,7 +93,7 @@ pub enum ReadEventsOutcome {
         /// Curseur atteint.
         cursor: EventCursor,
     },
-    /// Curseur expiré (> 7 j), tombstoné ou stream changé (après restore).
+    /// Curseur expiré (> 7 j), tombstoné, au-delà du journal ou flux changé.
     ResyncRequired {
         /// Identifiant du flux actif.
         stream_id: StreamId,
@@ -153,6 +153,16 @@ pub(crate) fn read_events_with_window(
             stream_id: daemon.stream_id,
             current_watermark: watermark,
             reason: "stream_id changé (après restauration)".to_owned(),
+        });
+    }
+
+    // A client may have observed a newer position before a same-stream
+    // restart. An empty page would drop new events reusing those numbers.
+    if after_sequence > watermark.sequence {
+        return Ok(ReadEventsOutcome::ResyncRequired {
+            stream_id: daemon.stream_id,
+            current_watermark: watermark,
+            reason: "curseur au-delà de la dernière séquence du journal".to_owned(),
         });
     }
 

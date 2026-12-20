@@ -267,3 +267,57 @@ fn dead_letter_keeps_final_revisions_on_all_owner_types() {
         })
         .unwrap();
 }
+
+#[test]
+fn resyncs_when_a_saved_cursor_is_ahead_of_the_recovered_journal() {
+    use unleash_store::ReadEventsOutcome;
+    let active = tempfile::tempdir().unwrap();
+    let recovered = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let mut cfg = StoreConfig::new(active.path());
+    cfg.clock = clock.clone();
+    let initial = UnleashStore::open(cfg.clone()).unwrap();
+    let baseline = initial.latest_event_cursor().unwrap();
+    initial.shutdown().unwrap();
+    let mut older = StoreConfig::new(recovered.path());
+    older.clock = clock.clone();
+    std::fs::copy(&cfg.db_path, &older.db_path).unwrap();
+
+    let live = fixture(&active, &clock).unwrap();
+    let saved = live.latest_event_cursor().unwrap();
+    let original = live.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    assert_eq!(saved.stream_id, baseline.stream_id);
+    assert!(saved.sequence > baseline.sequence);
+    assert_eq!(original.sequence, saved.sequence);
+    live.shutdown().unwrap();
+
+    let restored = UnleashStore::open(older).unwrap();
+    assert_eq!(restored.latest_event_cursor().unwrap(), baseline);
+    let at_head = restored
+        .read_events(baseline.stream_id, baseline.sequence, 8, None)
+        .unwrap();
+    assert!(
+        matches!(at_head,ReadEventsOutcome::Events {events,cursor} if events.is_empty() && cursor==baseline)
+    );
+    let catchup = restored
+        .read_events(saved.stream_id, saved.sequence, 8, None)
+        .unwrap();
+    restored.shutdown().unwrap();
+
+    // A replacement event may now occupy the saved position. Treating the
+    // old cursor as current would silently skip this different event.
+    let resumed = fixture(&recovered, &clock).unwrap();
+    let replacement = resumed.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    assert_eq!(replacement.sequence, saved.sequence);
+    assert_ne!(replacement.event_id, original.event_id);
+    assert!(
+        matches!(&catchup,ReadEventsOutcome::ResyncRequired {current_watermark,..}
+                     if *current_watermark==baseline),
+        "saved {saved:?}, recovered {baseline:?}, got {catchup:?}"
+    );
+    let page = resumed
+        .read_events(baseline.stream_id, baseline.sequence, 8, None)
+        .unwrap();
+    assert!(matches!(page, ReadEventsOutcome::Events {events,..}
+                    if events.len()==1 && events.first().unwrap().event_id==replacement.event_id));
+}
