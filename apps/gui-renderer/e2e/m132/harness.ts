@@ -30,7 +30,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { expect, type Browser, type BrowserContext, type Page, type Response } from "@playwright/test";
+import {
+  expect,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Response,
+} from "@playwright/test";
 
 export interface CampaignProfile {
   readonly campaign: "dev-cloud" | "qa-cloud" | "dev-airgap" | "qa-airgap";
@@ -105,7 +111,10 @@ export function getRunId(): string {
   const fromEnv = process.env.OVPT_RUN_ID?.trim();
   if (fromEnv && fromEnv.length > 0) return fromEnv;
   const now = new Date();
-  const stamp = now.toISOString().replace(/[-:TZ.]/g, "").slice(0, 12);
+  const stamp = now
+    .toISOString()
+    .replace(/[-:TZ.]/g, "")
+    .slice(0, 12);
   return `p2-unleash-${stamp}`;
 }
 
@@ -138,10 +147,15 @@ export function loadLocalDevEnvSecrets(): Record<string, string> {
       const idx = trimmed.indexOf("=");
       if (idx <= 0) continue;
       const k = trimmed.slice(0, idx).trim();
-      const v = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+      const v = trimmed
+        .slice(idx + 1)
+        .trim()
+        .replace(/^["']|["']$/g, "");
       if (v.length > 0) {
         out[k] = v;
-        if (v.length >= 10) SECRET_VALUES_IN_RAM.add(v);
+        if (v.length >= 10 && /(KEY|SECRET|TOKEN|PASSWORD|PASS|CREDENTIAL|AUTH)/i.test(k)) {
+          SECRET_VALUES_IN_RAM.add(v);
+        }
       }
     }
   }
@@ -204,10 +218,7 @@ export function getUnleashPodName(profile: CampaignProfile): string {
   return name;
 }
 
-export function waitForPodRestartAndReady(
-  profile: CampaignProfile,
-  oldPod: string,
-): string {
+export function waitForPodRestartAndReady(profile: CampaignProfile, oldPod: string): string {
   runKubectl(profile, ["-n", profile.namespace, "delete", "pod", oldPod, "--wait=true"]);
   const deadline = Date.now() + 180_000;
   let newPod = "";
@@ -677,15 +688,25 @@ export function probeLocalLlmReady(profile: CampaignProfile): {
     spec?: { replicas?: number };
     status?: { readyReplicas?: number };
   };
-  const podRes = runKubectl(profile, ["-n", ns, "get", "pods", "-l", "app=local-llm", "-o", "json"]);
-  const pods = (
-    JSON.parse(podRes.stdout) as {
-      items?: Array<{
-        metadata?: { name?: string };
-        status?: { phase?: string; containerStatuses?: Array<{ ready?: boolean }> };
-      }>;
-    }
-  ).items ?? [];
+  const podRes = runKubectl(profile, [
+    "-n",
+    ns,
+    "get",
+    "pods",
+    "-l",
+    "app=local-llm",
+    "-o",
+    "json",
+  ]);
+  const pods =
+    (
+      JSON.parse(podRes.stdout) as {
+        items?: Array<{
+          metadata?: { name?: string };
+          status?: { phase?: string; containerStatuses?: Array<{ ready?: boolean }> };
+        }>;
+      }
+    ).items ?? [];
   const running = pods.filter((p) => p.status?.phase === "Running");
   const first = running[0];
   const cs = first?.status?.containerStatuses ?? [];
@@ -793,14 +814,24 @@ export async function loginViaKeycloak(
       ? `[data-testid="${options.oidcButtonTestId}"]`
       : '[data-testid="remote-auth-oidc-button"], button:has-text("Se connecter avec SSO"), button:has-text("Se connecter"), a:has-text("Se connecter")',
   );
-  if (await ssoButton.first().isVisible({ timeout: 5_000 }).catch(() => false)) {
+  if (
+    await ssoButton
+      .first()
+      .isVisible({ timeout: 5_000 })
+      .catch(() => false)
+  ) {
     await ssoButton.first().click();
     await page.waitForLoadState("domcontentloaded", { timeout: 30_000 }).catch(() => {});
   }
 
   // Formulaire Keycloak si redirigé vers sso.*
   const usernameInput = page.locator("#username, input[name='username']");
-  if (await usernameInput.first().isVisible({ timeout: 15_000 }).catch(() => false)) {
+  if (
+    await usernameInput
+      .first()
+      .isVisible({ timeout: 15_000 })
+      .catch(() => false)
+  ) {
     await usernameInput.first().fill(user.username);
     await page.locator("#password, input[name='password']").first().fill(user.password);
     const submitResPromise = page
@@ -823,7 +854,9 @@ export async function loginViaKeycloak(
 }
 
 export async function waitUnleashConnected(page: Page): Promise<void> {
-  await expect(page.locator(".app-shell, [data-testid='connection-status-badge']").first()).toBeVisible({
+  await expect(
+    page.locator(".app-shell, [data-testid='connection-status-badge']").first(),
+  ).toBeVisible({
     timeout: 30_000,
   });
   await expect(page.getByTestId("connection-status-badge")).toContainText(/connecté/i, {

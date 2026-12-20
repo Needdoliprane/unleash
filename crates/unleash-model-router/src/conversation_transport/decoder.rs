@@ -245,9 +245,11 @@ struct Delta {
     refusal: Option<String>,
     /// Raisonnement exposé par certains moteurs compatibles (vLLM, `SGLang`, MLX, `DeepSeek`, `OpenRouter`).
     #[serde(default, rename = "reasoning_content")]
-    _reasoning_content: Option<String>,
+    reasoning_content: Option<String>,
     #[serde(default, rename = "reasoning")]
-    _reasoning: Option<String>,
+    reasoning: Option<String>,
+    #[serde(default, rename = "reasoning_details")]
+    _reasoning_details: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +259,12 @@ struct WireUsage {
     total_tokens: u64,
     prompt_tokens_details: Option<InputDetails>,
     completion_tokens_details: Option<OutputDetails>,
+    #[serde(default, rename = "cost")]
+    _cost: Option<serde_json::Value>,
+    #[serde(default, rename = "is_byok")]
+    _is_byok: Option<bool>,
+    #[serde(default, rename = "cost_details")]
+    _cost_details: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -266,6 +274,10 @@ struct InputDetails {
     #[serde(rename = "cache_write_tokens_details")]
     _cache_write_tokens_details: Option<serde_json::Value>,
     audio_tokens: Option<u64>,
+    #[serde(default, rename = "video_tokens")]
+    video_tokens: Option<u64>,
+    #[serde(default, rename = "image_tokens")]
+    image_tokens: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,6 +286,10 @@ struct OutputDetails {
     reasoning: Option<u64>,
     #[serde(rename = "audio_tokens")]
     audio: Option<u64>,
+    #[serde(default, rename = "image_tokens")]
+    image: Option<u64>,
+    #[serde(default, rename = "video_tokens")]
+    video: Option<u64>,
     #[serde(rename = "accepted_prediction_tokens")]
     accepted_prediction: Option<u64>,
     #[serde(rename = "rejected_prediction_tokens")]
@@ -346,6 +362,7 @@ struct CompletionStream {
     usage: Option<ConversationUsage>,
     usage_seen: bool,
     incoherent: bool,
+    reasoning_observed: bool,
     failed: bool,
     received: usize,
 }
@@ -362,12 +379,14 @@ impl CompletionStream {
             usage: None,
             usage_seen: false,
             incoherent: false,
+            reasoning_observed: false,
             failed: false,
             received: 0,
         }
     }
     fn observed_content(&self) -> bool {
-        !self.failed && (!self.text.is_empty() || !self.refusal.is_empty())
+        !self.failed
+            && (!self.text.is_empty() || !self.refusal.is_empty() || self.reasoning_observed)
     }
     fn push(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
         if self.failed {
@@ -420,8 +439,7 @@ impl CompletionStream {
         self.id = Some(chunk.id);
         self.model = Some(chunk.model);
         for choice in chunk.choices {
-            if self.terminal.is_some()
-                || choice.index != 0
+            if choice.index != 0
                 || choice.logprobs.is_some()
                 || choice
                     .delta
@@ -430,6 +448,44 @@ impl CompletionStream {
                     .is_some_and(|r| r != "assistant")
             {
                 return Err(StreamError::InvalidEvent);
+            }
+            if let Some(prev_terminal) = self.terminal {
+                // Certaines passerelles (ex. OpenRouter) répètent le choix terminal sans nouveau texte sur le bloc `usage` final.
+                let empty_delta = choice.delta.content.as_deref().unwrap_or("").is_empty()
+                    && choice.delta.refusal.as_deref().unwrap_or("").is_empty();
+                let repeated_reason_matches =
+                    choice.finish_reason.as_deref().is_none_or(|reason| {
+                        let mapped = match reason {
+                            "stop" => {
+                                if self.refusal.is_empty() {
+                                    Some(ConversationTerminal::Complete)
+                                } else {
+                                    Some(ConversationTerminal::Refusal)
+                                }
+                            }
+                            "length" => Some(ConversationTerminal::Truncated),
+                            "content_filter" => Some(ConversationTerminal::Refusal),
+                            _ => None,
+                        };
+                        mapped == Some(prev_terminal)
+                    });
+                if chunk.usage.is_none() || !empty_delta || !repeated_reason_matches {
+                    return Err(StreamError::InvalidEvent);
+                }
+                continue;
+            }
+            if choice
+                .delta
+                .reasoning
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
+                || choice
+                    .delta
+                    .reasoning_content
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                self.reasoning_observed = true;
             }
             if let Some(value) = choice.delta.content {
                 self.text.push_str(&value);
@@ -474,15 +530,17 @@ impl CompletionStream {
                 .completion_tokens_details
                 .as_ref()
                 .and_then(|d| d.reasoning);
-            let unsupported = u
-                .prompt_tokens_details
-                .as_ref()
-                .is_some_and(|d| d.audio_tokens.is_some_and(|n| n > 0))
-                || u.completion_tokens_details.as_ref().is_some_and(|d| {
-                    d.audio.is_some_and(|n| n > 0)
-                        || d.accepted_prediction.is_some_and(|n| n > 0)
-                        || d.rejected_prediction.is_some_and(|n| n > 0)
-                });
+            let unsupported = u.prompt_tokens_details.as_ref().is_some_and(|d| {
+                d.audio_tokens.is_some_and(|n| n > 0)
+                    || d.video_tokens.is_some_and(|n| n > 0)
+                    || d.image_tokens.is_some_and(|n| n > 0)
+            }) || u.completion_tokens_details.as_ref().is_some_and(|d| {
+                d.audio.is_some_and(|n| n > 0)
+                    || d.image.is_some_and(|n| n > 0)
+                    || d.video.is_some_and(|n| n > 0)
+                    || d.accepted_prediction.is_some_and(|n| n > 0)
+                    || d.rejected_prediction.is_some_and(|n| n > 0)
+            });
             let input = u.prompt_tokens.checked_sub(cache.unwrap_or(0));
             self.incoherent = input.is_none()
                 || u.prompt_tokens.checked_add(u.completion_tokens) != Some(u.total_tokens)
@@ -551,6 +609,37 @@ mod tests {
                 cache_write: None,
                 output: Some(5),
                 reasoning: None,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t_pass3_openrouter_free_reasoning_and_trailing_usage_chunk() -> Result<(), StreamError> {
+        let sse = concat!(
+            ": OPENROUTER PROCESSING\n\n",
+            "data: {\"id\":\"gen-p3-1\",\"object\":\"chat.completion.chunk\",\"created\":1797781702,\"model\":\"nvidia/nemotron-3.5-lightning:free\",\"provider\":\"Nvidia\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\",\"reasoning\":\"Think\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Think\",\"format\":\"unknown\",\"index\":0}]},\"finish_reason\":null,\"native_finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"gen-p3-1\",\"object\":\"chat.completion.chunk\",\"created\":1797781702,\"model\":\"nvidia/nemotron-3.5-lightning:free\",\"provider\":\"Nvidia\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Bonjour OpenRouter !\",\"role\":\"assistant\"},\"finish_reason\":null,\"native_finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"gen-p3-1\",\"object\":\"chat.completion.chunk\",\"created\":1797781702,\"model\":\"nvidia/nemotron-3.5-lightning:free\",\"provider\":\"Nvidia\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\",\"reasoning\":null},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"gen-p3-1\",\"object\":\"chat.completion.chunk\",\"created\":1797781702,\"model\":\"nvidia/nemotron-3.5-lightning:free\",\"provider\":\"Nvidia\",\"service_tier\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":30,\"total_tokens\":51,\"cost\":0,\"is_byok\":false,\"prompt_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0,\"audio_tokens\":0,\"video_tokens\":0},\"cost_details\":{\"upstream_inference_cost\":0},\"completion_tokens_details\":{\"reasoning_tokens\":20,\"image_tokens\":0,\"audio_tokens\":0}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut progress = ProgressDecoder::new(ConversationDialect::OpenaiChatCompletions)?;
+        progress.push(sse.as_bytes())?;
+        assert!(progress.observed_content());
+
+        let outcome = decode(ConversationDialect::OpenaiChatCompletions, sse.as_bytes())?;
+        assert_eq!(outcome.terminal, ConversationTerminal::Complete);
+        assert_eq!(outcome.text, "Bonjour OpenRouter !");
+        assert!(!outcome.usage_incoherent);
+        assert_eq!(
+            outcome.usage,
+            Some(ConversationUsage {
+                input: Some(21),
+                cached_input: Some(0),
+                cache_write: Some(0),
+                output: Some(30),
+                reasoning: Some(20),
             })
         );
         Ok(())

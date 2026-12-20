@@ -150,6 +150,18 @@ enum ContentBlock {
         name: String,
         input: Value,
     },
+    #[serde(rename = "thinking")]
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        #[serde(default, rename = "signature")]
+        _signature: Option<String>,
+    },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +171,10 @@ enum ContentDelta {
     Text { text: String },
     #[serde(rename = "input_json_delta")]
     Input { partial_json: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,11 +236,17 @@ enum Block {
         size: usize,
         closed: bool,
     },
+    Thinking {
+        size: usize,
+        closed: bool,
+    },
 }
 impl Block {
     fn closed(&self) -> bool {
         match self {
-            Self::Text { closed, .. } | Self::Tool { closed, .. } => *closed,
+            Self::Text { closed, .. }
+            | Self::Tool { closed, .. }
+            | Self::Thinking { closed, .. } => *closed,
         }
     }
 }
@@ -247,13 +269,14 @@ pub struct AnthropicStream {
 }
 
 impl AnthropicStream {
-    /// Whether a validated native text block contains nonempty assistant content.
+    /// Whether a validated native text or thinking block contains nonempty assistant output.
     pub(crate) fn observed_content(&self) -> bool {
         !self.failed
-            && self
-                .blocks
-                .iter()
-                .any(|block| matches!(block, Block::Text { value, .. } if !value.is_empty()))
+            && self.blocks.iter().any(|block| match block {
+                Block::Text { value, .. } => !value.is_empty(),
+                Block::Thinking { size, .. } => *size > 0,
+                Block::Tool { .. } => false,
+            })
     }
 
     /// Model named by the message start, once a valid one has been accepted.
@@ -391,6 +414,12 @@ impl AnthropicStream {
                 self.tools.accept(&json!({"type":"tool_start","index":index,"id":id,"name":name}).to_string())?;
                 Block::Tool { id, size: 0, closed: false }
             }
+            ContentBlock::Thinking { thinking, .. } if thinking.len() <= MAX_EVENT => {
+                Block::Thinking { size: thinking.len(), closed: false }
+            }
+            ContentBlock::RedactedThinking { data } if data.len() <= MAX_EVENT => {
+                Block::Thinking { size: data.len(), closed: false }
+            }
             _ => return Err(StreamError::InvalidEvent),
         };
         self.blocks.push(block);
@@ -433,6 +462,30 @@ impl AnthropicStream {
                         .to_string(),
                 )?;
             }
+            (
+                Block::Thinking {
+                    size,
+                    closed: false,
+                },
+                ContentDelta::Thinking { thinking },
+            ) => {
+                *size = size.saturating_add(thinking.len());
+                if *size > MAX_EVENT {
+                    return Err(StreamError::LimitExceeded);
+                }
+            }
+            (
+                Block::Thinking {
+                    size,
+                    closed: false,
+                },
+                ContentDelta::Signature { signature },
+            ) => {
+                *size = size.saturating_add(signature.len());
+                if *size > MAX_EVENT {
+                    return Err(StreamError::LimitExceeded);
+                }
+            }
             _ => return Err(StreamError::InvalidEvent),
         }
         Ok(())
@@ -444,7 +497,9 @@ impl AnthropicStream {
             .get_mut(usize::try_from(index).map_err(|_| StreamError::InvalidEvent)?)
             .ok_or(StreamError::InvalidEvent)?;
         match block {
-            Block::Text { closed, .. } if !*closed => *closed = true,
+            Block::Text { closed, .. } | Block::Thinking { closed, .. } if !*closed => {
+                *closed = true;
+            }
             Block::Tool { size, closed, .. } if !*closed => {
                 if *size == 0 {
                     self.tools.accept(
