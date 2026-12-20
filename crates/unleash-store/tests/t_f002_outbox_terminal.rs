@@ -15,65 +15,64 @@ use unleash_store::{
 use unleash_testkit::ManualClock;
 use uuid::Uuid;
 
-fn fixture(dir: &tempfile::TempDir, clock: &Arc<ManualClock>) -> UnleashStore {
+fn fixture(
+    dir: &tempfile::TempDir,
+    clock: &Arc<ManualClock>,
+) -> Result<UnleashStore, Box<dyn std::error::Error>> {
     let mut cfg = StoreConfig::new(dir.path());
     cfg.clock = clock.clone();
-    let store = UnleashStore::open(cfg).unwrap();
+    let store = UnleashStore::open(cfg)?;
     let project = ProjectId::from_u128(10);
-    store
-        .register_principal("p1", "user", "user:fixture")
-        .unwrap();
-    store
-        .commit_command(CommitCommandRequest {
-            actor_id: ActorId::new("user:fixture").unwrap(),
-            envelope: CommandEnvelope {
-                protocol_version: ProtocolVersion,
-                request_id: RequestId::from_u128(11),
-                command_id: CommandId::from_u128(12),
-                authority_generation: store.active_authority_generation().unwrap(),
-                actor_ref: Some("user:fixture".into()),
-                project_id: Some(project),
-                aggregate_id: project.as_uuid(),
-                expected_revision: Revision::INITIAL,
-                command_type: "CreateProject".into(),
-                payload: Map::new(),
-            },
-            target_aggregate: AggregateKind::Project,
-            operation_id: None,
-            receipt_state: ReceiptState::Completed,
-            result_ref: None,
-            retention_days_override: None,
-            fence_assertion: None,
-            mutation: CommandMutation::CreateProject {
-                project_id: project,
-                name: "test".into(),
-                weight: 1,
-            },
-            events: vec![EventAppendSpec {
-                event_type: "ProjectCreated".into(),
-                aggregate_type: AggregateKind::Project,
-                aggregate_id: project.as_uuid(),
-                aggregate_revision: Revision::new(1),
-                project_id: Some(project),
-                correlation_id: Uuid::from_u128(13),
-                causation_kind: EventCausationKind::Command,
-                causation_id: None,
-                payload: Map::new(),
-                sensitivity: Sensitivity::Project,
-                outbox_destinations: vec!["a".into(), "b".into(), "c".into()],
-            }],
-            capacity_reservations: vec![],
-            budget_reservations: vec![],
-        })
-        .unwrap();
-    store
+    store.register_principal("p1", "user", "user:fixture")?;
+    store.commit_command(CommitCommandRequest {
+        actor_id: ActorId::new("user:fixture")?,
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(11),
+            command_id: CommandId::from_u128(12),
+            authority_generation: store.active_authority_generation()?,
+            actor_ref: Some("user:fixture".into()),
+            project_id: Some(project),
+            aggregate_id: project.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".into(),
+            payload: Map::new(),
+        },
+        target_aggregate: AggregateKind::Project,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::CreateProject {
+            project_id: project,
+            name: "test".into(),
+            weight: 1,
+        },
+        events: vec![EventAppendSpec {
+            event_type: "ProjectCreated".into(),
+            aggregate_type: AggregateKind::Project,
+            aggregate_id: project.as_uuid(),
+            aggregate_revision: Revision::new(1),
+            project_id: Some(project),
+            correlation_id: Uuid::from_u128(13),
+            causation_kind: EventCausationKind::Command,
+            causation_id: None,
+            payload: Map::new(),
+            sensitivity: Sensitivity::Project,
+            outbox_destinations: vec!["a".into(), "b".into(), "c".into()],
+        }],
+        capacity_reservations: vec![],
+        budget_reservations: vec![],
+    })?;
+    Ok(store)
 }
 
 #[test]
 fn repeated_ack_keeps_the_first_retention_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let store = fixture(&dir, &clock);
+    let store = fixture(&dir, &clock).unwrap();
     let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
     store
         .apply_inbox_event("a", &item.envelope, Sha256Digest::from_bytes(b"ok"), |_| {
@@ -83,7 +82,7 @@ fn repeated_ack_keeps_the_first_retention_boundary() {
     store.ack_outbox_delivery(item.event_id, "a").unwrap();
     clock.advance(Duration::from_secs(6 * 86400));
     store.ack_outbox_delivery(item.event_id, "a").unwrap();
-    clock.advance(Duration::from_secs(86400) - Duration::from_millis(1));
+    clock.advance(Duration::from_millis(86_399_999));
     assert_eq!(store.purge_expired_inbox().unwrap().affected_rows, 0);
     clock.advance(Duration::from_millis(1));
     assert_eq!(store.purge_expired_inbox().unwrap().affected_rows, 1);
@@ -93,7 +92,7 @@ fn repeated_ack_keeps_the_first_retention_boundary() {
 fn late_failures_do_not_reopen_acknowledged_deliveries() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let store = fixture(&dir, &clock);
+    let store = fixture(&dir, &clock).unwrap();
     let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
     let id = item.event_id;
     store.ack_outbox_delivery(id, "a").unwrap();
@@ -112,7 +111,7 @@ fn late_failures_do_not_reopen_acknowledged_deliveries() {
 fn delayed_outcomes_cannot_rearm_or_replace_a_dead_letter() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let store = fixture(&dir, &clock);
+    let store = fixture(&dir, &clock).unwrap();
     for dest in ["a", "b", "c"] {
         for _ in 0..MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
             let item = store.lease_outbox_batch(dest, 1).unwrap().pop().unwrap();
@@ -131,23 +130,25 @@ fn delayed_outcomes_cannot_rearm_or_replace_a_dead_letter() {
     assert!(transient.is_err() && permanent.is_err() && ack.is_err());
 }
 
-fn exhaust_delivery(store: &UnleashStore, consumer: &str, target: (&str, Uuid)) {
+fn exhaust_delivery(
+    store: &UnleashStore,
+    consumer: &str,
+    target: (&str, Uuid),
+) -> Result<(), Box<dyn std::error::Error>> {
     for index in 1..=MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
         let item = store
-            .lease_outbox_batch(consumer, 1)
-            .unwrap()
+            .lease_outbox_batch(consumer, 1)?
             .pop()
-            .unwrap();
-        let dead = store
-            .record_outbox_non_transient_failure(
-                item.event_id,
-                consumer,
-                "cannot process",
-                Some(target),
-            )
-            .unwrap();
+            .ok_or("missing outbox delivery")?;
+        let dead = store.record_outbox_non_transient_failure(
+            item.event_id,
+            consumer,
+            "cannot process",
+            Some(target),
+        )?;
         assert_eq!(dead, index == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS);
     }
+    Ok(())
 }
 
 #[test]
@@ -156,7 +157,7 @@ fn dead_letter_preserves_an_already_cancelled_workflow() {
     use unleash_store::{WriteCriticality, workflow_simulations::CancelRunRequest};
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let store = fixture(&dir, &clock);
+    let store = fixture(&dir, &clock).unwrap();
     let mission = Uuid::from_u128(22);
     let run = RunId::from_u128(23);
     store
@@ -192,8 +193,8 @@ fn dead_letter_preserves_an_already_cancelled_workflow() {
         })
         .unwrap();
     assert_eq!(cancelled.state, RunState::Cancelled);
-    exhaust_delivery(&store, "a", ("workflow_run", run.as_uuid()));
-    exhaust_delivery(&store, "b", ("mission", mission));
+    exhaust_delivery(&store, "a", ("workflow_run", run.as_uuid())).unwrap();
+    exhaust_delivery(&store, "b", ("mission", mission)).unwrap();
     let store = store.restart_same_lineage().unwrap();
     assert_eq!(store.list_dead_letters().unwrap().len(), 2);
     store
@@ -226,7 +227,7 @@ fn dead_letter_preserves_an_already_cancelled_workflow() {
 fn dead_letter_keeps_final_revisions_on_all_owner_types() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let store = fixture(&dir, &clock);
+    let store = fixture(&dir, &clock).unwrap();
     let goal = Uuid::from_u128(31);
     let mission = Uuid::from_u128(32);
     let agent = Uuid::from_u128(33);
@@ -249,9 +250,9 @@ fn dead_letter_keeps_final_revisions_on_all_owner_types() {
         )?;
         Ok(())
     }).unwrap();
-    exhaust_delivery(&store, "a", ("goal", goal));
-    exhaust_delivery(&store, "b", ("mission", mission));
-    exhaust_delivery(&store, "c", ("agent", agent));
+    exhaust_delivery(&store, "a", ("goal", goal)).unwrap();
+    exhaust_delivery(&store, "b", ("mission", mission)).unwrap();
+    exhaust_delivery(&store, "c", ("agent", agent)).unwrap();
     assert_eq!(store.list_dead_letters().unwrap().len(), 3);
     store
         .read_snapshot(|conn, _| {
