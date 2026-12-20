@@ -38,6 +38,10 @@ Défini dans [`deploy/k8s/base/deployment.yaml`](../deploy/k8s/base/deployment.y
 
 ### Qualification QA (`HA-Warm-Recovery`)
 
+Le contrôle 10b vérifie l’identifiant et le nom du projet renvoyés par `GetProject` après remplacement. Le contrôle 10b ne mesure ni l’époque ni la séquence. La présence du projet, un marqueur d’instantané et le délai d’attente des sondes ne quantifient ni les écritures perdues ni le temps de reprise métier.
+
+Pour établir la continuité du journal, conservez séparément le reçu de la dernière génération publiée et relue avant l’interruption ainsi que celui de la base effectivement reprise. Vérifiez la même lignée, le même flux et l’identité de l’événement à la dernière séquence publiée. En cas de repère manquant, signalez la continuité comme non établie. Rapprochez ensuite les derniers accusés d’écriture des opérations réellement retrouvées et chronométrez la première opération métier réussie.
+
 Après un redémarrage, comparez séparément l’époque et la séquence dans le même flux. Par exemple, la publication de (4, 19) après (3, 20) doit échouer avec `StaleFence` et laisser `current` intact.
 
 En cas de perte du lien `current`, la publication et la restauration comparent les positions des générations vérifiées. Ne déduisez pas leur ordre du seul nom de répertoire. Une divergence de lignée ou deux positions incomparables nécessitent une réconciliation hors ligne.
@@ -54,7 +58,7 @@ python3 -B ../ovtp-ops/scripts/verify-k8s-ha.py --audit-only --env qa
 # 2. Test de panne réelle sous rafale HTTPS continue
 python3 -B ../ovtp-ops/scripts/verify-k8s-ha.py --pod-kill --env qa --target unleash
 
-# 3. Preuve E2E complète + survie projet après hard-kill sans régression (epoch, seq)
+# 3. Contrôle 10b de présence du projet après remplacement
 python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev
 ```
 
