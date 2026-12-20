@@ -634,32 +634,38 @@ pub(crate) fn tx_record_non_transient_failure(
     .map_err(StoreError::from_rusqlite)?;
 
     if is_dead && let Some((agg_kind, agg_id)) = aggregate_blocking_target {
+        // A delivery can fail after its dependent aggregate has finished.
+        // Keep the dead letter, but do not reopen an immutable terminal state.
         let id_str = agg_id.to_string();
         match agg_kind {
             "mission" => {
                 tx.execute(
-                    "UPDATE missions SET state = 'blocked', revision = revision + 1 WHERE mission_id = ?1",
+                    "UPDATE missions SET state = 'blocked', revision = revision + 1
+                     WHERE mission_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "workflow_run" => {
                 tx.execute(
-                    "UPDATE workflow_runs SET state = 'blocked', revision = revision + 1 WHERE run_id = ?1",
+                    "UPDATE workflow_runs SET state = 'blocked', revision = revision + 1
+                     WHERE run_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "goal" => {
                 tx.execute(
-                    "UPDATE goals SET state = 'blocked', revision = revision + 1 WHERE goal_id = ?1",
+                    "UPDATE goals SET state = 'blocked', revision = revision + 1
+                     WHERE goal_id = ?1 AND state NOT IN ('achieved','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "agent" => {
                 tx.execute(
-                    "UPDATE agents SET state = 'blocked', revision = revision + 1 WHERE agent_id = ?1",
+                    "UPDATE agents SET state = 'blocked', revision = revision + 1
+                     WHERE agent_id = ?1 AND state != 'retired'",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;

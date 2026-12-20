@@ -130,3 +130,139 @@ fn delayed_outcomes_cannot_rearm_or_replace_a_dead_letter() {
     assert_eq!(store.list_dead_letters().unwrap(), before);
     assert!(transient.is_err() && permanent.is_err() && ack.is_err());
 }
+
+fn exhaust_delivery(store: &UnleashStore, consumer: &str, target: (&str, Uuid)) {
+    for index in 1..=MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
+        let item = store
+            .lease_outbox_batch(consumer, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let dead = store
+            .record_outbox_non_transient_failure(
+                item.event_id,
+                consumer,
+                "cannot process",
+                Some(target),
+            )
+            .unwrap();
+        assert_eq!(dead, index == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS);
+    }
+}
+
+#[test]
+fn dead_letter_preserves_an_already_cancelled_workflow() {
+    use unleash_domain::{RunId, RunState};
+    use unleash_store::{WriteCriticality, workflow_simulations::CancelRunRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let store = fixture(&dir, &clock);
+    let mission = Uuid::from_u128(22);
+    let run = RunId::from_u128(23);
+    store
+        .register_workflow_version(
+            "fixture:v1",
+            "published",
+            Sha256Digest::from_bytes(b"fixture"),
+        )
+        .unwrap();
+    store.execute_in_writer_tx(WriteCriticality::Normal,move |tx,now| {
+        tx.execute(
+            "INSERT INTO missions (mission_id,project_id,owner_kind,owner_user_id,completion_policy,state,revision)
+             VALUES (?1,?2,'user','p1','mechanical','active',1)",
+            rusqlite::params![mission.to_string(),ProjectId::from_u128(10).to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO workflow_runs (run_id,mission_id,workflow_version_id,selection_reason,effective_bundle_hash,state,revision,started_at_ms)
+             VALUES (?1,?2,'fixture:v1','test',?3,'running',1,?4)",
+            rusqlite::params![run.to_string(), mission.to_string(),Sha256Digest::from_bytes(b"bundle").to_string(),now.as_i64()],
+        )?;
+        Ok(())
+    }).unwrap();
+    let cancelled = store
+        .cancel_run(CancelRunRequest {
+            command_id: CommandId::from_u128(24),
+            request_id: RequestId::from_u128(25),
+            actor_id: ActorId::new("user:fixture").unwrap(),
+            authority_generation: store.active_authority_generation().unwrap(),
+            run_id: run,
+            expected_revision: Revision::new(1),
+            reconcile_immediately: true,
+            reason: "cancel while waiting for delivery".into(),
+        })
+        .unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    exhaust_delivery(&store, "a", ("workflow_run", run.as_uuid()));
+    exhaust_delivery(&store, "b", ("mission", mission));
+    let store = store.restart_same_lineage().unwrap();
+    assert_eq!(store.list_dead_letters().unwrap().len(), 2);
+    store
+        .read_snapshot(|conn, _| {
+            let state: String = conn.query_row(
+                "SELECT state FROM missions WHERE mission_id=?1",
+                [mission.to_string()],
+                |r| r.get(0),
+            )?;
+            assert_eq!(state, "blocked");
+            let row: (String, i64, Option<i64>) = conn.query_row(
+                "SELECT state,revision,ended_at_ms FROM workflow_runs WHERE run_id=?1",
+                [run.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(
+                row,
+                (
+                    "cancelled".to_owned(),
+                    2,
+                    cancelled.ended_at_ms.map(|ts| ts.as_i64())
+                )
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn dead_letter_keeps_final_revisions_on_all_owner_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let store = fixture(&dir, &clock);
+    let goal = Uuid::from_u128(31);
+    let mission = Uuid::from_u128(32);
+    let agent = Uuid::from_u128(33);
+    store.execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, now| {
+        let project=ProjectId::from_u128(10).to_string();
+        tx.execute(
+            "INSERT INTO goals (goal_id,project_id,owner_kind,owner_user_id,completion_policy,state,definition_ref,revision,created_at_ms)
+             VALUES (?1,?2,'user','p1','mechanical','achieved','fixture',11,?3)",
+            rusqlite::params![goal.to_string(),project,now.as_i64()],
+        )?;
+        tx.execute(
+            "INSERT INTO missions (mission_id,project_id,owner_kind,owner_user_id,completion_policy,state,revision)
+             VALUES (?1,?2,'user','p1','mechanical','failed',12)",
+            rusqlite::params![mission.to_string(),project],
+        )?;
+        tx.execute(
+            "INSERT INTO agents (agent_id,level,project_id,state,revision)
+             VALUES (?1,'N',?2,'retired',13)",
+            rusqlite::params![agent.to_string(),project],
+        )?;
+        Ok(())
+    }).unwrap();
+    exhaust_delivery(&store, "a", ("goal", goal));
+    exhaust_delivery(&store, "b", ("mission", mission));
+    exhaust_delivery(&store, "c", ("agent", agent));
+    assert_eq!(store.list_dead_letters().unwrap().len(), 3);
+    store
+        .read_snapshot(|conn, _| {
+            let statuses: String = conn.query_row(
+                "SELECT g.state || g.revision || m.state || m.revision || a.state || a.revision
+             FROM goals g CROSS JOIN missions m CROSS JOIN agents a",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(statuses, "achieved11failed12retired13");
+            Ok(())
+        })
+        .unwrap();
+}
