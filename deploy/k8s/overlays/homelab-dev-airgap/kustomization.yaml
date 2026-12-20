@@ -37,7 +37,7 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Digest OCI immuable linux/amd64 épinglé (F_m132e, mono-build ASTRA-120 run 50505030752, 0C/0H/0M/0L, M139 Pass 2).
+    # Digest OCI immuable linux/amd64 épinglé (F_m160, mono-build ASTRA-120 run 50650989676, 0C/0H/0M/0L, M160 Pass 3).
     newName: registry.k8s.home.arpa/dev/unleash
-    newTag: sha-fa34810c
-    digest: sha256:589aadb38b14801a63ab056fe763bf0fd2eb4469468d2e0de06d3fc3a6d9ab30
+    newTag: sha-9b49320e
+    digest: sha256:7ca8c86bdae4ce3702fe6f987b2c14d293b9b1502018a871a60b1693b0056011
