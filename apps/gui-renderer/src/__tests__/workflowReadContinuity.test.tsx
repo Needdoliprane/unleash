@@ -79,3 +79,31 @@ it("conserve la réponse terminale d’une lecture plus lente que la période de
   await act(() => vi.advanceTimersByTimeAsync(1000));
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it.each(["running", "failed", "cancelled", "succeeded"])(
+  "un compteur 2 sur 2 ne remplace pas l’état %s du dernier lot",
+  async (state) => {
+    await observe(() =>
+      Promise.resolve(
+        response(state, {
+          for_each_cursors: [
+            {
+              step_id: stepId,
+              loop_id: "lots",
+              item_count: 2,
+              next_index: 2,
+              batch_start: state === "succeeded" ? 2 : 0,
+              phase: state === "succeeded" ? "body" : "after_batch",
+            },
+          ],
+        }),
+      ),
+    );
+    const strip = screen.getByTestId("workflow-live-steps-strip");
+    expect(strip.children).toHaveLength(1);
+    expect(strip.firstElementChild).toHaveAttribute(
+      "data-step-state",
+      state === "cancelled" ? "failed" : state,
+    );
+  },
+);

@@ -171,8 +171,14 @@ function extractLiveSteps(
     const resolvedKey = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
     const existing = byId.get(resolvedKey);
     const detail = `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`;
+    // next_index only counts consumed items. The final after_batch work
+    // can still be active or have failed at this exact position.
     const cursorDone =
-      runTerminalSucceeded || (cursor.itemCount > 0 && cursor.nextIndex >= cursor.itemCount);
+      runTerminalSucceeded ||
+      (!existing &&
+        cursor.phase === "body" &&
+        cursor.itemCount > 0 &&
+        cursor.nextIndex >= cursor.itemCount);
     const humanLabel =
       existing?.label ??
       (isValidUuid(resolvedKey) ? "Traitement par lot" : workflowLabel(resolvedKey));
