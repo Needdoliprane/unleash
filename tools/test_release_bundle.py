@@ -155,6 +155,9 @@ class ReleaseBundleTests(unittest.TestCase):
         cases = {
             "v0.1.0": "0.1.0",
             "v1.2.3-rc.1": "1.2.3~rc.1",
+            "v26.12.20.0": "26.12.20.0",
+            "v26.12.20.0-rc.0": "26.12.20.0~rc.0",
+            "v26.12.20.1-beta.2": "26.12.20.1~beta.2",
             "1.2.3-alpha.2": "1.2.3~alpha.2",
             "v1.2.3-pre-release.1": "1.2.3~pre-release.1",
             "v1.2.3~rc.1": "1.2.3~rc.1",
@@ -176,15 +179,19 @@ class ReleaseBundleTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("dpkg"), "requires Debian version comparison")
     def test_debian_prerelease_can_upgrade_to_the_final_tag(self):
         mod = load_release_bundle()
-        final = mod.debian_version("v1.0.0")
-        for tag in ("v1.0.0-rc.1", "1.0.0-beta.2", "v1.0.0-pre-release.1"):
-            with self.subTest(tag=tag):
-                candidate = mod.debian_version(tag)
-                result = subprocess.run(
-                    ["dpkg", "--compare-versions", candidate, "lt", final],
-                    check=False,
-                )
-                self.assertEqual(result.returncode, 0, f"{candidate} must sort before {final}")
+        for final_tag, prereleases in (
+            ("v1.0.0", ("v1.0.0-rc.1", "1.0.0-beta.2", "v1.0.0-pre-release.1")),
+            ("v26.12.20.0", ("v26.12.20.0-rc.0", "v26.12.20.0-beta.1", "v26.12.20.0-rc.2")),
+        ):
+            final = mod.debian_version(final_tag)
+            for tag in prereleases:
+                with self.subTest(final_tag=final_tag, tag=tag):
+                    candidate = mod.debian_version(tag)
+                    result = subprocess.run(
+                        ["dpkg", "--compare-versions", candidate, "lt", final],
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, f"{candidate} must sort before {final}")
 
     def test_package_tarball_layout_modes_sorting_and_reproducibility(self):
         mod = load_release_bundle()
@@ -370,6 +377,9 @@ class ReleaseBundleTests(unittest.TestCase):
             ("v2.3.4-beta.2", "2.3.4"),
             ("v1.2", "1.2.0"),
             ("v2026.12.04", "2026.12.4"),
+            ("v26.12.20.0-rc.0", "26.12.20"),
+            ("v26.12.20.0", "26.12.20"),
+            ("v26.12.20.1", "26.12.20"),
             ("rc-1", "0.0.0"),
             ("custom-tag", "0.0.0"),
         ]
@@ -421,6 +431,11 @@ class ReleaseBundleTests(unittest.TestCase):
             "v1.0.1",
             "v2.3.4-beta.2",
             "v2.3.4",
+            "v26.12.20.0-rc.0",
+            "v26.12.20.0",
+            "v26.12.20.1-rc.0",
+            "v26.12.20.1",
+            "v26.12.21.0",
         ]
         bundle_tuples = [to_tuple(mod.macos_bundle_versions(tag)[1]) for tag in chain]
         for earlier, later in zip(bundle_tuples, bundle_tuples[1:]):
@@ -780,8 +795,9 @@ class ReleaseBundleTests(unittest.TestCase):
                             env={
                                 "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
                                 "EVENT_NAME": "workflow_dispatch",
-                                "TAG": "v1.0.0",
-                                "INPUT_TAG": "v1.0.0",
+                                "TAG": "v26.12.20.0",
+                                "INPUT_TAG": "v26.12.20.0",
+                                "INPUT_PREVIOUS_TAG": "v1.0.0",
                                 "INPUT_DRY_RUN": "false",
                                 "INPUT_DRAFT": "false",
                                 "INPUT_PRERELEASE": "auto",
@@ -806,7 +822,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("push:", text)
-        self.assertIn("v[0-9]+.[0-9]+.[0-9]+*", text)
+        self.assertIn("- 'v*'", text)
         self.assertNotRegex(text, r"(?m)^\s*(pull_request|release):")
 
         # 100% SHA-40 pinning on every `uses:` and persist-credentials: false on every checkout.
@@ -847,11 +863,12 @@ class ReleaseBundleTests(unittest.TestCase):
             triggers = parsed.get("on") if "on" in parsed else parsed.get(True)
             self.assertIsInstance(triggers, dict)
             self.assertEqual(set(triggers.keys()), {"push", "workflow_dispatch"})
-            self.assertEqual(triggers["push"]["tags"], ["v[0-9]+.[0-9]+.[0-9]+*"])
+            self.assertEqual(triggers["push"]["tags"], ["v*"])
 
             inputs = triggers["workflow_dispatch"]["inputs"]
             for req_input in (
                 "tag",
+                "previous_tag",
                 "dry_run",
                 "draft",
                 "prerelease",

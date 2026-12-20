@@ -45,7 +45,10 @@ TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 DEB_INVALID_CHAR_RE = re.compile(r"[^A-Za-z0-9.+:~-]+")
 SEMVER_PRERELEASE_RE = re.compile(
-    r"(?P<core>[0-9]+\.[0-9]+\.[0-9]+)-(?P<prerelease>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)"
+    r"(?P<core>[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?P<prerelease>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)"
+)
+APPLE_CALVER_VERSION_RE = re.compile(
+    r"(?P<yy>[0-9]{2})\.(?P<mm>0[1-9]|1[0-2])\.(?P<dd>0[1-9]|[12][0-9]|3[01])\.(?P<fix>[0-9]+)(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
 )
 APPLE_CORE_VERSION_RE = re.compile(
     r"(?P<major>[0-9]+)\.(?P<minor>[0-9]+)(?:\.(?P<patch>[0-9]+))?(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
@@ -171,7 +174,18 @@ def macos_bundle_versions(tag: str) -> tuple[str, str]:
         if len(valid_tag) >= 2 and valid_tag[0] == "v" and valid_tag[1].isdigit()
         else valid_tag
     )
-    if match := APPLE_CORE_VERSION_RE.fullmatch(ver):
+    if calver := APPLE_CALVER_VERSION_RE.fullmatch(ver):
+        yy = int(calver["yy"])
+        mm = int(calver["mm"])
+        dd = int(calver["dd"])
+        fix = int(calver["fix"])
+        if fix > 99:
+            raise ValueError(f"CalVer fix counter exceeds Apple monotonic bound (<=99): {valid_tag!r}")
+        pre = calver["pre"]
+        short_version = f"{yy}.{mm}.{dd}"
+        offset = 99_000 if pre is None else _prerelease_build_offset(pre)
+        bundle_version = f"{yy}.{mm}.{dd * 10_000_000 + fix * 100_000 + offset}"
+    elif match := APPLE_CORE_VERSION_RE.fullmatch(ver):
         major = int(match["major"])
         minor = int(match["minor"])
         patch = int(match["patch"]) if match["patch"] is not None else 0

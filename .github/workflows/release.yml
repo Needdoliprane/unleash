@@ -24,13 +24,18 @@ name: release
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "SemVer release tag (e.g. v1.0.0-rc.0 or v1.0.0)"
+        description: "Aligned CalVer release tag vYY.MM.DD.FIX (e.g. v26.12.20.0-rc.0 or v26.12.20.0)"
         required: true
-        default: "v1.0.0-rc.0"
+        default: "v26.12.20.0-rc.0"
+        type: string
+      previous_tag:
+        description: "Optional previous tag override (CalVer vYY.MM.DD.FIX or legacy SemVer vX.Y.Z; empty = auto)"
+        required: false
+        default: ""
         type: string
       dry_run:
         description: "Full dry-run qualification (builds, SBOMs, Scout, SHA256SUMS.txt, manifest, Markdown) without creating tag, OCI re-tag, attestation, or GitHub Release"
@@ -43,7 +48,7 @@ on:
         default: false
         type: boolean
       prerelease:
-        description: "Prerelease channel (auto detects hyphen in SemVer tag)"
+        description: "Prerelease channel (auto detects hyphen in CalVer tag)"
         required: false
         default: "auto"
         type: choice
@@ -86,6 +91,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.params.outputs.tag }}
+      previous_tag: ${{ steps.params.outputs.previous_tag }}
       deb_version: ${{ steps.params.outputs.deb_version }}
       release_name: ${{ steps.params.outputs.release_name }}
       linux_matrix: ${{ steps.params.outputs.linux_matrix }}
@@ -114,6 +120,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PREVIOUS_TAG: ${{ inputs.previous_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
@@ -124,6 +131,7 @@ jobs:
 
           if [[ "${EVENT_NAME:-}" == "push" && "${REF_TYPE:-}" == "tag" ]]; then
             RAW_TAG="${REF_NAME:-}"
+            RAW_PREVIOUS_TAG=""
             DRY_RUN="false"
             DRAFT="false"
             PRERELEASE_MODE="auto"
@@ -131,6 +139,7 @@ jobs:
             RAW_RELEASE_NAME=""
           else
             RAW_TAG="${INPUT_TAG:-}"
+            RAW_PREVIOUS_TAG="${INPUT_PREVIOUS_TAG:-}"
             DRY_RUN="${INPUT_DRY_RUN:-true}"
             DRAFT="${INPUT_DRAFT:-false}"
             PRERELEASE_MODE="${INPUT_PRERELEASE:-auto}"
@@ -155,14 +164,21 @@ jobs:
             *) echo "::error::Invalid include_linux_arm64 value: ${INCLUDE_LINUX_ARM64}" >&2; exit 1 ;;
           esac
 
-          if ! [[ "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid SemVer release tag '${RAW_TAG}' (expected vX.Y.Z or vX.Y.Z-rc.N)." >&2
+          if ! [[ "$RAW_TAG" =~ ^v[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid CalVer release tag '${RAW_TAG}' (expected vYY.MM.DD.FIX or vYY.MM.DD.FIX-rc.N)." >&2
             exit 1
           fi
           RAW_TAG_LC="$(printf '%s' "$RAW_TAG" | tr '[:upper:]' '[:lower:]')"
           if [[ "$RAW_TAG_LC" == *latest* ]]; then
             echo "::error::Mutable tag containing 'latest' is forbidden." >&2
             exit 1
+          fi
+          if [[ -n "$RAW_PREVIOUS_TAG" ]]; then
+            if ! [[ "$RAW_PREVIOUS_TAG" =~ ^v[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && \
+               ! [[ "$RAW_PREVIOUS_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid previous_tag '${RAW_PREVIOUS_TAG}' (expected CalVer vYY.MM.DD.FIX or legacy SemVer vX.Y.Z)." >&2
+              exit 1
+            fi
           fi
 
           VALID_TAG="$(python3 -B tools/release_bundle.py validate-tag "$RAW_TAG")"
@@ -188,6 +204,7 @@ jobs:
 
           {
             printf 'tag=%s\n' "$VALID_TAG"
+            printf 'previous_tag=%s\n' "$RAW_PREVIOUS_TAG"
             printf 'deb_version=%s\n' "$DEB_VERSION"
             printf 'release_name=%s\n' "$RELEASE_TITLE"
             printf 'linux_matrix=%s\n' "$LINUX_MATRIX"
@@ -679,6 +696,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.validate.outputs.previous_tag }}
           DRY_RUN: ${{ needs.validate.outputs.dry_run }}
           TARGET_SHA: ${{ github.sha }}
           DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
@@ -854,6 +872,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.validate.outputs.previous_tag }}
           DRY_RUN: ${{ needs.validate.outputs.dry_run }}
           PRERELEASE_MODE: ${{ needs.validate.outputs.prerelease_mode }}
           INCLUDE_LINUX_ARM64: ${{ needs.validate.outputs.include_linux_arm64 }}
@@ -875,21 +894,26 @@ jobs:
 
           python3 -B tools/release_ovpt_v1.py verify-canonical-renderer --repo-root .
 
-          python3 -B .github/scripts/render_release_notes.py \
-            --manifest .github/release-manifest.json \
-            --tag "$TAG" \
-            --commit-sha "$TARGET_SHA" \
-            --prerelease "$PRERELEASE_MODE" \
-            --ci-run-url "$CI_RUN_URL" \
-            --repo-dir "$GITHUB_WORKSPACE" \
-            --images-digests "$WORK_DIR/images-digests.json" \
-            --scout-summary "$WORK_DIR/scout-summary.json" \
-            --deps-audit "$WORK_DIR/deps-audit.json" \
-            --binaries "$WORK_DIR/binaries.json" \
-            --assets-dir "$ASSETS_DIR" \
-            --out-md "$NOTES_FILE" \
-            --out-json "$MANIFEST_OUT" \
+          render_args=(
+            --manifest .github/release-manifest.json
+            --tag "$TAG"
+            --commit-sha "$TARGET_SHA"
+            --prerelease "$PRERELEASE_MODE"
+            --ci-run-url "$CI_RUN_URL"
+            --repo-dir "$GITHUB_WORKSPACE"
+            --images-digests "$WORK_DIR/images-digests.json"
+            --scout-summary "$WORK_DIR/scout-summary.json"
+            --deps-audit "$WORK_DIR/deps-audit.json"
+            --binaries "$WORK_DIR/binaries.json"
+            --assets-dir "$ASSETS_DIR"
+            --out-md "$NOTES_FILE"
+            --out-json "$MANIFEST_OUT"
             --fail-on-gate
+          )
+          if [[ -n "${PREVIOUS_TAG:-}" ]]; then
+            render_args+=(--previous-tag "$PREVIOUS_TAG")
+          fi
+          python3 -B .github/scripts/render_release_notes.py "${render_args[@]}"
 
           sums_args=(
             --assets-dir "$ASSETS_DIR"
