@@ -321,3 +321,258 @@ fn resyncs_when_a_saved_cursor_is_ahead_of_the_recovered_journal() {
     assert!(matches!(page, ReadEventsOutcome::Events {events,..}
                     if events.len()==1 && events.first().unwrap().event_id==replacement.event_id));
 }
+
+#[test]
+fn fiab_113_transient_errors_do_not_pay_for_permanent_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let mut store = fixture(&dir, &clock).unwrap();
+    let mut total = [0_i64; 3];
+    let mut permanent = [0_i64; 3];
+    let mut early = Vec::new();
+    let mut count = 0_usize;
+    for round in 0..15 {
+        for (i, dest) in ["a", "b", "c"].into_iter().enumerate() {
+            if permanent[i] >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
+                continue;
+            }
+            let item = store.lease_outbox_batch(dest, 1).unwrap().pop().unwrap();
+            assert_eq!(item.delivery_attempt, total[i]);
+            total[i] += 1;
+            count += 1;
+            let is_transient = match i {
+                0 => false,
+                1 => round < 7,
+                _ => round % 2 == 1,
+            };
+            if is_transient {
+                let due = store
+                    .record_outbox_transient_failure(item.event_id, dest, "outage", 0)
+                    .unwrap();
+                let delay = u64::try_from(due.as_i64() - clock.utc_ms()).unwrap();
+                assert!((200..=60_000).contains(&delay));
+                clock.advance(Duration::from_millis(delay - 1));
+                assert!(store.lease_outbox_batch(dest, 1).unwrap().is_empty());
+                clock.advance(Duration::from_millis(1));
+            } else {
+                permanent[i] += 1;
+                let dead = store
+                    .record_outbox_non_transient_failure(item.event_id, dest, "format error", None)
+                    .unwrap();
+                if dead != (permanent[i] == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS) {
+                    early.push((dest, total[i], permanent[i]));
+                    permanent[i] = MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
+                }
+            }
+        }
+        if [3, 6, 9, 13].contains(&round) {
+            store = store.restart_same_lineage().unwrap();
+        }
+    }
+    println!("attempts={count} total={total:?} first_premature_closures={early:?}");
+    assert!(early.is_empty(), "premature closure {early:?}");
+    assert_eq!(total, [8, 15, 15]);
+    let dead = store.list_dead_letters().unwrap();
+    assert_eq!(dead.len(), 3);
+    assert_eq!(
+        dead.iter().map(|d| d.delivery_attempt).collect::<Vec<_>>(),
+        [8, 15, 15]
+    );
+    let mut cfg = store.config().clone();
+    store.shutdown().unwrap();
+    cfg.consumer_version = "2.0".to_owned();
+    let store = UnleashStore::open(cfg.clone()).unwrap();
+    assert!(store.list_dead_letters().unwrap().is_empty());
+    for i in 1..=MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
+        let item = store.lease_outbox_batch("b", 1).unwrap().pop().unwrap();
+        assert_eq!(item.delivery_attempt, i - 1);
+        assert_eq!(
+            store
+                .record_outbox_non_transient_failure(item.event_id, "b", "again", None)
+                .unwrap(),
+            i == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS
+        );
+    }
+    store.shutdown().unwrap();
+    cfg.consumer_version = "3.0".to_owned();
+    let store = UnleashStore::open(cfg).unwrap();
+    assert!(store.lease_outbox_batch("b", 1).unwrap().is_empty());
+    assert_eq!(store.list_dead_letters().unwrap().len(), 1);
+    println!("restart v2 reset 8 permanent failures, v3 did not rearm again");
+}
+
+#[test]
+fn fiab_113_seven_transient_plus_one_permanent_vs_eight_permanent_two_consumers_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let mut store = fixture(&dir, &clock).unwrap();
+
+    // Consumer "a": 7 transient failures + restart + 1 permanent failure => MUST NOT dead-letter.
+    for t in 0..7 {
+        let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+        assert_eq!(item.delivery_attempt, t);
+        let due = store
+            .record_outbox_transient_failure(item.event_id, "a", "network blip", 0)
+            .unwrap();
+        let wait_ms = u64::try_from(due.as_i64() - clock.utc_ms()).unwrap();
+        clock.advance(Duration::from_millis(wait_ms));
+    }
+    store = store.restart_same_lineage().unwrap();
+    let item_a = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    assert_eq!(item_a.delivery_attempt, 7);
+    let dead_a = store
+        .record_outbox_non_transient_failure(item_a.event_id, "a", "schema invalid", None)
+        .unwrap();
+    println!(
+        "consumer=a after 7 transient + 1 permanent: delivery_attempt=8, dead_letter={dead_a}"
+    );
+    assert!(
+        !dead_a,
+        "FIAB-113: 7 transient + 1 permanent MUST NOT dead-letter consumer a"
+    );
+
+    // Consumer "b": 8 permanent failures across a restart => MUST dead-letter on 8th.
+    for p in 1..=MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
+        if p == 5 {
+            store = store.restart_same_lineage().unwrap();
+        }
+        let item_b = store.lease_outbox_batch("b", 1).unwrap().pop().unwrap();
+        assert_eq!(item_b.delivery_attempt, p - 1);
+        let dead_b = store
+            .record_outbox_non_transient_failure(item_b.event_id, "b", "fatal payload", None)
+            .unwrap();
+        assert_eq!(
+            dead_b,
+            p == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS,
+            "consumer b dead_letter mismatch at permanent attempt {p}"
+        );
+    }
+
+    // Restart again and verify consumer "a" is still deliverable while consumer "b" is dead-lettered.
+    store = store.restart_same_lineage().unwrap();
+    let dead = store.list_dead_letters().unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].consumer_id, "b");
+    assert_eq!(dead[0].delivery_attempt, 8);
+    let resumed_a = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    assert_eq!(resumed_a.delivery_attempt, 8);
+    store.ack_outbox_delivery(resumed_a.event_id, "a").unwrap();
+    assert!(store.lease_outbox_batch("a", 1).unwrap().is_empty());
+    println!(
+        "consumer=b dead_lettered at 8 permanent; consumer=a stayed open after 7t+1p across restart and acked cleanly"
+    );
+}
+
+#[test]
+fn fiab_113_retryable_outage_before_last_ack_does_not_close_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let store = fixture(&dir, &clock).unwrap();
+    for _ in 0..7 {
+        let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+        assert!(
+            !store
+                .record_outbox_non_transient_failure(item.event_id, "a", "format", None)
+                .unwrap()
+        );
+    }
+    let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    let due = store
+        .record_outbox_transient_failure(item.event_id, "a", "offline", 0)
+        .unwrap();
+    clock.advance(Duration::from_millis(
+        u64::try_from(due.as_i64() - clock.utc_ms()).unwrap(),
+    ));
+    let store = store.restart_same_lineage().unwrap();
+    let final_item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+    assert_eq!(final_item.delivery_attempt, 8);
+    store.ack_outbox_delivery(final_item.event_id, "a").unwrap();
+    assert!(store.list_dead_letters().unwrap().is_empty());
+    assert!(store.lease_outbox_batch("a", 1).unwrap().is_empty());
+}
+
+#[test]
+fn fiab_113_mixed_transient_counts_check_constraint_and_v36_compat() {
+    use unleash_store::{CURRENT_SCHEMA_VERSION, StoreError, StoreOpenStage, WriteCriticality};
+
+    // 1. Verify mixed transient counts (0, 1, 3, 5, 7, 8, 12) never prematurely close delivery.
+    for transient_count in [0_i64, 1, 3, 5, 7, 8, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::default());
+        let mut store = fixture(&dir, &clock).unwrap();
+        for _ in 0..transient_count {
+            let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+            let due = store
+                .record_outbox_transient_failure(item.event_id, "a", "temp-outage", 0)
+                .unwrap();
+            clock.advance(Duration::from_millis(
+                u64::try_from(due.as_i64() - clock.utc_ms()).unwrap(),
+            ));
+        }
+        store = store.restart_same_lineage().unwrap();
+        for p in 1..=MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS {
+            let item = store.lease_outbox_batch("a", 1).unwrap().pop().unwrap();
+            assert_eq!(item.delivery_attempt, transient_count + p - 1);
+            let dead = store
+                .record_outbox_non_transient_failure(item.event_id, "a", "perm", None)
+                .unwrap();
+            assert_eq!(dead, p == MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS);
+        }
+        let dead = store.list_dead_letters().unwrap();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].delivery_attempt, transient_count + 8);
+    }
+
+    // 2. Verify SQLite STRICT CHECK (permanent_failures BETWEEN 0 AND delivery_attempt).
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let store = fixture(&dir, &clock).unwrap();
+    let res_gt = store.execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+        tx.execute(
+            "UPDATE outbox SET permanent_failures = 2, delivery_attempt = 1 WHERE destination = 'a'",
+            [],
+        )?;
+        Ok(())
+    });
+    assert!(
+        res_gt.is_err(),
+        "CHECK(permanent_failures BETWEEN 0 AND delivery_attempt) must reject 2 > 1"
+    );
+    let res_neg = store.execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+        tx.execute(
+            "UPDATE outbox SET permanent_failures = -1 WHERE destination = 'a'",
+            [],
+        )?;
+        Ok(())
+    });
+    assert!(
+        res_neg.is_err(),
+        "CHECK(permanent_failures BETWEEN 0 AND delivery_attempt) must reject -1"
+    );
+    let db_path = store.config().db_path.clone();
+    let cfg = store.config().clone();
+    store.shutdown().unwrap();
+
+    // 3. Existing v36 DB compatibility boundary (ADR-23 / FIAB-113 §5): fail-closed without mutation.
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 36_i64).unwrap();
+    }
+    let bytes_before = std::fs::read(&db_path).unwrap();
+    let err = UnleashStore::open_classified(cfg).expect_err("v36 DB must be refused fail-closed");
+    assert_eq!(err.stage, StoreOpenStage::ReadOnlyPreflight);
+    assert!(matches!(
+        err.error,
+        StoreError::UnsupportedSchemaVersion {
+            found: 36,
+            supported_max: 37
+        }
+    ));
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        bytes_before,
+        "v36 database bytes must stay untouched on refusal"
+    );
+    println!("v36 compatibility boundary verified: ReadOnlyPreflight UnsupportedSchemaVersion(36 -> 37), 0 bytes mutated");
+}

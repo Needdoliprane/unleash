@@ -1017,7 +1017,7 @@ test.describe("Démo 45 — Réaffectation Agent, VersionDiff/Usages, RetireWork
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(36);
+      expect(storeProbe.user_version).toBe(37);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.projects_total).toBe(1);
       expect(storeProbe.replay_workers_active).toBe(0);

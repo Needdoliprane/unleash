@@ -766,7 +766,7 @@ fn apply_startup_state(
         // Réarmement unique dead_letter -> pending uniquement si consumer_version a changé
         tx.execute(
             "UPDATE outbox
-             SET state = 'pending', rearm_count = 1, delivery_attempt = 0, consumer_version = ?1
+             SET state = 'pending', rearm_count = 1, delivery_attempt = 0, permanent_failures = 0, consumer_version = ?1
              WHERE state = 'dead_letter' AND rearm_count = 0 AND consumer_version != ?1",
             [config.consumer_version.as_str()],
         )

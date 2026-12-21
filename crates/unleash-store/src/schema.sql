@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005, schéma 34, ADR-23) : catalogue V1 complet (137 tables STRICT).
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 37, ADR-23) : catalogue V1 complet (137 tables STRICT).
 -- Inclut le socle M2/M3/M4, les tables V1 F004/F006/F008/F009/F010/F013/F016/F017/F018/F019
 -- et les enrichissements ADR-23 de `guided_setup_drafts` et `automation_data_revisions`.
 
@@ -733,6 +733,7 @@ CREATE TABLE outbox (
     destination TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('pending', 'leased', 'acked', 'dead_letter')),
     delivery_attempt INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempt >= 0),
+    permanent_failures INTEGER NOT NULL DEFAULT 0 CHECK (permanent_failures BETWEEN 0 AND delivery_attempt),
     next_attempt_at_ms INTEGER NOT NULL,
     authority_generation TEXT,
     lease_epoch INTEGER,

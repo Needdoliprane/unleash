@@ -528,11 +528,11 @@ fn outbox_delivery_state(
     tx: &Transaction<'_>,
     event_id: Uuid,
     destination: &str,
-) -> Result<(String, i64), StoreError> {
+) -> Result<(String, i64, i64), StoreError> {
     tx.query_row(
-        "SELECT state, delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
+        "SELECT state, delivery_attempt, permanent_failures FROM outbox WHERE event_id = ?1 AND destination = ?2",
         rusqlite::params![event_id.to_string(), destination],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()?
     .ok_or_else(|| {
@@ -549,14 +549,14 @@ fn closed_delivery(state: &str) -> StoreError {
     }
 }
 
-fn open_delivery_attempts(
+fn open_delivery_counters(
     tx: &Transaction<'_>,
     event_id: Uuid,
     destination: &str,
-) -> Result<i64, StoreError> {
-    let (state, attempts) = outbox_delivery_state(tx, event_id, destination)?;
+) -> Result<(i64, i64), StoreError> {
+    let (state, attempts, permanent_failures) = outbox_delivery_state(tx, event_id, destination)?;
     match state.as_str() {
-        "pending" | "leased" => Ok(attempts),
+        "pending" | "leased" => Ok((attempts, permanent_failures)),
         _ => Err(closed_delivery(&state)),
     }
 }
@@ -574,7 +574,7 @@ pub(crate) fn tx_ack_outbox(
     )?;
     if updated == 0 {
         // Une confirmation répétée garde la date du premier acquittement.
-        let (state, _) = outbox_delivery_state(tx, event_id, destination)?;
+        let (state, _, _) = outbox_delivery_state(tx, event_id, destination)?;
         if state != "acked" {
             return Err(closed_delivery(&state));
         }
@@ -590,7 +590,7 @@ pub(crate) fn tx_record_transient_failure(
     error_message: &str,
     jitter_bps: i16,
 ) -> Result<TimestampMs, StoreError> {
-    let attempt = open_delivery_attempts(tx, event_id, destination)?;
+    let (attempt, _) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempt = attempt.saturating_add(1);
     let shift = u32::try_from(attempt.clamp(0, 10)).unwrap_or(10);
     let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(60_000);
@@ -623,18 +623,21 @@ pub(crate) fn tx_record_non_transient_failure(
     error_message: &str,
     aggregate_blocking_target: Option<(&str, Uuid)>,
 ) -> Result<bool, StoreError> {
-    let cur_attempts = open_delivery_attempts(tx, event_id, destination)?;
+    let (cur_attempts, cur_permanent) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempts = cur_attempts.saturating_add(1);
-    let is_dead = next_attempts >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
+    let next_permanent = cur_permanent.saturating_add(1);
+    let is_dead = next_permanent >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
     let new_state = if is_dead { "dead_letter" } else { "pending" };
 
     tx.execute(
         "UPDATE outbox
-         SET state = ?1, lease_epoch = NULL, delivery_attempt = ?2, last_error = ?3, consumer_version = ?4
-         WHERE event_id = ?5 AND destination = ?6",
+         SET state = ?1, lease_epoch = NULL, delivery_attempt = ?2, permanent_failures = ?3,
+             last_error = ?4, consumer_version = ?5
+         WHERE event_id = ?6 AND destination = ?7",
         rusqlite::params![
             new_state,
             next_attempts,
+            next_permanent,
             error_message,
             config.consumer_version,
             event_id.to_string(),
