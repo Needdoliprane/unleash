@@ -62,6 +62,11 @@ jobs:
 
   rust:
     name: Rust (${{ matrix.os }})
+    # Même profil que tools/bench/env.sh. Limiter les artefacts sur le runner hébergé.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +122,12 @@ jobs:
         run: |
           set -o pipefail
           unset UNLEASH_LIVE_TESTS
-          cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker
+          df -h .
+          cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker || {
+            status=$?
+            echo "::error::Compilation des binaires de fixture en échec (code $status)"
+            exit "$status"
+          }
           cargo test --workspace --all-features --locked --no-fail-fast -- --ignored --test-threads=2 \
             --skip live_ --skip local_ollama_e2e_ \
             --skip t_f002_mysql_ --skip t_lot5_aiguard_bin_ --skip t_aiguard_live_cross_ \
@@ -140,7 +150,13 @@ jobs:
             --skip c5_eof_tracker_fixture \
             --skip listener_fixture_child \
             --skip connection_fixture_child \
-            --skip ownership_listener_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"
+            --skip ownership_listener_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log" || {
+              status=$?
+              echo "::error::Exécution des tests de fixture en échec (code $status)"
+              # Seuls les noms des tests Rust sont admis dans les annotations.
+              awk '/^test [a-zA-Z0-9_]+(::[a-zA-Z0-9_]+)* \.\.\. FAILED$/ { print "::error::" $2 }' "$RUNNER_TEMP/fixture-tests.log"
+              exit "$status"
+            }
           ran=$(grep -Ec '^test .* \.\.\. .*(ok|FAILED)' "$RUNNER_TEMP/fixture-tests.log" || :)
           echo "tests à binaires de fixture exécutés : $ran"
           if [ "$ran" -lt 1 ]; then
