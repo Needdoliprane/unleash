@@ -99,6 +99,7 @@ FROM_RE = re.compile(
     re.IGNORECASE,
 )
 EXPECTED_RUNS_ON = "ubuntu-24.04"
+VALID_MERGE_METHODS = frozenset({"MERGE", "SQUASH", "REBASE"})
 PINNED_IMAGE_RE = re.compile(r"^([^:@\s]+):([^@\s]+)@(sha256:[0-9a-f]{64})$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
@@ -1393,7 +1394,7 @@ def scan_repository(
             df_path = repo_root / df_rel if df_rel else None
             target_stage = img.get("target")
             snapshot_pinned = bool(img.get("snapshot_pinned", False))
-            prefixes = list(img.get("tag_prefixes") or [f"{config.get('target_branch', 'main')}-", "sha-", "v"])
+            prefixes = list(img.get("tag_prefixes") or [f"{config.get('target_branch', 'dev')}-", "sha-", "v"])
 
             resolved: str | None = None
             scan_mode = "registry"
@@ -2309,11 +2310,22 @@ def validate_repo(repo_root: Path) -> list[str]:
                 errors.append(f"{wf_rel} missing 'actions: read' permission (required by upload-sarif)")
             if re.search(r"(?m)^\s*git\s+add\s+(-A|--all|\.)(?:\s|$)", text):
                 errors.append(f"{wf_rel} must not use 'git add -A/.' (stage only explicit remediation files)")
-            if re.search(r"(?m)^\s*gh\s+", text):
-                errors.append(f"{wf_rel} must not depend on gh CLI (absent on NAS self-hosted runner)")
-        if wf_rel.endswith("cve-auto-tag.yml"):
-            if re.search(r"push\s+origin\s+[\"']?refs/tags/", text):
-                errors.append(f"{wf_rel} must not push solitary tags outside aligned CalVer release train")
+        non_comment_lines = [
+            (lineno, ln)
+            for lineno, ln in enumerate(text.splitlines(), 1)
+            if not ln.lstrip().startswith("#")
+        ]
+        for lineno, ln in non_comment_lines:
+            if re.search(r"(?:^\s*|[;&|(`]\s*)gh\s+", ln):
+                errors.append(f"{wf_rel}:{lineno} must not depend on gh CLI (absent on NAS self-hosted runner)")
+            if (
+                re.search(r"\bpush\b[^\n]*(?:--delete|-d)\b[^\n]*\b(?:refs/heads/)?(?:dev|main)(?:\s|$|['\"])", ln)
+                or re.search(r"\bpush\b[^\n]*\s:(?:refs/heads/)?(?:dev|main)(?:\s|$|['\"])", ln)
+                or re.search(r"(?:\bDELETE\b[^\n]*git/refs?/heads/(?:dev|main)|git/refs?/heads/(?:dev|main)[^\n]*\bDELETE\b)", ln)
+            ):
+                errors.append(f"{wf_rel}:{lineno} must never delete permanent branch dev or main")
+            if wf_rel.endswith("cve-auto-tag.yml") and re.search(r"\bpush\b[^\n]*refs/tags/", ln):
+                errors.append(f"{wf_rel}:{lineno} must not push solitary tags outside aligned CalVer release train")
 
     return errors
 
@@ -2347,7 +2359,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     ephemeral_log = out_dir / "cve-watch-ephemeral-images.txt"
     ephemeral_log.write_text("")
 
-    target_branch = os.environ.get("CVE_TARGET_BRANCH", "").strip() or str(config.get("target_branch", "main"))
+    target_branch = os.environ.get("CVE_TARGET_BRANCH", "").strip() or str(config.get("target_branch", "dev"))
     findings, scanners_status, images_scanned, pinned_checks = scan_repository(
         config=config,
         repo_root=repo_root,
@@ -2497,13 +2509,20 @@ def _ensure_gh_label(api_base: str, repo: str, token: str, name: str, color: str
         )
 
 
-def _enable_pr_auto_merge_graphql(api_base: str, token: str, pr_node_id: str) -> bool:
+def _enable_pr_auto_merge_graphql(
+    api_base: str,
+    token: str,
+    pr_node_id: str,
+    merge_method: str = "SQUASH",
+) -> bool:
     if not pr_node_id:
         return False
-    gql_url = f"{api_base.rstrip('/')}/graphql"
+    method = str(merge_method).strip().upper()
+    if method not in VALID_MERGE_METHODS:
+        raise ValueError(f"Unsupported merge_method: {merge_method!r} (expected MERGE|SQUASH|REBASE)")
     query = (
         "mutation($id: ID!) { "
-        "enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) "
+        f"enablePullRequestAutoMerge(input: {{pullRequestId: $id, mergeMethod: {method}}}) "
         "{ pullRequest { number } } }"
     )
     st, data = _gh_rest("POST", api_base, "graphql", token, {"query": query, "variables": {"id": pr_node_id}})
@@ -2579,6 +2598,104 @@ def cmd_sync_pr(args: argparse.Namespace) -> int:
     if args.auto_merge == "true":
         if not _enable_pr_auto_merge_graphql(api_base, token, pr_node_id):
             print("::warning::Auto-merge indisponible (activer Allow auto-merge et les checks requis).")
+    return 0
+
+
+def cmd_sync_promote_pr(args: argparse.Namespace) -> int:
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        print("ERROR: GH_TOKEN absent for sync-promote-pr", file=sys.stderr)
+        return 1
+    repo = args.repo.strip()
+    if "/" not in repo:
+        print(f"ERROR: invalid repo {repo!r} for sync-promote-pr", file=sys.stderr)
+        return 1
+    owner = repo.split("/", 1)[0]
+    api_base = args.api_url.strip()
+    head_branch = args.head.strip()
+    base_branch = args.base.strip()
+    if not head_branch or not base_branch or head_branch == base_branch:
+        print(
+            f"ERROR: fail-closed sync-promote-pr requires distinct non-empty head/base (got head={head_branch!r}, base={base_branch!r})",
+            file=sys.stderr,
+        )
+        return 1
+
+    base_q = urllib.parse.quote(base_branch, safe="/")
+    head_q = urllib.parse.quote(head_branch, safe="/")
+    st, cmp_obj = _gh_rest("GET", api_base, f"repos/{repo}/compare/{base_q}...{head_q}", token)
+    if st != 200 or not isinstance(cmp_obj, dict):
+        print(f"ERROR: compare {base_branch}...{head_branch} failed HTTP {st}", file=sys.stderr)
+        return 1
+    ahead_by = int(cmp_obj.get("ahead_by") or 0)
+    if ahead_by <= 0:
+        print(f"No-op: {head_branch} is not ahead of {base_branch} (ahead_by={ahead_by}); skipping promote PR.")
+        return 0
+
+    q = urllib.parse.urlencode({"state": "open", "base": base_branch, "head": f"{owner}:{head_branch}"})
+    st, prs = _gh_rest("GET", api_base, f"repos/{repo}/pulls?{q}", token)
+    if st != 200 or not isinstance(prs, list):
+        print(f"ERROR: list promote PRs failed HTTP {st}", file=sys.stderr)
+        return 1
+    existing = prs[0] if prs else None
+
+    label = args.label.strip() or "automated-cve-promote"
+    title = args.title.strip() or f"chore(security): promote {head_branch} -> {base_branch}"
+    body_path = Path(args.body_file) if args.body_file else None
+    if body_path is not None and body_path.is_file():
+        body = body_path.read_text(encoding="utf-8")
+    else:
+        body = (
+            "<!-- cve-watch-promote-pr -->\n"
+            f"## Promotion automatique `{head_branch}` -> `{base_branch}`\n\n"
+            f"- Commits en avance sur `{base_branch}` : **{ahead_by}**\n"
+            f"- Fusion uniquement en mode `MERGE` une fois 100 % des checks CI au VERT (branche `{head_branch}` préservée).\n"
+        )
+
+    _ensure_gh_label(api_base, repo, token, "security", "d73a4a", "Security fixes and audits")
+    _ensure_gh_label(api_base, repo, token, label, "0e8a16", "Automated CVE-Watch dev -> main promotion PR")
+    labels = list(dict.fromkeys(["security", label]))
+
+    if existing:
+        pr_num = int(existing["number"])
+        st, pr_obj = _gh_rest(
+            "PATCH",
+            api_base,
+            f"repos/{repo}/pulls/{pr_num}",
+            token,
+            {"title": title, "body": body},
+        )
+        if st not in (200, 201) or not isinstance(pr_obj, dict):
+            print(f"ERROR: update promote PR #{pr_num} failed HTTP {st}", file=sys.stderr)
+            return 1
+        pr_node_id = str(pr_obj.get("node_id") or existing.get("node_id") or "")
+        print(f"Updated promote PR #{pr_num} ({head_branch} -> {base_branch})")
+    else:
+        st, pr_obj = _gh_rest(
+            "POST",
+            api_base,
+            f"repos/{repo}/pulls",
+            token,
+            {"title": title, "head": head_branch, "base": base_branch, "body": body},
+        )
+        if st not in (200, 201) or not isinstance(pr_obj, dict):
+            print(f"ERROR: create promote PR failed HTTP {st}", file=sys.stderr)
+            return 1
+        pr_num = int(pr_obj["number"])
+        pr_node_id = str(pr_obj.get("node_id") or "")
+        print(f"Created promote PR #{pr_num} ({head_branch} -> {base_branch})")
+
+    _gh_rest(
+        "POST",
+        api_base,
+        f"repos/{repo}/issues/{pr_num}/labels",
+        token,
+        {"labels": labels},
+    )
+
+    if args.auto_merge == "true":
+        if not _enable_pr_auto_merge_graphql(api_base, token, pr_node_id, merge_method="MERGE"):
+            print("::warning::Auto-merge MERGE indisponible pour la PR de promotion (vérifier Allow auto-merge et les checks requis).")
     return 0
 
 
@@ -2704,6 +2821,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--auto-merge", default="false")
     sp.add_argument("--check-only", action="store_true")
     sp.set_defaults(func=cmd_sync_pr)
+
+    spp = sub.add_parser(
+        "sync-promote-pr",
+        help="Create or update idempotent dev -> main promotion PR via GitHub REST API (MERGE auto-merge only, no gh CLI)",
+    )
+    spp.add_argument("--api-url", default="https://api.github.com")
+    spp.add_argument("--repo", required=True)
+    spp.add_argument("--head", default="dev")
+    spp.add_argument("--base", default="main")
+    spp.add_argument("--title", default="")
+    spp.add_argument("--body-file", default="")
+    spp.add_argument("--label", default="automated-cve-promote")
+    spp.add_argument("--auto-merge", default="false")
+    spp.set_defaults(func=cmd_sync_promote_pr)
 
     si = sub.add_parser("sync-issue", help="Create, update or close deduplicated CVE-Watch issue via GitHub REST API (no gh CLI)")
     si.add_argument("--api-url", default="https://api.github.com")

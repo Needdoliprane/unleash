@@ -465,6 +465,236 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             self.assertTrue(any(m == "POST" and p == "repos/Needdoliprane/ovpt-hector/pulls" for m, p in calls))
             self.assertTrue(any(m == "POST" and p == "graphql" for m, p in calls))
 
+    def test_sync_promote_pr_creates_pr_and_enables_merge_method(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path, payload))
+            if method == "GET" and path == "repos/Needdoliprane/unleash/compare/main...dev":
+                return 200, {"ahead_by": 2, "behind_by": 0}
+            if method == "GET" and path.startswith("repos/Needdoliprane/unleash/pulls?"):
+                return 200, []
+            if method == "POST" and path.endswith("/labels"):
+                return 201, {}
+            if method == "POST" and path == "repos/Needdoliprane/unleash/pulls":
+                return 201, {"number": 99, "node_id": "PR_node_99"}
+            if method == "POST" and path == "graphql":
+                return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 99}}}}
+            return 200, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            body_f = Path(td) / "promote.md"
+            body_f.write_text("promote body\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+                with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--api-url", "https://api.github.com",
+                        "--repo", "Needdoliprane/unleash",
+                        "--head", "dev",
+                        "--base", "main",
+                        "--title", "chore(security): promote dev -> main (CVE-Watch #22)",
+                        "--body-file", str(body_f),
+                        "--label", "automated-cve-promote",
+                        "--auto-merge", "true",
+                    ])
+            self.assertEqual(rc, 0)
+            pr_creates = [p for m, path, p in calls if m == "POST" and path == "repos/Needdoliprane/unleash/pulls"]
+            self.assertEqual(len(pr_creates), 1)
+            self.assertEqual(pr_creates[0]["head"], "dev")
+            self.assertEqual(pr_creates[0]["base"], "main")
+            label_attaches = [p for m, path, p in calls if m == "POST" and path == "repos/Needdoliprane/unleash/issues/99/labels"]
+            self.assertEqual(len(label_attaches), 1)
+            self.assertEqual(label_attaches[0]["labels"], ["security", "automated-cve-promote"])
+            gql_calls = [p for m, path, p in calls if m == "POST" and path == "graphql"]
+            self.assertEqual(len(gql_calls), 1)
+            self.assertIn("mergeMethod: MERGE", gql_calls[0]["query"])
+            self.assertNotIn("SQUASH", gql_calls[0]["query"])
+            self.assertNotIn("REBASE", gql_calls[0]["query"])
+            self.assertFalse(any(m == "DELETE" for m, _, _ in calls))
+
+    def test_sync_promote_pr_updates_existing_pr_idempotently(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path, payload))
+            if method == "GET" and path == "repos/Needdoliprane/unleash/compare/main...dev":
+                return 200, {"ahead_by": 1}
+            if method == "GET" and path.startswith("repos/Needdoliprane/unleash/pulls?"):
+                return 200, [{"number": 42, "node_id": "PR_node_42"}]
+            if method == "PATCH" and path == "repos/Needdoliprane/unleash/pulls/42":
+                return 200, {"number": 42, "node_id": "PR_node_42"}
+            if method == "POST" and path.endswith("/labels"):
+                return 201, {}
+            if method == "POST" and path == "graphql":
+                return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 42}}}}
+            return 200, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            body_f = Path(td) / "promote.md"
+            body_f.write_text("updated promote body\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+                with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--api-url", "https://api.github.com",
+                        "--repo", "Needdoliprane/unleash",
+                        "--head", "dev",
+                        "--base", "main",
+                        "--title", "chore(security): promote dev -> main",
+                        "--body-file", str(body_f),
+                        "--auto-merge", "false",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertFalse(any(m == "POST" and path == "repos/Needdoliprane/unleash/pulls" for m, path, _ in calls))
+            self.assertTrue(any(m == "PATCH" and path == "repos/Needdoliprane/unleash/pulls/42" for m, path, _ in calls))
+            self.assertFalse(any(path == "graphql" for _, path, _ in calls))
+            self.assertFalse(any(m == "DELETE" for m, _, _ in calls))
+
+    def test_sync_promote_pr_noop_when_dev_equals_main(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path))
+            if method == "GET" and path == "repos/Needdoliprane/unleash/compare/main...dev":
+                return 200, {"ahead_by": 0, "behind_by": 0}
+            return 200, []
+
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+            with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                rc = cw.main([
+                    "sync-promote-pr",
+                    "--api-url", "https://api.github.com",
+                    "--repo", "Needdoliprane/unleash",
+                    "--head", "dev",
+                    "--base", "main",
+                    "--auto-merge", "true",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("GET", "repos/Needdoliprane/unleash/compare/main...dev")])
+
+    def test_sync_promote_pr_fail_closed_and_graphql_warning_non_fatal(self) -> None:
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+            rc_same = cw.main([
+                "sync-promote-pr",
+                "--repo", "Needdoliprane/unleash",
+                "--head", "dev",
+                "--base", "dev",
+            ])
+            self.assertEqual(rc_same, 1)
+
+        with mock.patch.dict("os.environ", {}, clear=True):
+            rc_no_tok = cw.main([
+                "sync-promote-pr",
+                "--repo", "Needdoliprane/unleash",
+                "--head", "dev",
+                "--base", "main",
+            ])
+            self.assertEqual(rc_no_tok, 1)
+
+        with self.assertRaises(ValueError):
+            cw._enable_pr_auto_merge_graphql("https://api.github.com", "tok", "PR_1", merge_method="FAST_FORWARD")
+
+        def fake_rest_gql_fail(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            if method == "GET" and path == "repos/Needdoliprane/unleash/compare/main...dev":
+                return 200, {"ahead_by": 1}
+            if method == "GET" and path.startswith("repos/Needdoliprane/unleash/pulls?"):
+                return 200, []
+            if method == "POST" and path == "repos/Needdoliprane/unleash/pulls":
+                return 201, {"number": 55, "node_id": "PR_55"}
+            if method == "POST" and path == "graphql":
+                return 200, {"errors": [{"message": "Auto merge is not allowed"}]}
+            return 201, {}
+
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+            with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest_gql_fail):
+                with redirect_stdout(buf):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--repo", "Needdoliprane/unleash",
+                        "--head", "dev",
+                        "--base", "main",
+                        "--auto-merge", "true",
+                    ])
+        self.assertEqual(rc, 0)
+        self.assertIn("::warning::", buf.getvalue())
+
+    def test_validate_repo_dev_target_branch_and_auto_tag_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Dockerfile").write_text("FROM scratch\n")
+            (root / ".github/cve-base-refresh.txt").write_text("epoch=2026122100\n")
+            (root / ".github/cve-watch.json").write_text(json.dumps({
+                "target_branch": "dev",
+                "images": [{"name": "x", "dockerfile": "Dockerfile", "context": "."}],
+                "rust": [], "node": [], "python": [], "pinned_binaries": [],
+            }))
+            base_wf = (
+                "name: test\n"
+                "on: workflow_dispatch\n"
+                "permissions:\n"
+                "  actions: read\n"
+                "  contents: write\n"
+                "  pull-requests: write\n"
+                "concurrency: {group: g, cancel-in-progress: false}\n"
+                "jobs:\n"
+                "  j:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    timeout-minutes: 10\n"
+                "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@" + "a" * 40 + "\n"
+                "      - run: |\n"
+                "          git push origin --delete sec/cve-watch\n"
+                "          # GET repos/x/y/git/ref/heads/dev and POST repos/x/y/git/refs if 404\n"
+            )
+            (root / ".github/workflows/cve-watch.yml").write_text(base_wf)
+            (root / ".github/workflows/cve-auto-tag.yml").write_text(base_wf)
+            self.assertEqual(cw.validate_repo(root), [])
+
+            for snippet, expected_substr in [
+                ("          git push origin --delete dev\n", "delete"),
+                ("          git -c \"http.extra=x\" \\\n            push origin --delete dev\n", "delete"),
+                ("          git push --delete origin main\n", "delete"),
+                ("          git push origin :refs/heads/dev\n", "delete"),
+                ("          curl -X DELETE https://api.github.com/repos/o/r/git/refs/heads/dev\n", "delete"),
+                ("          gh pr create --base main --head dev\n", "gh CLI"),
+                ("          git push origin refs/tags/v26.12.21.0\n", "solitary tags"),
+            ]:
+                (root / ".github/workflows/cve-auto-tag.yml").write_text(base_wf + snippet)
+                errs = cw.validate_repo(root)
+                self.assertTrue(
+                    any(expected_substr in e for e in errs),
+                    f"Expected error containing {expected_substr!r} for snippet {snippet!r}, got {errs}",
+                )
+
+    def test_cmd_run_defaults_target_branch_to_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "cve-watch.json"
+            cfg.write_text(json.dumps({
+                "images": [], "rust": [], "node": [], "python": [], "pinned_binaries": [],
+            }))
+            out_dir = root / "out"
+            tools_dir = root / "tools"
+            with mock.patch.dict("os.environ", {"CVE_TARGET_BRANCH": ""}):
+                with mock.patch.object(cw, "scan_repository", return_value=([], {}, [], [])):
+                    rc = cw.main([
+                        "run",
+                        "--config", str(cfg),
+                        "--repo-root", str(root),
+                        "--out-dir", str(out_dir),
+                        "--tools-dir", str(tools_dir),
+                        "--dry-run",
+                    ])
+            self.assertEqual(rc, 0)
+            report = json.loads((out_dir / "cve-report.json").read_text())
+            self.assertEqual(report["target_branch"], "dev")
+
     def test_remediate_handles_missing_binaries_without_crashing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
