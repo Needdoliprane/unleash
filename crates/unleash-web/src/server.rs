@@ -493,6 +493,7 @@ impl WebServer {
                                 });
                             } else {
                                 tracing::warn!(
+                                    error_code = "HTTP_CONNECTION_LIMIT_REACHED",
                                     peer_addr = %peer_addr,
                                     max_concurrent_connections = self.state.max_concurrent_connections,
                                     "Plafond de connexions TCP simultanées atteint : socket fermée"
@@ -501,7 +502,11 @@ impl WebServer {
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(error = %err, "Échec accept TCP sur unleash-web");
+                            tracing::warn!(
+                                error_code = "HTTP_ACCEPT_FAILED",
+                                error = %err,
+                                "Échec accept TCP sur unleash-web"
+                            );
                         }
                     }
                 }
@@ -848,6 +853,7 @@ async fn handle_request_inner(
         is_persistent_confined,
     ) {
         tracing::warn!(
+            error_code = "HOST_HEADER_REJECTED",
             client_ip = %peer.client_ip,
             path = %req.uri().path(),
             "Requête rejetée par garde Host anti-DNS-rebinding"
@@ -859,6 +865,7 @@ async fn handle_request_inner(
     //     refuser fail-closed toute requête hors loopback ou relayée par un reverse proxy distant.
     if is_local_none_off_loopback(req.headers(), &peer, &state) {
         tracing::warn!(
+            error_code = "AUTH_LOOPBACK_REQUIRED",
             peer_ip = %peer.peer_addr.ip(),
             client_ip = %peer.client_ip,
             path = %req.uri().path(),
@@ -882,6 +889,7 @@ async fn handle_request_inner(
         && let Err(err) = proxy_auth.verify_headers(req.headers())
     {
         tracing::warn!(
+            error_code = "AIGUARD_HMAC_REJECTED",
             client_ip = %peer.client_ip,
             path = %path,
             status = err.status.as_u16(),
@@ -955,6 +963,7 @@ fn enforce_csrf_origin_gate(
         allow_confined_proxy_origin,
     ) {
         tracing::warn!(
+            error_code = "ORIGIN_CHECK_REJECTED",
             client_ip = %peer.client_ip,
             path = %path,
             "Requête rejetée par garde Origin/Sec-Fetch-Site"
@@ -1050,7 +1059,11 @@ async fn handle_healthz(
             false,
         ),
         Err(err) => {
-            tracing::warn!(error = %err, "Sonde /api/v1/healthz en échec : daemon injoignable ou figé");
+            tracing::warn!(
+                error_code = "DAEMON_HEALTHZ_UNAVAILABLE",
+                error = %err,
+                "Sonde /api/v1/healthz en échec : daemon injoignable ou figé"
+            );
             build_json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &serde_json::json!({
@@ -1417,6 +1430,7 @@ async fn resolve_active_session(
     .await?
     .map_err(|_| {
         tracing::warn!(
+            error_code = "SESSION_REGISTRY_UNAVAILABLE",
             client_ip = %peer.client_ip,
             "Registre partagé de sessions indisponible : accès refusé fail-closed"
         );
@@ -1506,6 +1520,7 @@ fn verify_session_workspace_and_csrf(
             .any(|ws| ws == &raw_ws);
         if !allowed {
             tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
                 actor = %snapshot.actor_label,
                 requested_workspace = %raw_ws,
                 "Accès refusé : workspace OIDC non autorisé pour cette session"
@@ -1518,6 +1533,7 @@ fn verify_session_workspace_and_csrf(
     if require_csrf {
         let Some(presented) = extract_csrf_header(headers) else {
             tracing::warn!(
+                error_code = "CSRF_HEADER_MISSING",
                 actor = %snapshot.actor_label,
                 client_ip = %peer.client_ip,
                 "En-tête X-Unleash-CSRF manquant"
@@ -1526,6 +1542,7 @@ fn verify_session_workspace_and_csrf(
         };
         if !constant_time_eq_str(&presented, snapshot.csrf_token.as_str()) {
             tracing::warn!(
+                error_code = "CSRF_TOKEN_INVALID",
                 actor = %snapshot.actor_label,
                 client_ip = %peer.client_ip,
                 "Jeton X-Unleash-CSRF invalide"
@@ -1673,6 +1690,7 @@ async fn handle_auth_status(
             }
             Err(reason) => {
                 tracing::warn!(
+                    error_code = "TRUSTED_PROXY_UNAUTHENTICATED",
                     client_ip = %peer.client_ip,
                     reason,
                     "Accès trusted_proxy non authentifié"
@@ -1699,6 +1717,7 @@ async fn issue_auto_session_status(
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     if let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip) {
         tracing::warn!(
+            error_code = "SESSION_RATE_LIMITED",
             client_ip = %peer.client_ip,
             retry_after_secs = retry_after,
             "Création d'auto-sessions sans cookie limitée par IP (anti-churn)"
@@ -1864,6 +1883,7 @@ fn validate_login_request_headers(
             .is_some_and(|hdr| constant_time_eq_str(hdr, &preauth_cookie));
         if !valid {
             tracing::warn!(
+                error_code = "CSRF_PREAUTH_INVALID",
                 client_ip = %peer.client_ip,
                 "Requête login rejetée : X-Unleash-CSRF pré-auth absent ou invalide"
             );
@@ -1885,6 +1905,7 @@ async fn handle_password_login(
     let account_key = format!("password:{}", creds.username.trim());
     if let Err(retry_after) = state.rate_limiter.check(peer.client_ip, &account_key) {
         tracing::warn!(
+            error_code = "AUTH_RATE_LIMITED",
             client_ip = %peer.client_ip,
             auth_mode = "password",
             retry_after_secs = retry_after,
@@ -1921,6 +1942,7 @@ async fn handle_password_login(
                 .rate_limiter
                 .record_failure(peer.client_ip, &account_key);
             tracing::warn!(
+                error_code = "AUTH_PASSWORD_FAILED",
                 client_ip = %peer.client_ip,
                 auth_mode = "password",
                 locked_secs = ?locked,
@@ -1959,6 +1981,7 @@ async fn handle_otp_login(
     let account_key = "otp:global";
     if let Err(retry_after) = state.rate_limiter.check(peer.client_ip, account_key) {
         tracing::warn!(
+            error_code = "AUTH_RATE_LIMITED",
             client_ip = %peer.client_ip,
             auth_mode = "one_time_code",
             retry_after_secs = retry_after,
@@ -1987,6 +2010,7 @@ async fn handle_otp_login(
                 .rate_limiter
                 .record_failure(peer.client_ip, account_key);
             tracing::warn!(
+                error_code = "AUTH_OTP_FAILED",
                 client_ip = %peer.client_ip,
                 auth_mode = "one_time_code",
                 reason = ?reason,
@@ -2066,6 +2090,7 @@ async fn handle_oidc_login(
     };
     if let Err(retry_after) = state.oidc_login_limiter.check_and_record(peer.client_ip) {
         tracing::warn!(
+            error_code = "OIDC_START_RATE_LIMITED",
             client_ip = %peer.client_ip,
             retry_after_secs = retry_after,
             "Démarrage OIDC limité par IP (anti-DoS)"
@@ -2156,6 +2181,7 @@ async fn handle_oidc_callback(
         }
         Err(err) => {
             tracing::warn!(
+                error_code = "OIDC_CALLBACK_FAILED",
                 client_ip = %peer.client_ip,
                 status = err.status.as_u16(),
                 "Échec du callback OIDC"
@@ -2329,6 +2355,7 @@ async fn handle_command_operation(
     };
     if session.read_only {
         tracing::warn!(
+            error_code = "VIEWER_MUTATION_FORBIDDEN",
             actor = %session.actor_label,
             operation = op_name.as_str(),
             "Commande de mutation refusée : session Web en lecture seule (viewer, CDX-UNL-008)"
@@ -2382,6 +2409,7 @@ async fn handle_command_operation(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Err(err) = reg.register(&session.actor_label, &meta, accepted_at_ms) {
                     tracing::warn!(
+                        error_code = "SECRET_IMPORT_SESSION_REJECTED",
                         actor = %session.actor_label,
                         error = %err.payload.message,
                         "Enregistrement session BeginSecretImport refusé"
@@ -2510,6 +2538,7 @@ async fn handle_secret_import_write_only(
     };
     if session.read_only {
         tracing::warn!(
+            error_code = "VIEWER_SECRET_IMPORT_FORBIDDEN",
             actor = %session.actor_label,
             "Import de secret refusé : session Web en lecture seule (viewer, CDX-UNL-008)"
         );

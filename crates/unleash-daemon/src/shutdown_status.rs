@@ -8,7 +8,11 @@ pub(super) fn drain_exit(outcome: Option<StopOutcome>) -> ExitCode {
     if outcome == Some(StopOutcome::Complete) {
         ExitCode::SUCCESS
     } else {
-        tracing::error!(?outcome, "Drainage du daemon incomplet ou non confirmé");
+        tracing::error!(
+            error_code = "DAEMON_DRAIN_INCOMPLETE",
+            ?outcome,
+            "Drainage du daemon incomplet ou non confirmé"
+        );
         ExitCode::FAILURE
     }
 }
@@ -34,6 +38,7 @@ pub(super) async fn final_sync(
         }
         Ok(Err(err)) => {
             tracing::error!(
+                error_code = "PERSIST_SYNC_FINAL_FAILED",
                 %err,
                 "Échec de synchronisation SQLite finale vers le volume persistant"
             );
@@ -41,6 +46,7 @@ pub(super) async fn final_sync(
         }
         Err(err) => {
             tracing::error!(
+                error_code = "PERSIST_SYNC_FINAL_ABORTED",
                 %err,
                 "Tâche de synchronisation SQLite finale interrompue"
             );

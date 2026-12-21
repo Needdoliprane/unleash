@@ -424,3 +424,149 @@ fn t_astra_135_persist_sync_verifies_catalog_objects_on_publish_fallback_and_int
         "erreur inattendue: {pub_err}"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn t_m193_forked_local_ledger_precheck_fails_fast_before_copying_artifacts() {
+    use std::os::unix::fs::PermissionsExt;
+    use unleash_domain::DaemonInstanceId;
+    use unleash_store::{StoreConfig, StoreError, UnleashStore};
+
+    let tmp = unleash_testkit::local_test_dir("m193-fork-fast").unwrap();
+    let local_a = tmp.path().join("local-a");
+    let local_b = tmp.path().join("local-b");
+    let persist = tmp.path().join("persist");
+
+    let store_a = UnleashStore::open(StoreConfig::new(&local_a)).unwrap();
+    let advance = |store: &UnleashStore, label: &str, inst: u128| {
+        let (_, prev, entered) = store
+            .enter_daemon_recovery(label, DaemonInstanceId::from_u128(inst))
+            .unwrap();
+        store
+            .finish_daemon_recovery(prev, entered.event_id, Vec::new())
+            .unwrap();
+    };
+    advance(&store_a, "m193-boot-0", 10);
+    let _g1 = sync_live_snapshot(&local_a, &persist, 2).unwrap();
+
+    // Pod B hydrate gen1 avant l'arrêt final de Pod A.
+    let _ = hydrate_from_persist_root(&persist, &local_b).unwrap();
+
+    // Pod A avance et publie gen2 sur persist.
+    advance(&store_a, "m193-pod-a-final", 11);
+    let _g2 = sync_live_snapshot(&local_a, &persist, 2).unwrap();
+    drop(store_a);
+
+    // Pod B ouvre local_b et avance indépendamment -> fork de ledger au même rang.
+    let store_b = UnleashStore::open(StoreConfig::new(&local_b)).unwrap();
+    advance(&store_b, "m193-pod-b-diverge", 22);
+    drop(store_b);
+
+    // Place un fichier non lisible (0000) dans local_b/artifacts : si sync_live_snapshot copie
+    // la base + artifacts avant de vérifier la lignée/filiation, il échoue en StoreError::Io
+    // au lieu de rejeter immédiatement en StoreError::StaleFence sans I/O NFS.
+    let sentinel = local_b.join("artifacts/m193-unreadable.bin");
+    fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    fs::write(&sentinel, b"must-not-be-read-on-fork").unwrap();
+    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = sync_live_snapshot(&local_b, &persist, 2);
+    let _ = fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o600));
+
+    match err {
+        Err(StoreError::StaleFence { message, .. }) => {
+            assert!(
+                message.contains("fork"),
+                "attendu un message de fork de ledger, reçu : {message}"
+            );
+        }
+        other => panic!(
+            "attendu StoreError::StaleFence en pré-contrôle avant copie artifacts, reçu : {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn t_m193_writer_lock_serializes_pod_handoff_and_prevents_hydration_fork() {
+    use std::time::Duration;
+    use unleash_domain::DaemonInstanceId;
+    use unleash_store::persist_sync::{
+        acquire_persist_writer_lock, hydrate_from_persist_root_with_timeout,
+    };
+    use unleash_store::{StoreConfig, StoreError, UnleashStore};
+
+    let tmp = unleash_testkit::local_test_dir("m193-writer-lock").unwrap();
+    let local_a = tmp.path().join("local-a");
+    let local_b = tmp.path().join("local-b");
+    let persist = tmp.path().join("persist");
+
+    let store_a = UnleashStore::open(StoreConfig::new(&local_a)).unwrap();
+    let (_, prev0, entered0) = store_a
+        .enter_daemon_recovery("m193-lock-0", DaemonInstanceId::from_u128(1))
+        .unwrap();
+    store_a
+        .finish_daemon_recovery(prev0, entered0.event_id, Vec::new())
+        .unwrap();
+
+    // Pod A détient `.writer.lock` pendant toute sa vie (y compris `final_sync`).
+    let writer_lock_a = acquire_persist_writer_lock(&persist, Duration::from_secs(2)).unwrap();
+    let _g1 = sync_live_snapshot(&local_a, &persist, 2).unwrap();
+
+    // Tant que Pod A détient `.writer.lock`, une hydratation à court délai refuse fail-closed (StorageBusy).
+    let busy_err =
+        hydrate_from_persist_root_with_timeout(&persist, &local_b, Duration::from_millis(120))
+            .expect_err(
+                "hydrate doit attendre ou échouer StorageBusy tant que Pod A détient .writer.lock",
+            );
+    assert!(
+        matches!(busy_err, StoreError::StorageBusy(_)),
+        "attendu StoreError::StorageBusy, reçu : {busy_err:?}"
+    );
+
+    // Simule la bascule Pod A -> Pod B : Pod B démarre son hydratation pendant que Pod A effectue
+    // sa dernière écriture + final_sync puis relâche `.writer.lock`.
+    let persist_for_b = persist.clone();
+    let local_b_thread = local_b.clone();
+    let pod_b_handle = std::thread::spawn(move || {
+        hydrate_from_persist_root_with_timeout(
+            &persist_for_b,
+            &local_b_thread,
+            Duration::from_secs(5),
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(150));
+    let (_, prev1, entered1) = store_a
+        .enter_daemon_recovery("m193-lock-final", DaemonInstanceId::from_u128(2))
+        .unwrap();
+    store_a
+        .finish_daemon_recovery(prev1, entered1.event_id, Vec::new())
+        .unwrap();
+    let g2 = sync_live_snapshot(&local_a, &persist, 2).unwrap();
+    drop(store_a);
+    drop(writer_lock_a);
+
+    let outcome = pod_b_handle
+        .join()
+        .expect("join pod B")
+        .expect("pod B hydrate after pod A releases lock");
+    match outcome {
+        HydrationOutcome::Restored { db_sha256, .. } => {
+            assert_eq!(
+                db_sha256, g2.db_sha256,
+                "Pod B doit hydrater la génération finale g2 de Pod A (zéro fork)"
+            );
+        }
+        other => panic!("attendu Restored(g2), reçu : {other:?}"),
+    }
+
+    // Pod B peut maintenant ouvrir local_b, avancer et synchroniser sur `persist` sans aucun fork !
+    let store_b = UnleashStore::open(StoreConfig::new(&local_b)).unwrap();
+    let (_, prev2, entered2) = store_b
+        .enter_daemon_recovery("m193-pod-b-boot", DaemonInstanceId::from_u128(3))
+        .unwrap();
+    store_b
+        .finish_daemon_recovery(prev2, entered2.event_id, Vec::new())
+        .unwrap();
+    let _g3 = sync_live_snapshot(&local_b, &persist, 2).expect("Pod B sync sans fork");
+}

@@ -345,7 +345,11 @@ impl OidcAuthenticator {
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .take(64)
                 .collect();
-            tracing::warn!(oidc_error = %safe_code, "Callback OIDC refusé par l'IdP");
+            tracing::warn!(
+                error_code = "OIDC_IDP_ERROR",
+                oidc_error = %safe_code,
+                "Callback OIDC refusé par l'IdP"
+            );
             return Err(HttpApiError::unauthorized(
                 "Authentification SSO refusée par le fournisseur d'identité.",
             ));
@@ -390,11 +394,15 @@ impl OidcAuthenticator {
         // `token_endpoint` (empêche la fuite du code/client_secret lors d'une attaque mix-up).
         if let Some(callback_iss) = params.get("iss") {
             if callback_iss != &discovery.issuer {
-                tracing::warn!("Callback OIDC rejeté : paramètre iss discordant (RFC 9207)");
+                tracing::warn!(
+                    error_code = "OIDC_ISS_MISMATCH",
+                    "Callback OIDC rejeté : paramètre iss discordant (RFC 9207)"
+                );
                 return Err(HttpApiError::unauthorized("Paramètre iss OIDC discordant."));
             }
         } else if discovery.authorization_response_iss_parameter_supported == Some(true) {
             tracing::warn!(
+                error_code = "OIDC_ISS_MISSING",
                 "Callback OIDC rejeté : paramètre iss manquant alors que l'IdP le déclare supporté (RFC 9207)"
             );
             return Err(HttpApiError::unauthorized("Paramètre iss OIDC manquant."));
@@ -508,7 +516,11 @@ impl OidcAuthenticator {
                 .iter()
                 .any(|allowed| roles.contains(allowed))
         {
-            tracing::warn!(subject = %sub, "Accès OIDC refusé : aucun rôle autorisé présent");
+            tracing::warn!(
+                error_code = "OIDC_ROLE_FORBIDDEN",
+                subject = %sub,
+                "Accès OIDC refusé : aucun rôle autorisé présent"
+            );
             return Err(HttpApiError::forbidden(
                 "Accès refusé : rôle requis absent du jeton OIDC.",
             ));
@@ -519,7 +531,11 @@ impl OidcAuthenticator {
             let email_allowed = email_for_allowlist
                 .is_some_and(|em| self.config.allowed_subjects.iter().any(|s| s == em));
             if !sub_allowed && !email_allowed {
-                tracing::warn!(subject = %sub, "Accès OIDC refusé : sujet absent de allowed_subjects");
+                tracing::warn!(
+                    error_code = "OIDC_SUBJECT_FORBIDDEN",
+                    subject = %sub,
+                    "Accès OIDC refusé : sujet absent de allowed_subjects"
+                );
                 return Err(HttpApiError::forbidden(
                     "Accès refusé : identité absente de la liste blanche OIDC.",
                 ));

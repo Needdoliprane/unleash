@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod persist_sync_loop;
 mod shutdown_status;
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use serde_json::json;
@@ -17,9 +18,13 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use unleash_daemon::{DaemonConfig, DaemonStartOutcome, StoreOverrides, UnleashDaemon};
 use unleash_store::persist_sync::{
-    DEFAULT_RETAINED_GENERATIONS, HydrationOutcome, LocalDataFingerprint,
-    hydrate_from_persist_root, local_data_fingerprint, sync_live_snapshot,
+    DEFAULT_RETAINED_GENERATIONS, DEFAULT_WRITER_LOCK_TIMEOUT, HydrationOutcome,
+    LocalDataFingerprint, PersistWriterLock, acquire_persist_writer_lock,
+    hydrate_from_persist_root, hydrate_from_persist_root_holding_lock, local_data_fingerprint,
+    sync_live_snapshot,
 };
+
+use crate::persist_sync_loop::{PersistSyncRetryState, SyncLogAction};
 
 #[derive(Debug, Parser)]
 #[command(name = "unleashd", version, about = "OVPT Unleash user daemon")]
@@ -217,6 +222,69 @@ async fn main() -> ExitCode {
         attach = args.attach,
         "Démarrage du daemon OVPT Unleash"
     );
+
+    // Mandat 193 §1.C : lorsque `--persist-sync-dir` est actif, acquérir le verrou exclusif
+    // `.writer.lock` AVANT d'ouvrir SQLite RW (sérialise tout pod sortant en `final_sync`) et
+    // rafraîchir le ledger local sous verrou si `current` a avancé depuis `init-unleashd-dirs`.
+    let persist_writer_lock = if let Some(ref persist_dir) = args.persist_sync_dir {
+        let pd = persist_dir.clone();
+        let dr = args.data_root.clone();
+        match tokio::task::spawn_blocking(
+            move || -> Result<PersistWriterLock, unleash_store::StoreError> {
+                let lock = acquire_persist_writer_lock(&pd, DEFAULT_WRITER_LOCK_TIMEOUT)?;
+                if let Some(ref data_root) = dr {
+                    let outcome = hydrate_from_persist_root_holding_lock(&pd, data_root, &lock)?;
+                    match outcome {
+                        HydrationOutcome::FreshEmpty => {}
+                        HydrationOutcome::LocalRetained { published_dir } => {
+                            tracing::debug!(
+                                published_dir = %published_dir.display(),
+                                data_root = %data_root.display(),
+                                "Rattrapage sous verrou écrivain : base locale déjà alignée"
+                            );
+                        }
+                        HydrationOutcome::Restored {
+                            source_dir,
+                            source_kind,
+                            db_sha256,
+                        } => {
+                            tracing::info!(
+                                source_dir = %source_dir.display(),
+                                ?source_kind,
+                                db_sha256 = %db_sha256,
+                                data_root = %data_root.display(),
+                                "Base locale réalignée sous verrou écrivain avant ouverture SQLite"
+                            );
+                        }
+                    }
+                }
+                Ok(lock)
+            },
+        )
+        .await
+        {
+            Ok(Ok(lock)) => Some(lock),
+            Ok(Err(err)) => {
+                tracing::error!(
+                    error_code = "PERSIST_WRITER_LOCK_FAILED",
+                    error = %err,
+                    "Impossible d'acquérir le verrou écrivain ou de réaligner la persistance avant démarrage"
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                tracing::error!(
+                    error_code = "PERSIST_WRITER_LOCK_ABORTED",
+                    error = %err,
+                    "Tâche d'acquisition du verrou écrivain interrompue"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let store_overrides = StoreOverrides {
         backups_dir: args.backups_dir.clone(),
         manual_backup_max_count: backup_max_manual_count,
@@ -270,6 +338,7 @@ async fn main() -> ExitCode {
                         .select_packaged_worker(executable.with_file_name("unleash-agent-worker"));
                 }
                 Err(error) => tracing::warn!(
+                    error_code = "DAEMON_EXECUTABLE_PATH_UNREADABLE",
                     %error,
                     "Chemin du binaire unleashd illisible ; aucun worker d'invocation sélectionné, le tour automatique reste sans exécuteur"
                 ),
@@ -279,6 +348,7 @@ async fn main() -> ExitCode {
                     handle.data_root().to_path_buf(),
                     persist_dir,
                     Duration::from_secs(args.persist_sync_interval_secs),
+                    persist_writer_lock,
                 )
             });
             tracing::info!(
@@ -317,6 +387,7 @@ async fn main() -> ExitCode {
         }
         Ok(DaemonStartOutcome::Diagnostic(handle)) => {
             tracing::warn!(
+                error_code = "DAEMON_READ_ONLY_RECOVERY_MODE",
                 socket_path = %handle.socket_path().display(),
                 "Daemon OVPT Unleash démarré en mode diagnostic lecture seule"
             );
@@ -476,16 +547,25 @@ struct PersistSyncGuard {
     task: tokio::task::JoinHandle<()>,
     data_root: PathBuf,
     persist_dir: PathBuf,
+    /// Maintenu vivant jusqu'après l'achèvement de `final_sync` pour sérialiser tout pod successeur.
+    _writer_lock: Option<PersistWriterLock>,
 }
 
 impl PersistSyncGuard {
     async fn stop_and_final_sync(self, mut status: ExitCode) -> ExitCode {
         let _ = self.stop_tx.send(true);
         if let Err(err) = self.task.await {
-            tracing::error!(%err, "Synchronisation périodique interrompue");
+            tracing::error!(
+                error_code = "PERSIST_SYNC_TASK_ABORTED",
+                %err,
+                "Synchronisation périodique interrompue"
+            );
             status = ExitCode::FAILURE;
         }
-        shutdown_status::final_sync(self.data_root, self.persist_dir, status).await
+        let final_exit =
+            shutdown_status::final_sync(self.data_root, self.persist_dir, status).await;
+        drop(self._writer_lock);
+        final_exit
     }
 }
 
@@ -493,12 +573,14 @@ fn spawn_persist_sync_task(
     data_root: PathBuf,
     persist_dir: PathBuf,
     interval: Duration,
+    writer_lock: Option<PersistWriterLock>,
 ) -> PersistSyncGuard {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let loop_data_root = data_root.clone();
     let loop_persist_dir = persist_dir.clone();
     let task = tokio::spawn(async move {
         let mut last_synced_fp = None;
+        let mut retry_state = PersistSyncRetryState::new(interval);
         loop {
             let dr = loop_data_root.clone();
             let pd = loop_persist_dir.clone();
@@ -520,34 +602,71 @@ fn spawn_persist_sync_task(
             })
             .await;
 
-            match step {
+            let next_sleep = match step {
                 Ok(Ok((fp, Some(outcome)))) => {
                     last_synced_fp = fp;
-                    tracing::debug!(
-                        generation = %outcome.generation_name,
-                        db_bytes = outcome.db_bytes,
-                        pruned = outcome.pruned_generations,
-                        "Instantané SQLite périodique synchronisé atomiquement"
-                    );
+                    if let Some(recovery) = retry_state.on_success() {
+                        tracing::info!(
+                            generation = %outcome.generation_name,
+                            prior_failures = recovery.prior_failures,
+                            suppressed_warnings = recovery.suppressed_warnings,
+                            "Synchronisation SQLite périodique rétablie"
+                        );
+                    } else {
+                        tracing::debug!(
+                            generation = %outcome.generation_name,
+                            db_bytes = outcome.db_bytes,
+                            pruned = outcome.pruned_generations,
+                            "Instantané SQLite périodique synchronisé atomiquement"
+                        );
+                    }
+                    retry_state.base_interval()
                 }
                 Ok(Ok((fp, None))) => {
                     if last_synced_fp.is_none() {
                         last_synced_fp = fp;
                     }
+                    retry_state.base_interval()
                 }
                 Ok(Err(err)) => {
-                    tracing::warn!(
-                        %err,
-                        "Échec transitoire de synchronisation SQLite périodique ; nouvelle tentative au cycle suivant"
-                    );
+                    let decision = retry_state.on_error(&err, Instant::now());
+                    match decision.log_action {
+                        SyncLogAction::EmitPermanentError { error_code } => {
+                            tracing::error!(
+                                error_code,
+                                %err,
+                                next_probe_secs = decision.next_delay.as_secs(),
+                                "Synchronisation SQLite périodique bloquée par une divergence structurelle (arrêt des réessais rapides)"
+                            );
+                        }
+                        SyncLogAction::EmitTransientWarn {
+                            error_code,
+                            suppressed_warnings,
+                        } => {
+                            tracing::warn!(
+                                error_code,
+                                %err,
+                                suppressed_warnings,
+                                next_retry_secs = decision.next_delay.as_secs(),
+                                "Échec temporaire de synchronisation SQLite périodique ; reprise différée"
+                            );
+                        }
+                        SyncLogAction::Suppress => {}
+                    }
+                    decision.next_delay
                 }
                 Err(err) => {
-                    tracing::warn!(%err, "Erreur interne de la tâche de synchronisation périodique");
+                    tracing::warn!(
+                        error_code = "PERSIST_SYNC_TASK_PANICKED",
+                        %err,
+                        "Erreur interne de la tâche de synchronisation périodique"
+                    );
+                    retry_state.base_interval()
                 }
-            }
+            };
 
             tokio::select! {
-                () = tokio::time::sleep(interval) => {}
+                () = tokio::time::sleep(next_sleep) => {}
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() {
                         break;
@@ -561,6 +680,7 @@ fn spawn_persist_sync_task(
         task,
         data_root,
         persist_dir,
+        _writer_lock: writer_lock,
     }
 }
 
@@ -605,7 +725,11 @@ async fn wait_and_snapshot(
         match result {
             Ok(Ok(Ok(fp))) => last_fp = fp,
             other => {
-                tracing::error!(?other, "Publication de l'instantané en échec");
+                tracing::error!(
+                    error_code = "SNAPSHOT_PUBLISH_FAILED",
+                    ?other,
+                    "Publication de l'instantané en échec"
+                );
                 if shutdown.is_some() {
                     return ExitCode::FAILURE;
                 }
