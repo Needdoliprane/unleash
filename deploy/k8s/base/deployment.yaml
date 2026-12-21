@@ -44,7 +44,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: init-unleashd-dirs
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           # Least privilege + REQ-CORE-001 + AUD-UNL-003 (A11): prepares local disk-backed emptyDir
           # (/var/lib/unleash, Talos XFS for SQLite WAL), runs fail-closed SQLite hydration from
@@ -98,7 +98,7 @@ spec:
               mountPath: /etc/ovtp-pki
               readOnly: true
         - name: init-unleash-web-secrets
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           # INV-052: stages OIDC client secret in private tmpfs (0400, UID 1000) without ever touching unleash-data.
           command:
@@ -130,7 +130,7 @@ spec:
               mountPath: /run/unleash/secrets
       containers:
         - name: unleashd
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           # INV-032 + REQ-CORE-001 + AUD-UNL-003 (A11): zero TCP port exposed by unleashd; Unix
           # socket 0600 only inside /run/unleash-rdv/rdv; SQLite WAL runs on local XFS
@@ -236,7 +236,7 @@ spec:
               mountPath: /etc/ovtp-pki
               readOnly: true
         - name: unleash-web
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

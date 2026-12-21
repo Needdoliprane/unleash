@@ -451,7 +451,7 @@ class ContainerHardeningTests(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "GITHUB_SHA": "1234567890abcdef1234567890abcdef12345678",
-                    "GITHUB_REPOSITORY": "Needdoliprane/unleash",
+                    "GITHUB_REPOSITORY": "ovpt-production/unleash",
                     "GITHUB_EVENT_NAME": event_name,
                     "GITHUB_REF_NAME": ref_name,
                     "TAG_SUFFIX": tag_suffix,
@@ -478,10 +478,10 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertEqual(kv["dockerhub_image"], "docker.io/dolicorp/unleash")
         self.assertEqual(kv["primary_tag"], "sha-12345678")
         self.assertIn("docker.io/dolicorp/unleash:sha-12345678", kv["tags"])
-        self.assertIn("ghcr.io/needdoliprane/unleash:sha-12345678", kv["tags"])
+        self.assertIn("ghcr.io/ovpt-production/unleash:sha-12345678", kv["tags"])
         self.assertEqual(
             kv["ghcr_tags"],
-            "ghcr.io/needdoliprane/unleash:sha-12345678,ghcr.io/needdoliprane/unleash:dev-12345678",
+            "ghcr.io/ovpt-production/unleash:sha-12345678,ghcr.io/ovpt-production/unleash:dev-12345678",
         )
         self.assertEqual(
             kv["dockerhub_tags"],
@@ -493,7 +493,7 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertEqual(proc_main.returncode, 0, proc_main.stderr)
         self.assertEqual(
             kv_main["ghcr_tags"],
-            "ghcr.io/needdoliprane/unleash:sha-12345678,ghcr.io/needdoliprane/unleash:main-12345678",
+            "ghcr.io/ovpt-production/unleash:sha-12345678,ghcr.io/ovpt-production/unleash:main-12345678",
         )
         self.assertEqual(
             kv_main["dockerhub_tags"],
@@ -561,7 +561,7 @@ class ContainerHardeningTests(unittest.TestCase):
                 summary_path.write_text("", encoding="utf-8")
                 ref_env = {
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "GHCR_IMAGE": "ghcr.io/needdoliprane/unleash",
+                    "GHCR_IMAGE": "ghcr.io/ovpt-production/unleash",
                     "DOCKERHUB_IMAGE": "docker.io/dolicorp/unleash",
                     "PRIMARY_TAG": "sha-12345678",
                     "DIGEST": valid_digest,
@@ -582,7 +582,7 @@ class ContainerHardeningTests(unittest.TestCase):
                     if "=" in line
                 )
                 self.assertEqual(
-                    ref_kv["ghcr_ref"], f"ghcr.io/needdoliprane/unleash:sha-12345678@{valid_digest}"
+                    ref_kv["ghcr_ref"], f"ghcr.io/ovpt-production/unleash:sha-12345678@{valid_digest}"
                 )
                 expected_hub_ref = (
                     f"docker.io/dolicorp/unleash:sha-12345678@{valid_digest}"
@@ -626,7 +626,7 @@ class ContainerHardeningTests(unittest.TestCase):
                 ["bash", "-c", ref_script],
                 env={
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "GHCR_IMAGE": "ghcr.io/needdoliprane/unleash",
+                    "GHCR_IMAGE": "ghcr.io/ovpt-production/unleash",
                     "DOCKERHUB_IMAGE": "docker.io/dolicorp/unleash",
                     "PRIMARY_TAG": "sha-12345678",
                     "DIGEST": "sha256:not-a-valid-digest",

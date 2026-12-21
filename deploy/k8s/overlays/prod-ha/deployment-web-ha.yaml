@@ -53,7 +53,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: init-unleash-web-secrets
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -88,7 +88,7 @@ spec:
               mountPath: /run/unleash/secrets
       containers:
         - name: unleashd
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/unleashd
@@ -187,7 +187,7 @@ spec:
             - name: tmp-unleashd
               mountPath: /tmp
         - name: unleash-web
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

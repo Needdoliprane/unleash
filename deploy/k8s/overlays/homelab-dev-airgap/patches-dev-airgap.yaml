@@ -38,7 +38,7 @@ spec:
               chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
               find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +
         - name: init-unleashd-llm-tls
-          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           # INV-052 + ADR-28 : copie l'identité mTLS client (`ovtp-local-llm-client-tls`) dans un
           # tmpfs RAM privé en fichiers réguliers mode `0400` (UID 1000) montés UNIQUEMENT dans `unleashd`.

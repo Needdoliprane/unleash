@@ -33,7 +33,7 @@ edition = "2024"
 rust-version = "1.94.1"
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/Needdoliprane/unleash"
+repository = "https://github.com/ovpt-production/unleash"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

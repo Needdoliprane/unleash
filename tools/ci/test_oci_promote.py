@@ -24,7 +24,7 @@ DIGEST_F_OTHER = "sha256:" + ("9" * 64)
 DIGEST_M = "sha256:" + ("2" * 64)
 DIGEST_M_OTHER = "sha256:" + ("8" * 64)
 DIGEST_ATT = "sha256:" + ("3" * 64)
-STAGING_REPO = "ghcr.io/needdoliprane/unleash"
+STAGING_REPO = "ghcr.io/ovpt-production/unleash"
 
 
 def _make_index_doc(
@@ -85,7 +85,7 @@ def _make_att_doc(
 def _make_provenance_doc(
     *,
     sha: str = SHA_GOOD,
-    repo: str = "Needdoliprane/unleash",
+    repo: str = "ovpt-production/unleash",
 ) -> dict[str, Any]:
     return {
         "linux/amd64": {
@@ -220,7 +220,7 @@ class OciPromoteAstra120Tests(unittest.TestCase):
                     STAGING_REPO,
                     DIGEST_F,
                     SHA_GOOD,
-                    expected_repo="Needdoliprane/unleash",
+                    expected_repo="ovpt-production/unleash",
                 )
                 self.assertEqual(staged.index_digest, DIGEST_F)
                 self.assertEqual(staged.manifest_digest, DIGEST_M)

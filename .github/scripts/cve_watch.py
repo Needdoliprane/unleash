@@ -2075,7 +2075,7 @@ def build_sarif(findings: list[Finding]) -> dict[str, Any]:
                     "driver": {
                         "name": "CVE-Watch",
                         "version": "1.0.0",
-                        "informationUri": "https://github.com/Needdoliprane",
+                        "informationUri": "https://github.com/ovpt-production",
                         "rules": list(rules.values()),
                     }
                 },
