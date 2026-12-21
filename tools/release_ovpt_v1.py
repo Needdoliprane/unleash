@@ -708,17 +708,38 @@ def sign_oci_images(
                     raise RuntimeError(
                         f"cosign generate-key-pair failed: {(gen_proc.stderr or gen_proc.stdout).strip()[:300]}"
                     )
-                sig_out = td_path / "SHA256SUMS.sig"
+                signing_cfg = td_path / "signing-config.json"
+                cfg_proc = run_fn(
+                    [
+                        str(cosign_bin),
+                        "signing-config",
+                        "create",
+                        "--out",
+                        str(signing_cfg),
+                    ],
+                    cwd=str(td_path),
+                    env=key_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if cfg_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"cosign signing-config create failed: {(cfg_proc.stderr or cfg_proc.stdout).strip()[:300]}"
+                    )
+                bundle_out = td_path / "SHA256SUMS.sigstore.json"
                 sign_proc = run_fn(
                     [
                         str(cosign_bin),
                         "sign-blob",
                         "--yes",
-                        "--tlog-upload=false",
+                        "--signing-config",
+                        str(signing_cfg),
                         "--key",
                         str(td_path / "cosign.key"),
-                        "--output-signature",
-                        str(sig_out),
+                        "--bundle",
+                        str(bundle_out),
                         str(sha256sums_path),
                     ],
                     env=key_env,
@@ -738,8 +759,8 @@ def sign_oci_images(
                         "--insecure-ignore-tlog=true",
                         "--key",
                         str(td_path / "cosign.pub"),
-                        "--signature",
-                        str(sig_out),
+                        "--bundle",
+                        str(bundle_out),
                         str(sha256sums_path),
                     ],
                     env=key_env,
