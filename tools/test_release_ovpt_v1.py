@@ -514,8 +514,9 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             self.assertEqual(dry_res["status"], "PASS")
             self.assertFalse(dry_res["registry_mutated"])
             self.assertTrue(dry_res["offline_blob_roundtrip_verified"])
-            self.assertTrue(any("sign-blob" in c for c in calls))
-            self.assertTrue(any("verify-blob" in c for c in calls))
+            self.assertTrue(any("signing-config" in c for c in calls))
+            self.assertTrue(any("sign-blob" in c and "--bundle" in c for c in calls))
+            self.assertTrue(any("verify-blob" in c and "--bundle" in c for c in calls))
             self.assertFalse(any("sign" in c for c in calls))
 
             calls.clear()

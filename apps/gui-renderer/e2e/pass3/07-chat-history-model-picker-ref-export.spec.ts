@@ -111,9 +111,9 @@ test.describe("Pass 3 — Chat : Historique, Modèle, Référence @ & Export", (
       await expect
         .poll(
           async () => {
-            const msgs = page.locator(
-              '[data-testid^="chat-message-assistant"], .chat-message--assistant',
-            );
+            const msgs = page
+              .getByRole("article")
+              .filter({ has: page.locator("strong", { hasText: /^Assistant$/ }) });
             const cnt = await msgs.count();
             if (cnt === 0) return "";
             return (
