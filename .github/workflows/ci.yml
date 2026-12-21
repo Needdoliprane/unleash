@@ -70,7 +70,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04]
+        # CLD-066 covers CVE-Watch PRs and their integration on dev.
+        os: >-
+          ${{ fromJSON((github.ref == 'refs/heads/dev' || github.head_ref == 'sec/cve-watch' ||
+              startsWith(github.head_ref, 'fix/cve-watch-')) && '["ubuntu-24.04"]' || '["macos-latest","ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -118,7 +121,12 @@ jobs:
         run: |
           set -o pipefail
           unset UNLEASH_LIVE_TESTS
-          cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker
+          df -h .
+          cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker || {
+            status=$?
+            echo "::error::Compilation des binaires de fixture en échec (code $status)"
+            exit "$status"
+          }
           cargo test --workspace --all-features --locked --no-fail-fast -- --ignored --test-threads=2 \
             --skip live_ --skip local_ollama_e2e_ \
             --skip t_f002_mysql_ --skip t_lot5_aiguard_bin_ --skip t_aiguard_live_cross_ \
@@ -141,7 +149,13 @@ jobs:
             --skip c5_eof_tracker_fixture \
             --skip listener_fixture_child \
             --skip connection_fixture_child \
-            --skip ownership_listener_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"
+            --skip ownership_listener_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log" || {
+              status=$?
+              echo "::error::Exécution des tests de fixture en échec (code $status)"
+              # Seuls les noms des tests Rust sont admis dans les annotations.
+              awk '/^test [a-zA-Z0-9_]+(::[a-zA-Z0-9_]+)* \.\.\. FAILED$/ { print "::error::" $2 }' "$RUNNER_TEMP/fixture-tests.log"
+              exit "$status"
+            }
           ran=$(grep -Ec '^test .* \.\.\. .*(ok|FAILED)' "$RUNNER_TEMP/fixture-tests.log" || :)
           echo "tests à binaires de fixture exécutés : $ran"
           if [ "$ran" -lt 1 ]; then
