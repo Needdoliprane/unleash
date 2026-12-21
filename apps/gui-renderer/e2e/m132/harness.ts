@@ -137,6 +137,7 @@ export function loadLocalDevEnvSecrets(): Record<string, string> {
   const envPaths = [
     "/Volumes/personal_folder/Unleash/.env",
     "/Volumes/personal_folder/ai-guard/.env",
+    "/Volumes/personal_folder/ovtp-ops/.env",
   ];
   const out: Record<string, string> = {};
   for (const p of envPaths) {

@@ -154,6 +154,8 @@ test.describe("Pass 3 — Chaos K8s Réel & Mutex ovtp-local-llm (dev-airgap)", 
         "Restauration complète ovtp-local-llm (3/3 Ready)",
       );
     } else {
+      // Laisser la synchronisation SQLite périodique (3s) publier au moins une génération NFS avant kill.
+      await page.waitForTimeout(5_000);
       // Redémarrage réel du pod unleash (dev-cloud, qa-cloud, qa-airgap) -> reprise SQLite mono-écrivain sans perte
       const oldPod = getUnleashPodName(profile);
       const newPod = waitForPodRestartAndReady(profile, oldPod);
