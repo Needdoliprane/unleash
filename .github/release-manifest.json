@@ -2,7 +2,7 @@
   "schema": "ovpt.release.v1",
   "product_name": "OVPT Unleash",
   "slug": "unleash",
-  "github_repository": "Needdoliprane/unleash",
+  "github_repository": "ovpt-production/unleash",
   "visibility": "public",
   "license": "Apache-2.0",
   "profiles": [
@@ -24,8 +24,8 @@
     {
       "service": "unleash-ghcr",
       "registry": "ghcr",
-      "repository": "needdoliprane/unleash",
-      "url": "https://github.com/Needdoliprane/unleash/pkgs/container/unleash",
+      "repository": "ovpt-production/unleash",
+      "url": "https://github.com/ovpt-production/unleash/pkgs/container/unleash",
       "platforms": [
         "linux/amd64"
       ],

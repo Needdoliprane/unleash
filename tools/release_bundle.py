@@ -67,7 +67,7 @@ LINUX_DEB_DEPENDS = (
     "libc6, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
     "libayatana-appindicator3-1, librsvg2-2, libssl3t64 | libssl3"
 )
-REPOSITORY_URL = "https://github.com/Needdoliprane/unleash"
+REPOSITORY_URL = "https://github.com/ovpt-production/unleash"
 
 
 def validate_tag(tag: str) -> str:

@@ -25,7 +25,7 @@ patches:
   - path: patches-qa.yaml
 
 images:
-  - name: ghcr.io/needdoliprane/unleash
+  - name: ghcr.io/ovpt-production/unleash
     # Exact immutable linux/amd64 OCI index digest qualified on K8s DEV (F_m169, Debian 13 Trixie, no git, SBOM + SLSA v1 mode=max, 0C/0H/0M/0L Docker Scout on exact manifest M, single-build ASTRA-120 CI run 50848428363, Mandat 169 Pass 4).
     # Public Docker Hub repo `docker.io/dolicorp/unleash` (zero imagePullSecret required).
     # Satisfies ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.

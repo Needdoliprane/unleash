@@ -100,7 +100,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         self.assertEqual(manifest["schema"], "ovpt.release.v1")
         self.assertEqual(manifest["product_name"], "OVPT Unleash")
         self.assertEqual(manifest["slug"], "unleash")
-        self.assertEqual(manifest["github_repository"], "Needdoliprane/unleash")
+        self.assertEqual(manifest["github_repository"], "ovpt-production/unleash")
         self.assertEqual(manifest["visibility"], "public")
         self.assertEqual(manifest["license"], "Apache-2.0")
         self.assertEqual(
@@ -123,10 +123,10 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         self.assertFalse(images["unleash-dockerhub"]["optional"])
 
         self.assertEqual(images["unleash-ghcr"]["registry"], "ghcr")
-        self.assertEqual(images["unleash-ghcr"]["repository"], "needdoliprane/unleash")
+        self.assertEqual(images["unleash-ghcr"]["repository"], "ovpt-production/unleash")
         self.assertEqual(
             images["unleash-ghcr"]["url"],
-            "https://github.com/Needdoliprane/unleash/pkgs/container/unleash",
+            "https://github.com/ovpt-production/unleash/pkgs/container/unleash",
         )
         self.assertEqual(images["unleash-ghcr"]["platforms"], ["linux/amd64"])
         self.assertFalse(images["unleash-ghcr"]["optional"])
@@ -280,7 +280,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                     "--prerelease",
                     "auto",
                     "--ci-run-url",
-                    "https://github.com/Needdoliprane/unleash/actions/runs/123456",
+                    "https://github.com/ovpt-production/unleash/actions/runs/123456",
                     "--repo-dir",
                     str(repo),
                     "--images-digests",
@@ -311,7 +311,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             self.assertIn("# OVPT Unleash — `v26.12.20.0-rc.0`", md)
             self.assertIn("`Autonome` · `OVPT Cloud (Proxy AI-Guard)` · `OVPT Airgap (Nemotron)`", md)
             self.assertIn("https://hub.docker.com/r/dolicorp/unleash", md)
-            self.assertIn("https://github.com/Needdoliprane/unleash/pkgs/container/unleash", md)
+            self.assertIn("https://github.com/ovpt-production/unleash/pkgs/container/unleash", md)
             self.assertIn(digest, md)
             self.assertIn("ovpt-unleash-v26.12.20.0-rc.0-linux-x86_64.tar.gz", md)
             self.assertIn("ovpt-unleash_26.12.20.0~rc.0_amd64.deb", md)
@@ -321,7 +321,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             self.assertIn(f"`sbom-images-{tag}.tar.gz`", md)
             self.assertIn(f"`third-party-licenses-{tag}.txt`", md)
             self.assertIn("`SHA256SUMS.txt`", md)
-            self.assertIn("gh attestation verify SHA256SUMS.txt -R Needdoliprane/unleash", md)
+            self.assertIn("gh attestation verify SHA256SUMS.txt -R ovpt-production/unleash", md)
             self.assertIn("crates/unleash-store/src/schema.sql", md)
             self.assertIn("deploy/k8s/deployment.yaml", md)
 
@@ -475,7 +475,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         digests = {
             "unleash-ghcr": {
                 "registry": "ghcr",
-                "repository": "needdoliprane/unleash",
+                "repository": "ovpt-production/unleash",
                 "digest": digest,
             },
             "unleash-dockerhub": {
@@ -506,7 +506,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                 docker_config=td,
                 dockerhub_enabled=True,
                 dry_run=True,
-                github_repository="Needdoliprane/unleash",
+                github_repository="ovpt-production/unleash",
                 sha256sums_path=sums,
                 verify_binary_hash=False,
                 run_fn=fake_run,
@@ -526,7 +526,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                 docker_config=td,
                 dockerhub_enabled=True,
                 dry_run=False,
-                github_repository="Needdoliprane/unleash",
+                github_repository="ovpt-production/unleash",
                 verify_binary_hash=False,
                 run_fn=fake_run,
             )
@@ -534,7 +534,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             self.assertEqual(live_res["mode"], "keyless_oidc")
             self.assertTrue(live_res["registry_mutated"])
             self.assertEqual(len(live_res["targets"]), 2)
-            self.assertTrue(any("sign" in c and f"ghcr.io/needdoliprane/unleash@{digest}" in c for c in calls))
+            self.assertTrue(any("sign" in c and f"ghcr.io/ovpt-production/unleash@{digest}" in c for c in calls))
             self.assertTrue(any("verify" in c and "--certificate-oidc-issuer" in c for c in calls))
 
     def test_resolve_oci_digests_strict_live_and_dry_run_ancestor_fallback(self) -> None:
@@ -548,7 +548,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
 
         def inspect_raw_ancestor_only(ref: str, _auth: str | None) -> bytes | None:
             if ref in (
-                f"docker://ghcr.io/needdoliprane/unleash:sha-{ancestor_sha[:8]}",
+                f"docker://ghcr.io/ovpt-production/unleash:sha-{ancestor_sha[:8]}",
                 f"docker://docker.io/dolicorp/unleash:sha-{ancestor_sha[:8]}",
             ):
                 return raw_index
@@ -636,7 +636,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
         digests = {
             "unleash-ghcr": {
                 "registry": "ghcr",
-                "repository": "needdoliprane/unleash",
+                "repository": "ovpt-production/unleash",
                 "digest": expected_digest,
             },
             "unleash-dockerhub": {
@@ -677,7 +677,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
 
             # Conflict with different digest fails closed.
             conflict_raw = _make_fake_oci_index("sha256:" + ("f" * 64))
-            registry_state["docker://ghcr.io/needdoliprane/unleash:v1.0.0"] = conflict_raw
+            registry_state["docker://ghcr.io/ovpt-production/unleash:v1.0.0"] = conflict_raw
             with self.assertRaisesRegex(RuntimeError, "conflict"):
                 helper.retag_oci_images(
                     digests,
@@ -773,7 +773,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             trivy_clean,
             gate_rc=0,
             digest="sha256:" + ("a" * 64),
-            target_ref="ghcr.io/needdoliprane/unleash@sha256:" + ("a" * 64),
+            target_ref="ghcr.io/ovpt-production/unleash@sha256:" + ("a" * 64),
         )
         self.assertEqual(t_ok["gate"], "PASS")
 
@@ -797,7 +797,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             trivy_bad,
             gate_rc=1,
             digest="sha256:" + ("a" * 64),
-            target_ref="ghcr.io/needdoliprane/unleash@sha256:" + ("a" * 64),
+            target_ref="ghcr.io/ovpt-production/unleash@sha256:" + ("a" * 64),
         )
         self.assertEqual(t_fail["gate"], "FAIL")
         self.assertEqual(t_fail["critical"], 1)

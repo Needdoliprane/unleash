@@ -37,7 +37,7 @@ patches:
   - path: patches-qa-airgap.yaml
 
 images:
-  - name: ghcr.io/needdoliprane/unleash
+  - name: ghcr.io/ovpt-production/unleash
     # Digest OCI immuable linux/amd64 épinglé (F_m169, mono-build ASTRA-120 run 50848428363, 0C/0H/0M/0L, M169 Pass 4).
     # Dépôt Docker Hub public `docker.io/dolicorp/unleash` (zéro imagePullSecret requis en QA).
     newName: docker.io/dolicorp/unleash
