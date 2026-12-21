@@ -16,7 +16,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -51,12 +51,31 @@ def _run_git(args: list[str], cwd: Path) -> str:
         check=False,
     )
     if proc.returncode != 0:
-        return ""
+        raise SystemExit(f"git {args[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout.strip()
 
 
+def _valid_calver(tag: str) -> bool:
+    if not VALID_RELEASE_TAG_RE.fullmatch(tag):
+        return False
+    yy, mm, dd, _ = tag[1:].split(".", 3)
+    try:
+        date(2000 + int(yy), int(mm), int(dd))
+    except ValueError:
+        return False
+    return True
+
+
 def _is_known_previous_tag(cand: str) -> bool:
-    return bool(CALVER_TAG_RE.match(cand) or LEGACY_SEMVER_TAG_RE.match(cand))
+    return _valid_calver(cand) or bool(LEGACY_SEMVER_TAG_RE.fullmatch(cand))
+
+
+def _key(value: str) -> tuple[int, ...]:
+    core, _, suffix = value[1:].partition("-")
+    parts = tuple(map(int, core.split(".")))
+    rc = re.fullmatch(r"rc[.]([0-9]+)", suffix)
+    return (*parts, int(not suffix), int(rc[1]) if rc else -1)
+
 
 
 def _detect_previous_tag(tag: str, commit_sha: str, repo_dir: Path) -> str:
@@ -64,11 +83,12 @@ def _detect_previous_tag(tag: str, commit_sha: str, repo_dir: Path) -> str:
         ["tag", "--merged", commit_sha, "--sort=-v:refname", "v*"],
         repo_dir,
     )
-    for line in out.splitlines():
-        cand = line.strip()
-        if cand and cand != tag and _is_known_previous_tag(cand):
-            return cand
-    return ""
+    target = _key(tag)
+    candidates = [s.strip() for s in out.splitlines() if s.strip()]
+    earlier = [s for s in candidates if _valid_calver(s) and _key(s) < target]
+    if earlier:
+        return max(earlier, key=_key)
+    return next((s for s in candidates if LEGACY_SEMVER_TAG_RE.fullmatch(s)), "")
 
 
 def _collect_commits(
@@ -139,20 +159,26 @@ def _detect_migrations(
     if not globs:
         return []
     if prev_tag:
-        raw = _run_git(["diff", "--name-status", f"{prev_tag}..{commit_sha}"], repo_dir)
+        raw = _run_git(
+            ["diff", "--no-renames", "--name-status", "-z", f"{prev_tag}..{commit_sha}"],
+            repo_dir,
+        )
+        fields = raw.split("\0")[:-1]
+        entries = zip(fields[::2], fields[1::2])
     else:
-        raw = _run_git(["ls-files"], repo_dir)
+        raw = _run_git(["ls-tree", "-r", "--name-only", "-z", commit_sha], repo_dir)
+        entries = (("", name) for name in raw.split("\0")[:-1])
+
     changed: list[str] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split("\t")
-        path_str = parts[-1]
-        status = parts[0] if len(parts) > 1 else "A"
-        p = Path(path_str)
-        if any(p.match(g) or path_str.startswith(g.rstrip("/*") + "/") for g in globs):
-            changed.append(f"{status} `{path_str}`" if prev_tag else f"`{path_str}`")
+    for status, name in entries:
+        # Match paths from the repository root, not matching suffixes in examples.
+        path = Path("/") / name
+        if any(
+            path.match("/" + pattern)
+            or (pattern.endswith("/**") and name.startswith(pattern[:-2]))
+            for pattern in globs
+        ):
+            changed.append(f"{status} `{name}`" if status else f"`{name}`")
     return sorted(set(changed))
 
 
@@ -224,12 +250,12 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         )
 
     tag = args.tag.strip()
-    if not VALID_RELEASE_TAG_RE.match(tag):
+    if not _valid_calver(tag):
         raise SystemExit(
             f"Tag CalVer invalide (attendu vYY.MM.DD.FIX, ex. v26.12.19.0) : {tag!r}"
         )
 
-    commit_sha = args.commit_sha or _run_git(["rev-parse", "HEAD"], repo_dir) or "0000000000000000000000000000000000000000"
+    commit_sha = args.commit_sha or _run_git(["rev-parse", "HEAD"], repo_dir)
     short_sha = commit_sha[:8]
     if args.previous_tag is not None:
         prev_tag = args.previous_tag.strip()
@@ -239,6 +265,8 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             )
     else:
         prev_tag = _detect_previous_tag(tag, commit_sha, repo_dir)
+    if prev_tag and _valid_calver(prev_tag) and _key(prev_tag) >= _key(tag):
+        raise SystemExit("Tag précédent non antérieur à la version à publier")
     released_at = args.released_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     prerelease = args.prerelease == "true" or (args.prerelease == "auto" and "-" in tag)
 
@@ -331,6 +359,8 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     commits = _collect_commits(prev_tag, commit_sha, repo_dir)
     migrations = _detect_migrations(prev_tag, commit_sha, migrations_globs, repo_dir)
 
+    revision_range = f"{prev_tag}..{commit_sha}" if prev_tag else commit_sha
+    history_count = int(_run_git(["rev-list", "--no-merges", "--count", revision_range], repo_dir))
     canal = "Pre-release" if prerelease else "Stable"
     diff_link = (
         f"[diff `{prev_tag}...{tag}`](https://github.com/{gh_repo}/compare/{prev_tag}...{tag})"
@@ -350,6 +380,12 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         )
     lines.extend(["", "---", "", "## 1. Nouveautés & Changements", ""])
 
+    if history_count > 250:
+        lines.extend([
+            f"> Historique partiel : 250 sur {history_count} commits hors fusions. "
+            f"{history_count - 250} non détaillé(s). Consulter la plage Git complète avant reprise.",
+            "",
+        ])
     any_commits = False
     for key, heading in SECTION_ORDER:
         items = commits.get(key, [])

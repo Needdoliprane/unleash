@@ -28,7 +28,7 @@ ignore = [
   # `allow` borne cet ignore à la seule crate `cookie` dont le parent direct est `webdriver` 0.54.0 ;
   # `expiry` fait repasser l'avis en erreur si l'ignore n'a pas été réévalué à cette date.
   { id = "RUSTSEC-2026-0594", allow = ["webdriver@0.54.0"], expiry = "2027-02-28", reason = "cookie 0.16.2 n'a pas de version corrigée et son unique parent webdriver 0.54.0 (dernière version publiée) l'exige sans l'appeler : la seule fonction touchée, PrivateJar, n'y est pas compilée ; Unleash ne dépend pas de cookie et ne forke jamais sans exec. Exposition nulle. Propriétaire de la réévaluation : ROOT, pilotage du goal g0003-m2 ; à l'échéance, monter si un correctif amont existe, sinon renouveler motivé ou remplacer l'adaptateur." },
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 (avis informatif unmaintained sans CVE ni correctif amont) est requis par ts-rs 12.0.1 (chrono-impl) et le formatage RFC 3339 d'unleash-protocol/unleash-store ; réévaluation prévue lors du support jiff/time par ts-rs." },
+  { id = "RUSTSEC-2026-0543", expiry = "2027-06-30", reason = "chrono 0.4.45 (avis informatif unmaintained sans CVE ni correctif amont) est requis par ts-rs 12.0.1 (chrono-impl) et le formatage RFC 3339 d'unleash-protocol/unleash-store ; réévaluation prévue lors du support jiff/time par ts-rs." },
 ]
 
 [licenses]

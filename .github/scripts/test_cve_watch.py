@@ -340,6 +340,36 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
         tags = ["sha256-abc.att", "sha256-abc.sig", "dev-12345678", "main-87654321", "v1.0.1", "v1.0.2"]
         self.assertEqual(cw.select_best_tag(tags, ["main-", "v"]), "main-87654321")
         self.assertEqual(cw.select_best_tag(tags, ["v", "main-"]), "v1.0.2")
+        calver_tags = ["v1.0.2", "v26.12.20.0", "v26.12.20.1", "v26.12.21.0"]
+        self.assertEqual(cw.select_best_tag(calver_tags, ["v"]), "v26.12.21.0")
+
+    def test_cld_065_pinned_tools_have_binary_sha256_and_reject_tampered_cache(self) -> None:
+        for name, spec in cw.PINNED_TOOLS.items():
+            self.assertRegex(spec["sha256"], r"^[0-9a-f]{64}$", name)
+            self.assertRegex(spec["binary_sha256"], r"^[0-9a-f]{64}$", name)
+        with tempfile.TemporaryDirectory() as td:
+            tools_dir = Path(td)
+            bin_dir = tools_dir / "bin"
+            bin_dir.mkdir(parents=True)
+            tampered = bin_dir / "pnpm"
+            tampered.write_bytes(b"#!/bin/sh\necho poisoned\n")
+            tampered.chmod(0o755)
+            # Forged matching archive stamp must NOT bypass binary hash verification.
+            (bin_dir / ".pnpm.sha256").write_text(cw.PINNED_TOOLS["pnpm"]["sha256"] + "\n")
+            called = {"dl": 0}
+            orig_run = cw.run_cmd
+
+            def fake_run(cmd, **_kwargs):
+                called["dl"] += 1
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="offline test")
+
+            cw.run_cmd = fake_run  # type: ignore[assignment]
+            try:
+                with self.assertRaises(RuntimeError):
+                    cw.ensure_pinned_tool("pnpm", tools_dir)
+                self.assertEqual(called["dl"], 1, "tampered cached binary must trigger fail-closed re-download")
+            finally:
+                cw.run_cmd = orig_run  # type: ignore[assignment]
 
     def test_validate_catches_bad_workflow_and_accepts_good_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
