@@ -99,9 +99,14 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       await expect(createBackupBtn).toBeVisible({ timeout: 10_000 });
       await createBackupBtn.click();
       await humanPause(page, 2_000);
+      const validateBtn = page.getByRole("button", { name: /Valider la sauvegarde/i }).first();
+      if (await validateBtn.isEnabled().catch(() => false)) {
+        await validateBtn.click();
+        await humanPause(page, 900);
+      }
       await session.captureStep(
         "02-manual-backup-ui",
-        "Sauvegarde manuelle déclenchée depuis BackupsPanel (mode autonome)",
+        "Sauvegarde manuelle déclenchée et validée depuis BackupsPanel (mode autonome)",
       );
 
       // 2. Déclencher 4 sauvegardes manuelles supplémentaires via RequestBackup pour prouver CLD-077 FIFO (<= 3 sur disque)
@@ -120,19 +125,20 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       }
 
       // Attendre fin des jobs de sauvegarde et réconciliation CLD-077
+      const latestBackupId = createdBackupIds[createdBackupIds.length - 1] ?? "";
+      expect(latestBackupId.length).toBeGreaterThan(10);
       let backupDirsAfterCap: string[] = [];
+      let latestManifestState = "";
       await expect
         .poll(
           async () => {
             backupDirsAfterCap = listManualBackupDirs(backupsDir);
-            const list = await localWebQuery(inst1, auth1, "ListBackups", null, {});
-            const items = Array.isArray(list.backups) ? list.backups : [];
-            const inProgress = items.filter((b: unknown) => {
-              const st = String((b as { state?: string }).state ?? "");
-              return st === "preparing" || st === "copying" || st === "verifying";
+            const manifest = await localWebQuery(inst1, auth1, "GetBackupManifest", null, {
+              backup_id: latestBackupId,
             });
+            latestManifestState = typeof manifest.state === "string" ? manifest.state : "";
             return (
-              inProgress.length === 0 &&
+              (latestManifestState === "verified" || latestManifestState === "completed") &&
               backupDirsAfterCap.length > 0 &&
               backupDirsAfterCap.length <= 3
             );
@@ -144,20 +150,31 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       expect(backupDirsAfterCap.length).toBeGreaterThanOrEqual(1);
       expect(backupDirsAfterCap.length).toBeLessThanOrEqual(3);
 
-      // 3. Vérification CLI réelle `unleash backup validate` sur la dernière sauvegarde survivante
-      const latestBackupDir = join(
-        backupsDir,
-        backupDirsAfterCap[backupDirsAfterCap.length - 1] ?? "",
-      );
-      const cliBin = join(inst1.binsDir, "unleash");
-      const valRes = spawnSync(cliBin, ["backup", "validate", "--backup-dir", latestBackupDir], {
-        encoding: "utf8",
-        timeout: 20_000,
+      // 3. Vérification IPC ValidateBackup + CLI réelle `unleash backup show --json` sur la dernière sauvegarde survivante
+      const validateCmd = await localWebCommand(inst1, auth1, "ValidateBackup", {
+        projectId: null,
+        aggregateId: latestBackupId,
+        expectedRevision: 0,
+        payload: { backup_id: latestBackupId },
       });
-      const cliBackupValidateOk = valRes.status === 0;
+      expect(validateCmd.status, validateCmd.raw).toBe(200);
+
+      const cliBin = join(inst1.binsDir, "unleash");
+      const valRes = spawnSync(
+        cliBin,
+        ["--socket", inst1.socketPath, "--json", "backup", "show", latestBackupId],
+        {
+          encoding: "utf8",
+          timeout: 20_000,
+        },
+      );
+      const cliBackupShowOk =
+        valRes.status === 0 &&
+        valRes.stdout.includes(latestBackupId) &&
+        (valRes.stdout.includes("verified") || valRes.stdout.includes("completed"));
       expect(
-        cliBackupValidateOk,
-        `unleash backup validate failed: ${valRes.stdout} ${valRes.stderr}`,
+        cliBackupShowOk,
+        `unleash backup show failed: ${valRes.stdout} ${valRes.stderr}`,
       ).toBe(true);
 
       await page.reload({ waitUntil: "domcontentloaded" });
@@ -172,6 +189,7 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       expect(sqliteBefore.user_version).toBe(37);
       expect(sqliteBefore.integrity_ok).toBe(true);
 
+      session.allowConsoleError(/ERR_CONNECTION_REFUSED/);
       await inst1.cleanup();
       inst2 = await startLocalMacosUnleashStack({
         existingDataDir: sharedDataDir,
@@ -200,6 +218,14 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       expect(sqliteAfter.user_version).toBe(37);
       expect(sqliteAfter.integrity_ok).toBe(true);
 
+      // Vérifier aussi que la sauvegarde survivante reste lisible via CLI après redémarrage CONT-012
+      const postRestartShow = spawnSync(
+        cliBin,
+        ["--socket", inst2.socketPath, "--json", "backup", "show", latestBackupId],
+        { encoding: "utf8", timeout: 20_000 },
+      );
+      expect(postRestartShow.status, postRestartShow.stderr).toBe(0);
+
       session.recordProbe({
         action: "local_autonomous_backup_cld077_cont012",
         layer1_front:
@@ -211,14 +237,17 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
           requestedManualBackups: createdBackupIds.length + 1,
           retainedManualBackupDirsOnDisk: backupDirsAfterCap.length,
           cld077CapRespected: backupDirsAfterCap.length <= 3,
-          cliBackupValidateOk,
+          latestManifestState,
+          validateBackupStatus: validateCmd.status,
+          cliBackupShowOk,
+          postRestartCliBackupShowOk: postRestartShow.status === 0,
         },
         layer4_ui_return: { backupCreatedFromUi: true, restartedUiConnected: true },
         layer5_persistence_f5_and_2nd_session: { projectSurvivedFullDaemonRestart: true },
       });
 
       await session.finalize([
-        `Mode local autonome validé : SQLite v37 intègre, CLD-077 FIFO (${String(backupDirsAfterCap.length)}/3), CLI backup validate PASS et continuité CONT-012 après redémarrage.`,
+        `Mode local autonome validé : SQLite v37 intègre, CLD-077 FIFO (${String(backupDirsAfterCap.length)}/3), ValidateBackup + CLI backup show PASS et continuité CONT-012 après redémarrage.`,
       ]);
     } finally {
       if (inst2) {
