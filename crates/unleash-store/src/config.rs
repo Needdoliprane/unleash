@@ -40,6 +40,15 @@ pub const DEFAULT_EXPORT_CHUNK_BYTES: usize = 256 * 1024;
 /// Seuil critique d'espace disque libre sous lequel les nouvelles admissions sont refusées (1 GiB, Q-12).
 pub const DEFAULT_MIN_FREE_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Nombre maximal par défaut de sauvegardes manuelles conservées sous `backups_dir` (`CLD-077`).
+pub const DEFAULT_MANUAL_BACKUP_MAX_COUNT: usize = 5;
+
+/// Plafond cumulé par défaut (en octets) des sauvegardes manuelles conservées sous `backups_dir` (`1 GiB`, `CLD-077`).
+pub const DEFAULT_MANUAL_BACKUP_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Active par défaut la purge FIFO bornée des anciennes sauvegardes manuelles (`CLD-077`).
+pub const DEFAULT_MANUAL_BACKUP_AUTO_PRUNE: bool = true;
+
 /// Délai par défaut de conservation complète des réponses d'idempotence (7 jours, Q-12).
 pub const DEFAULT_RECEIPT_RETENTION_DAYS: u32 = 7;
 
@@ -393,6 +402,13 @@ pub struct StoreConfig {
     pub export_chunk_bytes: usize,
     /// Espace libre minimum requis pour admettre de nouvelles intentions (1 GiB par défaut).
     pub min_free_space_bytes: u64,
+    /// Nombre maximal de sauvegardes manuelles retenues sous `backups_dir` (`CLD-077`, `>= 1`).
+    pub manual_backup_max_count: usize,
+    /// Volume cumulé maximal (octets) des sauvegardes manuelles retenues sous `backups_dir` (`CLD-077`, `>= 1`).
+    pub manual_backup_max_total_bytes: u64,
+    /// Purge FIFO bornée automatique des plus anciennes sauvegardes manuelles complètes (`CLD-077`).
+    /// Lorsque `false`, toute sauvegarde manuelle existante est verrouillée et tout dépassement échoue fail-closed.
+    pub manual_backup_auto_prune: bool,
     /// Durée par défaut de conservation des réponses complètes de commandes (1..=90 jours, défaut 7).
     pub default_receipt_retention_days: u32,
     /// Horloge incertaine suspendant les purges automatiques.
@@ -427,6 +443,12 @@ impl std::fmt::Debug for StoreConfig {
             .field("wal_stop_bytes", &self.wal_stop_bytes)
             .field("max_tx_wal_growth_bytes", &self.max_tx_wal_growth_bytes)
             .field("export_max_bytes", &self.export_max_bytes)
+            .field("manual_backup_max_count", &self.manual_backup_max_count)
+            .field(
+                "manual_backup_max_total_bytes",
+                &self.manual_backup_max_total_bytes,
+            )
+            .field("manual_backup_auto_prune", &self.manual_backup_auto_prune)
             .field("data_workspace_id", &self.data_workspace_id)
             .finish_non_exhaustive()
     }
@@ -456,6 +478,9 @@ impl StoreConfig {
             export_max_bytes: DEFAULT_EXPORT_MAX_BYTES,
             export_chunk_bytes: DEFAULT_EXPORT_CHUNK_BYTES,
             min_free_space_bytes: DEFAULT_MIN_FREE_SPACE_BYTES,
+            manual_backup_max_count: DEFAULT_MANUAL_BACKUP_MAX_COUNT,
+            manual_backup_max_total_bytes: DEFAULT_MANUAL_BACKUP_MAX_TOTAL_BYTES,
+            manual_backup_auto_prune: DEFAULT_MANUAL_BACKUP_AUTO_PRUNE,
             default_receipt_retention_days: DEFAULT_RECEIPT_RETENTION_DAYS,
             clock_uncertain: Arc::new(AtomicBool::new(false)),
             max_supported_schema_version: crate::schema::CURRENT_SCHEMA_VERSION,

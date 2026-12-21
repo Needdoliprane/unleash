@@ -123,13 +123,15 @@ pub use commands::{
 };
 pub use config::{
     CutpointObserver, DEFAULT_EXPORT_CHUNK_BYTES, DEFAULT_EXPORT_MAX_BYTES,
-    DEFAULT_MAX_TX_WAL_GROWTH_BYTES, DEFAULT_MIN_FREE_SPACE_BYTES, DEFAULT_READ_TIMEOUT,
-    DEFAULT_RECEIPT_RETENTION_DAYS, DEFAULT_WAL_IDLE_CHECKPOINT_INTERVAL,
-    DEFAULT_WAL_PRESSURE_BYTES, DEFAULT_WAL_STOP_BYTES, DEFAULT_WRITER_QUEUE_CAPACITY,
-    DfDiskSpaceProbe, DiskSpaceProbe, EVENT_AND_INBOX_MIN_RETENTION_MS, FaultTarget,
-    FixedDiskSpaceProbe, InjectedStorageFault, MonotonicClockPort, NoopCutpointObserver,
-    NoopFaultInjector, SequentialUuidGenerator, StorageFaultInjector, StoreConfig, StoreCutpoint,
-    SystemMonotonicClock, SystemUtcClock, WriteCriticality,
+    DEFAULT_MANUAL_BACKUP_AUTO_PRUNE, DEFAULT_MANUAL_BACKUP_MAX_COUNT,
+    DEFAULT_MANUAL_BACKUP_MAX_TOTAL_BYTES, DEFAULT_MAX_TX_WAL_GROWTH_BYTES,
+    DEFAULT_MIN_FREE_SPACE_BYTES, DEFAULT_READ_TIMEOUT, DEFAULT_RECEIPT_RETENTION_DAYS,
+    DEFAULT_WAL_IDLE_CHECKPOINT_INTERVAL, DEFAULT_WAL_PRESSURE_BYTES, DEFAULT_WAL_STOP_BYTES,
+    DEFAULT_WRITER_QUEUE_CAPACITY, DfDiskSpaceProbe, DiskSpaceProbe,
+    EVENT_AND_INBOX_MIN_RETENTION_MS, FaultTarget, FixedDiskSpaceProbe, InjectedStorageFault,
+    MonotonicClockPort, NoopCutpointObserver, NoopFaultInjector, SequentialUuidGenerator,
+    StorageFaultInjector, StoreConfig, StoreCutpoint, SystemMonotonicClock, SystemUtcClock,
+    WriteCriticality,
 };
 pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
 pub use discovery::receipt_read::{

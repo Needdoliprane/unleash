@@ -2164,6 +2164,15 @@ fn apply_store_overrides(cfg: &mut StoreConfig, daemon_cfg: &DaemonConfig) {
     if let Some(ref backups_dir) = ov.backups_dir {
         cfg.backups_dir.clone_from(backups_dir);
     }
+    if let Some(max_count) = ov.manual_backup_max_count {
+        cfg.manual_backup_max_count = max_count;
+    }
+    if let Some(max_bytes) = ov.manual_backup_max_total_bytes {
+        cfg.manual_backup_max_total_bytes = max_bytes;
+    }
+    if let Some(auto_prune) = ov.manual_backup_auto_prune {
+        cfg.manual_backup_auto_prune = auto_prune;
+    }
 }
 
 async fn probe_live_daemon_hello(socket_path: &Path) -> Result<HelloResponse, DaemonError> {

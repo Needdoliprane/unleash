@@ -34,6 +34,15 @@ struct Args {
     /// Explicit backups directory (offloads backups from ephemeral `emptyDir` in K8s).
     #[arg(long)]
     backups_dir: Option<PathBuf>,
+    /// Maximum number of retained manual backups under `--backups-dir` (`CLD-077`, `>= 1`).
+    #[arg(long)]
+    backup_max_manual_count: Option<usize>,
+    /// Maximum cumulative size in bytes for retained manual backups under `--backups-dir` (`CLD-077`, `>= 1`).
+    #[arg(long)]
+    backup_max_manual_bytes: Option<u64>,
+    /// Whether oldest completed manual backups are auto-pruned FIFO to stay within bounds (`CLD-077`).
+    #[arg(long)]
+    backup_manual_auto_prune: Option<bool>,
     /// Optional persistent sync root for periodic atomic `SQLite` snapshots (K8s NFS PVC).
     #[arg(long)]
     persist_sync_dir: Option<PathBuf>,
@@ -150,6 +159,59 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let backup_max_manual_count = match args.backup_max_manual_count {
+        Some(v) => Some(v),
+        None => match parse_env_usize("UNLEASH_BACKUP_MAX_MANUAL_COUNT") {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(
+                    error_code = "INVALID_ARGUMENT",
+                    error = %err,
+                    "Variable UNLEASH_BACKUP_MAX_MANUAL_COUNT invalide"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let backup_max_manual_bytes = match args.backup_max_manual_bytes {
+        Some(v) => Some(v),
+        None => match parse_env_u64("UNLEASH_BACKUP_MAX_MANUAL_BYTES") {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(
+                    error_code = "INVALID_ARGUMENT",
+                    error = %err,
+                    "Variable UNLEASH_BACKUP_MAX_MANUAL_BYTES invalide"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let backup_manual_auto_prune = match args.backup_manual_auto_prune {
+        Some(v) => Some(v),
+        None => match parse_env_bool("UNLEASH_BACKUP_MANUAL_AUTO_PRUNE") {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(
+                    error_code = "INVALID_ARGUMENT",
+                    error = %err,
+                    "Variable UNLEASH_BACKUP_MANUAL_AUTO_PRUNE invalide"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    if backup_max_manual_count == Some(0) || backup_max_manual_bytes == Some(0) {
+        tracing::error!(
+            error_code = "INVALID_ARGUMENT",
+            backup_max_manual_count = ?backup_max_manual_count,
+            backup_max_manual_bytes = ?backup_max_manual_bytes,
+            "--backup-max-manual-count et --backup-max-manual-bytes doivent être strictement positifs"
+        );
+        return ExitCode::FAILURE;
+    }
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         attach = args.attach,
@@ -157,6 +219,9 @@ async fn main() -> ExitCode {
     );
     let store_overrides = StoreOverrides {
         backups_dir: args.backups_dir.clone(),
+        manual_backup_max_count: backup_max_manual_count,
+        manual_backup_max_total_bytes: backup_max_manual_bytes,
+        manual_backup_auto_prune: backup_manual_auto_prune,
         ..StoreOverrides::default()
     };
     let cfg = DaemonConfig {
@@ -555,6 +620,56 @@ async fn wait_and_snapshot(
 fn parse_allow_loopback_http_guard(raw: Option<&std::ffi::OsStr>) -> bool {
     raw.and_then(std::ffi::OsStr::to_str)
         .is_some_and(|v| v.trim() == "1")
+}
+
+fn parse_env_usize(name: &str) -> Result<Option<usize>, String> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("{name} n'est pas en UTF-8 valide"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<usize>()
+        .map(Some)
+        .map_err(|err| format!("{name}='{text}' : {err}"))
+}
+
+fn parse_env_u64(name: &str) -> Result<Option<u64>, String> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("{name} n'est pas en UTF-8 valide"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u64>()
+        .map(Some)
+        .map_err(|err| format!("{name}='{text}' : {err}"))
+}
+
+fn parse_env_bool(name: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("{name} n'est pas en UTF-8 valide"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        _ => Err(format!("{name}='{text}' : attendu true/false ou 1/0")),
+    }
 }
 
 #[cfg(test)]

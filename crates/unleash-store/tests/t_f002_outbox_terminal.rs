@@ -574,5 +574,7 @@ fn fiab_113_mixed_transient_counts_check_constraint_and_v36_compat() {
         bytes_before,
         "v36 database bytes must stay untouched on refusal"
     );
-    println!("v36 compatibility boundary verified: ReadOnlyPreflight UnsupportedSchemaVersion(36 -> 37), 0 bytes mutated");
+    println!(
+        "v36 compatibility boundary verified: ReadOnlyPreflight UnsupportedSchemaVersion(36 -> 37), 0 bytes mutated"
+    );
 }

@@ -246,6 +246,9 @@ fn classify_prepare_backup_error(err: StoreError) -> ScheduledBackupDeferralReas
         | StoreError::RestoreIncomplete(_)
         | StoreError::BackupBarrierActive
         | StoreError::RecoveryInProgress(_) => ScheduledBackupDeferralReason::ActiveRestoreBarrier,
+        StoreError::BackupStorageBudgetExceeded { detail, .. } => {
+            ScheduledBackupDeferralReason::ExecutionFailed { detail }
+        }
         other => ScheduledBackupDeferralReason::ExecutionFailed {
             detail: other.to_string(),
         },

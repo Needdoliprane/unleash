@@ -481,6 +481,7 @@ pub(crate) fn read_backup_request_conn(
                     "copying" => Ok(BackupJobState::Copying),
                     "verifying" => Ok(BackupJobState::Verifying),
                     "complete" => Ok(BackupJobState::Complete),
+                    "cleanup_pending" => Ok(BackupJobState::CleanupPending),
                     "aborted" => Ok(BackupJobState::Aborted),
                     _ => Err(invalid("état job sauvegarde corrompu")),
                 })
