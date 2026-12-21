@@ -323,6 +323,7 @@ class ContainerHardeningTests(unittest.TestCase):
 
         self.assertIn("runs-on: ubuntu-24.04", workflow_text)
         self.assertNotIn("CI_RUNS_ON", workflow_text)
+        self.assertNotIn("self-hosted", workflow_text)
         self.assertIn("branches: [main, dev]", workflow_text)
         self.assertIn("dckr_oat_*", workflow_text)
         self.assertIn("type=oci,dest=${{ runner.temp }}/oci/unleash.tar", workflow_text)

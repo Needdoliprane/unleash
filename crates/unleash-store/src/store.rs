@@ -766,7 +766,7 @@ fn apply_startup_state(
         // Réarmement unique dead_letter -> pending uniquement si consumer_version a changé
         tx.execute(
             "UPDATE outbox
-             SET state = 'pending', rearm_count = 1, delivery_attempt = 0, consumer_version = ?1
+             SET state = 'pending', rearm_count = 1, delivery_attempt = 0, permanent_failures = 0, consumer_version = ?1
              WHERE state = 'dead_letter' AND rearm_count = 0 AND consumer_version != ?1",
             [config.consumer_version.as_str()],
         )
@@ -1146,6 +1146,17 @@ impl UnleashStore {
         config: StoreConfig,
         qualifier: &dyn StoreMountQualifier,
     ) -> Result<Self, StoreOpenFailure> {
+        if config.manual_backup_max_count == 0 || config.manual_backup_max_total_bytes == 0 {
+            return Err(StoreOpenFailure {
+                stage: StoreOpenStage::ReadOnlyPreflight,
+                error: StoreError::InvalidArgument {
+                    reason: None,
+                    message:
+                        "les plafonds de sauvegardes manuelles doivent être strictement positifs"
+                            .to_owned(),
+                },
+            });
+        }
         qualify_store_mounts(&config, qualifier).map_err(|error| StoreOpenFailure {
             stage: StoreOpenStage::ReadOnlyPreflight,
             error,
@@ -1463,6 +1474,18 @@ impl UnleashStore {
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
         }
+        if matches!(req.mutation, CommandMutation::RequestBackup { .. }) {
+            crate::backup_requests::validate_request_backup_envelope(&req)?;
+            if let Some(replay) = self.lookup_command_replay(&req, digest)? {
+                return Ok(replay);
+            }
+            let _ = self.reconcile_pending_backup_cleanups();
+            if let Err(error) = self.read_snapshot(|conn, _| {
+                crate::backup::check_manual_backup_storage_budget(conn, &self.config, None)
+            }) {
+                return self.replay_after_failed_verification(&req, digest, error);
+            }
+        }
         if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
             normalized_object,
             ..
@@ -1530,6 +1553,18 @@ impl UnleashStore {
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
+        }
+        if matches!(req.mutation, CommandMutation::RequestBackup { .. }) {
+            crate::backup_requests::validate_request_backup_envelope(&req)?;
+            if let Some(replay) = self.lookup_command_replay(&req, digest)? {
+                return Ok(replay);
+            }
+            let _ = self.reconcile_pending_backup_cleanups();
+            if let Err(error) = self.read_snapshot(|conn, _| {
+                crate::backup::check_manual_backup_storage_budget(conn, &self.config, None)
+            }) {
+                return self.replay_after_failed_verification(&req, digest, error);
+            }
         }
         if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
             normalized_object,

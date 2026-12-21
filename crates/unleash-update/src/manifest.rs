@@ -9,6 +9,138 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::UpdateError;
 
+const fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Analyse un tag `CalVer` OVPT strict `vYY.MM.DD.FIX[-pre]` (avec validation du calendrier
+/// grégorien, ex. `v26.12.20.0`, `v28.02.29.2-rc.1`, rejet de `v26.02.29.0` et `v1.2.3`)
+/// et retourne sa projection `SemVer` strictement monotone `YY.(MM*100+DD).FIX[-pre]`.
+///
+/// # Errors
+/// Retourne [`UpdateError::InvalidManifest`] si le tag n'est pas un `CalVer` OVPT valide.
+pub fn parse_calver_tag(raw: &str) -> Result<semver::Version, UpdateError> {
+    let trimmed = raw.trim();
+    if trimmed != raw || trimmed.is_empty() {
+        return Err(UpdateError::InvalidManifest(format!(
+            "tag CalVer invalide '{raw}' : espaces ou chaîne vide interdits"
+        )));
+    }
+    let Some(without_v) = trimmed.strip_prefix('v') else {
+        return Err(UpdateError::InvalidManifest(format!(
+            "tag CalVer '{raw}' doit commencer par 'v' (attendu vYY.MM.DD.FIX)"
+        )));
+    };
+    parse_calver_core(without_v, raw)
+}
+
+fn parse_calver_core(without_v: &str, original: &str) -> Result<semver::Version, UpdateError> {
+    let (core, pre_opt) = match without_v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let [yy_s, mm_s, dd_s, fix_s] = parts.as_slice() else {
+        return Err(UpdateError::InvalidManifest(format!(
+            "tag CalVer '{original}' invalide : exactement 4 composantes YY.MM.DD.FIX requises"
+        )));
+    };
+    if yy_s.len() != 2
+        || mm_s.len() != 2
+        || dd_s.len() != 2
+        || fix_s.is_empty()
+        || !yy_s.bytes().all(|b| b.is_ascii_digit())
+        || !mm_s.bytes().all(|b| b.is_ascii_digit())
+        || !dd_s.bytes().all(|b| b.is_ascii_digit())
+        || !fix_s.bytes().all(|b| b.is_ascii_digit())
+        || (fix_s.len() > 1 && fix_s.starts_with('0'))
+    {
+        return Err(UpdateError::InvalidManifest(format!(
+            "tag CalVer '{original}' invalide : format attendu vYY.MM.DD.FIX"
+        )));
+    }
+    let yy: u32 = yy_s
+        .parse()
+        .map_err(|_| UpdateError::InvalidManifest(format!("année CalVer invalide '{original}'")))?;
+    let mm: u32 = mm_s
+        .parse()
+        .map_err(|_| UpdateError::InvalidManifest(format!("mois CalVer invalide '{original}'")))?;
+    let dd: u32 = dd_s
+        .parse()
+        .map_err(|_| UpdateError::InvalidManifest(format!("jour CalVer invalide '{original}'")))?;
+    let fix: u32 = fix_s.parse().map_err(|_| {
+        UpdateError::InvalidManifest(format!("correctif CalVer invalide '{original}'"))
+    })?;
+    if fix > 999 {
+        return Err(UpdateError::InvalidManifest(format!(
+            "tag CalVer '{original}' hors borne : FIX ({fix}) > 999"
+        )));
+    }
+    let year = 2000 + yy;
+    let max_day = days_in_month(year, mm);
+    if max_day == 0 || dd == 0 || dd > max_day {
+        return Err(UpdateError::InvalidManifest(format!(
+            "date grégorienne invalide dans le tag CalVer '{original}' ({year:04}-{mm:02}-{dd:02})"
+        )));
+    }
+    let mmdd = mm * 100 + dd;
+    let normalized = match pre_opt {
+        Some(pre) => {
+            if pre.is_empty() || pre.to_ascii_lowercase().contains("latest") {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "pré-release CalVer invalide dans '{original}'"
+                )));
+            }
+            format!("{yy}.{mmdd}.{fix}-{pre}")
+        }
+        None => format!("{yy}.{mmdd}.{fix}"),
+    };
+    semver::Version::parse(&normalized).map_err(|err| {
+        UpdateError::InvalidManifest(format!(
+            "pré-release CalVer invalide dans '{original}' : {err}"
+        ))
+    })
+}
+
+/// Analyse une version de release OVPT : accepte soit un tag `CalVer` `vYY.MM.DD.FIX[-pre]`
+/// (normalisé en `YY.(MM*100+DD).FIX[-pre]`), soit une version `SemVer` historique (`1.0.0`, `v1.0.0`).
+///
+/// # Errors
+/// Retourne [`UpdateError::InvalidManifest`] si la version est invalide (ex. `v26.02.29.0`).
+pub fn parse_release_version(raw: &str) -> Result<semver::Version, UpdateError> {
+    let trimmed = raw.trim();
+    if trimmed != raw || trimmed.is_empty() {
+        return Err(UpdateError::InvalidManifest(format!(
+            "version invalide '{raw}'"
+        )));
+    }
+    let core_part = trimmed
+        .strip_prefix('v')
+        .unwrap_or(trimmed)
+        .split_once('-')
+        .map_or_else(|| trimmed.strip_prefix('v').unwrap_or(trimmed), |(c, _)| c);
+    if core_part.split('.').count() == 4 {
+        let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        return parse_calver_core(without_v, raw);
+    }
+    let semver_str = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    semver::Version::parse(semver_str).map_err(|err| {
+        UpdateError::InvalidManifest(format!(
+            "version '{raw}' invalide (attendu CalVer vYY.MM.DD.FIX ou SemVer) : {err}"
+        ))
+    })
+}
+
 /// Version courante du schéma de manifeste de release.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -317,5 +449,45 @@ mod tests {
             TrustedPublicKey::from_base64("k1", &short),
             Err(UpdateError::InvalidPublicKey(_))
         ));
+    }
+
+    #[test]
+    fn calver_tag_parsing_validates_gregorian_calendar_and_strict_monotonicity() {
+        let v_ok = parse_calver_tag("v26.12.20.0").expect("v26.12.20.0 accepted");
+        assert_eq!(v_ok.to_string(), "26.1220.0");
+
+        let v_leap_rc = parse_calver_tag("v28.02.29.2-rc.1").expect("leap year 2028 accepted");
+        assert_eq!(v_leap_rc.to_string(), "28.229.2-rc.1");
+
+        assert!(
+            parse_calver_tag("v26.02.29.0").is_err(),
+            "non-leap date v26.02.29.0 must be rejected"
+        );
+        assert!(
+            parse_calver_tag("v1.2.3").is_err(),
+            "legacy SemVer v1.2.3 must be rejected in strict CalVer mode"
+        );
+        assert!(
+            parse_release_version("v26.02.29.0").is_err(),
+            "parse_release_version must also reject invalid Gregorian date"
+        );
+
+        let ordered = [
+            parse_release_version("1.0.0").expect("legacy 1.0.0"),
+            parse_calver_tag("v26.12.20.0-rc.0").expect("rc.0"),
+            parse_calver_tag("v26.12.20.0-rc.1").expect("rc.1"),
+            parse_calver_tag("v26.12.20.0").expect("stable 0"),
+            parse_calver_tag("v26.12.20.1-rc.0").expect("fix 1 rc.0"),
+            parse_calver_tag("v26.12.20.1").expect("fix 1"),
+            parse_calver_tag("v26.12.21.0").expect("next day"),
+            parse_calver_tag("v27.01.01.0").expect("next year"),
+            parse_calver_tag("v28.02.29.2-rc.1").expect("leap rc.1"),
+            parse_calver_tag("v28.02.29.2").expect("leap stable"),
+        ];
+        for pair in ordered.windows(2) {
+            if let [earlier, later] = pair {
+                assert!(earlier < later, "expected {earlier} < {later}");
+            }
+        }
     }
 }

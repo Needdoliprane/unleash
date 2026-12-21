@@ -7,6 +7,7 @@ Authorities: ADR-14 (Q-06, Q-11, Q-16), INV-046, INV-049, INV-055, EXT-OSS, EXT-
 from __future__ import annotations
 
 import argparse
+import datetime
 import gzip
 import hashlib
 import os
@@ -44,11 +45,17 @@ VALID_DEB_ARCHES: tuple[str, ...] = ("amd64", "arm64")
 TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 DEB_INVALID_CHAR_RE = re.compile(r"[^A-Za-z0-9.+:~-]+")
-SEMVER_PRERELEASE_RE = re.compile(
+RELEASE_PRERELEASE_RE = re.compile(
     r"(?P<core>[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?P<prerelease>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)"
 )
+CALVER_TAG_RE = re.compile(
+    r"^v(?P<yy>[0-9]{2})\.(?P<mm>0[1-9]|1[0-2])\.(?P<dd>0[1-9]|[12][0-9]|3[01])\.(?P<fix>0|[1-9][0-9]*)(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?$"
+)
 APPLE_CALVER_VERSION_RE = re.compile(
-    r"(?P<yy>[0-9]{2})\.(?P<mm>0[1-9]|1[0-2])\.(?P<dd>0[1-9]|[12][0-9]|3[01])\.(?P<fix>[0-9]+)(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
+    r"(?P<yy>[0-9]{2})\.(?P<mm>0[1-9]|1[0-2])\.(?P<dd>0[1-9]|[12][0-9]|3[01])\.(?P<fix>0|[1-9][0-9]*)(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
+)
+APPLE_PRERELEASE_STAGE_RE = re.compile(
+    r"^(?P<stage>dev|alpha|a|beta|b|rc)(?:[.\-_]?(?P<num>[0-9]+))?$"
 )
 APPLE_CORE_VERSION_RE = re.compile(
     r"(?P<major>[0-9]+)\.(?P<minor>[0-9]+)(?:\.(?P<patch>[0-9]+))?(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
@@ -113,6 +120,46 @@ def check_github_release_available(tag: str, repository: str) -> None:
         raise ValueError(f"Could not verify GitHub {kind} availability ({observed})")
 
 
+def parse_calver_tag(tag: str) -> tuple[int, int, int, int, str | None]:
+    """Parse and strictly validate an OVPT CalVer release tag `vYY.MM.DD.FIX[-pre]` (FIAB-049).
+
+    Enforces Gregorian calendar validity (rejects e.g. `v26.02.29.0`, accepts leap `v28.02.29.2-rc.1`),
+    forbids legacy SemVer (`v1.2.3`) and mutable `latest`, and bounds `0 <= fix <= 999`.
+    """
+    valid = validate_tag(tag)
+    if "latest" in valid.lower():
+        raise ValueError(f"forbidden mutable tag containing 'latest': {tag!r}")
+    match = CALVER_TAG_RE.fullmatch(valid)
+    if match is None:
+        raise ValueError(
+            f"invalid CalVer release tag {tag!r}: expected vYY.MM.DD.FIX (e.g. v26.12.20.0 or v28.02.29.2-rc.1)"
+        )
+    yy = int(match["yy"])
+    mm = int(match["mm"])
+    dd = int(match["dd"])
+    fix = int(match["fix"])
+    try:
+        datetime.date(2000 + yy, mm, dd)
+    except ValueError as err:
+        raise ValueError(
+            f"invalid Gregorian calendar date in CalVer tag {tag!r} ({2000 + yy:04d}-{mm:02d}-{dd:02d}): {err}"
+        ) from err
+    if fix > 999:
+        raise ValueError(
+            f"CalVer fix counter exceeds monotonic bound (<=999): {tag!r}"
+        )
+    pre = match["pre"]
+    if pre is not None:
+        _prerelease_build_offset(pre)
+    return yy, mm, dd, fix, pre
+
+
+def validate_calver_tag(tag: str) -> str:
+    """Validate an OVPT CalVer tag `vYY.MM.DD.FIX[-pre]` including Gregorian date & macOS bounds."""
+    parse_calver_tag(tag)
+    return tag
+
+
 def validate_target(target: str) -> str:
     """Validate a platform target identifier used in filenames and archive roots."""
     if not isinstance(target, str) or not target:
@@ -132,7 +179,7 @@ def debian_version(tag: str) -> str:
         )
 
     ver = tag[1:] if len(tag) >= 2 and tag[0] == "v" and tag[1].isdigit() else tag
-    if prerelease := SEMVER_PRERELEASE_RE.fullmatch(ver):
+    if prerelease := RELEASE_PRERELEASE_RE.fullmatch(ver):
         # A Debian revision after "-" would sort above the corresponding final release.
         return f"{prerelease['core']}~{prerelease['prerelease']}"
     ver = DEB_INVALID_CHAR_RE.sub(".", ver).strip(".-")
@@ -144,8 +191,12 @@ def debian_version(tag: str) -> str:
 
 
 def _prerelease_build_offset(prerelease: str) -> int:
+    """Map a prerelease label to a strictly monotonic, collision-free offset (< 99_000).
+
+    Fail-closed on unknown stages, multi-dot compound suffixes (e.g. `rc.1.2`), or counters > 9998
+    so two distinct tags can never collide or invert ordering (`FIAB-049`).
+    """
     lower = prerelease.lower()
-    head = re.split(r"[.\-_0-9]+", lower, maxsplit=1)[0]
     stage_ranks = {
         "dev": 5_000,
         "alpha": 10_000,
@@ -154,20 +205,36 @@ def _prerelease_build_offset(prerelease: str) -> int:
         "b": 20_000,
         "rc": 30_000,
     }
-    base = stage_ranks.get(head, 40_000)
-    digits = re.search(r"([0-9]+)$", lower)
-    if digits is not None:
-        counter = min(int(digits.group(1)), 999)
-    elif head in stage_ranks:
-        counter = 0
-    else:
-        digest = hashlib.sha256(prerelease.encode("utf-8")).digest()
-        counter = 1 + (int.from_bytes(digest[:2], "big") % 899)
-    return base + counter
+    match = APPLE_PRERELEASE_STAGE_RE.fullmatch(lower)
+    if match is None:
+        raise ValueError(
+            f"unsupported or ambiguous prerelease label for monotonic Apple versioning: {prerelease!r} "
+            "(expected dev|alpha|beta|rc with optional single counter 0..9998)"
+        )
+    base = stage_ranks[match["stage"]]
+    num_raw = match["num"]
+    if num_raw is None:
+        return base
+    counter = int(num_raw)
+    if counter > 9_998:
+        raise ValueError(
+            f"prerelease counter exceeds monotonic bound (<=9998): {prerelease!r}"
+        )
+    # Bare stage (`rc`) -> base + 0; numbered (`rc.0`, `rc.1`, ...) -> base + 1 + counter
+    # guarantees `rc < rc.0 < rc.1 < ... < rc.9998 < stable (99_000)` with zero clamping or overlap.
+    return base + 1 + counter
 
 
 def macos_bundle_versions(tag: str) -> tuple[str, str]:
-    """Return strictly Apple-compliant (CFBundleShortVersionString, CFBundleVersion)."""
+    """Return strictly Apple-compliant & strictly monotonic (CFBundleShortVersionString, CFBundleVersion).
+
+    For OVPT CalVer `vYY.MM.DD.FIX[-pre]` (`FIAB-049`):
+      - Validates Gregorian calendar date `datetime.date(2000 + yy, mm, dd)` and `0 <= fix <= 999`.
+      - `CFBundleShortVersionString = f"{yy}.{mm * 100 + dd}.{fix}"` (strictly separates same-day
+        fixes, days, months, years, and stays strictly above any prior `1.0.0` or `26.12.21` bundle).
+      - `CFBundleVersion = f"{yy}.{mm * 100 + dd}.{fix * 100_000 + offset}"` with `offset = 99_000`
+        for stable and strictly ordered `< 99_000` prerelease offsets (`rc < rc.0 < rc.1 < stable`).
+    """
     valid_tag = validate_tag(tag)
     ver = (
         valid_tag[1:]
@@ -179,12 +246,19 @@ def macos_bundle_versions(tag: str) -> tuple[str, str]:
         mm = int(calver["mm"])
         dd = int(calver["dd"])
         fix = int(calver["fix"])
-        if fix > 99:
-            raise ValueError(f"CalVer fix counter exceeds Apple monotonic bound (<=99): {valid_tag!r}")
+        try:
+            datetime.date(2000 + yy, mm, dd)
+        except ValueError as err:
+            raise ValueError(
+                f"invalid Gregorian calendar date in CalVer tag {valid_tag!r} ({2000 + yy:04d}-{mm:02d}-{dd:02d}): {err}"
+            ) from err
+        if fix > 999:
+            raise ValueError(f"CalVer fix counter exceeds Apple monotonic bound (<=999): {valid_tag!r}")
         pre = calver["pre"]
-        short_version = f"{yy}.{mm}.{dd}"
+        mmdd = mm * 100 + dd
+        short_version = f"{yy}.{mmdd}.{fix}"
         offset = 99_000 if pre is None else _prerelease_build_offset(pre)
-        bundle_version = f"{yy}.{mm}.{dd * 10_000_000 + fix * 100_000 + offset}"
+        bundle_version = f"{yy}.{mmdd}.{fix * 100_000 + offset}"
     elif match := APPLE_CORE_VERSION_RE.fullmatch(ver):
         major = int(match["major"])
         minor = int(match["minor"])
@@ -803,6 +877,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser("validate-tag", help="Validate a custom release tag")
     p_val.add_argument("tag", help="Release tag to validate")
+    p_val.add_argument(
+        "--calver",
+        action="store_true",
+        help="Enforce strict OVPT CalVer vYY.MM.DD.FIX[-pre] + Gregorian calendar + macOS monotonicity",
+    )
+
+    p_calver = sub.add_parser(
+        "validate-calver", help="Validate a strict OVPT CalVer release tag (vYY.MM.DD.FIX[-pre])"
+    )
+    p_calver.add_argument("tag", help="CalVer release tag to validate")
+
+    p_macv = sub.add_parser(
+        "macos-versions", help="Print strictly monotonic macOS CFBundleShortVersionString and CFBundleVersion"
+    )
+    p_macv.add_argument("tag", help="Release tag to map")
 
     p_debv = sub.add_parser(
         "debian-version", help="Normalize a release tag to a valid Debian version"
@@ -893,7 +982,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "validate-tag":
-            print(validate_tag(args.tag))
+            print(validate_calver_tag(args.tag) if args.calver else validate_tag(args.tag))
+        elif args.command == "validate-calver":
+            print(validate_calver_tag(args.tag))
+        elif args.command == "macos-versions":
+            short_v, bundle_v = macos_bundle_versions(args.tag)
+            print(f"{short_v} {bundle_v}")
         elif args.command == "debian-version":
             print(debian_version(args.tag))
         elif args.command == "check-release-available":

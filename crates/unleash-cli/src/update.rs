@@ -247,9 +247,9 @@ fn validate_manifest_url_arg(
 
 fn parse_current_version(raw: Option<&str>) -> Result<semver::Version, CliError> {
     let source = raw.unwrap_or(env!("CARGO_PKG_VERSION"));
-    semver::Version::parse(source).map_err(|err| {
+    unleash_update::parse_release_version(source).map_err(|err| {
         CliError::InvalidArgument(format!(
-            "--current-version '{source}' n'est pas une version SemVer valide : {err}"
+            "--current-version '{source}' n'est pas une version CalVer/SemVer valide : {err}"
         ))
     })
 }

@@ -181,8 +181,10 @@ jobs:
             fi
           fi
 
-          VALID_TAG="$(python3 -B tools/release_bundle.py validate-tag "$RAW_TAG")"
+          VALID_TAG="$(python3 -B tools/release_bundle.py validate-calver "$RAW_TAG")"
           DEB_VERSION="$(python3 -B tools/release_bundle.py debian-version "$VALID_TAG")"
+          MACOS_VERSIONS="$(python3 -B tools/release_bundle.py macos-versions "$VALID_TAG")"
+          echo "Validated CalVer tag=${VALID_TAG} deb=${DEB_VERSION} macos=${MACOS_VERSIONS}"
 
           IS_PRERELEASE="false"
           if [[ "$PRERELEASE_MODE" == "true" ]] || [[ "$PRERELEASE_MODE" == "auto" && "$VALID_TAG" == *-* ]]; then
@@ -614,7 +616,7 @@ jobs:
           rm -rf "$TOOLS_DIR" "$DOCKER_CFG" "$RUNNER_TEMP/release-work" "$RUNNER_TEMP/release-reports" "$RUNNER_TEMP/release-sbom-images" "$RUNNER_TEMP/release-dry-run-bundle"
           mkdir -p "$RUNNER_TEMP/release-work" "$RUNNER_TEMP/release-reports" "$RUNNER_TEMP/release-sbom-images" "$RUNNER_TEMP/release-dry-run-bundle"
 
-          tools_list=(syft cargo-deny)
+          tools_list=(syft cargo-deny cosign)
           if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
             tools_list+=(docker-scout)
           else
@@ -628,6 +630,7 @@ jobs:
 
           "$TOOLS_DIR/syft" version
           "$TOOLS_DIR/cargo-deny" --version
+          "$TOOLS_DIR/cosign" version
           if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
             DOCKER_CONFIG="$DOCKER_CFG" docker scout version
           else
@@ -874,6 +877,7 @@ jobs:
           TAG: ${{ needs.validate.outputs.tag }}
           PREVIOUS_TAG: ${{ needs.validate.outputs.previous_tag }}
           DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
           PRERELEASE_MODE: ${{ needs.validate.outputs.prerelease_mode }}
           INCLUDE_LINUX_ARM64: ${{ needs.validate.outputs.include_linux_arm64 }}
           TARGET_SHA: ${{ github.sha }}
@@ -930,6 +934,18 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
+          if [[ "$DRY_RUN" == "true" ]]; then
+            python3 -B tools/release_ovpt_v1.py sign-oci-images \
+              --cosign "$RUNNER_TEMP/release-tools/cosign" \
+              --digests "$WORK_DIR/images-digests.json" \
+              --docker-config "$RUNNER_TEMP/release-docker-cfg" \
+              --dockerhub-enabled "${DOCKERHUB_ENABLED:-false}" \
+              --github-repository "$GITHUB_REPOSITORY" \
+              --dry-run \
+              --sha256sums "$ASSETS_DIR/SHA256SUMS.txt" \
+              --out "$REPORTS_DIR/cosign-verification.json"
+          fi
+
           python3 -B tools/release_ovpt_v1.py audit-secrets \
             --paths "$NOTES_FILE" "$ASSETS_DIR" "$REPORTS_DIR" "$SBOM_IMG_DIR"
 
@@ -967,6 +983,21 @@ jobs:
             --tag "$TAG" \
             --authfile "$RUNNER_TEMP/release-docker-cfg/config.json" \
             --dockerhub-enabled "$DOCKERHUB_ENABLED"
+
+      - name: Sign and verify immutable OCI digests with Cosign keyless OIDC (COMP-041, live release only)
+        if: needs.validate.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/release_ovpt_v1.py sign-oci-images \
+            --cosign "$RUNNER_TEMP/release-tools/cosign" \
+            --digests "$RUNNER_TEMP/release-work/images-digests.json" \
+            --docker-config "$RUNNER_TEMP/release-docker-cfg" \
+            --dockerhub-enabled "$DOCKERHUB_ENABLED" \
+            --github-repository "$GITHUB_REPOSITORY" \
+            --out "$RUNNER_TEMP/release-reports/cosign-verification.json"
 
       - name: Generate SLSA v1 Build Provenance Attestation (live release only)
         if: needs.validate.outputs.dry_run == 'false'

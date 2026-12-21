@@ -55,6 +55,12 @@ pub struct StoreOverrides {
     pub disk_space_probe: Option<Arc<dyn DiskSpaceProbe>>,
     /// Répertoire explicite des sauvegardes (permet de stocker `backups/` hors `emptyDir`, `AUD-UNL-003`).
     pub backups_dir: Option<PathBuf>,
+    /// Plafond optionnel du nombre de sauvegardes manuelles conservées (`CLD-077`).
+    pub manual_backup_max_count: Option<usize>,
+    /// Plafond optionnel du volume cumulé (octets) des sauvegardes manuelles (`CLD-077`).
+    pub manual_backup_max_total_bytes: Option<u64>,
+    /// Active/désactive la purge FIFO bornée des anciennes sauvegardes manuelles (`CLD-077`).
+    pub manual_backup_auto_prune: Option<bool>,
 }
 
 impl std::fmt::Debug for StoreOverrides {

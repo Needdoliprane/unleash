@@ -270,7 +270,7 @@ test.describe("Demo 25 — Gouvernance, Clavier WCAG, Édition Inline, Rapports 
         const beforeEvents = Number(probeStart.sqlite_tables.events_total ?? 0);
         const afterEvents = Number(probeEnd.sqlite_tables.events_total ?? 0);
         expect(afterEvents).toBeGreaterThan(beforeEvents);
-        expect(Number(probeEnd.sqlite_tables.schema_version ?? 0)).toBe(36);
+        expect(Number(probeEnd.sqlite_tables.schema_version ?? 0)).toBe(37);
       }
 
       demo.recordCustomProbe(

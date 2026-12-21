@@ -93,7 +93,7 @@ pub enum ReadEventsOutcome {
         /// Curseur atteint.
         cursor: EventCursor,
     },
-    /// Curseur expiré (> 7 j), tombstoné ou stream changé (après restore).
+    /// Curseur expiré (> 7 j), tombstoné, au-delà du journal ou flux changé.
     ResyncRequired {
         /// Identifiant du flux actif.
         stream_id: StreamId,
@@ -127,6 +127,63 @@ use crate::error::StoreError;
 use crate::objects::{PrepareObjectDeletionRequest, tx_prepare_object_deletion};
 use crate::projects_settings::{RetentionClass, resolve_effective_retention_tx};
 
+fn check_cursor_retention_resync(
+    conn: &Connection,
+    now_ms: TimestampMs,
+    stream_id: StreamId,
+    watermark: EventCursor,
+    after_seq_i64: i64,
+) -> Result<Option<ReadEventsOutcome>, StoreError> {
+    if after_seq_i64 > 0 {
+        let cursor_rec: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT recorded_at_ms, payload_state FROM events WHERE stream_id = ?1 AND sequence = ?2",
+                rusqlite::params![stream_id.to_string(), after_seq_i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some((rec_ms, pstate)) = cursor_rec
+            && (pstate == "tombstone"
+                || now_ms.as_i64().saturating_sub(rec_ms) > EVENT_AND_INBOX_MIN_RETENTION_MS)
+        {
+            return Ok(Some(resync_required(
+                stream_id,
+                watermark,
+                "curseur dépassé ou historique tombstoné",
+            )));
+        }
+    }
+    let has_tombstone_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE stream_id = ?1 AND sequence > ?2 AND payload_state = 'tombstone'",
+            rusqlite::params![stream_id.to_string(), after_seq_i64],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if has_tombstone_after > 0 {
+        return Ok(Some(resync_required(
+            stream_id,
+            watermark,
+            "événements non consommés déjà tombstonés",
+        )));
+    }
+    Ok(None)
+}
+
+fn resync_required(
+    stream_id: StreamId,
+    current_watermark: EventCursor,
+    reason: &str,
+) -> ReadEventsOutcome {
+    ReadEventsOutcome::ResyncRequired {
+        stream_id,
+        current_watermark,
+        reason: reason.to_owned(),
+    }
+}
+
 pub(crate) fn read_events_with_window(
     conn: &Connection,
     now_ms: TimestampMs,
@@ -149,59 +206,38 @@ pub(crate) fn read_events_with_window(
     );
 
     if requested_stream_id != daemon.stream_id {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "stream_id changé (après restauration)".to_owned(),
-        });
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "stream_id changé (après restauration)",
+        ));
+    }
+
+    // A client may have observed a newer position before a same-stream
+    // restart. An empty page would drop new events reusing those numbers.
+    if after_sequence > watermark.sequence {
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "curseur au-delà de la dernière séquence du journal",
+        ));
     }
 
     if let Some(cursor_ts) = cursor_recorded_at_ms
         && now_ms.as_i64().saturating_sub(cursor_ts.as_i64()) > EVENT_AND_INBOX_MIN_RETENTION_MS
     {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "curseur antérieur à la fenêtre garantie de 7 jours".to_owned(),
-        });
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "curseur antérieur à la fenêtre garantie de 7 jours",
+        ));
     }
 
     let after_seq_i64 = i64::try_from(after_sequence.as_u64()).unwrap_or(i64::MAX);
-    if after_seq_i64 > 0 {
-        let cursor_rec: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT recorded_at_ms, payload_state FROM events WHERE stream_id = ?1 AND sequence = ?2",
-                rusqlite::params![daemon.stream_id.to_string(), after_seq_i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?;
-        if let Some((rec_ms, pstate)) = cursor_rec
-            && (pstate == "tombstone"
-                || now_ms.as_i64().saturating_sub(rec_ms) > EVENT_AND_INBOX_MIN_RETENTION_MS)
-        {
-            return Ok(ReadEventsOutcome::ResyncRequired {
-                stream_id: daemon.stream_id,
-                current_watermark: watermark,
-                reason: "curseur dépassé ou historique tombstoné".to_owned(),
-            });
-        }
-    }
-
-    let has_tombstone_after: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE stream_id = ?1 AND sequence > ?2 AND payload_state = 'tombstone'",
-            rusqlite::params![daemon.stream_id.to_string(), after_seq_i64],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    if has_tombstone_after > 0 {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "événements non consommés déjà tombstonés".to_owned(),
-        });
+    if let Some(resync) =
+        check_cursor_retention_resync(conn, now_ms, daemon.stream_id, watermark, after_seq_i64)?
+    {
+        return Ok(resync);
     }
 
     let lim_i64 = i64::from(limit.max(1));
@@ -514,23 +550,60 @@ where
     Ok(InboxApplyOutcome::Applied { result_hash })
 }
 
+fn outbox_delivery_state(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    destination: &str,
+) -> Result<(String, i64, i64), StoreError> {
+    tx.query_row(
+        "SELECT state, delivery_attempt, permanent_failures FROM outbox WHERE event_id = ?1 AND destination = ?2",
+        rusqlite::params![event_id.to_string(), destination],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "entrée outbox introuvable : ({event_id}, {destination})"
+        ))
+    })
+}
+
+fn closed_delivery(state: &str) -> StoreError {
+    StoreError::InvalidArgument {
+        reason: None,
+        message: format!("livraison outbox déjà close ({state})"),
+    }
+}
+
+fn open_delivery_counters(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    destination: &str,
+) -> Result<(i64, i64), StoreError> {
+    let (state, attempts, permanent_failures) = outbox_delivery_state(tx, event_id, destination)?;
+    match state.as_str() {
+        "pending" | "leased" => Ok((attempts, permanent_failures)),
+        _ => Err(closed_delivery(&state)),
+    }
+}
+
 pub(crate) fn tx_ack_outbox(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
     event_id: Uuid,
     destination: &str,
 ) -> Result<(), StoreError> {
-    let updated = tx
-        .execute(
-            "UPDATE outbox SET state = 'acked', acked_at_ms = ?1, lease_epoch = NULL
-             WHERE event_id = ?2 AND destination = ?3",
-            rusqlite::params![now_ms.as_i64(), event_id.to_string(), destination],
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let updated = tx.execute(
+        "UPDATE outbox SET state = 'acked', acked_at_ms = ?1, lease_epoch = NULL
+         WHERE event_id = ?2 AND destination = ?3 AND state IN ('pending', 'leased')",
+        rusqlite::params![now_ms.as_i64(), event_id.to_string(), destination],
+    )?;
     if updated == 0 {
-        return Err(StoreError::NotFound(format!(
-            "entrée outbox introuvable : ({event_id}, {destination})"
-        )));
+        // Une confirmation répétée garde la date du premier acquittement.
+        let (state, _, _) = outbox_delivery_state(tx, event_id, destination)?;
+        if state != "acked" {
+            return Err(closed_delivery(&state));
+        }
     }
     Ok(())
 }
@@ -543,13 +616,7 @@ pub(crate) fn tx_record_transient_failure(
     error_message: &str,
     jitter_bps: i16,
 ) -> Result<TimestampMs, StoreError> {
-    let attempt: i64 = tx
-        .query_row(
-            "SELECT delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
-            rusqlite::params![event_id.to_string(), destination],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let (attempt, _) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempt = attempt.saturating_add(1);
     let shift = u32::try_from(attempt.clamp(0, 10)).unwrap_or(10);
     let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(60_000);
@@ -582,24 +649,21 @@ pub(crate) fn tx_record_non_transient_failure(
     error_message: &str,
     aggregate_blocking_target: Option<(&str, Uuid)>,
 ) -> Result<bool, StoreError> {
-    let cur_attempts: i64 = tx
-        .query_row(
-            "SELECT delivery_attempt FROM outbox WHERE event_id = ?1 AND destination = ?2",
-            rusqlite::params![event_id.to_string(), destination],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
+    let (cur_attempts, cur_permanent) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempts = cur_attempts.saturating_add(1);
-    let is_dead = next_attempts >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
+    let next_permanent = cur_permanent.saturating_add(1);
+    let is_dead = next_permanent >= MAX_OUTBOX_NON_TRANSIENT_ATTEMPTS;
     let new_state = if is_dead { "dead_letter" } else { "pending" };
 
     tx.execute(
         "UPDATE outbox
-         SET state = ?1, lease_epoch = NULL, delivery_attempt = ?2, last_error = ?3, consumer_version = ?4
-         WHERE event_id = ?5 AND destination = ?6",
+         SET state = ?1, lease_epoch = NULL, delivery_attempt = ?2, permanent_failures = ?3,
+             last_error = ?4, consumer_version = ?5
+         WHERE event_id = ?6 AND destination = ?7",
         rusqlite::params![
             new_state,
             next_attempts,
+            next_permanent,
             error_message,
             config.consumer_version,
             event_id.to_string(),
@@ -609,32 +673,38 @@ pub(crate) fn tx_record_non_transient_failure(
     .map_err(StoreError::from_rusqlite)?;
 
     if is_dead && let Some((agg_kind, agg_id)) = aggregate_blocking_target {
+        // A delivery can fail after its dependent aggregate has finished.
+        // Keep the dead letter, but do not reopen an immutable terminal state.
         let id_str = agg_id.to_string();
         match agg_kind {
             "mission" => {
                 tx.execute(
-                    "UPDATE missions SET state = 'blocked', revision = revision + 1 WHERE mission_id = ?1",
+                    "UPDATE missions SET state = 'blocked', revision = revision + 1
+                     WHERE mission_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "workflow_run" => {
                 tx.execute(
-                    "UPDATE workflow_runs SET state = 'blocked', revision = revision + 1 WHERE run_id = ?1",
+                    "UPDATE workflow_runs SET state = 'blocked', revision = revision + 1
+                     WHERE run_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "goal" => {
                 tx.execute(
-                    "UPDATE goals SET state = 'blocked', revision = revision + 1 WHERE goal_id = ?1",
+                    "UPDATE goals SET state = 'blocked', revision = revision + 1
+                     WHERE goal_id = ?1 AND state NOT IN ('achieved','cancelled')",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;
             }
             "agent" => {
                 tx.execute(
-                    "UPDATE agents SET state = 'blocked', revision = revision + 1 WHERE agent_id = ?1",
+                    "UPDATE agents SET state = 'blocked', revision = revision + 1
+                     WHERE agent_id = ?1 AND state != 'retired'",
                     [&id_str],
                 )
                 .map_err(StoreError::from_rusqlite)?;

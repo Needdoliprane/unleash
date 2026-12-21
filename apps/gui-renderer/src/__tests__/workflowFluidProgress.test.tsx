@@ -581,3 +581,24 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     expect(readPct()).toBe(0);
   });
 });
+
+it("une annulation en cours conserve le dernier avancement du même run", () => {
+  const { rerender } = render(
+    <WorkflowRunFlowChart
+      runId="run-1"
+      state="running"
+      stepCount={2}
+      liveSteps={[{ id: "s1", label: "Collecte", state: "succeeded" }]}
+    />,
+  );
+  const bar = screen.getByTestId("workflow-run-progress-bar");
+  expect(bar).toHaveAttribute("aria-valuenow", "50");
+  rerender(<WorkflowRunFlowChart runId="run-1" state="cancelling" stepCount={2} />);
+  expect(bar).toHaveAttribute("aria-valuenow", "50");
+  expect(screen.getByText("Exécution").closest("li")).toHaveAttribute("data-status", "active");
+  rerender(<WorkflowRunFlowChart runId="run-1" state="cancelled" stepCount={2} />);
+  expect(bar).toHaveAttribute("aria-valuenow", "50");
+  expect(screen.getByText("Exécution").closest("li")).toHaveAttribute("data-status", "failed");
+  rerender(<WorkflowRunFlowChart runId="run-2" state="prepared" stepCount={2} />);
+  expect(bar).toHaveAttribute("aria-valuenow", "0");
+});

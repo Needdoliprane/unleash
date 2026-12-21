@@ -2788,6 +2788,13 @@ fn resolve_compare_columns(
     left: &AutomationDataRevision,
     right: &AutomationDataRevision,
 ) -> Result<Vec<String>, AutomationError> {
+    for column in &config.compare_columns {
+        if !left.headers.contains(column) || !right.headers.contains(column) {
+            return Err(AutomationError::InputInvalid {
+                message: format!("colonne de comparaison `{column}` absente d'un export CSV"),
+            });
+        }
+    }
     if !config.compare_columns.is_empty() || !config.amount_columns.is_empty() {
         return Ok(config.compare_columns.clone());
     }

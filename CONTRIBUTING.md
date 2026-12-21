@@ -35,4 +35,4 @@ Après une sortie 0, utiliser `source-package-receipt.json` pour vérifier l’e
 
 ## Marques
 
-Le code est sous Apache-2.0 ; les noms « OVPT » et « Unleash » et leurs logos ne sont pas concédés par cette licence. Un fork redistribué doit porter un autre nom et ne pas laisser croire à une distribution officielle. Une vérification d'antériorité du nom est prévue avant la première publication publique.
+Le code est sous Apache-2.0 ; les noms « OVPT » et « OVPT Unleash » et leurs logos ne sont pas concédés par cette licence (section 6 Apache-2.0). Un fork redistribué doit porter un autre nom et ne pas laisser croire à une distribution officielle. Voir [`docs/TRADEMARKS.md`](docs/TRADEMARKS.md) pour la clause complète de non-affiliation (notamment vis-à-vis d'Unleash AS / `getunleash.io`) et le statut de vérification d'antériorité (`COMP-008` / `EXT-OSS`).

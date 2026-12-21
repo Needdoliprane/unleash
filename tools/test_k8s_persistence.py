@@ -60,6 +60,8 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         self.assertIn("--persist-sync-dir", text)
         self.assertIn("--persist-sync-interval-secs", text)
         self.assertIn("--backups-dir", text)
+        self.assertIn("--backup-max-manual-count", text)
+        self.assertIn("--backup-max-manual-bytes", text)
         self.assertNotIn("sync_to_persist()", text)
         self.assertNotIn("mv /var/lib/unleash-persist/data", text)
 

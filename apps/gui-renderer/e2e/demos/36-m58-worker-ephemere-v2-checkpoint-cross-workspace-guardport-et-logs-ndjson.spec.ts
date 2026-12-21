@@ -1761,7 +1761,7 @@ test.describe("Démo 36 — Worker Éphémère v2 (Checkpoint Cross-WS D ≠ B) 
       );
 
       const dbMetrics = probeSqliteStateDir(atelierStateDir);
-      expect(dbMetrics.user_version).toBe(36);
+      expect(dbMetrics.user_version).toBe(37);
       expect(dbMetrics.integrity_ok).toBe(true);
       expect(dbMetrics.backups_completed).toBeGreaterThanOrEqual(1);
       expect(dbMetrics.replay_workers_active).toBe(0);

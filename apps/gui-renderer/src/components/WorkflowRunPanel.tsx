@@ -171,8 +171,14 @@ function extractLiveSteps(
     const resolvedKey = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
     const existing = byId.get(resolvedKey);
     const detail = `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`;
+    // next_index only counts consumed items. The final after_batch work
+    // can still be active or have failed at this exact position.
     const cursorDone =
-      runTerminalSucceeded || (cursor.itemCount > 0 && cursor.nextIndex >= cursor.itemCount);
+      runTerminalSucceeded ||
+      (!existing &&
+        cursor.phase === "body" &&
+        cursor.itemCount > 0 &&
+        cursor.nextIndex >= cursor.itemCount);
     const humanLabel =
       existing?.label ??
       (isValidUuid(resolvedKey) ? "Traitement par lot" : workflowLabel(resolvedKey));
@@ -412,6 +418,10 @@ function RunDetail({
       : null;
   const submitting = feedback?.kind === "submitting";
   const rawState = detail?.rawState ?? null;
+  const readPending = useRef(read.state === "loading");
+  useLayoutEffect(() => {
+    readPending.current = read.state === "loading";
+  }, [read.state]);
 
   useEffect(() => {
     if (confirmedStart === null || lastConfirmedStart.current === confirmedStart) return;
@@ -438,7 +448,9 @@ function RunDetail({
       }
       timer = setTimeout(() => {
         timer = null;
-        if (active) {
+        // A new attempt invalidates the response still in flight. Let it settle
+        // before polling again, even if several events arrived in the meantime.
+        if (active && !readPending.current) {
           refresh();
         }
       }, 40);

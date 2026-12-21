@@ -73,19 +73,15 @@ jobs:
 
       - name: Ensure skopeo for zero-rebuild OCI promotion
         shell: bash
-        env:
-          ON_GITHUB: ${{ runner.environment == 'github-hosted' }}
         run: |
           set -euo pipefail
-          if [[ "${ON_GITHUB}" == "true" ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends skopeo >/dev/null
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
           skopeo --version
 
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
         with:
-          driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
+          driver: docker-container
 
       - name: Check optional Docker Hub publishing configuration
         id: dockerhub
@@ -252,8 +248,8 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
             org.opencontainers.image.licenses=Apache-2.0
-          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
-          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           push: false
           provenance: mode=max
           sbom: true
@@ -285,6 +281,7 @@ jobs:
           SCOUT_VERSION="1.30.0"
           SCOUT_TARBALL="docker-scout_${SCOUT_VERSION}_linux_amd64.tar.gz"
           SCOUT_SHA256="bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152"
+          SCOUT_BIN_SHA256="751570fb93dade461246701813ac6da6c04a8030786d8acbbec86c5f8aa47f97"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "${TMP_DIR}"' EXIT
           curl -fsSL \
@@ -293,6 +290,7 @@ jobs:
           echo "${SCOUT_SHA256}  ${TMP_DIR}/${SCOUT_TARBALL}" | sha256sum -c -
           install -d -m 0755 "${DOCKER_CONFIG}/cli-plugins"
           tar -xzf "${TMP_DIR}/${SCOUT_TARBALL}" -C "${DOCKER_CONFIG}/cli-plugins" docker-scout
+          echo "${SCOUT_BIN_SHA256}  ${DOCKER_CONFIG}/cli-plugins/docker-scout" | sha256sum -c -
           chmod 0755 "${DOCKER_CONFIG}/cli-plugins/docker-scout"
           docker scout version
 
@@ -305,6 +303,7 @@ jobs:
           TRIVY_VERSION="0.77.0"
           TRIVY_TARBALL="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          TRIVY_BIN_SHA256="ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "${TMP_DIR}"' EXIT
           curl -fsSL --proto '=https' --tlsv1.2 \
@@ -313,6 +312,7 @@ jobs:
           echo "${TRIVY_SHA256}  ${TMP_DIR}/${TRIVY_TARBALL}" | sha256sum -c -
           install -d -m 0755 "${RUNNER_TEMP}/trivy-bin"
           tar -xzf "${TMP_DIR}/${TRIVY_TARBALL}" -C "${RUNNER_TEMP}/trivy-bin" trivy
+          echo "${TRIVY_BIN_SHA256}  ${RUNNER_TEMP}/trivy-bin/trivy" | sha256sum -c -
           chmod 0755 "${RUNNER_TEMP}/trivy-bin/trivy"
           "${RUNNER_TEMP}/trivy-bin/trivy" --version
 

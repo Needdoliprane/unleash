@@ -26,6 +26,7 @@ Bienvenue dans la documentation opérationnelle d'OVPT Unleash. Tous les guides 
 - [**Guide Déploiement & Exploitation**](deployment.md) — Natif, Docker Compose, frontière SQLite/MySQL (`ADR-21`), SSE & contrat NATS (`ADR-26`) et K8s DEV/QA.
 - [**Guide Haute Disponibilité (HA)**](deployment-ha.md) — Profils `HA-Warm-Recovery` et `HA-Active` (`replicas: 2`, cookies signés `u1.*`, `Lease` K8s).
 - [**Guide Dépannage (FAQ)**](troubleshooting.md) — Solutions aux erreurs courantes (ports, `/run/user/<uid>`, trousseau, Docker, `make reset CONFIRM=1`).
+- [**Politique de marques & non-affiliation (`COMP-008`)**](TRADEMARKS.md) — Portée Apache-2.0 §6, non-affiliation Unleash AS (`getunleash.io`), règles de fork et statut `EXT-OSS`.
 - [**Rapport Exécutif V1 Sign-Off (`Feu Vert / Feu Rouge`)**](V1-SIGN-OFF-REPORT.md) — Synthèse décisionnelle composant Unleash V1 vs Tampon Écosystème OVPT, digests OCI `ASTRA-120`, Top 3 vidéos 1080p et commande humaine `v1.0.0`.
 - [**Matrice de Clôture Croisée Audits Opus 5.5 + Astra 6.3**](audit-closure-matrix.md) — Suivi constat par constat (`OPUS-001..203` & `ASTRA-001..200`), colonnes `code_sha`/`test_cmd`/`live_env_verified`/`verdict` et clôtures M79/M83/M86.
 - [**Matrices de Qualification M86**](deployments-matrix.md) — [Déploiements (`10` conditions)](deployments-matrix.md) · [Fournisseurs IA & Backends](providers-backends-matrix.md) · [Couverture Fonctionnelle `B1..B6` (`216/216`)](functional-matrix.md) (miroirs assainis sans chemin personnel ni secret).

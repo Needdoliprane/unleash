@@ -928,9 +928,14 @@ impl SupervisionSession {
             });
         }
 
-        let outcome = gate.request_call(request)?;
-        // Débit immédiat avant décodage pour empêcher tout contournement sur JSON malformé (E3).
-        self.supervisor_calls_used += 1;
+        // A dispatched call counts even when the response is lost. A refusal
+        // before dispatch costs no call, and only a response gives a known price.
+        let previous_dispatches = gate.dispatch_count();
+        let response = gate.request_call(request);
+        if gate.dispatch_count() != previous_dispatches {
+            self.supervisor_calls_used += 1;
+        }
+        let outcome = response?;
         self.cost_microusd_used = self
             .cost_microusd_used
             .saturating_add(outcome.cost_microusd);

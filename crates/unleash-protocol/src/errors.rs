@@ -125,6 +125,30 @@ impl ErrorCode {
             Self::ResyncRequired => "ResyncRequired",
         }
     }
+
+    /// Renvoie le code d'erreur structuré en `SCREAMING_SNAKE_CASE` pour les journaux OVPT Logs v2.
+    #[must_use]
+    pub const fn as_screaming_snake_case(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "INVALID_ARGUMENT",
+            Self::AuthenticationFailed => "AUTHENTICATION_FAILED",
+            Self::CapabilityDenied => "CAPABILITY_DENIED",
+            Self::ScopeDenied => "SCOPE_DENIED",
+            Self::RevisionConflict => "REVISION_CONFLICT",
+            Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            Self::NotFoundOrHidden => "NOT_FOUND_OR_HIDDEN",
+            Self::ResourceBusy => "RESOURCE_BUSY",
+            Self::BudgetExceeded => "BUDGET_EXCEEDED",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::ProtocolIncompatible => "PROTOCOL_INCOMPATIBLE",
+            Self::StaleFence => "STALE_FENCE",
+            Self::IsolationUnavailable => "ISOLATION_UNAVAILABLE",
+            Self::ContractViolation => "CONTRACT_VIOLATION",
+            Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
+            Self::InternalFailure => "INTERNAL_FAILURE",
+            Self::ResyncRequired => "RESYNC_REQUIRED",
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {
@@ -1652,5 +1676,47 @@ impl IpcError {
     pub fn with_current_revision(mut self, revision: Revision) -> Self {
         self.current_revision = Some(revision);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorCode;
+
+    #[test]
+    fn error_code_screaming_snake_case_matches_ovpt_logs_v2() {
+        let all = [
+            ErrorCode::InvalidArgument,
+            ErrorCode::AuthenticationFailed,
+            ErrorCode::CapabilityDenied,
+            ErrorCode::ScopeDenied,
+            ErrorCode::RevisionConflict,
+            ErrorCode::IdempotencyConflict,
+            ErrorCode::NotFoundOrHidden,
+            ErrorCode::ResourceBusy,
+            ErrorCode::BudgetExceeded,
+            ErrorCode::RateLimited,
+            ErrorCode::ProtocolIncompatible,
+            ErrorCode::StaleFence,
+            ErrorCode::IsolationUnavailable,
+            ErrorCode::ContractViolation,
+            ErrorCode::OutcomeUnknown,
+            ErrorCode::InternalFailure,
+            ErrorCode::ResyncRequired,
+        ];
+        for code in all {
+            let label = code.as_screaming_snake_case();
+            assert!(!label.is_empty());
+            assert!(
+                label.bytes().next().is_some_and(|b| b.is_ascii_uppercase()),
+                "must start with uppercase ASCII: {label}"
+            );
+            assert!(
+                label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "must be SCREAMING_SNAKE_CASE: {label}"
+            );
+        }
     }
 }

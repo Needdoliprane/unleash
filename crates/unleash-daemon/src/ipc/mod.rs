@@ -805,7 +805,11 @@ pub(crate) fn spawn_accept_loop(
                             if !access.is_accepting() {
                                 break;
                             }
-                            tracing::warn!(error = %err, "Erreur accept() IPC Unix");
+                            tracing::warn!(
+                                error_code = "IPC_ACCEPT_FAILED",
+                                error = %err,
+                                "Erreur accept() IPC Unix"
+                            );
                         }
                     }
                 }
@@ -1249,8 +1253,8 @@ const fn actor_type_for_session(session: &AuthenticatedSession) -> &'static str 
     }
 }
 
-fn ipc_error_code_label(code: ErrorCode) -> String {
-    format!("{code:?}")
+const fn ipc_error_code_label(code: ErrorCode) -> &'static str {
+    code.as_screaming_snake_case()
 }
 
 fn extract_command_id_hint(obj: &Map<String, Value>) -> Option<CommandId> {
@@ -1345,6 +1349,7 @@ async fn handle_upload_segment_frame(
                     ipc.message =
                         String::from("Téléversement refusé ; audit indisponible ou indéterminé");
                     tracing::warn!(
+                        error_code = "SECURITY_AUDIT_UNAVAILABLE",
                         "Échec ou délai dépassé lors de l'audit du refus de client_upload"
                     );
                 }
@@ -1405,7 +1410,7 @@ async fn handle_subscribe_frame(
         tracing::warn!(
             operation = "SubscribeEvents",
             actor_type = actor_type_for_session(session),
-            error_code = error_code.as_str(),
+            error_code,
             "ipc.subscribe.denied"
         );
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
@@ -1497,7 +1502,7 @@ async fn handle_query_frame(
             operation = query.query_type.as_str(),
             actor_type,
             duration_ms,
-            error_code = error_code.as_str(),
+            error_code,
             "ipc.query.completed"
         );
         return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
@@ -1550,7 +1555,7 @@ async fn handle_query_frame(
                     operation = query.query_type.as_str(),
                     actor_type,
                     duration_ms,
-                    error_code = error_code.as_str(),
+                    error_code,
                     "ipc.query.completed"
                 );
             } else {
@@ -1558,7 +1563,7 @@ async fn handle_query_frame(
                     operation = query.query_type.as_str(),
                     actor_type,
                     duration_ms,
-                    error_code = error_code.as_str(),
+                    error_code,
                     "ipc.query.completed"
                 );
             }
@@ -1906,7 +1911,7 @@ fn log_ipc_command_error(
             operation,
             actor_type,
             duration_ms,
-            error_code = error_code.as_str(),
+            error_code,
             "ipc.command.completed"
         );
     } else {
@@ -1914,7 +1919,7 @@ fn log_ipc_command_error(
             operation,
             actor_type,
             duration_ms,
-            error_code = error_code.as_str(),
+            error_code,
             "ipc.command.completed"
         );
     }
@@ -1933,7 +1938,10 @@ async fn handle_command_frame(
     if let Err(mut ipc) = authorize_command(session, &cmd) {
         if !audit_security_denial(state, session, &cmd, &ipc).await {
             ipc.message = String::from("Commande refusée ; audit indisponible ou indéterminé");
-            tracing::warn!("Échec ou délai dépassé lors de l'audit du refus de commande");
+            tracing::warn!(
+                error_code = "SECURITY_AUDIT_UNAVAILABLE",
+                "Échec ou délai dépassé lors de l'audit du refus de commande"
+            );
         }
         log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
