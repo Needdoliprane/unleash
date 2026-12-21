@@ -7,7 +7,12 @@
 //! 2. Les `error_code` émis par `unleashd` dans `ipc.query.completed` / `ipc.command.completed`
 //!    doivent respecter le format canonique `SCREAMING_SNAKE_CASE` du contrat OVPT Logs v2.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;

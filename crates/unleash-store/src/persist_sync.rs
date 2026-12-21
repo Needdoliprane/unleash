@@ -48,7 +48,7 @@ pub const DEFAULT_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(75);
 ///
 /// Empêche un pod successeur (`kubectl delete pod` / crash / rollout) d'hydrater une ancienne
 /// génération pendant que l'ancien pod flush son instantané final — cause racine des forks de
-/// ledger SQLite sur PVC partagé (`AUD-UNL-003` / `Mandat 193 §1.C`).
+/// ledger `SQLite` sur PVC partagé (`AUD-UNL-003` / `Mandat 193 §1.C`).
 #[derive(Debug)]
 pub struct PersistWriterLock {
     _file: File,

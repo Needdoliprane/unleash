@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::UpdateError;
 
 const fn is_leap_year(year: u32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 const fn days_in_month(year: u32, month: u32) -> u32 {
@@ -23,12 +23,12 @@ const fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Analyse un tag CalVer OVPT strict `vYY.MM.DD.FIX[-pre]` (avec validation du calendrier
+/// Analyse un tag `CalVer` OVPT strict `vYY.MM.DD.FIX[-pre]` (avec validation du calendrier
 /// grégorien, ex. `v26.12.20.0`, `v28.02.29.2-rc.1`, rejet de `v26.02.29.0` et `v1.2.3`)
 /// et retourne sa projection `SemVer` strictement monotone `YY.(MM*100+DD).FIX[-pre]`.
 ///
 /// # Errors
-/// Retourne [`UpdateError::InvalidManifest`] si le tag n'est pas un CalVer OVPT valide.
+/// Retourne [`UpdateError::InvalidManifest`] si le tag n'est pas un `CalVer` OVPT valide.
 pub fn parse_calver_tag(raw: &str) -> Result<semver::Version, UpdateError> {
     let trimmed = raw.trim();
     if trimmed != raw || trimmed.is_empty() {
@@ -112,7 +112,7 @@ fn parse_calver_core(without_v: &str, original: &str) -> Result<semver::Version,
     })
 }
 
-/// Analyse une version de release OVPT : accepte soit un tag CalVer `vYY.MM.DD.FIX[-pre]`
+/// Analyse une version de release OVPT : accepte soit un tag `CalVer` `vYY.MM.DD.FIX[-pre]`
 /// (normalisé en `YY.(MM*100+DD).FIX[-pre]`), soit une version `SemVer` historique (`1.0.0`, `v1.0.0`).
 ///
 /// # Errors

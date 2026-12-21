@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Classification typée, backoff borné et anti-spam de la boucle de synchronisation SQLite
+//! Classification typée, backoff borné et anti-spam de la boucle de synchronisation `SQLite`
 //! périodique (`AUD-UNL-003` / `Mandat 193 §1.C`).
 
 use std::time::{Duration, Instant};

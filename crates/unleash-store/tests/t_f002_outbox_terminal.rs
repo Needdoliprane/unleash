@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! REQ-PERSIST-003 · Rétention de la première confirmation et fin des relivraisons.
 
+#![allow(clippy::indexing_slicing, clippy::print_stdout, clippy::too_many_lines)]
+
 use std::{sync::Arc, time::Duration};
 
 use serde_json::Map;

@@ -435,6 +435,18 @@ type RequestRow = (
     i64,
     Option<String>,
 );
+fn parse_backup_job_state(state: &str) -> Result<BackupJobState, StoreError> {
+    match state {
+        "preparing" => Ok(BackupJobState::Preparing),
+        "copying" => Ok(BackupJobState::Copying),
+        "verifying" => Ok(BackupJobState::Verifying),
+        "complete" => Ok(BackupJobState::Complete),
+        "cleanup_pending" => Ok(BackupJobState::CleanupPending),
+        "aborted" => Ok(BackupJobState::Aborted),
+        _ => Err(invalid("état job sauvegarde corrompu")),
+    }
+}
+
 pub(crate) fn read_backup_request_conn(
     conn: &Connection,
     backup: BackupId,
@@ -475,17 +487,7 @@ pub(crate) fn read_backup_request_conn(
                 "blocked" => BackupRequestState::Blocked,
                 _ => return Err(invalid("état requête sauvegarde corrompu")),
             };
-            let job = job
-                .map(|state| match state.as_str() {
-                    "preparing" => Ok(BackupJobState::Preparing),
-                    "copying" => Ok(BackupJobState::Copying),
-                    "verifying" => Ok(BackupJobState::Verifying),
-                    "complete" => Ok(BackupJobState::Complete),
-                    "cleanup_pending" => Ok(BackupJobState::CleanupPending),
-                    "aborted" => Ok(BackupJobState::Aborted),
-                    _ => Err(invalid("état job sauvegarde corrompu")),
-                })
-                .transpose()?;
+            let job = job.as_deref().map(parse_backup_job_state).transpose()?;
             let unsigned =
                 |v| u64::try_from(v).map_err(|_| invalid("entier requête sauvegarde corrompu"));
         let manifest_json:Option<String>=conn.query_row("SELECT manifest_json FROM backup_requests WHERE backup_id=?1",[backup.to_string()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;

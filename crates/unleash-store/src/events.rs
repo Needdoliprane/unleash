@@ -127,6 +127,63 @@ use crate::error::StoreError;
 use crate::objects::{PrepareObjectDeletionRequest, tx_prepare_object_deletion};
 use crate::projects_settings::{RetentionClass, resolve_effective_retention_tx};
 
+fn check_cursor_retention_resync(
+    conn: &Connection,
+    now_ms: TimestampMs,
+    stream_id: StreamId,
+    watermark: EventCursor,
+    after_seq_i64: i64,
+) -> Result<Option<ReadEventsOutcome>, StoreError> {
+    if after_seq_i64 > 0 {
+        let cursor_rec: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT recorded_at_ms, payload_state FROM events WHERE stream_id = ?1 AND sequence = ?2",
+                rusqlite::params![stream_id.to_string(), after_seq_i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some((rec_ms, pstate)) = cursor_rec
+            && (pstate == "tombstone"
+                || now_ms.as_i64().saturating_sub(rec_ms) > EVENT_AND_INBOX_MIN_RETENTION_MS)
+        {
+            return Ok(Some(resync_required(
+                stream_id,
+                watermark,
+                "curseur dépassé ou historique tombstoné",
+            )));
+        }
+    }
+    let has_tombstone_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE stream_id = ?1 AND sequence > ?2 AND payload_state = 'tombstone'",
+            rusqlite::params![stream_id.to_string(), after_seq_i64],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if has_tombstone_after > 0 {
+        return Ok(Some(resync_required(
+            stream_id,
+            watermark,
+            "événements non consommés déjà tombstonés",
+        )));
+    }
+    Ok(None)
+}
+
+fn resync_required(
+    stream_id: StreamId,
+    current_watermark: EventCursor,
+    reason: &str,
+) -> ReadEventsOutcome {
+    ReadEventsOutcome::ResyncRequired {
+        stream_id,
+        current_watermark,
+        reason: reason.to_owned(),
+    }
+}
+
 pub(crate) fn read_events_with_window(
     conn: &Connection,
     now_ms: TimestampMs,
@@ -149,69 +206,38 @@ pub(crate) fn read_events_with_window(
     );
 
     if requested_stream_id != daemon.stream_id {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "stream_id changé (après restauration)".to_owned(),
-        });
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "stream_id changé (après restauration)",
+        ));
     }
 
     // A client may have observed a newer position before a same-stream
     // restart. An empty page would drop new events reusing those numbers.
     if after_sequence > watermark.sequence {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "curseur au-delà de la dernière séquence du journal".to_owned(),
-        });
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "curseur au-delà de la dernière séquence du journal",
+        ));
     }
 
     if let Some(cursor_ts) = cursor_recorded_at_ms
         && now_ms.as_i64().saturating_sub(cursor_ts.as_i64()) > EVENT_AND_INBOX_MIN_RETENTION_MS
     {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "curseur antérieur à la fenêtre garantie de 7 jours".to_owned(),
-        });
+        return Ok(resync_required(
+            daemon.stream_id,
+            watermark,
+            "curseur antérieur à la fenêtre garantie de 7 jours",
+        ));
     }
 
     let after_seq_i64 = i64::try_from(after_sequence.as_u64()).unwrap_or(i64::MAX);
-    if after_seq_i64 > 0 {
-        let cursor_rec: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT recorded_at_ms, payload_state FROM events WHERE stream_id = ?1 AND sequence = ?2",
-                rusqlite::params![daemon.stream_id.to_string(), after_seq_i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?;
-        if let Some((rec_ms, pstate)) = cursor_rec
-            && (pstate == "tombstone"
-                || now_ms.as_i64().saturating_sub(rec_ms) > EVENT_AND_INBOX_MIN_RETENTION_MS)
-        {
-            return Ok(ReadEventsOutcome::ResyncRequired {
-                stream_id: daemon.stream_id,
-                current_watermark: watermark,
-                reason: "curseur dépassé ou historique tombstoné".to_owned(),
-            });
-        }
-    }
-
-    let has_tombstone_after: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE stream_id = ?1 AND sequence > ?2 AND payload_state = 'tombstone'",
-            rusqlite::params![daemon.stream_id.to_string(), after_seq_i64],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    if has_tombstone_after > 0 {
-        return Ok(ReadEventsOutcome::ResyncRequired {
-            stream_id: daemon.stream_id,
-            current_watermark: watermark,
-            reason: "événements non consommés déjà tombstonés".to_owned(),
-        });
+    if let Some(resync) =
+        check_cursor_retention_resync(conn, now_ms, daemon.stream_id, watermark, after_seq_i64)?
+    {
+        return Ok(resync);
     }
 
     let lim_i64 = i64::from(limit.max(1));

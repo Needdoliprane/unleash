@@ -345,11 +345,7 @@ impl OidcAuthenticator {
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .take(64)
                 .collect();
-            tracing::warn!(
-                error_code = "OIDC_IDP_ERROR",
-                oidc_error = %safe_code,
-                "Callback OIDC refusé par l'IdP"
-            );
+            tracing::warn!(error_code = "OIDC_IDP_ERROR", oidc_error = %safe_code, "Callback OIDC refusé par l'IdP");
             return Err(HttpApiError::unauthorized(
                 "Authentification SSO refusée par le fournisseur d'identité.",
             ));

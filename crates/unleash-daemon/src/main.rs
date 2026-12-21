@@ -548,7 +548,7 @@ struct PersistSyncGuard {
     data_root: PathBuf,
     persist_dir: PathBuf,
     /// Maintenu vivant jusqu'après l'achèvement de `final_sync` pour sérialiser tout pod successeur.
-    _writer_lock: Option<PersistWriterLock>,
+    writer_lock: Option<PersistWriterLock>,
 }
 
 impl PersistSyncGuard {
@@ -564,8 +564,86 @@ impl PersistSyncGuard {
         }
         let final_exit =
             shutdown_status::final_sync(self.data_root, self.persist_dir, status).await;
-        drop(self._writer_lock);
+        drop(self.writer_lock);
         final_exit
+    }
+}
+
+fn handle_persist_sync_step(
+    step: Result<
+        Result<
+            (
+                Option<LocalDataFingerprint>,
+                Option<unleash_store::persist_sync::PersistSyncOutcome>,
+            ),
+            unleash_store::StoreError,
+        >,
+        tokio::task::JoinError,
+    >,
+    last_synced_fp: &mut Option<LocalDataFingerprint>,
+    retry_state: &mut PersistSyncRetryState,
+) -> Duration {
+    match step {
+        Ok(Ok((fp, Some(outcome)))) => {
+            *last_synced_fp = fp;
+            if let Some(recovery) = retry_state.on_success() {
+                tracing::info!(
+                    generation = %outcome.generation_name,
+                    prior_failures = recovery.prior_failures,
+                    suppressed_warnings = recovery.suppressed_warnings,
+                    "Synchronisation SQLite périodique rétablie"
+                );
+            } else {
+                tracing::debug!(
+                    generation = %outcome.generation_name,
+                    db_bytes = outcome.db_bytes,
+                    pruned = outcome.pruned_generations,
+                    "Instantané SQLite périodique synchronisé atomiquement"
+                );
+            }
+            retry_state.base_interval()
+        }
+        Ok(Ok((fp, None))) => {
+            if last_synced_fp.is_none() {
+                *last_synced_fp = fp;
+            }
+            retry_state.base_interval()
+        }
+        Ok(Err(err)) => {
+            let decision = retry_state.on_error(&err, Instant::now());
+            match decision.log_action {
+                SyncLogAction::EmitPermanentError { error_code } => {
+                    tracing::error!(
+                        error_code,
+                        %err,
+                        next_probe_secs = decision.next_delay.as_secs(),
+                        "Synchronisation SQLite périodique bloquée par une divergence structurelle (arrêt des réessais rapides)"
+                    );
+                }
+                SyncLogAction::EmitTransientWarn {
+                    error_code,
+                    suppressed_warnings,
+                } => {
+                    tracing::warn!(
+                        error_code,
+                        %err,
+                        suppressed_warnings,
+                        next_retry_secs = decision.next_delay.as_secs(),
+                        "Échec temporaire de synchronisation SQLite périodique ; reprise différée"
+                    );
+                }
+                SyncLogAction::Suppress => {}
+            }
+            decision.next_delay
+        }
+        Err(err) => {
+            tracing::warn!(
+                error_code = "PERSIST_SYNC_TASK_PANICKED",
+                %err,
+                "Erreur interne de la tâche de synchronisation périodique"
+            );
+            retry_state.base_interval()
+        }
     }
 }
 
@@ -602,68 +680,7 @@ fn spawn_persist_sync_task(
             })
             .await;
 
-            let next_sleep = match step {
-                Ok(Ok((fp, Some(outcome)))) => {
-                    last_synced_fp = fp;
-                    if let Some(recovery) = retry_state.on_success() {
-                        tracing::info!(
-                            generation = %outcome.generation_name,
-                            prior_failures = recovery.prior_failures,
-                            suppressed_warnings = recovery.suppressed_warnings,
-                            "Synchronisation SQLite périodique rétablie"
-                        );
-                    } else {
-                        tracing::debug!(
-                            generation = %outcome.generation_name,
-                            db_bytes = outcome.db_bytes,
-                            pruned = outcome.pruned_generations,
-                            "Instantané SQLite périodique synchronisé atomiquement"
-                        );
-                    }
-                    retry_state.base_interval()
-                }
-                Ok(Ok((fp, None))) => {
-                    if last_synced_fp.is_none() {
-                        last_synced_fp = fp;
-                    }
-                    retry_state.base_interval()
-                }
-                Ok(Err(err)) => {
-                    let decision = retry_state.on_error(&err, Instant::now());
-                    match decision.log_action {
-                        SyncLogAction::EmitPermanentError { error_code } => {
-                            tracing::error!(
-                                error_code,
-                                %err,
-                                next_probe_secs = decision.next_delay.as_secs(),
-                                "Synchronisation SQLite périodique bloquée par une divergence structurelle (arrêt des réessais rapides)"
-                            );
-                        }
-                        SyncLogAction::EmitTransientWarn {
-                            error_code,
-                            suppressed_warnings,
-                        } => {
-                            tracing::warn!(
-                                error_code,
-                                %err,
-                                suppressed_warnings,
-                                next_retry_secs = decision.next_delay.as_secs(),
-                                "Échec temporaire de synchronisation SQLite périodique ; reprise différée"
-                            );
-                        }
-                        SyncLogAction::Suppress => {}
-                    }
-                    decision.next_delay
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error_code = "PERSIST_SYNC_TASK_PANICKED",
-                        %err,
-                        "Erreur interne de la tâche de synchronisation périodique"
-                    );
-                    retry_state.base_interval()
-                }
-            };
+            let next_sleep = handle_persist_sync_step(step, &mut last_synced_fp, &mut retry_state);
 
             tokio::select! {
                 () = tokio::time::sleep(next_sleep) => {}
@@ -680,7 +697,7 @@ fn spawn_persist_sync_task(
         task,
         data_root,
         persist_dir,
-        _writer_lock: writer_lock,
+        writer_lock,
     }
 }
 
