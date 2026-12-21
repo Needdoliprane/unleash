@@ -21,7 +21,7 @@ env:
 jobs:
   design-package:
     name: Dossier de conception
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -38,7 +38,7 @@ jobs:
 
   gui-renderer:
     name: GUI Renderer (React/TypeScript)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -65,8 +65,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || matrix.os }}
+        # CLD-066 covers CVE-Watch PRs and their integration on dev.
+        os: >-
+          ${{ fromJSON((github.ref == 'refs/heads/dev' || github.head_ref == 'sec/cve-watch' ||
+              startsWith(github.head_ref, 'fix/cve-watch-')) && '["ubuntu-24.04"]' || '["macos-latest","ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -150,7 +153,7 @@ jobs:
 
   deny:
     name: Dépendances (cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
