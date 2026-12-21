@@ -38,6 +38,67 @@ pub const AUTHORITY_DB_FILENAME: &str = "unleash-authority.db";
 pub const SNAPSHOT_MARKER_SCHEMA_VERSION: &str = "unleash.persist-snapshot.v1";
 /// Nombre minimal de générations complètes conservées sur le volume persistant.
 pub const DEFAULT_RETAINED_GENERATIONS: usize = 2;
+/// Verrou exclusif inter-pods sérialisant le propriétaire écrivain et l'hydratation (`Mandat 193 §1.C`).
+pub const WRITER_LOCK_NAME: &str = ".writer.lock";
+/// Délai maximal d'acquisition du verrou écrivain (`> terminationGracePeriodSeconds` de 60 s).
+pub const DEFAULT_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Bail exclusif détenu sur `<persist_root>/.writer.lock` pendant toute la vie du daemon
+/// (y compris son `final_sync` à l'arrêt) et lors de l'hydratation initiale.
+///
+/// Empêche un pod successeur (`kubectl delete pod` / crash / rollout) d'hydrater une ancienne
+/// génération pendant que l'ancien pod flush son instantané final — cause racine des forks de
+/// ledger `SQLite` sur PVC partagé (`AUD-UNL-003` / `Mandat 193 §1.C`).
+#[derive(Debug)]
+pub struct PersistWriterLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl PersistWriterLock {
+    /// Chemin du fichier verrou détenu.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Acquiert le verrou exclusif `<persist_root>/.writer.lock` dans la limite de `timeout`.
+///
+/// # Errors
+/// Retourne [`StoreError::StorageBusy`] si un autre écrivain détient toujours le verrou à
+/// l'expiration de `timeout`, ou [`StoreError::Io`] en cas d'erreur système.
+pub fn acquire_persist_writer_lock(
+    persist_root: &Path,
+    timeout: Duration,
+) -> Result<PersistWriterLock, StoreError> {
+    fs::create_dir_all(persist_root)?;
+    let path = persist_root.join(WRITER_LOCK_NAME);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                return Ok(PersistWriterLock { _file: file, path });
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(StoreError::StorageBusy(format!(
+                        "verrou écrivain de persistance '{}' toujours détenu après {} ms",
+                        path.display(),
+                        timeout.as_millis()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(StoreError::Io(err)),
+        }
+    }
+}
 
 static GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -238,6 +299,11 @@ pub fn sync_live_snapshot(
         .write(true)
         .open(persist_root.join(".publish.lock"))?;
     lock.lock()?;
+
+    // Mandat 193 §1.C : pré-contrôle fail-fast de monotonie et filiation sur la base source
+    // AVANT toute création de répertoire `gen-*` ou copie NFS de la base et de `artifacts/`.
+    precheck_live_snapshot_lineage(&src_db_path, persist_root)?;
+
     let mut published = false;
     let created_at_ms = current_unix_ms();
     let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -316,6 +382,32 @@ pub fn sync_live_snapshot(
     sync_result
 }
 
+fn precheck_live_snapshot_lineage(
+    src_db_path: &Path,
+    persist_root: &Path,
+) -> Result<(), StoreError> {
+    let Some(current) = resolve_previous_verified_generation(persist_root, Path::new(""))? else {
+        return Ok(());
+    };
+    let Some(previous) = ledger_position(&current.join(AUTHORITY_DB_FILENAME))? else {
+        return Ok(());
+    };
+    let src_conn = Connection::open_with_flags(
+        src_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src_conn.busy_timeout(Duration::from_secs(5))?;
+    if !src_conn.table_exists(None, "daemon_state")? {
+        return Err(StoreError::RestoreIncomplete(
+            "instantané candidat sans lignée".to_owned(),
+        ));
+    }
+    let candidate = crate::backup::read_snapshot_lineage(&src_conn)?;
+    crate::backup::ensure_monotonic_snapshot(&previous, &candidate, true)?;
+    crate::backup::ensure_snapshot_filiation(&previous, &src_conn)?;
+    Ok(())
+}
+
 fn resolve_previous_verified_generation(
     persist_root: &Path,
     new_generation_dir: &Path,
@@ -363,6 +455,23 @@ pub fn hydrate_from_persist_root(
     persist_root: &Path,
     local_data_root: &Path,
 ) -> Result<HydrationOutcome, StoreError> {
+    hydrate_from_persist_root_with_timeout(
+        persist_root,
+        local_data_root,
+        DEFAULT_WRITER_LOCK_TIMEOUT,
+    )
+}
+
+/// Variante de [`hydrate_from_persist_root`] bornant l'attente du verrou écrivain `.writer.lock`.
+///
+/// # Errors
+/// Identique à [`hydrate_from_persist_root`], plus [`StoreError::StorageBusy`] si un écrivain
+/// actif détient toujours `.writer.lock` au-delà de `writer_lock_timeout`.
+pub fn hydrate_from_persist_root_with_timeout(
+    persist_root: &Path,
+    local_data_root: &Path,
+    writer_lock_timeout: Duration,
+) -> Result<HydrationOutcome, StoreError> {
     fs::create_dir_all(local_data_root)?;
     fs::create_dir_all(local_data_root.join("artifacts"))?;
     fs::create_dir_all(local_data_root.join("maintenance"))?;
@@ -371,6 +480,35 @@ pub fn hydrate_from_persist_root(
         return Ok(HydrationOutcome::FreshEmpty);
     }
 
+    let _writer_lock = acquire_persist_writer_lock(persist_root, writer_lock_timeout)?;
+    hydrate_from_persist_root_inner(persist_root, local_data_root)
+}
+
+/// Hydrate `local_data_root` depuis `persist_root` alors que l'appelant détient déjà
+/// [`PersistWriterLock`] (rattrapage de sécurité au boot de `unleashd` avant ouverture RW).
+///
+/// # Errors
+/// Identique à [`hydrate_from_persist_root`].
+pub fn hydrate_from_persist_root_holding_lock(
+    persist_root: &Path,
+    local_data_root: &Path,
+    _writer_lock: &PersistWriterLock,
+) -> Result<HydrationOutcome, StoreError> {
+    fs::create_dir_all(local_data_root)?;
+    fs::create_dir_all(local_data_root.join("artifacts"))?;
+    fs::create_dir_all(local_data_root.join("maintenance"))?;
+
+    if !persist_root.exists() {
+        return Ok(HydrationOutcome::FreshEmpty);
+    }
+
+    hydrate_from_persist_root_inner(persist_root, local_data_root)
+}
+
+fn hydrate_from_persist_root_inner(
+    persist_root: &Path,
+    local_data_root: &Path,
+) -> Result<HydrationOutcome, StoreError> {
     let inventory = scan_persist_inventory(persist_root)?;
     if !inventory.has_any_persistence_artifact() {
         return Ok(HydrationOutcome::FreshEmpty);
@@ -495,7 +633,12 @@ fn scan_persist_inventory(persist_root: &Path) -> Result<PersistInventory, Store
         }
         if matches!(
             name.as_str(),
-            "backups" | "lost+found" | ".snapshot" | ".DS_Store"
+            "backups"
+                | "lost+found"
+                | ".snapshot"
+                | ".DS_Store"
+                | WRITER_LOCK_NAME
+                | ".publish.lock"
         ) || name.starts_with(".current.tmp.")
         {
             continue;

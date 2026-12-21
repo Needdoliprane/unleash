@@ -94,14 +94,54 @@ test.describe("Pass 3 — Chat : Historique, Modèle, Référence @ & Export", (
       }
     }
 
-    // 4. Compositeur & bouton Export Markdown
+    // 4. Compositeur & envoi live Nemotron 3.5 sur Airgap (0 repli cloud) ou validation compositeur Cloud
     const composer = page.getByTestId("chat-composer-input");
     await expect(composer).toBeVisible({ timeout: 10_000 });
-    await composer.fill("Vérification du compositeur Pass 3 Unleash.");
-    await humanPause(page, 500);
-    await session.harvestDomInventory(page, "chat");
-    await session.captureStep("03-chat-composer-ready", "Compositeur Chat & barre d'export prêts");
-    await composer.clear();
+    let airgapNemotronLiveReplyOk = false;
+    if (profile.profile === "airgap") {
+      const promptToken = `NEMOTRON-AIRGAP-${session.runId.slice(-6)}`;
+      await composer.fill(`Réponds brièvement en français avec le mot ${promptToken} : 2 + 2 = ?`);
+      await humanPause(page, 500);
+      await session.harvestDomInventory(page, "chat");
+      await page.getByTestId("chat-composer-send").first().click();
+      await session.captureStep(
+        "03-chat-airgap-nemotron-sent",
+        "Envoi live vers ovtp-local-llm Nemotron 3.5 (Airgap)",
+      );
+      await expect
+        .poll(
+          async () => {
+            const msgs = page.locator(
+              '[data-testid^="chat-message-assistant"], .chat-message--assistant',
+            );
+            const cnt = await msgs.count();
+            if (cnt === 0) return "";
+            return (
+              await msgs
+                .last()
+                .innerText()
+                .catch(() => "")
+            ).trim();
+          },
+          { timeout: 90_000, intervals: [1_000] },
+        )
+        .toMatch(/4|quatre|NEMOTRON/i);
+      airgapNemotronLiveReplyOk = true;
+      await humanPause(page, 800);
+      await session.captureStep(
+        "04-chat-airgap-nemotron-reply",
+        "Réponse live Nemotron 3.5 (ovtp-local-llm Airgap) affichée et persistée",
+      );
+    } else {
+      await composer.fill("Vérification du compositeur Pass 4 Unleash.");
+      await humanPause(page, 500);
+      await session.harvestDomInventory(page, "chat");
+      await session.captureStep(
+        "03-chat-composer-ready",
+        "Compositeur Chat & barre d'export prêts",
+      );
+      await composer.clear();
+    }
 
     // 5. F5 cohérent
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -122,8 +162,9 @@ test.describe("Pass 3 — Chat : Historique, Modèle, Référence @ & Export", (
         pod: podProbe.pod,
         ndjsonInvalid: podProbe.invalidJsonLines,
         secretHits: podProbe.secretHits,
+        airgapNemotronLiveReplyOk,
       },
-      layer4_ui_return: { modelPickerOpened, refModalOpened },
+      layer4_ui_return: { modelPickerOpened, refModalOpened, airgapNemotronLiveReplyOk },
       layer5_persistence_f5_and_2nd_session: { chatSpaceReadyAfterF5: true },
     });
 

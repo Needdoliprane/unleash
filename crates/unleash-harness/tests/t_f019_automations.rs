@@ -4498,3 +4498,79 @@ fn t_a01_101_replay_rows_template_reserves_bounded_retry_margin() {
         compiled.definition.budget().max_step_activations().get()
     );
 }
+
+#[test]
+fn t_f019_012_dispatched_call_is_counted_after_port_failure_and_resume() {
+    struct OfflinePort;
+    impl ModelCallPort for OfflinePort {
+        fn invoke(&mut self, _: &ModelCallRequest) -> Result<ModelCallOutcome, AutomationError> {
+            Err(AutomationError::ContractViolation {
+                reason: "Réponse perdue après envoi".into(),
+            })
+        }
+    }
+
+    let digest = Sha256Digest::from_bytes(b"workflow");
+    let data = Sha256Digest::from_bytes(b"data");
+    let blocks = three_blocks_of_four();
+    let budget = SupervisionBudget {
+        max_iterations: 3,
+        max_supervisor_calls: 1,
+        max_escalations: 1,
+        max_cost_microusd: 100,
+    };
+    let mut session = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        digest,
+        data,
+        blocks.clone(),
+        budget.clone(),
+    )
+    .unwrap();
+    let fence = session.fence();
+    session
+        .step_block(fence, observed_ok("b0", 1, vec![]))
+        .unwrap();
+    let request = ModelCallRequest {
+        kind: ModelRequestKind::TextGeneration,
+        caller_step: "block-0".into(),
+        request_ref: "rev-1".into(),
+        estimated_cost_microusd: 50,
+    };
+    let mut port = OfflinePort;
+    let mut insufficient =
+        ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 1, 49, &mut port).unwrap();
+    assert!(matches!(
+        session.invoke_supervisor(fence, &mut insufficient, &request),
+        Err(AutomationError::SupervisionBudgetExhausted { .. })
+    ));
+    assert_eq!(session.supervisor_calls_used(), 0);
+
+    let mut first =
+        ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 1, 100, &mut port).unwrap();
+    assert!(matches!(
+        session.invoke_supervisor(fence, &mut first, &request),
+        Err(AutomationError::ContractViolation { .. })
+    ));
+    assert_eq!(first.dispatch_count(), 1);
+    let bytes = serde_json::to_vec(&session.to_checkpoint().unwrap()).unwrap();
+    let mut resumed = SupervisionSession::resume_from_checkpoint(
+        serde_json::from_slice(&bytes).unwrap(),
+        blocks,
+        budget,
+        digest,
+        data,
+    )
+    .unwrap();
+    assert_eq!(resumed.supervisor_calls_used(), 1);
+    let mut second =
+        ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 1, 100, &mut port).unwrap();
+    assert!(matches!(
+        resumed.invoke_supervisor(resumed.fence(), &mut second, &request),
+        Err(AutomationError::SupervisionBudgetExhausted { .. })
+    ));
+    assert_eq!(second.dispatch_count(), 0);
+}

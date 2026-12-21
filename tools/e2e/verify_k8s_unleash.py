@@ -1018,7 +1018,7 @@ def verify_api_csrf_and_persistence(
     assert nfs_marker is not None, (
         f"[{env}] AUD-UNL-019: missing atomic NFS snapshot /var/lib/unleash-persist/current/COMPLETE.json"
     )
-    # Allow one more periodic interval (4s) after CreateProject so the new project row is guaranteed flushed to NFS.
+    # Give the next publication a chance to run. This delay cannot prove its contents.
     time.sleep(4.0)
     nfs_probe_after = kubectl(
         homelab_dir,
@@ -1129,7 +1129,7 @@ def verify_healthz_and_hard_kill_persistence(
         time.sleep(2.0)
     assert new_pod_name, f"[{env}] Replacement unleash pod did not become 2/2 Ready after hard kill"
 
-    # Re-authenticate on the replacement pod and confirm the pre-SIGKILL project survived on NFS!
+    # Verify the project returned by the replacement. Its location and journal position are separate observations.
     post_opener, post_jar = make_opener(ssl_ctx, host_ip_map)
     _, post_csrf, _ = verify_operator_oidc_login(
         post_opener, post_jar, web_base, web_host, sso_issuer, operator_password
@@ -1147,10 +1147,16 @@ def verify_healthz_and_hard_kill_persistence(
         },
         body=get_body,
     )
-    assert st_gp == 200 and proj_id in body_gp.decode("utf-8"), (
-        f"[{env}] AUD-UNL-003/019 FAILURE: project {proj_id} LOST after hard SIGKILL "
-        f"(status={st_gp}, body={body_gp[:200]!r})"
-    )
+    if st_gp != 200:
+        raise RuntimeError(f"[{env}] GetProject after replacement returned HTTP {st_gp}")
+    response = json.loads(body_gp)
+    row = response.get("result") if isinstance(response, dict) else None
+    if (
+        not isinstance(row, dict)
+        or row.get("project_id") != proj_id
+        or row.get("name") != f"k8s-e2e-{env}-{proj_id[:8]}"
+    ):
+        raise RuntimeError(f"[{env}] Restored project does not match the created fixture")
     # Cleanly log out post-kill verification session.
     req_raw(
         post_opener,
@@ -1164,7 +1170,8 @@ def verify_healthz_and_hard_kill_persistence(
     )
     print(
         f"  [PASS] Check 10b (AUD-UNL-003/019/020 Hard-Kill & RPC Probes): "
-        f"/api/v1/healthz 200 OK, RPC probes active, project {proj_id[:8]} survived "
+        f"/api/v1/healthz 200 OK, RPC probes active, project ID and name confirmed for {proj_id[:8]}, "
+        f"journal position not measured after "
         f"`kubectl delete pod --force --grace-period=0` ({pod_name} -> {new_pod_name})"
     )
     return new_pod_name

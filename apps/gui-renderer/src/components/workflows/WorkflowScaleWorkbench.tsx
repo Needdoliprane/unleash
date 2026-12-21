@@ -313,7 +313,10 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   function handleExportJson() {
     const slug = sanitizeFilenameSegment(workflowTitle, "workflow");
     const content = definition ? JSON.stringify(definition, null, 2) : sourceText;
-    downloadJsonFile(`unleash-workflow-${slug}.json`, content);
+    if (!downloadJsonFile(`unleash-workflow-${slug}.json`, content)) {
+      setStepNotice("Impossible de télécharger le fichier JSON. Réessayez.");
+      return;
+    }
     setStepNotice(`Export JSON déclenché pour « ${workflowTitle} ».`);
   }
 

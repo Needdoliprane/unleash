@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWizard";
@@ -157,6 +157,65 @@ describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) &
     expect(rowsAfterMove[0]?.getAttribute("data-testid")).toBe(
       "workbench-step-row-step_01_init_contexte_v2_copie",
     );
+
+    // Vérifier le fichier du brouillon modifié, y compris un premier essai en erreur.
+    const files: Blob[] = [];
+    const downloads: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      downloads.push(this.download);
+    });
+    let unavailable = true;
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL(blob: Blob | MediaSource) {
+          if (unavailable || !(blob instanceof Blob))
+            throw new Error("Téléchargement indisponible");
+          files.push(blob);
+          return "blob:workflow";
+        }
+        static override revokeObjectURL = revoke;
+      },
+    );
+    vi.useFakeTimers();
+    try {
+      const button = screen.getByTestId("workflow-export-json");
+      fireEvent.click(button);
+      expect(downloads).toHaveLength(0);
+      expect(screen.getByTestId("workflow-workbench-notice")).not.toHaveTextContent(/Export JSON/i);
+      expect(screen.getByText(/Impossible de télécharger le fichier JSON/)).toBeVisible();
+
+      unavailable = false;
+      fireEvent.click(button);
+      expect(screen.getByText(/Export JSON déclenché/)).toBeVisible();
+      expect(downloads).toEqual([expect.stringMatching(/^unleash-workflow-.+\.json$/)]);
+      expect(files).toHaveLength(1);
+      vi.advanceTimersByTime(1100);
+      expect(revoke).toHaveBeenCalledWith("blob:workflow");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      click.mockRestore();
+    }
+    const file = files[0];
+    if (!file) throw new Error("Fichier JSON manquant");
+    const exported = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error("Le workflow téléchargé doit être du texte"));
+      };
+      reader.onerror = () => {
+        reject(new Error("Lecture du JSON impossible"));
+      };
+      reader.readAsText(file);
+    });
+    const parsed = JSON.parse(exported) as Record<string, unknown>;
+    expect(summarizeWorkflowScale(parsed)).toMatchObject({ actionSteps: 27, parallelBranches: 4 });
+    expect(flattenWorkflowSteps(parsed)[0]?.id).toBe("step_01_init_contexte_v2_copie");
 
     // Simulation Dry-Run pré-exécution (auto-sauvegarde + ValidateWorkflowDraft sans StartWorkflowRun)
     await user.click(screen.getByTestId("workflow-dry-run-button"));

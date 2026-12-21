@@ -30,7 +30,7 @@ RENDERER_PATH = REPO_ROOT / ".github" / "scripts" / "render_release_notes.py"
 MANIFEST_PATH = REPO_ROOT / ".github" / "release-manifest.json"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
-EXPECTED_RENDERER_SHA256 = "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
+EXPECTED_RENDERER_SHA256 = "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
 GITHUB_HOSTED_RUNNERS = frozenset({
     "ubuntu-latest",
     "ubuntu-24.04",
@@ -163,6 +163,18 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             (repo / "deploy" / "k8s").mkdir(parents=True)
             (repo / "deploy" / "k8s" / "deployment.yaml").write_text(
                 "kind: Deployment\n", encoding="utf-8"
+            )
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(
+                ["git", "commit", "-q", "-m", "chore(init): baseline v1.0.2"],
+                cwd=repo,
+            )
+            subprocess.check_call(["git", "tag", "v1.0.2"], cwd=repo)
+            (repo / "crates" / "unleash-store" / "src" / "schema.sql").write_text(
+                "CREATE TABLE test(id INT, label TEXT);\n", encoding="utf-8"
+            )
+            (repo / "deploy" / "k8s" / "deployment.yaml").write_text(
+                "kind: Deployment\nmetadata:\n  name: unleash\n", encoding="utf-8"
             )
             subprocess.check_call(["git", "add", "."], cwd=repo)
             subprocess.check_call(
@@ -362,7 +374,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
                     "--previous-tag",
                     "v1.0.2",
                     "--commit-sha",
-                    commit_sha,
+                    real_sha,
                     "--repo-dir",
                     str(repo),
                     "--images-digests",
@@ -411,6 +423,118 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             )
             self.assertNotEqual(bad_tag_proc.returncode, 0)
             self.assertIn("CalVer", bad_tag_proc.stderr)
+
+            # Invalid Gregorian calendar date (2026 is not leap) is rejected fail-closed (FIAB-049).
+            bad_date_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(RENDERER_PATH),
+                    "--manifest",
+                    str(MANIFEST_PATH),
+                    "--tag",
+                    "v26.02.29.0",
+                    "--commit-sha",
+                    real_sha,
+                    "--repo-dir",
+                    str(repo),
+                    "--out-md",
+                    str(work / "bad-date.md"),
+                    "--out-json",
+                    str(work / "bad-date.json"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_date_proc.returncode, 0)
+
+    def test_cld_065_ensure_pinned_tool_rejects_tampered_cached_binary_and_cosign_pinned(self) -> None:
+        helper = load_helper()
+        self.assertIn("cosign", helper.PINNED_TOOLS)
+        for name, spec in helper.PINNED_TOOLS.items():
+            self.assertRegex(spec["sha256"], r"^[0-9a-f]{64}$", f"archive sha256 for {name}")
+            self.assertRegex(
+                spec["binary_sha256"], r"^[0-9a-f]{64}$", f"binary sha256 for {name}"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_bin = td / "cosign"
+            fake_bin.write_bytes(b"#!/bin/sh\necho tampered\n")
+            fake_bin.chmod(0o755)
+            (td / ".cosign.archive-sha256").write_text(
+                helper.PINNED_TOOLS["cosign"]["sha256"] + "\n", encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                helper.verify_pinned_binary("cosign", fake_bin)
+            self.assertIn("CLD-065", str(ctx.exception))
+
+    def test_comp_041_sign_oci_images_dry_run_and_live_keyless_oidc(self) -> None:
+        helper = load_helper()
+        digest = "sha256:" + ("e" * 64)
+        digests = {
+            "unleash-ghcr": {
+                "registry": "ghcr",
+                "repository": "needdoliprane/unleash",
+                "digest": digest,
+            },
+            "unleash-dockerhub": {
+                "registry": "dockerhub",
+                "repository": "dolicorp/unleash",
+                "digest": digest,
+            },
+        }
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "triangulate" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{cmd[-1]}.sig\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="cosign v3.1.7\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_cosign = td / "cosign"
+            fake_cosign.write_bytes(b"fake-cosign")
+            fake_cosign.chmod(0o755)
+            sums = td / "SHA256SUMS.txt"
+            sums.write_text("0" * 64 + "  asset.tar.gz\n", encoding="utf-8")
+
+            dry_res = helper.sign_oci_images(
+                digests,
+                cosign_bin=fake_cosign,
+                docker_config=td,
+                dockerhub_enabled=True,
+                dry_run=True,
+                github_repository="Needdoliprane/unleash",
+                sha256sums_path=sums,
+                verify_binary_hash=False,
+                run_fn=fake_run,
+            )
+            self.assertEqual(dry_res["status"], "PASS")
+            self.assertFalse(dry_res["registry_mutated"])
+            self.assertTrue(dry_res["offline_blob_roundtrip_verified"])
+            self.assertTrue(any("sign-blob" in c for c in calls))
+            self.assertTrue(any("verify-blob" in c for c in calls))
+            self.assertFalse(any("sign" in c for c in calls))
+
+            calls.clear()
+            live_res = helper.sign_oci_images(
+                digests,
+                cosign_bin=fake_cosign,
+                docker_config=td,
+                dockerhub_enabled=True,
+                dry_run=False,
+                github_repository="Needdoliprane/unleash",
+                verify_binary_hash=False,
+                run_fn=fake_run,
+            )
+            self.assertEqual(live_res["status"], "PASS")
+            self.assertEqual(live_res["mode"], "keyless_oidc")
+            self.assertTrue(live_res["registry_mutated"])
+            self.assertEqual(len(live_res["targets"]), 2)
+            self.assertTrue(any("sign" in c and f"ghcr.io/needdoliprane/unleash@{digest}" in c for c in calls))
+            self.assertTrue(any("verify" in c and "--certificate-oidc-issuer" in c for c in calls))
 
     def test_resolve_oci_digests_strict_live_and_dry_run_ancestor_fallback(self) -> None:
         helper = load_helper()
@@ -804,6 +928,7 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             publish_steps = parsed["jobs"]["publish-release"]["steps"]
             mutating_names = (
                 "Re-tag verified OCI images",
+                "Sign and verify immutable OCI digests with Cosign",
                 "Generate SLSA v1 Build Provenance",
                 "Create or update GitHub Release",
             )

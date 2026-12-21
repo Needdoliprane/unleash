@@ -774,7 +774,7 @@ test.describe("Démo 37 — Parité CLI↔GUI SSE Live, Vrai Dépôt Git, Cycle 
       expect(cliRecovery.status).toBe(0);
 
       const dbMetrics = probeSqliteDataDir(dataDir);
-      expect(dbMetrics.user_version).toBe(36);
+      expect(dbMetrics.user_version).toBe(37);
       expect(dbMetrics.integrity_ok).toBe(true);
       expect(dbMetrics.projects_total).toBeGreaterThanOrEqual(1);
       expect(dbMetrics.missions_total).toBeGreaterThanOrEqual(1);

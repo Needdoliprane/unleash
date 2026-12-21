@@ -32,7 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
 import release_bundle  # noqa: E402
 
 CANONICAL_RENDERER_REL = Path(".github/scripts/render_release_notes.py")
-CANONICAL_RENDERER_SHA256 = "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
+CANONICAL_RENDERER_SHA256 = "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
 
 CALVER_TAG_RE = re.compile(
     r"^v[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
@@ -63,24 +63,40 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "url": "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz",
         "sha256": "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8",
         "member": "syft",
+        "archive": "tar.gz",
+        "binary_sha256": "13015b73402eaea5fb8eb3d681b8f7e687a1eb430d9a29e98cdb53c5d47affbc",
     },
     "docker-scout": {
         "version": "1.30.0",
         "url": "https://github.com/docker/scout-cli/releases/download/v1.30.0/docker-scout_1.30.0_linux_amd64.tar.gz",
         "sha256": "bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152",
         "member": "docker-scout",
+        "archive": "tar.gz",
+        "binary_sha256": "751570fb93dade461246701813ac6da6c04a8030786d8acbbec86c5f8aa47f97",
     },
     "trivy": {
         "version": "0.77.0",
         "url": "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz",
         "sha256": "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6",
         "member": "trivy",
+        "archive": "tar.gz",
+        "binary_sha256": "ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37",
     },
     "cargo-deny": {
         "version": "0.22.3",
         "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz",
         "sha256": "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c",
         "member": "cargo-deny",
+        "archive": "tar.gz",
+        "binary_sha256": "5e7b8eeebfd444dad8e949ca7ba2148091fd56e5a7e6464dc59c76a2225f81ad",
+    },
+    "cosign": {
+        "version": "3.1.7",
+        "archive": "raw",
+        "url": "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64",
+        "sha256": "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+        "binary_sha256": "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+        "member": "cosign",
     },
 }
 
@@ -192,6 +208,8 @@ def validate_release_tag(tag: str, *, allow_legacy_semver: bool = True) -> str:
         )
     if "latest" in cleaned.lower():
         raise ValueError(f"forbidden mutable tag containing 'latest': {tag!r}")
+    if is_calver or not allow_legacy_semver:
+        return release_bundle.validate_calver_tag(cleaned)
     return release_bundle.validate_tag(cleaned)
 
 
@@ -227,19 +245,43 @@ def _download_with_retry(url: str, dest: Path, attempts: int = 3) -> None:
     raise RuntimeError(f"failed downloading {url} after {attempts} attempts: {last_exc}")
 
 
+def verify_pinned_binary(name: str, binary_path: Path) -> str:
+    """Fail-closed SHA-256 verification of an installed pinned tool binary (CLD-065)."""
+    spec = PINNED_TOOLS[name]
+    expected_bin_sha = spec["binary_sha256"]
+    if binary_path.is_symlink() or not binary_path.is_file() or not os.access(binary_path, os.X_OK):
+        raise RuntimeError(f"pinned binary {name} missing, symlinked, or non-executable: {binary_path}")
+    actual_bin_sha = sha256_file(binary_path)
+    if actual_bin_sha != expected_bin_sha:
+        raise RuntimeError(
+            f"CLD-065 binary SHA-256 mismatch for {name} v{spec['version']}: "
+            f"expected {expected_bin_sha}, got {actual_bin_sha}"
+        )
+    return actual_bin_sha
+
+
 def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
     spec = PINNED_TOOLS[name]
     version = spec["version"]
     expected_sha = spec["sha256"]
+    expected_bin_sha = spec["binary_sha256"]
+    archive_kind = spec.get("archive", "tar.gz")
     dest = tools_dir / name
     stamp = tools_dir / f".{name}.archive-sha256"
     tools_dir.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and os.access(dest, os.X_OK) and stamp.is_file():
-        if stamp.read_text(encoding="utf-8").strip() == expected_sha:
-            return dest
+    # CLD-065: never trust a stamp file alone — verify the executable's exact SHA-256 on every cache hit.
+    if (
+        not dest.is_symlink()
+        and dest.is_file()
+        and os.access(dest, os.X_OK)
+        and sha256_file(dest) == expected_bin_sha
+    ):
+        if not stamp.is_file() or stamp.read_text(encoding="utf-8").strip() != expected_sha:
+            stamp.write_text(expected_sha + "\n", encoding="utf-8")
+        return dest
 
     with tempfile.TemporaryDirectory(prefix=f"dl-{name}-") as td:
-        archive = Path(td) / f"{name}.tar.gz"
+        archive = Path(td) / (f"{name}.bin" if archive_kind == "raw" else f"{name}.tar.gz")
         _download_with_retry(spec["url"], archive, attempts=3)
         actual_sha = sha256_file(archive)
         if actual_sha != expected_sha:
@@ -247,17 +289,29 @@ def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
                 f"SHA-256 mismatch for {name} v{version}: expected {expected_sha}, got {actual_sha}"
             )
         extracted: bytes | None = None
-        with tarfile.open(archive, "r:gz") as tf:
-            for member in tf.getmembers():
-                if member.isfile() and Path(member.name).name == spec["member"]:
-                    fobj = tf.extractfile(member)
-                    if fobj is not None:
-                        extracted = fobj.read()
-                        break
+        if archive_kind == "raw":
+            extracted = archive.read_bytes()
+        elif archive_kind == "tar.gz":
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.isfile() and Path(member.name).name == spec["member"]:
+                        fobj = tf.extractfile(member)
+                        if fobj is not None:
+                            extracted = fobj.read()
+                            break
+        else:
+            raise RuntimeError(f"unsupported archive type {archive_kind!r} for {name}")
         if not extracted:
             raise RuntimeError(f"binary {spec['member']!r} not found in archive for {name}")
         tmp_bin = tools_dir / f".{name}.{os.getpid()}.tmp"
         tmp_bin.write_bytes(extracted)
+        actual_bin_sha = sha256_file(tmp_bin)
+        if actual_bin_sha != expected_bin_sha:
+            tmp_bin.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"extracted binary SHA-256 mismatch for {name} v{version}: "
+                f"expected {expected_bin_sha}, got {actual_bin_sha}"
+            )
         tmp_bin.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
         tmp_bin.replace(dest)
         stamp.write_text(expected_sha + "\n", encoding="utf-8")
@@ -554,6 +608,209 @@ def retag_oci_images(
             )
         promoted.append(f"{host}/{repo}:{tag}@{actual_digest}")
     return promoted
+
+
+def sign_oci_images(
+    digests: dict[str, dict[str, Any]],
+    *,
+    cosign_bin: Path,
+    docker_config: Path,
+    dockerhub_enabled: bool,
+    dry_run: bool,
+    github_repository: str,
+    sha256sums_path: Path | None = None,
+    verify_binary_hash: bool = True,
+    run_fn: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Sign and verify immutable OCI image digests with Cosign (COMP-041).
+
+    - Always checks `cosign` binary SHA-256 (`CLD-065`) unless disabled by unit-test mocks.
+    - In `dry_run=True`: zero registry push, zero Rekor upload — runs `cosign version`,
+      `cosign triangulate <ref>` for every target digest, and an offline ephemeral ECDSA
+      `sign-blob` + `verify-blob` round-trip over `SHA256SUMS.txt` (ephemeral key destroyed
+      immediately upon TemporaryDirectory exit).
+    - In `dry_run=False`: executes keyless GitHub OIDC `cosign sign --yes` followed by
+      fail-closed `cosign verify` against exact immutable `@sha256:` digests.
+    """
+    cosign_sha = (
+        verify_pinned_binary("cosign", cosign_bin)
+        if verify_binary_hash
+        else sha256_file(cosign_bin)
+    )
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", github_repository):
+        raise ValueError(f"invalid github_repository: {github_repository!r}")
+
+    env = dict(os.environ)
+    env["DOCKER_CONFIG"] = str(docker_config)
+    env["COSIGN_YES"] = "true"
+
+    targets: list[str] = []
+    for svc, info in sorted(digests.items()):
+        registry = str(info.get("registry", "")).lower()
+        if registry == "dockerhub" and not dockerhub_enabled:
+            continue
+        repo = str(info["repository"]).strip()
+        expected_digest = str(info["digest"]).strip()
+        if not DIGEST_RE.fullmatch(expected_digest):
+            raise ValueError(f"invalid digest for {svc}: {expected_digest!r}")
+        host = "ghcr.io" if registry == "ghcr" else "docker.io"
+        targets.append(f"{host}/{repo}@{expected_digest}")
+
+    if not targets:
+        raise RuntimeError("no OCI targets resolved for Cosign verification")
+
+    ver_proc = run_fn(
+        [str(cosign_bin), "version"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if ver_proc.returncode != 0:
+        raise RuntimeError(f"cosign version failed: {(ver_proc.stderr or ver_proc.stdout).strip()[:300]}")
+
+    if dry_run:
+        triangulated: dict[str, str] = {}
+        for ref in targets:
+            tri_proc = run_fn(
+                [str(cosign_bin), "triangulate", ref],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if tri_proc.returncode != 0 or not tri_proc.stdout.strip():
+                raise RuntimeError(
+                    f"cosign triangulate failed for {ref}: {(tri_proc.stderr or tri_proc.stdout).strip()[:300]}"
+                )
+            triangulated[ref] = tri_proc.stdout.strip().splitlines()[-1].strip()
+
+        blob_verified = False
+        if sha256sums_path is not None:
+            if not sha256sums_path.is_file():
+                raise FileNotFoundError(f"missing sha256sums file for dry-run cosign check: {sha256sums_path}")
+            with tempfile.TemporaryDirectory(prefix="cosign-dryrun-") as td:
+                td_path = Path(td)
+                key_env = dict(env)
+                key_env["COSIGN_PASSWORD"] = ""
+                gen_proc = run_fn(
+                    [str(cosign_bin), "generate-key-pair"],
+                    cwd=str(td_path),
+                    env=key_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if gen_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"cosign generate-key-pair failed: {(gen_proc.stderr or gen_proc.stdout).strip()[:300]}"
+                    )
+                sig_out = td_path / "SHA256SUMS.sig"
+                sign_proc = run_fn(
+                    [
+                        str(cosign_bin),
+                        "sign-blob",
+                        "--yes",
+                        "--tlog-upload=false",
+                        "--key",
+                        str(td_path / "cosign.key"),
+                        "--output-signature",
+                        str(sig_out),
+                        str(sha256sums_path),
+                    ],
+                    env=key_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if sign_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"cosign dry-run sign-blob failed: {(sign_proc.stderr or sign_proc.stdout).strip()[:300]}"
+                    )
+                verify_proc = run_fn(
+                    [
+                        str(cosign_bin),
+                        "verify-blob",
+                        "--insecure-ignore-tlog=true",
+                        "--key",
+                        str(td_path / "cosign.pub"),
+                        "--signature",
+                        str(sig_out),
+                        str(sha256sums_path),
+                    ],
+                    env=key_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if verify_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"cosign dry-run verify-blob failed: {(verify_proc.stderr or verify_proc.stdout).strip()[:300]}"
+                    )
+                blob_verified = True
+
+        return {
+            "status": "PASS",
+            "mode": "dry_run_offline_verification",
+            "cosign_version": PINNED_TOOLS["cosign"]["version"],
+            "cosign_sha256": cosign_sha,
+            "targets": targets,
+            "triangulated": triangulated,
+            "offline_blob_roundtrip_verified": blob_verified,
+            "registry_mutated": False,
+        }
+
+    identity_regex = rf"^https://github\.com/{re.escape(github_repository)}/\.github/workflows/release\.yml@.*$"
+    signed_refs: list[str] = []
+    for ref in targets:
+        sign_proc = run_fn(
+            [str(cosign_bin), "sign", "--yes", ref],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        if sign_proc.returncode != 0:
+            raise RuntimeError(
+                f"cosign sign failed for {ref}: {(sign_proc.stderr or sign_proc.stdout).strip()[:300]}"
+            )
+        verify_proc = run_fn(
+            [
+                str(cosign_bin),
+                "verify",
+                "--certificate-oidc-issuer",
+                "https://token.actions.githubusercontent.com",
+                "--certificate-identity-regexp",
+                identity_regex,
+                ref,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if verify_proc.returncode != 0:
+            raise RuntimeError(
+                f"cosign verify failed for {ref}: {(verify_proc.stderr or verify_proc.stdout).strip()[:300]}"
+            )
+        signed_refs.append(ref)
+
+    return {
+        "status": "PASS",
+        "mode": "keyless_oidc",
+        "cosign_version": PINNED_TOOLS["cosign"]["version"],
+        "cosign_sha256": cosign_sha,
+        "targets": signed_refs,
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "registry_mutated": True,
+    }
 
 
 def _extract_sarif_pkg_ver(res_props: dict[str, Any], rule_props: dict[str, Any]) -> tuple[str, str]:
@@ -1157,6 +1414,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_retag.add_argument("--authfile", required=True)
     p_retag.add_argument("--dockerhub-enabled", choices=["true", "false"], default="true")
 
+    p_cosign = sub.add_parser("sign-oci-images")
+    p_cosign.add_argument("--cosign", type=Path, required=True)
+    p_cosign.add_argument("--digests", type=Path, required=True)
+    p_cosign.add_argument("--docker-config", type=Path, required=True)
+    p_cosign.add_argument("--dockerhub-enabled", choices=["true", "false"], default="true")
+    p_cosign.add_argument("--github-repository", required=True)
+    p_cosign.add_argument("--dry-run", action="store_true")
+    p_cosign.add_argument("--sha256sums", type=Path, default=None)
+    p_cosign.add_argument("--out", type=Path, required=True)
+
     p_scan = sub.add_parser("parse-oci-scan")
     p_scan.add_argument("--manifest", type=Path, required=True)
     p_scan.add_argument("--scanner", choices=["docker-scout", "trivy"], required=True)
@@ -1270,6 +1537,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             for item in promoted:
                 print(f"OCI_RETAG_VERIFIED {item}")
+        elif args.command == "sign-oci-images":
+            digests = json.loads(args.digests.read_text(encoding="utf-8"))
+            summary = sign_oci_images(
+                digests,
+                cosign_bin=args.cosign,
+                docker_config=args.docker_config,
+                dockerhub_enabled=(args.dockerhub_enabled == "true"),
+                dry_run=bool(args.dry_run),
+                github_repository=args.github_repository,
+                sha256sums_path=args.sha256sums,
+            )
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(
+                json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            print(
+                f"COSIGN_VERIFIED mode={summary['mode']} targets={len(summary['targets'])} "
+                f"sha256={summary['cosign_sha256']}"
+            )
         elif args.command == "parse-oci-scan":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
             if args.scanner == "docker-scout":

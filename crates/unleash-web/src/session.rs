@@ -722,6 +722,7 @@ impl SessionStore {
                 Ok(pending) => pending,
                 Err(err) => {
                     tracing::warn!(
+                        error_code = "SESSION_REVOCATION_JOURNAL_CORRUPT",
                         error = %err,
                         "Journal local de révocations en attente illisible ou corrompu au démarrage"
                     );

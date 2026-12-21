@@ -158,6 +158,8 @@ class ReleaseBundleTests(unittest.TestCase):
             "v26.12.20.0": "26.12.20.0",
             "v26.12.20.0-rc.0": "26.12.20.0~rc.0",
             "v26.12.20.1-beta.2": "26.12.20.1~beta.2",
+            "v28.02.29.2-rc.1": "28.02.29.2~rc.1",
+            "v26.01.01.10-rc.11": "26.01.01.10~rc.11",
             "1.2.3-alpha.2": "1.2.3~alpha.2",
             "v1.2.3-pre-release.1": "1.2.3~pre-release.1",
             "v1.2.3~rc.1": "1.2.3~rc.1",
@@ -377,9 +379,10 @@ class ReleaseBundleTests(unittest.TestCase):
             ("v2.3.4-beta.2", "2.3.4"),
             ("v1.2", "1.2.0"),
             ("v2026.12.04", "2026.12.4"),
-            ("v26.12.20.0-rc.0", "26.12.20"),
-            ("v26.12.20.0", "26.12.20"),
-            ("v26.12.20.1", "26.12.20"),
+            ("v26.12.20.0-rc.0", "26.1220.0"),
+            ("v26.12.20.0", "26.1220.0"),
+            ("v26.12.20.1", "26.1220.1"),
+            ("v28.02.29.2-rc.1", "28.229.2"),
             ("rc-1", "0.0.0"),
             ("custom-tag", "0.0.0"),
         ]
@@ -424,6 +427,8 @@ class ReleaseBundleTests(unittest.TestCase):
             "rc-2",
             "v1.0.0-alpha.1",
             "v1.0.0-beta.2",
+            "v1.0.0-rc",
+            "v1.0.0-rc.0",
             "v1.0.0-rc.1",
             "v1.0.0-rc.2",
             "v1.0.0",
@@ -431,15 +436,77 @@ class ReleaseBundleTests(unittest.TestCase):
             "v1.0.1",
             "v2.3.4-beta.2",
             "v2.3.4",
+            "v26.01.01.0-rc.0",
+            "v26.01.01.0",
+            "v26.12.20.0-dev.1",
+            "v26.12.20.0-alpha.0",
+            "v26.12.20.0-beta.0",
+            "v26.12.20.0-rc",
             "v26.12.20.0-rc.0",
+            "v26.12.20.0-rc.1",
+            "v26.12.20.0-rc.999",
+            "v26.12.20.0-rc.1000",
             "v26.12.20.0",
             "v26.12.20.1-rc.0",
             "v26.12.20.1",
             "v26.12.21.0",
+            "v26.12.31.0",
+            "v27.01.01.0",
+            "v28.02.28.0",
+            "v28.02.29.0",
+            "v28.02.29.2-rc.1",
+            "v28.02.29.2",
+            "v28.03.01.0",
         ]
         bundle_tuples = [to_tuple(mod.macos_bundle_versions(tag)[1]) for tag in chain]
         for earlier, later in zip(bundle_tuples, bundle_tuples[1:]):
             self.assertLess(earlier, later, f"expected monotonic order: {bundle_tuples}")
+
+        # Strict monotonicity of CFBundleShortVersionString across distinct releases
+        # (2 fixes same day, 2 days, month/year transition, transition from last served v1.0.0 / legacy 26.12.21).
+        stable_chain = [
+            "v1.0.0",
+            "v26.01.01.0",
+            "v26.12.20.0",
+            "v26.12.20.1",
+            "v26.12.21.0",
+            "v26.12.31.0",
+            "v27.01.01.0",
+            "v28.02.29.2",
+            "v28.03.01.0",
+        ]
+        short_tuples = [to_tuple(mod.macos_bundle_versions(tag)[0]) for tag in stable_chain]
+        for earlier, later in zip(short_tuples, short_tuples[1:]):
+            self.assertLess(earlier, later, f"expected strict short-version order: {short_tuples}")
+
+        # Transition from last served legacy CalVer scheme (26.12.21 / 26.12.210099000):
+        # even v26.01.01.0 -> (26, 101, 0) / (26, 101, 99000) is strictly > (26, 12, ...).
+        first_new_short, first_new_bundle = mod.macos_bundle_versions("v26.01.01.0")
+        self.assertGreater(to_tuple(first_new_short), (26, 12, 31))
+        self.assertGreater(to_tuple(first_new_bundle), (26, 12, 310_099_000))
+
+        # FIAB-049 strict CalVer acceptance and fail-closed rejections:
+        self.assertEqual(mod.validate_calver_tag("v26.12.20.0"), "v26.12.20.0")
+        self.assertEqual(mod.validate_calver_tag("v28.02.29.2-rc.1"), "v28.02.29.2-rc.1")
+        for bad_calver in (
+            "v26.02.29.0",
+            "v1.2.3",
+            "v26.12.20.0-latest",
+            "v26.12.20.1000",
+            "v26.12.20.0-rc.1.2",
+            "v26.12.20.0-rc.9999",
+            "v26.12.20.0-foo",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad_calver!r}"):
+                mod.validate_calver_tag(bad_calver)
+        with self.assertRaises(ValueError):
+            mod.macos_bundle_versions("v26.02.29.0")
+        with self.assertRaises(ValueError):
+            mod.macos_bundle_versions("v26.12.20.0-rc.1.2")
+        with self.assertRaises(ValueError):
+            mod.macos_bundle_versions("v26.12.20.0-rc.9999")
+        with self.assertRaises(ValueError):
+            mod.macos_bundle_versions("v26.12.20.0-foo")
 
     def test_write_sha256sums_sorted_excludes_self_and_matches_standard_format(self):
         mod = load_release_bundle()

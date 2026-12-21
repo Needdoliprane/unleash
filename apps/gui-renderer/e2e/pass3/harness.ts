@@ -92,6 +92,7 @@ export {
 };
 
 export const PASS3_MEDIA_ROOT =
+  process.env.OVPT_PASS4_MEDIA_ROOT?.trim() ||
   process.env.OVPT_PASS3_MEDIA_ROOT?.trim() ||
   "/Volumes/Home/MacStudioData/demo/unleash/pass3-exhaustive";
 
@@ -688,7 +689,15 @@ async function allocateFreeLoopbackPort(): Promise<number> {
   });
 }
 
-export async function startLocalMacosUnleashStack(): Promise<LocalMacosUnleashInstance> {
+export interface LocalMacosUnleashOptions {
+  readonly extraDaemonArgs?: string[];
+  readonly existingDataDir?: string;
+  readonly keepDataDirOnCleanup?: boolean;
+}
+
+export async function startLocalMacosUnleashStack(
+  options: LocalMacosUnleashOptions = {},
+): Promise<LocalMacosUnleashInstance> {
   const binsDir =
     process.env.OVPT_LOCAL_UNLEASH_BINS_DIR?.trim() ||
     "/Volumes/Home/MacStudioData/Caches/unleash-cargo-target/debug";
@@ -705,8 +714,8 @@ export async function startLocalMacosUnleashStack(): Promise<LocalMacosUnleashIn
   }
 
   const tag = randomBytes(4).toString("hex");
-  const tmpRoot = `/tmp/unleash-p3-${tag}`;
-  const dataDir = join(tmpRoot, "data");
+  const tmpRoot = `/tmp/unleash-p4-${tag}`;
+  const dataDir = options.existingDataDir ?? join(tmpRoot, "data");
   const rdvDir = join(tmpRoot, "rdv");
   const kcPath = join(tmpRoot, `kc-${tag}.keychain-db`);
   const launchTokenFile = join(tmpRoot, "launch.token");
@@ -761,7 +770,15 @@ export async function startLocalMacosUnleashStack(): Promise<LocalMacosUnleashIn
 
   const daemonProc: ChildProcess = spawn(
     daemonBin,
-    ["--data-root", dataDir, "--rendezvous-dir", rdvDir, "--foreground", "--ready-json"],
+    [
+      "--data-root",
+      dataDir,
+      "--rendezvous-dir",
+      rdvDir,
+      "--foreground",
+      "--ready-json",
+      ...(options.extraDaemonArgs ?? []),
+    ],
     { env: daemonEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
 
@@ -870,11 +887,13 @@ export async function startLocalMacosUnleashStack(): Promise<LocalMacosUnleashIn
   const cleanup = async (): Promise<void> => {
     webProc.kill("SIGTERM");
     daemonProc.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 800));
     webProc.kill("SIGKILL");
     daemonProc.kill("SIGKILL");
     spawnSync("/usr/bin/security", ["delete-keychain", kcPath], { stdio: "ignore" });
-    rmSync(tmpRoot, { recursive: true, force: true });
+    if (!options.keepDataDirOnCleanup) {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   };
 
   return {

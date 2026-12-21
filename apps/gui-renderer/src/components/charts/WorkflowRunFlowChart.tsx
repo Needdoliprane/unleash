@@ -40,6 +40,8 @@ function resolveStageIndex(state: string): number {
   if (s === "completed" || s === "succeeded" || s === "réussi" || s === "terminé") return 2;
   if (
     s === "running" ||
+    s === "cancelling" ||
+    s === "annulation en cours" ||
     s === "active" ||
     s === "paused" ||
     s === "waiting_approval" ||

@@ -143,6 +143,10 @@ spec:
             - /var/lib/unleash/data
             - --backups-dir
             - /var/lib/unleash-persist/backups
+            - --backup-max-manual-count
+            - "5"
+            - --backup-max-manual-bytes
+            - "1073741824"
             - --persist-sync-dir
             - /var/lib/unleash-persist
             - --persist-sync-interval-secs

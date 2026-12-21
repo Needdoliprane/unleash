@@ -837,6 +837,24 @@ fn build_confined_daemon_args(
         args.push("--persist-sync-interval-secs".into());
         args.push("3".into());
     }
+    let manual_max_count = std::env::var("UNLEASH_BACKUP_MAX_MANUAL_COUNT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "5".to_owned());
+    let manual_max_bytes = std::env::var("UNLEASH_BACKUP_MAX_MANUAL_BYTES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "536870912".to_owned());
+    let manual_auto_prune = std::env::var("UNLEASH_BACKUP_MANUAL_AUTO_PRUNE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "true".to_owned());
+    args.push("--backup-max-manual-count".into());
+    args.push(manual_max_count.into());
+    args.push("--backup-max-manual-bytes".into());
+    args.push(manual_max_bytes.into());
+    args.push("--backup-manual-auto-prune".into());
+    args.push(manual_auto_prune.into());
     if let Some(ref mtls_dir) = cfg.mtls_dir
         && mtls_dir.join("tls.crt").is_file()
         && mtls_dir.join("tls.key").is_file()

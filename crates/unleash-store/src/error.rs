@@ -280,6 +280,25 @@ pub enum StoreError {
         max_bytes: u64,
     },
 
+    /// Budget de stockage des sauvegardes manuelles dépassé (`CLD-077`, `BudgetExceeded/BUDGET_EXHAUSTED`).
+    #[error(
+        "Plafond stockage sauvegardes manuelles dépassé : {detail} (nouvelle={estimated_bytes} o, retenues={retained_bytes}/{max_bytes} o, copies={retained_count}/{max_count})"
+    )]
+    BackupStorageBudgetExceeded {
+        /// Volume estimé ou réel de la nouvelle sauvegarde en octets.
+        estimated_bytes: u64,
+        /// Volume déjà retenu/verrouillé en octets.
+        retained_bytes: u64,
+        /// Plafond cumulé configuré en octets.
+        max_bytes: u64,
+        /// Nombre de sauvegardes manuelles retenues/verrouillées.
+        retained_count: usize,
+        /// Nombre maximal configuré de sauvegardes manuelles.
+        max_count: usize,
+        /// Motif détaillé du refus.
+        detail: String,
+    },
+
     /// Transaction de lecture dépassant la borne de durée (5 s par défaut).
     #[error("Transaction de lecture expirée ({elapsed_ms}ms > {max_ms}ms)")]
     ReadTimeout {
@@ -465,6 +484,7 @@ impl StoreError {
 
             Self::BudgetExhausted { .. }
             | Self::WorkflowActivationBudgetExhausted
+            | Self::BackupStorageBudgetExceeded { .. }
             | Self::PricingUnknown { .. }
             | Self::PricingStale { .. } => ErrorCode::BudgetExceeded,
 
@@ -493,9 +513,9 @@ impl StoreError {
             Self::StaleFence { .. } => Some(ReasonCode::StaleEpoch),
             Self::IdempotencyWindowExpired { .. } => Some(ReasonCode::IdempotencyWindowExpired),
             Self::ObjectDeleting { .. } => Some(ReasonCode::ObjectDeleting),
-            Self::BudgetExhausted { .. } | Self::WorkflowActivationBudgetExhausted => {
-                Some(ReasonCode::BudgetExhausted)
-            }
+            Self::BudgetExhausted { .. }
+            | Self::WorkflowActivationBudgetExhausted
+            | Self::BackupStorageBudgetExceeded { .. } => Some(ReasonCode::BudgetExhausted),
             Self::PricingUnknown { .. } => Some(ReasonCode::PricingUnknown),
             Self::PricingStale { .. } => Some(ReasonCode::PricingStale),
             Self::ControlReserveIncoherent(_) => Some(ReasonCode::ControlReserveIncoherent),
@@ -679,6 +699,14 @@ mod tests {
             },
             StoreError::BudgetExhausted {
                 account_id: "acc".to_owned(),
+            },
+            StoreError::BackupStorageBudgetExceeded {
+                estimated_bytes: 2048,
+                retained_bytes: 1024,
+                max_bytes: 2048,
+                retained_count: 5,
+                max_count: 5,
+                detail: "plafond manuel atteint".to_owned(),
             },
             StoreError::PricingUnknown {
                 model_id: "m".to_owned(),

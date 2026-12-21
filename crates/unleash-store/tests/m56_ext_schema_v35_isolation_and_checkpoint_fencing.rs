@@ -17,11 +17,11 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[test]
 fn m56_ext_adr23_rejects_stale_v34_and_future_v99_schema_without_touching_db_bytes() -> TestResult {
     assert_eq!(
-        CURRENT_SCHEMA_VERSION, 36,
-        "schema v36 expected (Mandat 75 ASTRA-023/035 for_each_cursors loop_id & data_revision_ref)"
+        CURRENT_SCHEMA_VERSION, 37,
+        "schema v37 expected (FIAB-113 outbox.permanent_failures)"
     );
 
-    for wrong_version in [35_i64, 99_i64] {
+    for wrong_version in [35_i64, 36_i64, 99_i64] {
         let dir = local_test_dir(&format!("m56-adr23-v{wrong_version}"))?;
         let cfg = StoreConfig::new(dir.path().join("store"));
         let store = UnleashStore::open(cfg.clone())?;

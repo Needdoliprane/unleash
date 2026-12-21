@@ -88,6 +88,9 @@ automatic = true
 interval_hours = 24
 keep_daily = 7
 keep_weekly = 4
+keep_manual = 5
+max_manual_total_bytes = 1073741824
+manual_auto_prune = true
 destination = "default"
 
 [connectors.oauth]

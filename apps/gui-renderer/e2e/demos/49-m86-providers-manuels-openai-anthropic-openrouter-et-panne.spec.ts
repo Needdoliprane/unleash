@@ -1138,7 +1138,7 @@ test.describe("Démo 49 — Mandat 86 : Fournisseurs Manuels depuis 0 Profil (Op
       );
 
       const finalSql = probeSqliteProviders(dataDir);
-      expect(finalSql.user_version).toBe(36);
+      expect(finalSql.user_version).toBe(37);
       expect(finalSql.integrity_ok).toBe(true);
       expect(finalSql.provider_profiles_total).toBeGreaterThanOrEqual(4);
       expect(finalSql.distinct_profile_ids).toBe(4);

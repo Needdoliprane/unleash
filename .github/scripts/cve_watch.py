@@ -35,6 +35,7 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "sha256": "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6",
         "archive": "tar.gz",
         "member_basename": "trivy",
+        "binary_sha256": "ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37",
     },
     "docker-scout": {
         "version": "1.30.0",
@@ -42,6 +43,7 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "sha256": "bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152",
         "archive": "tar.gz",
         "member_basename": "docker-scout",
+        "binary_sha256": "751570fb93dade461246701813ac6da6c04a8030786d8acbbec86c5f8aa47f97",
     },
     "cargo-deny": {
         "version": "0.22.3",
@@ -49,6 +51,7 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "sha256": "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c",
         "archive": "tar.gz",
         "member_basename": "cargo-deny",
+        "binary_sha256": "5e7b8eeebfd444dad8e949ca7ba2148091fd56e5a7e6464dc59c76a2225f81ad",
     },
     "cargo-audit": {
         "version": "0.23.0",
@@ -56,6 +59,7 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "sha256": "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811",
         "archive": "tar.gz",
         "member_basename": "cargo-audit",
+        "binary_sha256": "ae133cc7bdfc6d61d1f9d000da3259423f1a232e6275e9ade45b4b4c67207b64",
     },
     "pnpm": {
         "version": "10.34.9",
@@ -63,6 +67,7 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "sha256": "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2",
         "archive": "raw",
         "member_basename": "pnpm",
+        "binary_sha256": "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2",
     },
 }
 
@@ -486,7 +491,16 @@ def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
     target = bin_dir / spec["member_basename"]
     stamp = bin_dir / f".{spec['member_basename']}.sha256"
     expected = spec["sha256"]
-    if target.is_file() and stamp.is_file() and stamp.read_text().strip() == expected:
+    expected_bin = spec["binary_sha256"]
+    # CLD-065: never trust a cached stamp file alone — verify the executable's exact SHA-256 on every hit.
+    if (
+        not target.is_symlink()
+        and target.is_file()
+        and os.access(target, os.X_OK)
+        and sha256_file(target) == expected_bin
+    ):
+        if not stamp.is_file() or stamp.read_text().strip() != expected:
+            stamp.write_text(expected + "\n")
         return target
 
     with tempfile.TemporaryDirectory(prefix=f"cve-dl-{name}-", dir=str(tools_dir)) as td:
@@ -525,6 +539,11 @@ def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
                 raise RuntimeError(f"binary {spec['member_basename']} not found in {name} archive")
         else:
             raise RuntimeError(f"unsupported archive type {spec['archive']}")
+        actual_bin = sha256_file(tmp_target)
+        if actual_bin != expected_bin:
+            raise RuntimeError(
+                f"CLD-065 binary SHA-256 mismatch for {name}: expected {expected_bin}, got {actual_bin}"
+            )
         tmp_target.chmod(tmp_target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         os.replace(tmp_target, target)
 
@@ -1059,6 +1078,13 @@ def select_best_tag(tags: list[str], prefixes: list[str]) -> str | None:
         return None
     for pref in prefixes:
         if pref == "v":
+            calver_tags = [t for t in clean if CALVER_TAG_RE.match(t)]
+            if calver_tags:
+                calver_tags.sort(
+                    key=lambda t: tuple(int(x) for x in t[1:].split(".")),
+                    reverse=True,
+                )
+                return calver_tags[0]
             semver_tags = [t for t in clean if SEMVER_TAG_RE.match(t)]
             if semver_tags:
                 semver_tags.sort(key=lambda t: tuple(int(x) for x in t[1:].split(".")), reverse=True)

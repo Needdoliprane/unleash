@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sauvegardes cohérentes (`sqlite3_backup_step(-1)` + pins + rotation Q-12) et export borné (`REQ-PERSIST-010`).
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -676,6 +677,410 @@ fn remove_backup_dir_for_rotation(
     fs::remove_dir_all(path).map_err(|err| err.to_string())
 }
 
+/// Calcule récursivement la taille en octets d'un répertoire de sauvegarde géré sans suivre les liens symboliques (`CLD-077`).
+pub(crate) fn managed_backup_dir_bytes(path: &Path) -> Result<u64, StoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0_u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let entry_path = entry.path();
+            let entry_meta = fs::symlink_metadata(&entry_path)?;
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            if entry_meta.is_dir() {
+                stack.push(entry_path);
+            } else if entry_meta.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn estimate_next_backup_bytes(conn: &Connection, config: &StoreConfig) -> Result<u64, StoreError> {
+    const MANIFEST_OVERHEAD_BYTES: u64 = 4096;
+    let db_bytes = fs::symlink_metadata(&config.db_path).map_or(0, |m| m.len());
+    let mut wal_os = config.db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_bytes = fs::symlink_metadata(PathBuf::from(wal_os)).map_or(0, |m| m.len());
+    let objects_bytes_i64: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(byte_length), 0) FROM object_records WHERE state IN ('live', 'prepared')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let objects_bytes = u64::try_from(objects_bytes_i64.max(0)).unwrap_or(0);
+    Ok(db_bytes
+        .saturating_add(wal_bytes)
+        .saturating_add(objects_bytes)
+        .saturating_add(MANIFEST_OVERHEAD_BYTES))
+}
+
+fn check_backups_dir_free_space(config: &StoreConfig) -> Result<(), StoreError> {
+    if config.backups_dir == config.data_root.join("backups") {
+        return Ok(());
+    }
+    let probe_path = config
+        .backups_dir
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(&config.data_root);
+    if let Some(available_bytes) = config.disk_space_probe.available_bytes(probe_path)
+        && available_bytes < config.min_free_space_bytes
+    {
+        return Err(StoreError::StorageLowSpace {
+            available_bytes,
+            required_bytes: config.min_free_space_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn is_manual_backup_locked(
+    conn: &Connection,
+    backup_id: &str,
+    state: &str,
+    dest_path: &Path,
+    exclude_dest: Option<&Path>,
+    auto_prune: bool,
+) -> Result<bool, StoreError> {
+    if exclude_dest.is_some_and(|cur| cur == dest_path) {
+        return Ok(true);
+    }
+    if state != "complete" || !auto_prune {
+        return Ok(true);
+    }
+    let in_flight_req: i64 = conn
+        .query_row(
+            "SELECT COUNT(*)
+             FROM backup_requests r
+             LEFT JOIN actions a ON a.action_id = r.action_id
+             WHERE r.backup_id = ?1
+               AND (r.state IN ('reserved', 'claimed', 'executing')
+                    OR a.state IN ('dispatching', 'in_flight'))",
+            [backup_id],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if in_flight_req > 0 {
+        return Ok(true);
+    }
+    let active_restore: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM restore_requests
+             WHERE backup_id = ?1 AND state IN ('requested', 'neutralizing', 'capsule_ready')",
+            [backup_id],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if active_restore > 0 {
+        return Ok(true);
+    }
+    let held_pins: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM object_pins
+             WHERE owner_kind = 'backup_job' AND owner_id = ?1 AND state IN ('held', 'reconciling')",
+            [backup_id],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    Ok(held_pins > 0)
+}
+
+/// Vérifie en prévol que la politique bornée des sauvegardes `Manual` autorise une nouvelle sauvegarde (`CLD-077`).
+pub(crate) fn check_manual_backup_storage_budget(
+    conn: &Connection,
+    config: &StoreConfig,
+    exclude_backup_id: Option<&str>,
+) -> Result<(), StoreError> {
+    if config.manual_backup_max_count == 0 || config.manual_backup_max_total_bytes == 0 {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "les plafonds de sauvegardes manuelles doivent être strictement positifs"
+                .to_owned(),
+        });
+    }
+    check_backups_dir_free_space(config)?;
+
+    let estimated_bytes = estimate_next_backup_bytes(conn, config)?;
+    if estimated_bytes > config.manual_backup_max_total_bytes {
+        return Err(StoreError::BackupStorageBudgetExceeded {
+            estimated_bytes,
+            retained_bytes: 0,
+            max_bytes: config.manual_backup_max_total_bytes,
+            retained_count: 0,
+            max_count: config.manual_backup_max_count,
+            detail: "une sauvegarde manuelle unique dépasse le plafond cumulé configuré".to_owned(),
+        });
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT backup_id, state, destination_path
+             FROM backup_jobs
+             WHERE retention_tier = 'manual' AND state != 'aborted'
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(StoreError::from_rusqlite)?;
+    let mut entries = Vec::new();
+    for item in rows {
+        entries.push(item.map_err(StoreError::from_rusqlite)?);
+    }
+    drop(stmt);
+
+    let mut locked_count = 0_usize;
+    let mut locked_bytes = 0_u64;
+    for (backup_id, state, dest_opt) in entries {
+        if exclude_backup_id.is_some_and(|id| id == backup_id) {
+            continue;
+        }
+        let Some(dest_str) = dest_opt else {
+            continue;
+        };
+        let dest_path = PathBuf::from(dest_str);
+        if !dest_path.starts_with(&config.backups_dir) {
+            continue;
+        }
+        if is_manual_backup_locked(
+            conn,
+            &backup_id,
+            &state,
+            &dest_path,
+            None,
+            config.manual_backup_auto_prune,
+        )? {
+            locked_count = locked_count.saturating_add(1);
+            let dir_bytes = managed_backup_dir_bytes(&dest_path)?;
+            let accounted = if dir_bytes > 0 {
+                dir_bytes
+            } else if matches!(state.as_str(), "preparing" | "copying" | "verifying") {
+                estimated_bytes
+            } else {
+                0
+            };
+            locked_bytes = locked_bytes.saturating_add(accounted);
+        }
+    }
+
+    if locked_count.saturating_add(1) > config.manual_backup_max_count {
+        return Err(StoreError::BackupStorageBudgetExceeded {
+            estimated_bytes,
+            retained_bytes: locked_bytes,
+            max_bytes: config.manual_backup_max_total_bytes,
+            retained_count: locked_count,
+            max_count: config.manual_backup_max_count,
+            detail: "nombre maximal de sauvegardes manuelles verrouillées atteint".to_owned(),
+        });
+    }
+    if locked_bytes.saturating_add(estimated_bytes) > config.manual_backup_max_total_bytes {
+        return Err(StoreError::BackupStorageBudgetExceeded {
+            estimated_bytes,
+            retained_bytes: locked_bytes,
+            max_bytes: config.manual_backup_max_total_bytes,
+            retained_count: locked_count,
+            max_count: config.manual_backup_max_count,
+            detail: "volume cumulé maximal des sauvegardes manuelles verrouillées dépassé"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_existing_manual_dir_sizes(
+    backups_root: &Path,
+    exclude_dest: &Path,
+) -> Result<HashMap<PathBuf, u64>, StoreError> {
+    let mut sizes = HashMap::new();
+    let entries = match fs::read_dir(backups_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(sizes),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path == exclude_dest {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        sizes.insert(path.clone(), managed_backup_dir_bytes(&path)?);
+    }
+    Ok(sizes)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Planification pure SQL (0 I/O disque) des purges FIFO manuelles CLD-077"
+)]
+fn plan_manual_backup_cleanup_tx(
+    tx: &rusqlite::Transaction<'_>,
+    backups_root: &Path,
+    current_backup_id: &str,
+    current_dest: &Path,
+    current_bytes: u64,
+    existing_sizes: &HashMap<PathBuf, u64>,
+    max_count: usize,
+    max_total_bytes: u64,
+    auto_prune: bool,
+) -> Result<Vec<(String, PathBuf)>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT backup_id, state, destination_path
+             FROM backup_jobs
+             WHERE retention_tier = 'manual' AND state != 'aborted'
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(StoreError::from_rusqlite)?;
+    let mut managed = Vec::new();
+    for item in rows {
+        let (backup_id, state, dest_opt) = item.map_err(StoreError::from_rusqlite)?;
+        let Some(dest_str) = dest_opt else {
+            continue;
+        };
+        let dest_path = PathBuf::from(dest_str);
+        if !dest_path.starts_with(backups_root) {
+            continue;
+        }
+        let bytes = if backup_id == current_backup_id || dest_path == current_dest {
+            current_bytes
+        } else {
+            existing_sizes.get(&dest_path).copied().unwrap_or(0)
+        };
+        let locked = is_manual_backup_locked(
+            tx,
+            &backup_id,
+            &state,
+            &dest_path,
+            Some(current_dest),
+            auto_prune,
+        )?;
+        managed.push((backup_id, dest_path, bytes, locked));
+    }
+    drop(stmt);
+
+    let mut total_count = managed.len();
+    let mut total_bytes: u64 = managed
+        .iter()
+        .fold(0_u64, |acc, (_, _, bytes, _)| acc.saturating_add(*bytes));
+    let mut to_unlink = Vec::new();
+
+    if !auto_prune {
+        if total_count > max_count || total_bytes > max_total_bytes {
+            return Err(StoreError::BackupStorageBudgetExceeded {
+                estimated_bytes: current_bytes,
+                retained_bytes: total_bytes.saturating_sub(current_bytes),
+                max_bytes: max_total_bytes,
+                retained_count: total_count.saturating_sub(1),
+                max_count,
+                detail: "plafond verrouillé des sauvegardes manuelles dépassé au commit".to_owned(),
+            });
+        }
+        return Ok(to_unlink);
+    }
+
+    for (backup_id, dest_path, bytes, locked) in managed {
+        if total_count <= max_count && total_bytes <= max_total_bytes {
+            break;
+        }
+        if locked {
+            continue;
+        }
+        tx.execute(
+            "UPDATE backup_jobs SET state = 'cleanup_pending', revision = revision + 1
+             WHERE backup_id = ?1 AND state = 'complete'",
+            [&backup_id],
+        )
+        .map_err(StoreError::from_rusqlite)?;
+        total_count = total_count.saturating_sub(1);
+        total_bytes = total_bytes.saturating_sub(bytes);
+        to_unlink.push((backup_id, dest_path));
+    }
+
+    Ok(to_unlink)
+}
+
+fn finalize_manual_backup_cleanups(
+    writer: &StoreWriterHandle,
+    backups_root: &Path,
+    to_unlink: Vec<(String, PathBuf)>,
+    fault_injector: &dyn crate::config::StorageFaultInjector,
+) -> Result<(), StoreError> {
+    if to_unlink.is_empty() {
+        return Ok(());
+    }
+    let mut removed_ids = Vec::new();
+    for (old_id, old_path) in to_unlink {
+        let mut removed = true;
+        if old_path.starts_with(backups_root)
+            && old_path.exists()
+            && let Err(err) = remove_backup_dir_for_rotation(&old_path, fault_injector)
+        {
+            tracing::warn!(
+                error_code = "BACKUP_ROTATION_CLEANUP_FAILED",
+                backup_id = %old_id,
+                path = %old_path.display(),
+                error = %err,
+                "Échec suppression physique lors de la purge bornée manuelle CLD-077 : entrée conservée en cleanup_pending"
+            );
+            removed = false;
+        }
+        if removed {
+            removed_ids.push(old_id);
+        }
+    }
+    if !removed_ids.is_empty() {
+        writer.submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, _| {
+            for old_id in removed_ids {
+                tx.execute(
+                    "DELETE FROM backup_jobs WHERE backup_id = ?1 AND state = 'cleanup_pending'",
+                    [&old_id],
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reconcile_pending_backup_cleanups_tx(
     tx: &rusqlite::Transaction<'_>,
     backups_dir: &Path,
@@ -912,6 +1317,23 @@ pub(crate) fn prepare_backup_workflow(
         });
     }
     prevalidate_backup_destination(&req.destination_dir)?;
+    if req.retention_tier == BackupRetentionTier::Manual
+        && req.destination_dir.starts_with(&config.backups_dir)
+    {
+        let backups_root = config.backups_dir.clone();
+        let fault_injector = Arc::clone(&config.fault_injector);
+        let _ =
+            writer.submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, _| {
+                reconcile_pending_backup_cleanups_tx(
+                    tx,
+                    &backups_root,
+                    None,
+                    fault_injector.as_ref(),
+                )
+            });
+        let reader_conn = open_reader_connection(config)?;
+        check_manual_backup_storage_budget(&reader_conn, config, None)?;
+    }
 
     let backup_id = BackupId::from_uuid(config.id_generator.new_uuid());
     let _span = tracing::info_span!(
@@ -1018,6 +1440,54 @@ pub(crate) fn execute_reserved_backup_workflow(
         retention_tier: BackupRetentionTier::Manual,
         coverage: "db_and_objects".to_owned(),
     };
+    {
+        let backups_root = config.backups_dir.clone();
+        let fault_injector = Arc::clone(&config.fault_injector);
+        let _ =
+            writer.submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, _| {
+                reconcile_pending_backup_cleanups_tx(
+                    tx,
+                    &backups_root,
+                    None,
+                    fault_injector.as_ref(),
+                )
+            });
+        let reader_conn = open_reader_connection(config)?;
+        let exclude_id = record.backup_id.to_string();
+        if let Err(err) =
+            check_manual_backup_storage_budget(&reader_conn, config, Some(&exclude_id))
+        {
+            let bkp_id = exclude_id;
+            let pin_id = consumed.barrier_pin_id;
+            let auth_s = record.authority_generation.to_string();
+            let _ = writer.submit_immediate_blocking(
+                WriteCriticality::Critical,
+                false,
+                move |tx, now_ms| {
+                    tx.execute(
+                        "UPDATE backup_jobs SET state = 'aborted', revision = revision + 1
+                         WHERE backup_id = ?1 AND state != 'complete'",
+                        [bkp_id.as_str()],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                    tx.execute(
+                        "UPDATE backup_requests SET state = 'blocked', block_reason = 'preflight_failed', revision = revision + 1
+                         WHERE backup_id = ?1 AND authority_generation = ?2 AND state = 'executing'",
+                        rusqlite::params![bkp_id, auth_s],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                    tx.execute(
+                        "UPDATE object_pins SET state = 'released', released_at_ms = ?1
+                         WHERE pin_id = ?2 AND state IN ('held', 'reconciling')",
+                        rusqlite::params![now_ms.as_i64(), pin_id],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                    Ok(())
+                },
+            );
+            return Err(err);
+        }
+    }
     let manifest = continue_backup_from_barrier(
         config,
         writer,
@@ -1049,17 +1519,14 @@ fn ensure_managed_backup_root(config: &StoreConfig) -> Result<(), StoreError> {
             message: "racine sauvegarde sans parent".to_owned(),
         })?;
     let metadata = fs::symlink_metadata(parent)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || Some(parent) != config.db_path.parent()
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(StoreError::InvalidArgument {
             reason: None,
             message: "parent de sauvegarde gérée non privé ou non réel".to_owned(),
         });
     }
     #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
+    if Some(parent) == config.db_path.parent() && metadata.permissions().mode() & 0o077 != 0 {
         return Err(StoreError::InvalidArgument {
             reason: None,
             message: "parent de sauvegarde gérée non privé".to_owned(),
@@ -1266,14 +1733,76 @@ fn continue_backup_from_barrier(
     let manifest_digest = unleash_protocol::canonical_sha256(&manifest_value)?;
     let manifest_json = serde_json::to_string(&manifest)?;
 
+    let is_managed_manual = req.retention_tier == BackupRetentionTier::Manual
+        && req.destination_dir.starts_with(&config.backups_dir);
+    let actual_backup_bytes = if is_managed_manual {
+        let actual = managed_backup_dir_bytes(&req.destination_dir)?;
+        if actual > config.manual_backup_max_total_bytes {
+            let _ = fs::remove_dir_all(&req.destination_dir);
+            let bkp_abort = backup_id_str.clone();
+            let auth_abort = source_auth.to_string();
+            let pins_abort = backup_pin_ids.clone();
+            let _ = writer.submit_immediate_blocking(
+                WriteCriticality::Critical,
+                false,
+                move |tx, now_ms| {
+                    tx.execute(
+                        "UPDATE backup_jobs SET state = 'aborted', revision = revision + 1
+                         WHERE backup_id = ?1 AND state != 'complete'",
+                        [bkp_abort.as_str()],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                    if let Some(request) = reserved {
+                        tx.execute(
+                            "UPDATE backup_requests SET state = 'blocked', block_reason = 'preflight_failed', revision = revision + 1
+                             WHERE backup_id = ?1 AND authority_generation = ?2 AND state = 'executing'",
+                            rusqlite::params![request.backup_id.to_string(), auth_abort],
+                        )
+                        .map_err(StoreError::from_rusqlite)?;
+                    }
+                    for pin_id in pins_abort {
+                        tx.execute(
+                            "UPDATE object_pins SET state = 'released', released_at_ms = ?1 WHERE pin_id = ?2",
+                            rusqlite::params![now_ms.as_i64(), pin_id],
+                        )
+                        .map_err(StoreError::from_rusqlite)?;
+                    }
+                    Ok(())
+                },
+            );
+            return Err(StoreError::BackupStorageBudgetExceeded {
+                estimated_bytes: actual,
+                retained_bytes: 0,
+                max_bytes: config.manual_backup_max_total_bytes,
+                retained_count: 0,
+                max_count: config.manual_backup_max_count,
+                detail: "taille réelle de la sauvegarde manuelle supérieure au plafond cumulé"
+                    .to_owned(),
+            });
+        }
+        actual
+    } else {
+        0
+    };
+    let existing_manual_sizes = if is_managed_manual {
+        collect_existing_manual_dir_sizes(&config.backups_dir, &req.destination_dir)?
+    } else {
+        HashMap::new()
+    };
+
     let backups_root = config.backups_dir.clone();
+    let backups_root_post = config.backups_dir.clone();
     let fault_injector = Arc::clone(&config.fault_injector);
+    let fault_injector_post = Arc::clone(&config.fault_injector);
     let dest_owned = req.destination_dir.clone();
     let tier = req.retention_tier;
     let bkp_id_f = backup_id_str;
     let source_f = source_auth.to_string();
     let copying_revision = if reserved.is_some() { 2_i64 } else { 1_i64 };
-    writer.submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, now_ms| {
+    let manual_max_count = config.manual_backup_max_count;
+    let manual_max_total_bytes = config.manual_backup_max_total_bytes;
+    let manual_auto_prune = config.manual_backup_auto_prune;
+    let manual_to_unlink = writer.submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, now_ms| {
         if let Some(request)=reserved {crate::backup_requests::ensure_consumed_backup_tx(tx,request)?;}
         let changed=tx.execute(
             "UPDATE backup_jobs SET state = 'complete', revision = revision + 1 WHERE backup_id = ?1 AND state='copying' AND revision=?2 AND source_authority_generation=?3",
@@ -1294,13 +1823,35 @@ fn continue_backup_from_barrier(
             .map_err(StoreError::from_rusqlite)?;
         }
 
-        // Le chemin réservé M1 est Manual ; aucune I/O de rotation n'entre dans sa transaction.
-        if reserved.is_none() {
-            apply_q12_rotation(tx, &backups_root, &dest_owned, tier, fault_injector.as_ref())?;
-        }
-        Ok(())
+        // CLD-077 : planification purement SQL (0 I/O disque dans la transaction) de la purge
+        // FIFO bornée des sauvegardes manuelles ; suppression physique exécutée après commit.
+        let to_unlink = if is_managed_manual {
+            plan_manual_backup_cleanup_tx(
+                tx,
+                &backups_root,
+                &bkp_id_f,
+                &dest_owned,
+                actual_backup_bytes,
+                &existing_manual_sizes,
+                manual_max_count,
+                manual_max_total_bytes,
+                manual_auto_prune,
+            )?
+        } else {
+            if reserved.is_none() {
+                apply_q12_rotation(tx, &backups_root, &dest_owned, tier, fault_injector.as_ref())?;
+            }
+            Vec::new()
+        };
+        Ok(to_unlink)
     })?;
     cutpoints.hit(StoreCutpoint::C11fAfterBackupJobCommit)?;
+    finalize_manual_backup_cleanups(
+        writer,
+        &backups_root_post,
+        manual_to_unlink,
+        fault_injector_post.as_ref(),
+    )?;
 
     Ok(manifest)
 }
