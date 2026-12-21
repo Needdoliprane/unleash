@@ -30,7 +30,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Installer jsonschema épinglé par empreinte SHA-256 (CLD-065)
-        run: python -m pip install --quiet --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r .github/requirements-design-package.txt
+        run: |
+          python -m pip install --quiet --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r .github/requirements-design-package.txt
       - run: python -B -m unittest discover -s tools/design-package
       - run: python -B -m unittest discover -s tools
       - run: python -B tools/generate_sbom.py --check
