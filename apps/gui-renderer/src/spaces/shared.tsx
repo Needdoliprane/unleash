@@ -771,22 +771,28 @@ export function useSpaceCommand(
     return (await sendEnvelope(state.operation, state.command)) !== null;
   }, [sendEnvelope, state]);
 
+  const inspection = useRef(0);
   const inspectReceipt = useCallback(async (): Promise<void> => {
     if (state.kind !== "outcome_unknown") {
       return;
     }
+    const request = ++inspection.current;
     try {
       const response = await transport.executeQuery("GetCommandReceipt", {
         project_id: state.command.project_id,
         payload: { command_id: state.command.command_id },
       });
+      if (request !== inspection.current) return;
       setState((prev) =>
-        prev.kind === "outcome_unknown" ? { ...prev, inspectedReceipt: response.result } : prev,
+        prev.kind === "outcome_unknown" && prev.command.command_id === state.command.command_id
+          ? { ...prev, inspectedReceipt: response.result }
+          : prev,
       );
     } catch (error) {
       const details = extractErrorDetails(error);
+      if (request !== inspection.current) return;
       setState((prev) =>
-        prev.kind === "outcome_unknown"
+        prev.kind === "outcome_unknown" && prev.command.command_id === state.command.command_id
           ? { ...prev, inspectedReceipt: { error: details.message } }
           : prev,
       );

@@ -167,6 +167,16 @@ impl ExportCancellation {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    fn check(&self) -> Result<(), StoreError> {
+        if self.is_cancelled() {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: "export annulé par l'appelant".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Demande d'export borné par quota d'octets et taille de fragment (`R6`).
@@ -2015,12 +2025,7 @@ struct ChunkedExportSink<'a> {
 
 impl ChunkedExportSink<'_> {
     fn check_limits_before_write(&self) -> Result<(), StoreError> {
-        if self.cancellation.is_cancelled() {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "export annulé par l'appelant".to_owned(),
-            });
-        }
+        self.cancellation.check()?;
         let elapsed = self.clock.monotonic_now().saturating_sub(self.started_at);
         if self.control.is_aborted() || elapsed > self.read_timeout {
             return Err(StoreError::ReadTimeout {
@@ -2205,6 +2210,8 @@ pub(crate) fn run_bounded_export(
     drop(file);
     drop(reader_guard);
 
+    // Le dernier fragment et la synchronisation du fichier peuvent avoir pris du temps.
+    req.cancellation.check()?;
     fs::rename(&staging_path, &req.destination_path)?;
     set_path_permissions(&req.destination_path, 0o600)?;
     if let Some(dest_parent) = req.destination_path.parent() {

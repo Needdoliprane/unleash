@@ -7,7 +7,10 @@ use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use unleash_domain::{ActionState, ModelPolicy, ReconcileOutcome, Sha256Digest};
+use unleash_domain::{
+    ActionState, CommittedParallelJoin, ModelPolicy, ReconcileOutcome, Sha256Digest,
+    StoppedForEachLoop,
+};
 
 use crate::ast::{
     ActionNode, ChoiceNode, Definition, ForEachNode, Join, Node, NodeKind, ParallelNode, RepeatNode,
@@ -111,6 +114,10 @@ pub struct ForEachExecutionResult {
     pub model_dispatch_count: u64,
     /// Nombre de tentatives d'appel modèle refusées.
     pub model_denied_attempt_count: u64,
+    /// Boucles `for_each` arrêtées explicitement dans des branches perdantes de jointures
+    /// `parallel` satisfaites (`FIAB-1392`).
+    #[serde(default)]
+    pub stopped_loops: Vec<StoppedForEachLoop>,
 }
 
 /// Observation de résolution d'une cible avant mutation (`REQ-AUTO-009`).
@@ -213,6 +220,23 @@ pub trait ReplayActionPort {
     /// # Errors
     /// Retourne [`AutomationError`] si le pilote doit interrompre et checkpointer l'exécution.
     fn checkpoint_poll(&mut self) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Notifie l'entrée dans un bloc de contrôle (séquence, choix, parallèle, répétition,
+    /// boucle `for_each`, nœud `fail`) avec son vecteur d'itération logique et sa tentative
+    /// (`FIAB-1266`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le plafond d'activations est dépassé ou si le pilote
+    /// doit interrompre l'exécution.
+    fn on_block_entered(
+        &mut self,
+        _node_id: &str,
+        _node_kind: &'static str,
+        _iteration_vector: &[u32],
+        _step_attempt: u32,
+    ) -> Result<(), AutomationError> {
         Ok(())
     }
 
@@ -322,6 +346,44 @@ pub trait ReplayActionPort {
         Ok(None)
     }
 
+    /// Retourne une décision durable de jointure `parallel` déjà engagée pour cette activation
+    /// (`FIAB-1391`), afin qu'aucune preuve ultérieure ni révision de fait ne réactive une branche
+    /// écartée ou ne révoque une victoire acquise.
+    fn committed_parallel_join(
+        &mut self,
+        _join_activation_key: &str,
+    ) -> Option<CommittedParallelJoin> {
+        None
+    }
+
+    /// Enregistre durablement la décision d'une jointure `parallel` venant d'atteindre son seuil
+    /// (`FIAB-1391`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la persistance de la décision échoue ou si le run est interrompu.
+    fn on_parallel_join_committed(
+        &mut self,
+        _decision: &CommittedParallelJoin,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Notifie le port des boucles `for_each` appartenant à des branches perdantes arrêtées
+    /// définitivement après réussite d'une jointure `parallel` (`FIAB-1392`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si l'enregistrement échoue ou si le run est interrompu.
+    fn on_parallel_losing_branch_loops_stopped(
+        &mut self,
+        _stopped: &[StoppedForEachLoop],
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Transmet au port la projection immuable des résultats de nœuds à la clôture du corps
+    /// (`BodyClosed`), avant l'évaluation de `completion.success_when` (`FIAB-1394`).
+    fn on_body_closed_results(&mut self, _results: &BTreeMap<String, Value>) {}
+
     /// Trace optionnelle de fin d'activation d'un nœud AST (ex. qualification dry-run).
     fn on_node_completed(&mut self, _node_id: &str, _succeeded: bool) {}
 }
@@ -419,9 +481,15 @@ impl EffectBarrierRegistry {
 
     /// Marque un effet comme observé réussi.
     pub fn mark_succeeded(&mut self, effect_key: impl Into<String>) {
-        let _ = self
-            .effects
-            .insert(effect_key.into(), ActionState::ObservedSuccess);
+        let key = effect_key.into();
+        if self.effects.get(&key) == Some(&ActionState::ObservedFailure) {
+            for alias in self.connected_keys(&key) {
+                if self.effects.get(&alias) == Some(&ActionState::ObservedFailure) {
+                    let _ = self.effects.insert(alias, ActionState::ObservedSuccess);
+                }
+            }
+        }
+        let _ = self.effects.insert(key, ActionState::ObservedSuccess);
     }
 
     /// Marque un effet comme abandonné/refusé (`abandon_effect`) afin d'interdire tout re-dispatch.
@@ -1027,19 +1095,23 @@ pub fn execute_mechanical_replay_with_context<A: ReplayActionPort, P: ModelCallP
         all_items_completed: true,
         batches: Vec::new(),
         is_root_for_each: matches!(definition.body().kind(), NodeKind::ForEach(_)),
+        active_branch_loops: Vec::new(),
+        stopped_loops: Vec::new(),
     };
 
     ctx.execute_node(definition.body(), &ExecutionFrame::Root)?;
+    ctx.action_port.on_body_closed_results(&ctx.results);
     evaluate_completion_guard(definition, &ctx)?;
 
     Ok(ForEachExecutionResult {
         item_count: ctx.total_items,
         completed_count: ctx.total_completed,
         batch_count: ctx.batches.len(),
-        all_items_completed: ctx.all_items_completed,
+        all_items_completed: ctx.all_items_completed && ctx.total_completed == ctx.total_items,
         batches: ctx.batches,
         model_dispatch_count: gate.dispatch_count(),
         model_denied_attempt_count: gate.denied_attempt_count(),
+        stopped_loops: ctx.stopped_loops,
     })
 }
 
@@ -1089,7 +1161,15 @@ fn precheck_replay_bounds(
         true,
         false,
     )?;
-    if required > step_limit {
+    // Hors itération de données, la borne d’une route conditionnelle
+    // n’est pas sa consommation. account_step débite chaque activation (FIAB-1265).
+    let dynamic = !contains_for_each(node)
+        && node.walk().any(|part| match part.kind() {
+            NodeKind::Choice(_) | NodeKind::Repeat(_) => true,
+            NodeKind::Parallel(par) => matches!(par.join(), Join::AnySuccess | Join::Quorum),
+            _ => false,
+        });
+    if required > step_limit && !dynamic {
         return Err(AutomationError::BoundExceeded {
             resource: "step_activations",
             actual: required,
@@ -1295,18 +1375,34 @@ enum ExecutionFrame {
         item_digest: Sha256Digest,
         occurrence: usize,
         nested_suffix: String,
+        iteration_vector: Vec<u32>,
     },
     AfterBatch {
         input_digest: Sha256Digest,
         summary: BatchSummary,
         is_composite_after: bool,
         nested_suffix: String,
+        iteration_vector: Vec<u32>,
     },
 }
 
 impl ExecutionFrame {
+    fn iteration_vector(&self) -> &[u32] {
+        match self {
+            Self::Root => &[],
+            Self::Item {
+                iteration_vector, ..
+            }
+            | Self::AfterBatch {
+                iteration_vector, ..
+            } => iteration_vector.as_slice(),
+        }
+    }
+
     fn with_repeat_iter(&self, iter: u64) -> Self {
         let suffix_part = format!("@r{iter}");
+        let mut next_vec = self.iteration_vector().to_vec();
+        next_vec.push(u32::try_from(iter).unwrap_or(u32::MAX));
         match self {
             Self::Root => Self::Item {
                 item_index: 0,
@@ -1314,6 +1410,7 @@ impl ExecutionFrame {
                 item_digest: Sha256Digest::from_bytes(b"root"),
                 occurrence: 0,
                 nested_suffix: suffix_part,
+                iteration_vector: next_vec,
             },
             Self::Item {
                 item_index,
@@ -1321,23 +1418,27 @@ impl ExecutionFrame {
                 item_digest,
                 occurrence,
                 nested_suffix,
+                ..
             } => Self::Item {
                 item_index: *item_index,
                 item: item.clone(),
                 item_digest: *item_digest,
                 occurrence: *occurrence,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
+                iteration_vector: next_vec,
             },
             Self::AfterBatch {
                 input_digest,
                 summary,
                 is_composite_after,
                 nested_suffix,
+                ..
             } => Self::AfterBatch {
                 input_digest: *input_digest,
                 summary: summary.clone(),
                 is_composite_after: *is_composite_after,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
+                iteration_vector: next_vec,
             },
         }
     }
@@ -1404,6 +1505,7 @@ struct ForEachBatchContext<'a> {
     data_revision_ref: &'a str,
     fe: &'a ForEachNode,
     parent_nested_suffix: &'a str,
+    parent_iteration_vector: &'a [u32],
     batch_idx: usize,
     batch_size: usize,
     total_batches: usize,
@@ -1450,6 +1552,8 @@ struct ReplayAstContext<'a, A: ReplayActionPort> {
     all_items_completed: bool,
     batches: Vec<BatchSummary>,
     is_root_for_each: bool,
+    active_branch_loops: Vec<Vec<String>>,
+    stopped_loops: Vec<StoppedForEachLoop>,
 }
 
 impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
@@ -1535,8 +1639,14 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
     ) -> Result<Value, AutomationError> {
         let res = match node.kind() {
             NodeKind::Action(action) => self.execute_action_node(node.id().as_str(), action, frame),
-            NodeKind::Sequence(seq) => {
+            NodeKind::Sequence(seq) => (|| {
                 self.account_step()?;
+                self.action_port.on_block_entered(
+                    node.id().as_str(),
+                    "sequence",
+                    frame.iteration_vector(),
+                    1,
+                )?;
                 let mut last_out = Value::Null;
                 for child in seq.steps() {
                     last_out = self.execute_node(child, frame)?;
@@ -1547,13 +1657,19 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     .results
                     .insert(node.id().as_str().to_owned(), val.clone());
                 Ok(val)
-            }
+            })(),
             NodeKind::Parallel(par) => self.execute_parallel_node(node.id().as_str(), par, frame),
             NodeKind::Choice(choice) => self.execute_choice_node(node.id().as_str(), choice, frame),
             NodeKind::Repeat(repeat) => self.execute_repeat_node(node.id().as_str(), repeat, frame),
             NodeKind::ForEach(fe) => self.execute_for_each_node(node.id().as_str(), fe, frame),
             NodeKind::Fail(fail) => {
                 self.account_step()?;
+                self.action_port.on_block_entered(
+                    node.id().as_str(),
+                    "fail",
+                    frame.iteration_vector(),
+                    1,
+                )?;
                 Err(AutomationError::ContractViolation {
                     reason: format!("{}: {}", fail.code(), fail.message().as_str()),
                 })
@@ -1579,13 +1695,252 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         res
     }
 
-    fn execute_parallel_node(
+    // Une décision ne se déduit que des entrées épinglées. Ni les faits arrivés après
+    // le seuil, ni les résultats à reconstruire, ni la collection externe ne font foi.
+    fn pinned_choice<'n>(&self, choice: &'n ChoiceNode) -> Option<&'n Node> {
+        self.pinned_inputs_value.as_ref()?;
+        let stable = std::cell::Cell::new(true);
+        let selection = select_choice(choice, &|path| {
+            if path.root() != Root::Input || path.as_str().split('/').nth(2) == Some("rows") {
+                stable.set(false);
+                return ProjectionRead::Unknown;
+            }
+            self.read_projection(path)
+        })
+        .ok()?;
+        match selection {
+            ChoiceSelection::Selected(node) if stable.get() => Some(node),
+            _ => None,
+        }
+    }
+
+    // Some(true) si toutes les actions du chemin sélectionné ont réussi, Some(false)
+    // si aucune n'a commencé. Une branche partielle ou ambiguë garde le parcours normal.
+    fn replay_branch_state(&self, node: &Node, frame: &ExecutionFrame) -> Option<bool> {
+        match node.kind() {
+            NodeKind::Action(_) => {
+                let key = frame.item_barrier_key(self.workflow_id, node.id().as_str());
+                match self.effect_barrier.state(&key) {
+                    Some(ActionState::ObservedSuccess) => Some(true),
+                    None => Some(false),
+                    _ => None,
+                }
+            }
+            NodeKind::Sequence(sequence) => {
+                let mut steps = sequence.steps();
+                let first = self.replay_branch_state(steps.next()?, frame)?;
+                steps
+                    .all(|child| self.replay_branch_state(child, frame) == Some(first))
+                    .then_some(first)
+            }
+            NodeKind::Choice(choice) => {
+                self.replay_branch_state(self.pinned_choice(choice)?, frame)
+            }
+            _ => None,
+        }
+    }
+
+    // Pour le cas sans mémoire persistée de jointure, ne jamais ignorer une branche concurrente
+    // avec un reçu, une séquence ou un refus explicite à restituer.
+    fn dormant_choice(&self, choice: &ChoiceNode, frame: &ExecutionFrame) -> bool {
+        let Some(case) = choice.cases().next() else {
+            return false;
+        };
+        if choice.cases().len() != 1
+            || !matches!(case.when(), crate::ast::Guard::Eq { path, .. } if path.root() == Root::Facts)
+        {
+            return false;
+        }
+        let Ok(ChoiceSelection::Selected(node)) =
+            select_choice(choice, &|p| self.read_projection(p))
+        else {
+            return false;
+        };
+        matches!(node.kind(), NodeKind::Action(_))
+            && [case.then(), choice.otherwise()]
+                .iter()
+                .all(|n| match n.kind() {
+                    NodeKind::Action(_) => self.replay_branch_state(n, frame) == Some(false),
+                    NodeKind::Fail(_) => true,
+                    _ => false,
+                })
+    }
+
+    fn replay_branches<'n>(
+        &self,
+        par: &'n ParallelNode,
+        frame: &ExecutionFrame,
+        threshold: usize,
+    ) -> impl Iterator<Item = (usize, &'n Node)> + use<'n, A> {
+        // Une branche compte une seule fois, même si sa séquence contient plusieurs actions.
+        let mut confirmed = BTreeSet::new();
+        let nested = par.branches().any(|b| {
+            matches!(b.kind(), NodeKind::Sequence(_))
+                && b.walk().any(|n| matches!(n.kind(), NodeKind::Choice(_)))
+        });
+        let replayable = par.branches().all(|branch| {
+            if let NodeKind::Choice(choice) = branch.kind() {
+                return !nested || self.dormant_choice(choice, frame);
+            }
+            if matches!(branch.kind(), NodeKind::Fail(_)) {
+                return true;
+            }
+            let Some(done) = self.replay_branch_state(branch, frame) else {
+                return false;
+            };
+            if done {
+                let _ = confirmed.insert(branch.id().as_str());
+            }
+            true
+        });
+        let closed_by_actions = replayable && confirmed.len() == threshold;
+        par.branches().enumerate().filter(move |(_, branch)| {
+            !closed_by_actions
+                || confirmed.contains(branch.id().as_str())
+                || matches!(branch.kind(), NodeKind::Fail(_))
+        })
+    }
+
+    fn try_replay_committed_parallel_join(
         &mut self,
         node_id: &str,
-        par: &ParallelNode,
+        join_activation_key: &str,
+    ) -> Option<Value> {
+        let committed = self
+            .action_port
+            .committed_parallel_join(join_activation_key)?;
+        if let Some(parent_loops) = self.active_branch_loops.last_mut() {
+            parent_loops.extend(committed.visited_loops.iter().cloned());
+        }
+        for stopped in &committed.stopped_loops {
+            if !self
+                .stopped_loops
+                .iter()
+                .any(|existing| existing.loop_id == stopped.loop_id)
+            {
+                self.stopped_loops.push(stopped.clone());
+            }
+        }
+        let _ = self
+            .results
+            .insert(node_id.to_owned(), committed.output.clone());
+        Some(committed.output)
+    }
+
+    const fn is_fatal_parallel_branch_error(err: &AutomationError) -> bool {
+        matches!(
+            err,
+            AutomationError::UnresolvedEffect { .. }
+                | AutomationError::BusinessPostconditionFailed {
+                    locked_effect_key: Some(_),
+                    ..
+                }
+                | AutomationError::HumanStepRequired { .. }
+                | AutomationError::PermissionDenied { .. }
+                | AutomationError::ModelCallsForbidden { .. }
+                | AutomationError::IsolationUnavailable { .. }
+                | AutomationError::BoundExceeded { .. }
+                | AutomationError::ActivationBudgetExhausted { .. }
+        )
+    }
+
+    fn push_stopped_branch_loops(
+        node_id: &str,
+        branch_id: &str,
+        reason: &str,
+        branch_loops: Vec<String>,
+        candidate_stopped_loops: &mut Vec<StoppedForEachLoop>,
+    ) {
+        for loop_id in branch_loops {
+            if !candidate_stopped_loops.iter().any(|s| s.loop_id == loop_id) {
+                candidate_stopped_loops.push(StoppedForEachLoop {
+                    loop_id,
+                    parallel_node_id: node_id.to_owned(),
+                    branch_id: branch_id.to_owned(),
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn record_losing_parallel_branch(
+        node_id: &str,
+        branch: &Node,
+        err: &AutomationError,
+        branch_loops: Vec<String>,
+        branch_outputs: &mut serde_json::Map<String, Value>,
+        candidate_stopped_loops: &mut Vec<StoppedForEachLoop>,
+    ) {
+        let code = match branch.kind() {
+            NodeKind::Fail(fail) => fail.code().to_string(),
+            _ => err.reason_code().to_string(),
+        };
+        let _ = branch_outputs.insert(
+            branch.id().as_str().to_owned(),
+            serde_json::json!({
+                "status": "failed",
+                "code": code,
+                "outputs": {},
+            }),
+        );
+        Self::push_stopped_branch_loops(
+            node_id,
+            branch.id().as_str(),
+            &err.to_string(),
+            branch_loops,
+            candidate_stopped_loops,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Engagement durable complet d'une jointure parallel satisfaite"
+    )]
+    fn commit_parallel_join_result(
+        &mut self,
+        join_activation_key: String,
+        node_id: &str,
         frame: &ExecutionFrame,
+        winning_branches: Vec<String>,
+        join_visited_loops: Vec<String>,
+        candidate_stopped_loops: Vec<StoppedForEachLoop>,
+        branch_outputs: &serde_json::Map<String, Value>,
     ) -> Result<Value, AutomationError> {
-        self.account_step()?;
+        if let Some(parent_loops) = self.active_branch_loops.last_mut() {
+            parent_loops.extend(join_visited_loops.iter().cloned());
+        }
+        if !candidate_stopped_loops.is_empty() {
+            self.action_port
+                .on_parallel_losing_branch_loops_stopped(&candidate_stopped_loops)?;
+            for stopped in &candidate_stopped_loops {
+                if !self
+                    .stopped_loops
+                    .iter()
+                    .any(|existing| existing.loop_id == stopped.loop_id)
+                {
+                    self.stopped_loops.push(stopped.clone());
+                }
+            }
+        }
+        let val = serde_json::json!({
+            "status": "succeeded",
+            "outputs": { "branches": branch_outputs },
+        });
+        let decision = CommittedParallelJoin {
+            join_activation_key,
+            node_id: node_id.to_owned(),
+            iteration_vector: frame.iteration_vector().to_vec(),
+            winning_branches,
+            visited_loops: join_visited_loops,
+            stopped_loops: candidate_stopped_loops,
+            output: val.clone(),
+        };
+        self.action_port.on_parallel_join_committed(&decision)?;
+        let _ = self.results.insert(node_id.to_owned(), val.clone());
+        Ok(val)
+    }
+
+    fn parallel_threshold(par: &ParallelNode) -> (usize, usize) {
         let total_branches = par.branches().len();
         let threshold = match par.join() {
             Join::All => total_branches,
@@ -1596,6 +1951,31 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 .unwrap_or(1)
                 .min(total_branches),
         };
+        (total_branches, threshold)
+    }
+
+    fn new_unknown_effect_key(&self, pre_unknown: &BTreeSet<String>) -> Option<String> {
+        self.effect_barrier
+            .pending_unknown_keys()
+            .into_iter()
+            .find(|key| !pre_unknown.contains(key))
+    }
+
+    fn execute_parallel_node(
+        &mut self,
+        node_id: &str,
+        par: &ParallelNode,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "parallel", frame.iteration_vector(), 1)?;
+        let join_activation_key = format!("{node_id}@{}", frame.activation_scope_label());
+        if let Some(output) = self.try_replay_committed_parallel_join(node_id, &join_activation_key)
+        {
+            return Ok(output);
+        }
+        let (total_branches, threshold) = Self::parallel_threshold(par);
         let pre_results = self.results.clone();
         let pre_unknown: BTreeSet<String> = self
             .effect_barrier
@@ -1603,51 +1983,57 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             .into_iter()
             .collect();
         let mut branch_outputs = serde_json::Map::new();
+        let mut winning_branches = Vec::new();
+        let mut join_visited_loops = Vec::new();
+        let mut candidate_stopped_loops = Vec::new();
         let mut successes = 0_usize;
         let mut first_err: Option<AutomationError> = None;
         let mut waiting = 0_usize;
         let mut first_wait = None;
 
-        for (idx, branch) in par.branches().enumerate() {
-            // Isolation par branche parallèle : chaque branche lit l'instantané pré-parallel.
+        for (idx, branch) in self.replay_branches(par, frame, threshold) {
             self.results = pre_results.clone();
-            match self.execute_node(branch, frame) {
+            self.active_branch_loops.push(Vec::new());
+            let branch_res = self.execute_node(branch, frame);
+            let branch_loops = self.active_branch_loops.pop().unwrap_or_default();
+            match branch_res {
                 Ok(out) => {
                     successes += 1;
+                    winning_branches.push(branch.id().as_str().to_owned());
+                    join_visited_loops.extend(branch_loops);
                     let _ = branch_outputs.insert(branch.id().as_str().to_owned(), out);
                     if successes >= threshold {
                         break;
                     }
                 }
                 Err(err) => {
-                    let branch_recorded_unknown = self
-                        .effect_barrier
-                        .pending_unknown_keys()
-                        .into_iter()
-                        .any(|key| !pre_unknown.contains(&key));
-                    if branch_recorded_unknown
-                        || matches!(
-                            err,
-                            AutomationError::UnresolvedEffect { .. }
-                                | AutomationError::BusinessPostconditionFailed {
-                                    locked_effect_key: Some(_),
-                                    ..
-                                }
-                                | AutomationError::HumanStepRequired { .. }
-                                | AutomationError::PermissionDenied { .. }
-                                | AutomationError::ModelCallsForbidden { .. }
-                                | AutomationError::IsolationUnavailable { .. }
-                                | AutomationError::BoundExceeded { .. }
-                                | AutomationError::ActivationBudgetExhausted { .. }
-                        )
+                    if self.new_unknown_effect_key(&pre_unknown).is_some()
+                        || Self::is_fatal_parallel_branch_error(&err)
                     {
                         self.results = pre_results;
                         return Err(err);
                     }
                     if matches!(err, AutomationError::IntermediateGuardUnknown { .. }) {
                         waiting += 1;
+                        Self::push_stopped_branch_loops(
+                            node_id,
+                            branch.id().as_str(),
+                            &format!(
+                                "branche perdante arrêtée après réussite de la jointure `{node_id}`"
+                            ),
+                            branch_loops,
+                            &mut candidate_stopped_loops,
+                        );
                         first_wait.get_or_insert(err);
                     } else {
+                        Self::record_losing_parallel_branch(
+                            node_id,
+                            branch,
+                            &err,
+                            branch_loops,
+                            &mut branch_outputs,
+                            &mut candidate_stopped_loops,
+                        );
                         first_err.get_or_insert(err);
                     }
                     let remaining = total_branches.saturating_sub(idx + 1);
@@ -1658,12 +2044,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             }
         }
         self.results = pre_results;
-        if let Some(effect_key) = self
-            .effect_barrier
-            .pending_unknown_keys()
-            .into_iter()
-            .find(|key| !pre_unknown.contains(key))
-        {
+        if let Some(effect_key) = self.new_unknown_effect_key(&pre_unknown) {
             return Err(AutomationError::UnresolvedEffect { effect_key });
         }
         if successes < threshold {
@@ -1678,12 +2059,15 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }),
             );
         }
-        let val = serde_json::json!({
-            "status": "succeeded",
-            "outputs": { "branches": branch_outputs },
-        });
-        let _ = self.results.insert(node_id.to_owned(), val.clone());
-        Ok(val)
+        self.commit_parallel_join_result(
+            join_activation_key,
+            node_id,
+            frame,
+            winning_branches,
+            join_visited_loops,
+            candidate_stopped_loops,
+            &branch_outputs,
+        )
     }
 
     fn execute_choice_node(
@@ -1693,6 +2077,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "choice", frame.iteration_vector(), 1)?;
         let selection =
             select_choice(choice, &|path| self.read_projection(path)).map_err(|err| {
                 AutomationError::ContractViolation {
@@ -1722,6 +2108,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "repeat", frame.iteration_vector(), 1)?;
         let max_iter = repeat.max_iterations().get();
         let baseline_results = self.results.clone();
         for iter in 0..max_iter {
@@ -1888,6 +2276,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             format!("{loop_id}{parent_nested_suffix}")
         };
         self.account_step()?;
+        self.action_port.on_block_entered(
+            loop_id,
+            "for_each",
+            outer_frame.iteration_vector(),
+            1,
+        )?;
         let (loop_items, is_top_level, data_revision_ref, collection_digest) =
             self.resolve_for_each_items(&loop_activation_key, fe)?;
         let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
@@ -1906,6 +2300,11 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             loop_items.len(),
             &data_revision_ref,
         )?;
+        if let Some(active_loops) = self.active_branch_loops.last_mut()
+            && !active_loops.contains(&loop_activation_key)
+        {
+            active_loops.push(loop_activation_key.clone());
+        }
         if is_top_level {
             self.total_items = self.total_items.saturating_add(loop_items.len());
         }
@@ -1938,6 +2337,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 data_revision_ref: &data_revision_ref,
                 fe,
                 parent_nested_suffix: &parent_nested_suffix,
+                parent_iteration_vector: outer_frame.iteration_vector(),
                 batch_idx,
                 batch_size,
                 total_batches,
@@ -2000,11 +2400,14 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             ctx.loop_id.to_owned(),
             serde_json::json!({ "batch": batch_scope }),
         );
+        let mut after_vec = ctx.parent_iteration_vector.to_vec();
+        after_vec.push(u32::try_from(ctx.batch_idx).unwrap_or(u32::MAX));
         let after_frame = ExecutionFrame::AfterBatch {
             input_digest: canonical_jcs_digest(&inputs)?,
             summary: summary.clone(),
             is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
             nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            iteration_vector: after_vec,
         };
         let after_res = self.execute_node(after_node, &after_frame);
         let _ = self.item_scopes.remove(ctx.loop_id);
@@ -2040,12 +2443,15 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     "data_revision_ref": ctx.data_revision_ref,
                 }),
             );
+            let mut item_vec = ctx.parent_iteration_vector.to_vec();
+            item_vec.push(u32::try_from(item_index).unwrap_or(u32::MAX));
             let item_frame = ExecutionFrame::Item {
                 item_index,
                 item: item.clone(),
                 item_digest: *item_digest,
                 occurrence: *occ,
                 nested_suffix: ctx.parent_nested_suffix.to_owned(),
+                iteration_vector: item_vec,
             };
             let step_res = self.execute_node(ctx.fe.body(), &item_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
@@ -2159,6 +2565,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             ) => {}
         }
 
+        // Les séquences sans boucle ont elles aussi une frontière entre actions.
+        self.action_port.checkpoint_poll()?;
         self.action_port.validate_action_implementation(leaf_id)?;
         match frame {
             ExecutionFrame::AfterBatch {
@@ -2986,6 +3394,7 @@ fn t_f019_m16_item_digest_binds_observed_output() {
             },
             is_composite_after: false,
             nested_suffix: String::new(),
+            iteration_vector: vec![0],
         }
         .with_repeat_iter(2)
         .item_barrier_key("wf", "hook")

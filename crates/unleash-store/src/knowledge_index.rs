@@ -902,10 +902,22 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "RequestDependency", digest)?
             {
-                let dependency =
+                let current =
                     read_dependency_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
                         StoreError::StorageCorrupt("dépendance absente au rejeu".to_owned())
                     })?;
+                // Seules la date de création et les extrémités sont immuables.
+                let dependency = DependencyEdgeRecord {
+                    expected_resource_ref: request.expected_resource_ref,
+                    condition: request.condition,
+                    state: request.state,
+                    satisfied_evidence_id: request.satisfied_evidence_id,
+                    revision: replayed.receipt.new_revision,
+                    updated_at_ms: TimestampMs::new(
+                        replayed.receipt.accepted_at.timestamp_millis(),
+                    ),
+                    ..current
+                };
                 return Ok(DependencyEdgeResult {
                     receipt_id: replayed.receipt.receipt_id,
                     dependency,

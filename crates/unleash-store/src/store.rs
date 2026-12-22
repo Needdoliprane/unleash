@@ -749,6 +749,9 @@ fn apply_startup_state(
         .map_err(StoreError::from_rusqlite)?;
         (auth, epoch)
     } else {
+        if matches!(schema_state, SchemaState::NeedsUpgradeFromV38) {
+            schema::upgrade_v38_to_v39(&tx)?;
+        }
         let row = read_daemon_state_tx(&tx)?;
         if row.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SqliteSchemaMismatch(
@@ -4157,7 +4160,9 @@ fn scheduled_plan_conn(
     let daemon = read_daemon_state_conn(conn)?;
     let genesis_ms: i64 = conn
         .query_row(
-            "SELECT COALESCE(MIN(qualified_at_ms), ?1) FROM store_runtime_manifests",
+            // Un recul temporaire de l'heure à la réouverture ne déplace pas l'origine.
+            "SELECT COALESCE((SELECT qualified_at_ms FROM store_runtime_manifests
+                              ORDER BY manifest_seq LIMIT 1), ?1)",
             [daemon.started_at_ms.as_i64()],
             |r| r.get(0),
         )

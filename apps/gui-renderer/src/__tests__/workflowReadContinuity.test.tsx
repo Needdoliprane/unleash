@@ -80,6 +80,30 @@ it("conserve la réponse terminale d’une lecture plus lente que la période de
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it("le compteur du lot courant conserve le nombre réellement traité (FIAB-1484)", async () => {
+  await observe(() =>
+    Promise.resolve(
+      response("running", {
+        for_each_cursors: [
+          {
+            step_id: stepId,
+            loop_id: "lots",
+            item_count: 5,
+            next_index: 2,
+            batch_start: 2,
+            phase: "body",
+          },
+        ],
+      }),
+    ),
+  );
+  const detail = screen.getByTestId("workflow-active-step-callout");
+  expect(detail.textContent, "FIAB-1484 (T8-10): progression du lot dans l’étape active").toContain(
+    "2 / 5",
+  );
+  expect(screen.getByTestId("run-foreach-progress")).toHaveTextContent("2 / 5");
+});
+
 it.each(["running", "failed", "cancelled", "succeeded"])(
   "un compteur 2 sur 2 ne remplace pas l’état %s du dernier lot",
   async (state) => {

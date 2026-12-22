@@ -63,6 +63,12 @@ describe("T-F019-005 — probe sur la base", () => {
     const table = parseCsvText('id;qty;note\r\n0012;1;"a;b ""oui"""\r\n', ";");
     expect(table.rows).toEqual([["0012", "1", 'a;b "oui"']]);
     expect(parseCsvText(serializeCsvTable(table, ";"), ";")).toEqual(table);
+    const entries = { headers: table.headers, rows: [...table.rows, ["0021", "3", "Nord"]] };
+    const after = parseCsvText(serializeCsvTable(entries, ";"), ";");
+    expect(after.rows, "FIAB-1173: ordre et quantité après export").toEqual([
+      ["0012", "1", 'a;b "oui"'],
+      ["0021", "3", "Nord"],
+    ]);
   });
   it("signale une colonne requise manquante et respecte max_rows 0/1", () => {
     const one = parseCsvText("id,qty\n0012,1\n");

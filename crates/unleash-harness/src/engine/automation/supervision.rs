@@ -630,6 +630,16 @@ impl SupervisionSession {
         self.check_fence(fence)?;
         let block = self.prepare_block_execution()?;
         observation.validate()?;
+        let observed = canonical_jcs_digest(&observation)?;
+        if self
+            .completed_blocks
+            .iter()
+            .any(|b| b.observation_digest == observed)
+        {
+            return Err(AutomationError::ContractViolation {
+                reason: "observation déjà enregistrée dans un bloc terminé".to_owned(),
+            });
+        }
         self.iterations_used += 1;
         self.total_actions_executed = self
             .total_actions_executed
@@ -746,6 +756,7 @@ impl SupervisionSession {
                     });
                 }
                 let obs_digest = canonical_jcs_digest(&observation)?;
+                self.last_observation = Some(observation);
                 self.seal_block(block, obs_digest, None);
                 Ok(())
             }
@@ -1227,6 +1238,14 @@ impl SupervisionSession {
             });
         }
         observation.validate()?;
+        if self.last_observation.as_ref().is_some_and(|last| {
+            last.step_activation_id == observation.step_activation_id
+                && last.observed_revision > observation.observed_revision
+        }) {
+            return Err(AutomationError::StaleEvidence {
+                reason: "réobservation antérieure au dernier constat du bloc".to_owned(),
+            });
+        }
         if observation.effect_state == EffectState::Unknown
             || observation.outcome == ObservationOutcome::Unknown
         {

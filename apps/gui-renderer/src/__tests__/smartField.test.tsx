@@ -8,7 +8,12 @@ import { SmartField, type SmartFieldOption } from "../components/SmartField";
 
 const PROJECTS: readonly SmartFieldOption[] = [
   { value: "project-north", label: "Atlas", description: "Équipe Nord", keywords: ["alpha"] },
-  { value: "project-south", label: "Atlas", description: "Équipe Sud", keywords: ["beta"] },
+  {
+    value: "project-south",
+    label: "Atlas",
+    description: "Équipe Sud",
+    keywords: ["beta", "publication-2026"],
+  },
   { value: "project-east", label: "Orion", description: "Équipe Est" },
 ];
 
@@ -66,6 +71,17 @@ describe("SmartField", () => {
     const listbox = screen.getByRole("listbox");
     expect(within(listbox).getByText("Équipe Nord")).toBeVisible();
     expect(within(listbox).queryByText("Équipe Sud")).toBeNull();
+
+    // FIAB-1611: la seconde référence déclarée dans keywords doit aussi filtrer sans auto-sélection.
+    await user.clear(input);
+    await user.type(input, "publication-2026");
+    const filtered = screen.getByRole("listbox");
+    expect(
+      within(filtered).queryByText("Équipe Sud")?.textContent,
+      "FIAB-1611 / T10-01: correspondance sur la seconde référence",
+    ).toBe("Équipe Sud");
+    expect(within(filtered).getAllByRole("option")).toHaveLength(1);
+    expect(onValueChange).not.toHaveBeenCalled();
 
     await user.clear(input);
     await user.type(input, "Aucune correspondance");

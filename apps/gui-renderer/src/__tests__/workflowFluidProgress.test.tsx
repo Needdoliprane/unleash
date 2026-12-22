@@ -497,6 +497,27 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     expect(successY).toBeLessThan(remainingY);
     // La barre verte Réussis reste strictement dans le tiers supérieur (jamais glissée sur Échoués).
     expect(remainingY - successY).toBeGreaterThanOrEqual(40);
+    rerender(
+      <WorkflowRunFlowChart
+        state="running"
+        stepCount={3}
+        batchCompleted={150}
+        batchFailed={50}
+        batchTotal={300}
+      />,
+    );
+    const width = (fill: string) =>
+      Number(
+        container
+          .querySelector(`.recharts-bar-rectangle path[fill="var(--color-${fill})"]`)
+          ?.getAttribute("width"),
+      );
+    expect(width("success")).toBeGreaterThan(0);
+    expect(width("danger") / width("success")).toBeCloseTo(1 / 3, 1);
+    expect(
+      width("text-secondary") / width("success"),
+      "FIAB-1486 (T8-12): cent éléments restants",
+    ).toBeCloseTo(2 / 3, 1);
   });
 
   it("garantit une progression strictement monotone sans saut 0->50->0 ni yoyo 95->50 pendant un run multi-étapes (BUG-M139-WORKFLOW-PROGRESS-YOYO)", () => {
@@ -605,6 +626,18 @@ it("une annulation en cours conserve le dernier avancement du même run", () => 
   rerender(<WorkflowRunFlowChart runId="run-1" state="cancelled" stepCount={2} />);
   expect(bar).toHaveAttribute("aria-valuenow", "50");
   expect(screen.getByText("Exécution").closest("li")).toHaveAttribute("data-status", "failed");
+  rerender(
+    <WorkflowRunFlowChart
+      runId="different"
+      state="running"
+      stepCount={2}
+      liveSteps={[{ id: "s1", label: "Collecte", state: "running" }]}
+    />,
+  );
+  expect(
+    bar.getAttribute("aria-valuenow"),
+    "FIAB-1483 (T8-09): progression du nouveau run sans préparation",
+  ).toBe("0");
   rerender(<WorkflowRunFlowChart runId="run-2" state="prepared" stepCount={2} />);
   expect(bar).toHaveAttribute("aria-valuenow", "0");
 });

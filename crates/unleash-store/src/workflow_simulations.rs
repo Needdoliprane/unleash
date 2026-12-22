@@ -5,13 +5,16 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use unleash_domain::{
-    ActionId, ActorId, AuthorityGeneration, CommandId, InvocationId, ProjectId, ReceiptId,
-    RequestId, Revision, RunEvent, RunId, RunState, Sha256Digest, StepId, StepState, TimestampMs,
-    transition_run, transition_step,
+    ActionId, ActorId, AuthorityGeneration, CommandId, InvocationId, MissionId, MissionState,
+    ProjectId, ReceiptId, RequestId, Revision, RunEvent, RunId, RunState, Sha256Digest, StepId,
+    StepState, TimestampMs, transition_run, transition_step,
 };
-use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, canonicalize_to_string};
+use unleash_protocol::{
+    CommandEnvelope, CommandReceipt, EventCausationKind, EventCursor, ReasonCode, Sensitivity,
+    canonicalize_to_string,
+};
 
 use crate::admission::{AdmissionUnit, append_event};
 
@@ -21,8 +24,8 @@ use crate::automations::{
     require_non_empty, rev_to_i64, u64_to_i64,
 };
 use crate::commands::{
-    AggregateKind, ensure_command_write_mode, ensure_scope_not_frozen_tx, parse_run_state,
-    read_daemon_state_tx,
+    AggregateKind, DaemonStateRow, EventAppendSpec, ensure_command_write_mode,
+    ensure_scope_not_frozen_tx, parse_run_state, read_daemon_state_tx,
 };
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::error::StoreError;
@@ -865,12 +868,6 @@ impl UnleashStore {
             }
             ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
-            crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
-                tx,
-                &cfg,
-                Some(ctx.project_id),
-                req.run_id,
-            )?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,
@@ -878,19 +875,10 @@ impl UnleashStore {
                     command_id: Some(req.command_id),
                 });
             }
-            let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
-            let has_active_activities = has_active_run_activities_tx(tx, req.run_id)?;
-            let effective_reconciled =
-                req.activities_reconciled && pending_actions.is_empty() && !has_active_activities;
-            let next_state = transition_run(
-                ctx.state,
-                RunEvent::PauseRun {
-                    activities_reconciled: effective_reconciled,
-                },
-            )?;
-            let new_rev = ctx.revision.next();
+            let applied =
+                apply_pause_run_tx(tx, &cfg, req.run_id, &ctx, req.activities_reconciled)?;
             let run_id_str = req.run_id.to_string();
-            let event_type = if next_state == RunState::Paused {
+            let event_type = if applied.next_state == RunState::Paused {
                 "RunPaused"
             } else {
                 "RunBlocked"
@@ -908,29 +896,25 @@ impl UnleashStore {
                     command_digest: digest,
                     aggregate_kind: AggregateKind::WorkflowRun,
                     aggregate_id: &run_id_str,
-                    new_revision: new_rev,
+                    new_revision: applied.new_rev,
                     project_id: Some(ctx.project_id),
                     event_type,
                     payload: json!({
                         "run_id": run_id_str,
-                        "state": next_state.to_string(),
-                        "pending_reconciliation_count": pending_actions.len(),
-                        "has_active_activities": has_active_activities,
+                        "state": applied.next_state.to_string(),
+                        "pending_reconciliation_count": applied.pending_actions.len(),
+                        "has_active_activities": applied.has_active_activities,
                         "reason": req.reason,
                     }),
                     result_ref: Some(format!("workflow-run:{run_id_str}")),
                 },
             )?;
-            tx.execute(
-                "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
-                params![next_state.to_string(), rev_to_i64(new_rev)?, run_id_str],
-            )?;
             Ok(RunControlCommit {
                 run_id: req.run_id,
-                state: next_state,
-                revision: new_rev,
+                state: applied.next_state,
+                revision: applied.new_rev,
                 ended_at_ms: ctx.ended_at_ms,
-                pending_reconciliation_action_ids: pending_actions,
+                pending_reconciliation_action_ids: applied.pending_actions,
                 receipt,
                 replayed: false,
             })
@@ -961,12 +945,6 @@ impl UnleashStore {
             }
             ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
-            crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
-                tx,
-                &cfg,
-                Some(ctx.project_id),
-                req.run_id,
-            )?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,
@@ -974,10 +952,7 @@ impl UnleashStore {
                     command_id: Some(req.command_id),
                 });
             }
-            ensure_no_unknown_actions_for_run_tx(tx, req.run_id)?;
-            let next_state = transition_run(ctx.state, RunEvent::ResumeRun)?;
-            let new_rev = ctx.revision.next();
-            let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
+            let applied = apply_resume_run_tx(tx, &cfg, &daemon, now, req.run_id, &ctx)?;
             let run_id_str = req.run_id.to_string();
             let receipt = record_event_and_receipt(
                 tx,
@@ -992,32 +967,23 @@ impl UnleashStore {
                     command_digest: digest,
                     aggregate_kind: AggregateKind::WorkflowRun,
                     aggregate_id: &run_id_str,
-                    new_revision: new_rev,
+                    new_revision: applied.new_rev,
                     project_id: Some(ctx.project_id),
                     event_type: "RunResumed",
                     payload: json!({
                         "run_id": run_id_str,
-                        "state": next_state.to_string(),
+                        "state": applied.next_state.to_string(),
                         "reason": req.reason,
                     }),
                     result_ref: Some(format!("workflow-run:{run_id_str}")),
                 },
             )?;
-            tx.execute(
-                "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
-                params![next_state.to_string(), rev_to_i64(new_rev)?, run_id_str],
-            )?;
-            if next_state == RunState::Running {
-                let _ = crate::mechanical_replay::requeue_paused_replay_worker_tx(
-                    tx, &cfg, &daemon, now, req.run_id,
-                )?;
-            }
             Ok(RunControlCommit {
                 run_id: req.run_id,
-                state: next_state,
-                revision: new_rev,
+                state: applied.next_state,
+                revision: applied.new_rev,
                 ended_at_ms: ctx.ended_at_ms,
-                pending_reconciliation_action_ids: pending_actions,
+                pending_reconciliation_action_ids: applied.pending_actions,
                 receipt,
                 replayed: false,
             })
@@ -2037,6 +2003,349 @@ fn load_run_context_tx(tx: &Transaction<'_>, run_id: RunId) -> Result<RunContext
     })
 }
 
+struct AppliedPauseRun {
+    next_state: RunState,
+    new_rev: Revision,
+    pending_actions: Vec<ActionId>,
+    has_active_activities: bool,
+}
+
+struct AppliedResumeRun {
+    next_state: RunState,
+    new_rev: Revision,
+    pending_actions: Vec<ActionId>,
+}
+
+struct AppliedCancelRun {
+    next_state: RunState,
+    new_rev: Revision,
+    ended_at_ms: Option<TimestampMs>,
+    pending_actions: Vec<ActionId>,
+    has_active_activities: bool,
+}
+
+fn apply_pause_run_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    run_id: RunId,
+    ctx: &RunContext,
+    activities_reconciled: bool,
+) -> Result<AppliedPauseRun, StoreError> {
+    crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+        tx,
+        cfg,
+        Some(ctx.project_id),
+        run_id,
+    )?;
+    let pending_actions = list_pending_reconciliation_actions(tx, run_id)?;
+    let has_active_activities = has_active_run_activities_tx(tx, run_id)?;
+    let effective_reconciled =
+        activities_reconciled && pending_actions.is_empty() && !has_active_activities;
+    let next_state = transition_run(
+        ctx.state,
+        RunEvent::PauseRun {
+            activities_reconciled: effective_reconciled,
+        },
+    )?;
+    let new_rev = ctx.revision.next();
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
+        params![
+            next_state.to_string(),
+            rev_to_i64(new_rev)?,
+            run_id.to_string(),
+        ],
+    )?;
+    Ok(AppliedPauseRun {
+        next_state,
+        new_rev,
+        pending_actions,
+        has_active_activities,
+    })
+}
+
+fn apply_resume_run_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    ctx: &RunContext,
+) -> Result<AppliedResumeRun, StoreError> {
+    crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+        tx,
+        cfg,
+        Some(ctx.project_id),
+        run_id,
+    )?;
+    ensure_no_unknown_actions_for_run_tx(tx, run_id)?;
+    let next_state = transition_run(ctx.state, RunEvent::ResumeRun)?;
+    let new_rev = ctx.revision.next();
+    let pending_actions = list_pending_reconciliation_actions(tx, run_id)?;
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
+        params![
+            next_state.to_string(),
+            rev_to_i64(new_rev)?,
+            run_id.to_string(),
+        ],
+    )?;
+    if next_state == RunState::Running {
+        let _ = crate::mechanical_replay::requeue_paused_replay_worker_tx(
+            tx, cfg, daemon, now, run_id,
+        )?;
+    }
+    Ok(AppliedResumeRun {
+        next_state,
+        new_rev,
+        pending_actions,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Transition transactionnelle partagée entre CancelRun et CancelMission (FIAB-1559)"
+)]
+fn apply_cancel_run_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    ctx: &RunContext,
+    reconcile_immediately: bool,
+    reason: &str,
+) -> Result<AppliedCancelRun, StoreError> {
+    crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+        tx,
+        cfg,
+        Some(ctx.project_id),
+        run_id,
+    )?;
+    let mut next_state = transition_run(ctx.state, RunEvent::CancelRun)?;
+    let pending_actions = list_pending_reconciliation_actions(tx, run_id)?;
+    let has_active_activities = has_active_run_activities_tx(tx, run_id)?;
+    if next_state == RunState::Cancelling
+        && reconcile_immediately
+        && pending_actions.is_empty()
+        && !has_active_activities
+    {
+        next_state = transition_run(next_state, RunEvent::CancellationReconciled)?;
+    }
+    let ended_at_ms = next_state.is_terminal().then_some(now);
+    let new_rev = ctx.revision.next();
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3 WHERE run_id = ?4",
+        params![
+            next_state.to_string(),
+            rev_to_i64(new_rev)?,
+            ended_at_ms.map(|ts| ts.as_i64()),
+            run_id.to_string(),
+        ],
+    )?;
+    if next_state == RunState::Cancelled {
+        cancel_run_children_tx(tx, cfg, daemon, now, run_id, ctx.project_id, reason)?;
+    }
+    Ok(AppliedCancelRun {
+        next_state,
+        new_rev,
+        ended_at_ms,
+        pending_actions,
+        has_active_activities,
+    })
+}
+
+fn mission_run_event_spec(
+    run_id: RunId,
+    project_id: ProjectId,
+    new_rev: Revision,
+    correlation_id: uuid::Uuid,
+    event_type: &'static str,
+    payload: Value,
+) -> EventAppendSpec {
+    let payload_map = match payload {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    EventAppendSpec {
+        event_type: event_type.to_owned(),
+        aggregate_type: AggregateKind::WorkflowRun,
+        aggregate_id: run_id.as_uuid(),
+        aggregate_revision: new_rev,
+        project_id: Some(project_id),
+        correlation_id,
+        causation_kind: EventCausationKind::Command,
+        causation_id: None,
+        payload: payload_map,
+        sensitivity: Sensitivity::Project,
+        outbox_destinations: Vec::new(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Propagation transactionnelle d'une transition mission vers un workflow_run (FIAB-1559)"
+)]
+fn propagate_single_run_tx(
+    tx: &Transaction<'_>,
+    (cfg, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
+    mission_str: &str,
+    target_state: MissionState,
+    reason: &str,
+    correlation_id: uuid::Uuid,
+    run_id_str: &str,
+    generated_events: &mut Vec<EventAppendSpec>,
+) -> Result<bool, StoreError> {
+    let run_id: RunId = run_id_str.parse()?;
+    let ctx = load_run_context_tx(tx, run_id)?;
+    if ctx.state.is_terminal() {
+        return Ok(false);
+    }
+    match target_state {
+        MissionState::Paused => {
+            if ctx.state != RunState::Running {
+                return Ok(false);
+            }
+            let applied = apply_pause_run_tx(tx, cfg, run_id, &ctx, true)?;
+            let is_pending_pause = applied.next_state == RunState::Blocked;
+            let event_type = if applied.next_state == RunState::Paused {
+                "RunPaused"
+            } else {
+                "RunBlocked"
+            };
+            generated_events.push(mission_run_event_spec(
+                run_id,
+                ctx.project_id,
+                applied.new_rev,
+                correlation_id,
+                event_type,
+                json!({
+                    "run_id": run_id_str,
+                    "mission_id": mission_str,
+                    "cause": "mission_transition",
+                    "pause_origin": "mission",
+                    "pause_requested": is_pending_pause,
+                    "state": applied.next_state.to_string(),
+                    "pending_reconciliation_count": applied.pending_actions.len(),
+                    "has_active_activities": applied.has_active_activities,
+                    "reason": reason,
+                }),
+            ));
+            Ok(is_pending_pause)
+        }
+        MissionState::Active => {
+            if ctx.state != RunState::Paused {
+                return Ok(false);
+            }
+            let applied = apply_resume_run_tx(tx, cfg, daemon, now, run_id, &ctx)?;
+            generated_events.push(mission_run_event_spec(
+                run_id,
+                ctx.project_id,
+                applied.new_rev,
+                correlation_id,
+                "RunResumed",
+                json!({
+                    "run_id": run_id_str,
+                    "mission_id": mission_str,
+                    "cause": "mission_transition",
+                    "state": applied.next_state.to_string(),
+                    "reason": reason,
+                }),
+            ));
+            Ok(false)
+        }
+        MissionState::Cancelled => {
+            if ctx.state == RunState::Cancelling {
+                return Ok(true);
+            }
+            let applied = apply_cancel_run_tx(tx, cfg, daemon, now, run_id, &ctx, true, reason)?;
+            let is_pending_cancel = applied.next_state == RunState::Cancelling;
+            let event_type = if applied.next_state == RunState::Cancelled {
+                "RunTerminated"
+            } else {
+                "RunCancelRequested"
+            };
+            generated_events.push(mission_run_event_spec(
+                run_id,
+                ctx.project_id,
+                applied.new_rev,
+                correlation_id,
+                event_type,
+                json!({
+                    "run_id": run_id_str,
+                    "mission_id": mission_str,
+                    "cause": "mission_transition",
+                    "state": applied.next_state.to_string(),
+                    "pending_reconciliation_count": applied.pending_actions.len(),
+                    "has_active_activities": applied.has_active_activities,
+                    "reason": reason,
+                }),
+            ));
+            Ok(is_pending_cancel)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Propage transactionnellement `PauseMission`, `ResumeMission` ou `CancelMission` à tous les
+/// `workflow_runs` non terminaux de la mission dans la même transaction `SQLite` (`FIAB-1559`,
+/// F004 l. 39), sans jamais réactiver un run terminal et en distinguant arrêt demandé vs atteint.
+///
+/// Retourne `true` si au moins un run de la mission reste en cours d'arrêt (`cancelling` ou
+/// `blocked` avec intention de pause).
+///
+/// # Errors
+/// Propage toute erreur `SQLite`, gel de portée, action `outcome_unknown` ou transition illégale.
+pub(crate) fn propagate_mission_transition_to_runs_tx(
+    tx: &Transaction<'_>,
+    (cfg, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
+    envelope: &CommandEnvelope,
+    mission_id: MissionId,
+    target_state: MissionState,
+    generated_events: &mut Vec<EventAppendSpec>,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        target_state,
+        MissionState::Paused | MissionState::Active | MissionState::Cancelled
+    ) {
+        return Ok(false);
+    }
+    let reason = envelope
+        .payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("mission_transition");
+    let run_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT run_id FROM workflow_runs
+              WHERE mission_id = ?1
+              ORDER BY started_at_ms ASC, run_id ASC",
+        )?;
+        stmt.query_map([mission_id.to_string()], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let correlation_id = envelope.request_id.as_uuid();
+    let mission_str = mission_id.to_string();
+    let mut has_pending_stop = false;
+
+    for run_id_str in run_ids {
+        if propagate_single_run_tx(
+            tx,
+            (cfg, daemon, now),
+            &mission_str,
+            target_state,
+            reason,
+            correlation_id,
+            &run_id_str,
+            generated_events,
+        )? {
+            has_pending_stop = true;
+        }
+    }
+    Ok(has_pending_stop)
+}
+
 fn execute_cancel_run_tx(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
@@ -2057,12 +2366,6 @@ fn execute_cancel_run_tx(
     }
     ensure_command_write_mode(&daemon)?;
     let ctx = load_run_context_tx(tx, req.run_id)?;
-    crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
-        tx,
-        cfg,
-        Some(ctx.project_id),
-        req.run_id,
-    )?;
     if ctx.revision != req.expected_revision {
         return Err(StoreError::RevisionConflict {
             current_revision: ctx.revision,
@@ -2070,20 +2373,18 @@ fn execute_cancel_run_tx(
             command_id: Some(req.command_id),
         });
     }
-    let mut next_state = transition_run(ctx.state, RunEvent::CancelRun)?;
-    let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
-    let has_active_activities = has_active_run_activities_tx(tx, req.run_id)?;
-    if next_state == RunState::Cancelling
-        && req.reconcile_immediately
-        && pending_actions.is_empty()
-        && !has_active_activities
-    {
-        next_state = transition_run(next_state, RunEvent::CancellationReconciled)?;
-    }
-    let ended_at_ms = next_state.is_terminal().then_some(now);
-    let new_rev = ctx.revision.next();
+    let applied = apply_cancel_run_tx(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        req.run_id,
+        &ctx,
+        req.reconcile_immediately,
+        &req.reason,
+    )?;
     let run_id_str = req.run_id.to_string();
-    let event_type = if next_state == RunState::Cancelled {
+    let event_type = if applied.next_state == RunState::Cancelled {
         "RunTerminated"
     } else {
         "RunCancelRequested"
@@ -2101,45 +2402,25 @@ fn execute_cancel_run_tx(
             command_digest: digest,
             aggregate_kind: AggregateKind::WorkflowRun,
             aggregate_id: &run_id_str,
-            new_revision: new_rev,
+            new_revision: applied.new_rev,
             project_id: Some(ctx.project_id),
             event_type,
             payload: json!({
                 "run_id": run_id_str,
-                "state": next_state.to_string(),
-                "pending_reconciliation_count": pending_actions.len(),
-                "has_active_activities": has_active_activities,
+                "state": applied.next_state.to_string(),
+                "pending_reconciliation_count": applied.pending_actions.len(),
+                "has_active_activities": applied.has_active_activities,
                 "reason": req.reason,
             }),
             result_ref: Some(format!("workflow-run:{run_id_str}")),
         },
     )?;
-    tx.execute(
-        "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3 WHERE run_id = ?4",
-        params![
-            next_state.to_string(),
-            rev_to_i64(new_rev)?,
-            ended_at_ms.map(|ts| ts.as_i64()),
-            run_id_str,
-        ],
-    )?;
-    if next_state == RunState::Cancelled {
-        cancel_run_children_tx(
-            tx,
-            cfg,
-            &daemon,
-            now,
-            req.run_id,
-            ctx.project_id,
-            &req.reason,
-        )?;
-    }
     Ok(RunControlCommit {
         run_id: req.run_id,
-        state: next_state,
-        revision: new_rev,
-        ended_at_ms,
-        pending_reconciliation_action_ids: pending_actions,
+        state: applied.next_state,
+        revision: applied.new_rev,
+        ended_at_ms: applied.ended_at_ms,
+        pending_reconciliation_action_ids: applied.pending_actions,
         receipt,
         replayed: false,
     })

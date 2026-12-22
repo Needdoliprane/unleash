@@ -620,13 +620,14 @@ pub(crate) fn tx_record_transient_failure(
     error_message: &str,
     jitter_bps: i16,
 ) -> Result<TimestampMs, StoreError> {
+    const MAX_DELAY_MS: i64 = 60_000;
     let (attempt, _) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempt = attempt.saturating_add(1);
     let shift = u32::try_from(attempt.clamp(0, 10)).unwrap_or(10);
-    let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(60_000);
+    let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(MAX_DELAY_MS);
     let clamped_jitter = i64::from(jitter_bps.clamp(-2000, 2000));
     let jittered = base_ms.saturating_add(base_ms.saturating_mul(clamped_jitter) / 10_000);
-    let next_at = now_ms.as_i64().saturating_add(jittered);
+    let next_at = now_ms.as_i64().saturating_add(jittered.min(MAX_DELAY_MS));
 
     tx.execute(
         "UPDATE outbox
@@ -682,12 +683,39 @@ pub(crate) fn tx_record_non_transient_failure(
         let id_str = agg_id.to_string();
         match agg_kind {
             "mission" => {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE missions SET state = 'blocked', revision = revision + 1
                      WHERE mission_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
-                )
-                .map_err(StoreError::from_rusqlite)?;
+                )?;
+                if changed == 1 {
+                    let (project, revision): (String, i64) = tx.query_row(
+                        "SELECT project_id, revision FROM missions WHERE mission_id=?1",
+                        [&id_str],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let revision = u64::try_from(revision).map_err(|_| {
+                        StoreError::InvariantViolation("révision de mission négative".to_owned())
+                    })?;
+                    crate::mechanical_replay::append_internal_event(
+                        tx,
+                        config,
+                        &read_daemon_state_conn(tx)?,
+                        config.clock.now_ms(),
+                        "mission",
+                        agg_id,
+                        Revision::new(revision),
+                        Some(project.parse()?),
+                        "MissionBlocked",
+                        &serde_json::json!({
+                            "mission_id": agg_id,
+                            "state": "blocked",
+                            "reason": "DELIVERY_DEAD_LETTER",
+                            "source_event_id": event_id,
+                            "destination": destination,
+                        }),
+                    )?;
+                }
             }
             "workflow_run" => {
                 tx.execute(

@@ -6,13 +6,16 @@
 //! et fences (`resource_leases`), au curseur durable `for_each_cursors` et au journal
 //! des effets `actions` (`origin_kind='replay'`), sans aucun appel modèle.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActionId, AuthorityGeneration, DaemonEpoch, DaemonMode, Fence, GuardTruth, LeaseId,
-    ModelPolicy, ProjectId, ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, RunState,
-    Sequence, Sha256Digest, StepId, TimestampMs, WaitReason, transition_run,
+    ActionId, AuthorityGeneration, CommittedParallelJoin, DaemonEpoch, DaemonMode, Fence,
+    GuardTruth, LeaseId, ModelPolicy, ProjectId, ReplayWorkerId, ReservationId, Revision, RunEvent,
+    RunId, RunState, Sequence, Sha256Digest, StepId, StoppedForEachLoop, TimestampMs, WaitReason,
+    evaluate_workflow_guard_json, transition_run,
 };
 use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
@@ -172,6 +175,40 @@ pub struct MechanicalReplayState {
     pub active_reservation: Option<ActiveMechanicalReservation>,
     /// Actions mécaniques déjà enregistrées pour ce run.
     pub actions: Vec<ReplayActionRecord>,
+    /// Décisions durables de jointures `parallel` déjà engagées (`FIAB-1391`).
+    pub committed_parallel_joins: BTreeMap<String, CommittedParallelJoin>,
+}
+
+/// Options de clôture mécanique d'un run (`FIAB-1392`, `FIAB-1393`, `FIAB-1394`).
+#[derive(Debug, Clone)]
+pub struct CompleteMechanicalReplayOptions {
+    /// Vérité évaluée de `completion.success_when` (`True`, `False`, `Unknown`).
+    pub done: GuardTruth,
+    /// Détail textuel optionnel de la décision de clôture.
+    pub detail: Option<String>,
+    /// Indique qu'une boucle préarmée vierge peut être écartée en absence de liste de visites.
+    pub skipped_loop: bool,
+    /// Liste exacte des activations de boucles `for_each` effectivement visitées.
+    pub visited_loops: Option<Vec<String>>,
+    /// Boucles `for_each` arrêtées explicitement dans des branches perdantes de jointures gagnées
+    /// (`FIAB-1392`), sans jamais avancer artificiellement leur curseur.
+    pub stopped_loops: Vec<StoppedForEachLoop>,
+    /// Projection immuable des résultats de nœuds capturée à `BodyClosed` pour la résolution
+    /// ultérieure d'une garde finale `GUARD_UNKNOWN` (`FIAB-1394`).
+    pub body_results: Option<serde_json::Map<String, Value>>,
+}
+
+impl Default for CompleteMechanicalReplayOptions {
+    fn default() -> Self {
+        Self {
+            done: GuardTruth::True,
+            detail: None,
+            skipped_loop: false,
+            visited_loops: None,
+            stopped_loops: Vec::new(),
+            body_results: None,
+        }
+    }
 }
 
 /// Page immuable d'entrées `item_results_ref` lue depuis le magasin d'objets (`ASTRA-035`).
@@ -255,6 +292,45 @@ pub enum BeginMechanicalActionOutcome {
         action_id: ActionId,
         /// Révision initiale de l'action.
         revision: Revision,
+    },
+}
+
+/// Requête d'enregistrement durable d'une activation de bloc de contrôle mécanique (`FIAB-1266`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordMechanicalBlockActivationRequest {
+    /// Identité du run mécanique actif.
+    pub run_id: RunId,
+    /// Worker replay propriétaire de l'exécution.
+    pub replay_worker_id: ReplayWorkerId,
+    /// Bail actif du worker.
+    pub lease_id: LeaseId,
+    /// Fence courant du worker.
+    pub fence: Fence,
+    /// Identité du nœud AST de contrôle (séquence, choix, parallèle, répétition, boucle, fail).
+    pub definition_node_id: String,
+    /// Vecteur logique d'itérations imbriquées (`[]`, `[0]`, `[1, 2]`, ...).
+    pub iteration_vector: Vec<u32>,
+    /// Tentative logique de l'étape (`>= 1`).
+    pub step_attempt: u32,
+}
+
+/// Issue de l'enregistrement atomique d'une activation de bloc mécanique (`FIAB-1266`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordMechanicalBlockActivationOutcome {
+    /// Première activation logique persistée et débitée dans `step_activations_used`.
+    Recorded {
+        /// Identité durable de l'activation insérée dans `step_instances`.
+        step_id: StepId,
+        /// Nouveau compteur durable `step_activations_used`.
+        activations_used: u64,
+    },
+    /// Activation logique déjà enregistrée (racine de `StartRun` ou bloc repris après suspension) :
+    /// aucun second débit.
+    AlreadyRecorded {
+        /// Identité durable existante dans `step_instances`.
+        step_id: StepId,
+        /// Compteur durable inchangé `step_activations_used`.
+        activations_used: u64,
     },
 }
 
@@ -594,6 +670,36 @@ impl UnleashStore {
                     )?;
                 }
                 Ok(outcome)
+            },
+        )
+    }
+
+    /// Enregistre de manière atomique et idempotente l'entrée dans un bloc de contrôle
+    /// intermédiaire (`FIAB-1266`) : vérifie le bail/fence, le plafond `max_step_activations`,
+    /// déduplique par `(run_id, definition_node_id, iteration_vector, step_attempt)` dans
+    /// `step_instances`, et n'incrémente `workflow_runs.step_activations_used` qu'une seule fois
+    /// par identité logique.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::WorkflowActivationBudgetExhausted`] si le plafond est atteint,
+    /// [`StoreError::StaleFence`] / [`StoreError::ReplayExpired`] / [`StoreError::InvalidArgument`]
+    /// si le bail, le worker ou le run ne sont plus actifs.
+    pub fn record_mechanical_block_activation(
+        &self,
+        req: RecordMechanicalBlockActivationRequest,
+    ) -> Result<RecordMechanicalBlockActivationOutcome, StoreError> {
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if daemon.mode != DaemonMode::Ready {
+                    return Err(StoreError::RecoveryInProgress(
+                        "activation de bloc replay refusée hors mode ready".to_owned(),
+                    ));
+                }
+                require_live_replay(tx, req.run_id, now)?;
+                tx_record_mechanical_block_activation(tx, &cfg, &req)
             },
         )
     }
@@ -1103,6 +1209,71 @@ impl UnleashStore {
             let _ = self.release_pin(&pin_id);
         }
         Ok((item_results_ref, res?))
+    }
+
+    /// Relit les références observées pour chaque élément déjà confirmé d’une boucle (`FIAB-1434`).
+    ///
+    /// # Errors
+    /// Propage une erreur de lecture du journal.
+    pub fn confirmed_item_refs(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        loop_id: &str,
+    ) -> Result<std::collections::BTreeMap<u64, String>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let mut query = conn.prepare(
+                "SELECT json_extract(payload_json,'$.item_index'),
+                        json_extract(payload_json,'$.item_results_ref')
+                 FROM events
+                 WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+                   AND event_type='ForEachItemCompleted' AND payload_state='full'
+                   AND json_extract(payload_json,'$.step_id')=?2
+                   AND json_extract(payload_json,'$.loop_id')=?3
+                   AND json_type(payload_json,'$.item_results_ref')='text'
+                 ORDER BY sequence ASC",
+            )?;
+            let rows = query.query_map(
+                params![run_id.to_string(), step_id.to_string(), loop_id],
+                |r| Ok((u64::from(r.get::<_, u32>(0)?), r.get::<_, String>(1)?)),
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Relit l'entrée `ForEachItemCompleted` par index (y compris `None` si l'item a été avancé
+    /// explicitement sans artefact `item_results_ref`, distingué d'un événement absent/élagué).
+    ///
+    /// # Errors
+    /// Propage une erreur de lecture du journal.
+    pub fn confirmed_item_ref_entries(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        loop_id: &str,
+    ) -> Result<std::collections::BTreeMap<u64, Option<String>>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let mut query = conn.prepare(
+                "SELECT json_extract(payload_json,'$.item_index'),
+                        json_extract(payload_json,'$.item_results_ref')
+                 FROM events
+                 WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+                   AND event_type='ForEachItemCompleted' AND payload_state='full'
+                   AND json_extract(payload_json,'$.step_id')=?2
+                   AND json_extract(payload_json,'$.loop_id')=?3
+                 ORDER BY sequence ASC",
+            )?;
+            let rows = query.query_map(
+                params![run_id.to_string(), step_id.to_string(), loop_id],
+                |r| {
+                    Ok((
+                        u64::from(r.get::<_, u32>(0)?),
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     /// Publie la référence finale immuable `item_results_ref` d'une boucle `for_each` close
@@ -1636,6 +1807,39 @@ impl UnleashStore {
         )
     }
 
+    /// Enregistre durablement la décision d'une jointure `parallel` ayant atteint son seuil
+    /// (`FIAB-1391`, `REQ-WF-003`, `REQ-WF-005`) de manière idempotente sur
+    /// `(run_id, join_activation_key)`.
+    ///
+    /// # Errors
+    /// Refuse si le worker ou le fence est obsolète ou si le run a expiré.
+    pub fn record_mechanical_parallel_join_committed(
+        &self,
+        run_id: RunId,
+        replay_worker_id: ReplayWorkerId,
+        lease_id: LeaseId,
+        fence: Fence,
+        decision: &CommittedParallelJoin,
+    ) -> Result<bool, StoreError> {
+        let decision_owned = decision.clone();
+        self.with_live_replay(
+            replay_worker_id,
+            lease_id,
+            fence,
+            move |tx, now, daemon, cfg| {
+                tx_record_mechanical_parallel_join_committed(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    run_id,
+                    replay_worker_id,
+                    &decision_owned,
+                )
+            },
+        )
+    }
+
     /// Clôture avec attestation exacte des boucles visitées (`ASTRA-023`) : seuls les curseurs
     /// préarmés vierges de branches non visitées sont écartés ; toutes les activations visitées
     /// doivent être intégralement terminées avant clôture.
@@ -1658,8 +1862,37 @@ impl UnleashStore {
         skipped_loop: bool,
         visited_loops: Option<&[String]>,
     ) -> Result<EventCursor, StoreError> {
-        let detail_owned = detail.map(str::to_owned);
-        let visited_owned = visited_loops.map(<[String]>::to_vec);
+        self.complete_mechanical_replay_run_with_options(
+            run_id,
+            replay_worker_id,
+            reservation_id,
+            lease_id,
+            fence,
+            CompleteMechanicalReplayOptions {
+                done,
+                detail: detail.map(str::to_owned),
+                skipped_loop,
+                visited_loops: visited_loops.map(<[String]>::to_vec),
+                stopped_loops: Vec::new(),
+                body_results: None,
+            },
+        )
+    }
+
+    /// Clôture complète d'un run mécanique avec boucles visitées, boucles perdantes arrêtées
+    /// explicitement (`FIAB-1392`) et projection finale de `BodyClosed` (`FIAB-1394`).
+    ///
+    /// # Errors
+    /// Refuse si une boucle active reste inachevée ou si une action reste ouverte/inconnue.
+    pub fn complete_mechanical_replay_run_with_options(
+        &self,
+        run_id: RunId,
+        replay_worker_id: ReplayWorkerId,
+        reservation_id: ReservationId,
+        lease_id: LeaseId,
+        fence: Fence,
+        options: CompleteMechanicalReplayOptions,
+    ) -> Result<EventCursor, StoreError> {
         self.with_live_replay(
             replay_worker_id,
             lease_id,
@@ -1675,10 +1908,7 @@ impl UnleashStore {
                     reservation_id,
                     lease_id,
                     fence,
-                    done,
-                    detail_owned.as_deref(),
-                    skipped_loop,
-                    visited_owned.as_deref(),
+                    &options,
                 )
             },
         )
@@ -1763,6 +1993,15 @@ impl UnleashStore {
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
+            ensure_ready_epoch_for_evidence(&daemon, expected_daemon_epoch)?;
+            if replay_expired(tx, run_id, now)? {
+                if let Some((_, cursor)) =
+                    tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?.pop()
+                {
+                    return Ok(Err(StoreError::ReplayExpired { cursor }));
+                }
+                return Err(invalid("échéance du replay dépassée"));
+            }
             tx_resolve_mechanical_replay_need_evidence(
                 tx,
                 &cfg,
@@ -1773,7 +2012,8 @@ impl UnleashStore {
                 expected_daemon_epoch,
                 admitted_facts,
             )
-        })
+            .map(Ok)
+        })?
     }
 
     /// Passe un run mécanique en échec (`failed`) ou blocage sur effet inconnu (`blocked`)
@@ -4753,8 +4993,10 @@ fn append_replay_run_completion_event_tx(
     row: &ReplayRunWorkerRow,
     done: GuardTruth,
     detail: Option<&str>,
+    stopped_loops_audit: &[Value],
+    body_results: Option<&serde_json::Map<String, Value>>,
 ) -> Result<EventCursor, StoreError> {
-    let (event_type, payload) = match done {
+    let (event_type, mut payload) = match done {
         GuardTruth::True => (
             "RunTerminated",
             json!({
@@ -4799,6 +5041,19 @@ fn append_replay_run_completion_event_tx(
             }),
         ),
     };
+    if let Some(obj) = payload.as_object_mut() {
+        if !stopped_loops_audit.is_empty() {
+            let _ = obj.insert(
+                "stopped_loops".to_owned(),
+                Value::Array(stopped_loops_audit.to_vec()),
+            );
+        }
+        if done == GuardTruth::Unknown
+            && let Some(results) = body_results
+        {
+            let _ = obj.insert("body_results".to_owned(), Value::Object(results.clone()));
+        }
+    }
     append_internal_event(
         tx,
         cfg,
@@ -4811,6 +5066,74 @@ fn append_replay_run_completion_event_tx(
         event_type,
         &payload,
     )
+}
+
+fn prune_virgin_for_each_cursors_tx(
+    tx: &Transaction<'_>,
+    run_str: &str,
+    step_id: &str,
+    options: &CompleteMechanicalReplayOptions,
+    stopped_loops: &BTreeMap<String, StoppedForEachLoop>,
+) -> Result<(), StoreError> {
+    if let Some(visited) = options.visited_loops.as_deref() {
+        let mut stmt = tx.prepare(
+            "SELECT loop_id FROM for_each_cursors
+             WHERE step_id=?1 AND run_id=?2
+               AND next_index=0 AND batch_start=0 AND phase='body'
+               AND item_results_ref IS NULL AND revision=1",
+        )?;
+        let virgin_loops: Vec<String> = stmt
+            .query_map(params![step_id, run_str], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for loop_id in virgin_loops {
+            if !visited.iter().any(|v| v == &loop_id) && !stopped_loops.contains_key(&loop_id) {
+                tx.execute(
+                    "DELETE FROM for_each_cursors WHERE step_id=?1 AND loop_id=?2 AND run_id=?3",
+                    params![step_id, loop_id, run_str],
+                )?;
+            }
+        }
+    } else if options.skipped_loop {
+        // Seule la boucle préarmée, jamais visitée, non arrêtée et sans progression, peut être écartée.
+        let mut stmt = tx.prepare(
+            "SELECT loop_id FROM for_each_cursors
+             WHERE step_id=?1 AND run_id=?2
+               AND item_count>0 AND next_index=0 AND batch_start=0 AND phase='body'
+               AND item_results_ref IS NULL AND revision=1",
+        )?;
+        let virgin_loops: Vec<String> = stmt
+            .query_map(params![step_id, run_str], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for loop_id in virgin_loops {
+            if !stopped_loops.contains_key(&loop_id) {
+                tx.execute(
+                    "DELETE FROM for_each_cursors WHERE step_id=?1 AND loop_id=?2 AND run_id=?3",
+                    params![step_id, loop_id, run_str],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_effective_stopped_loops_tx(
+    tx: &Transaction<'_>,
+    run_str: &str,
+    explicit: &[StoppedForEachLoop],
+) -> Result<BTreeMap<String, StoppedForEachLoop>, StoreError> {
+    let committed_joins = read_committed_parallel_joins_conn(tx, run_str)?;
+    let mut effective = BTreeMap::new();
+    for join in committed_joins.values() {
+        for stopped in &join.stopped_loops {
+            let _ = effective.insert(stopped.loop_id.clone(), stopped.clone());
+        }
+    }
+    for stopped in explicit {
+        let _ = effective.insert(stopped.loop_id.clone(), stopped.clone());
+    }
+    Ok(effective)
 }
 
 #[expect(
@@ -4827,46 +5150,30 @@ fn tx_complete_replay_run(
     reservation_id: ReservationId,
     lease_id: LeaseId,
     fence: Fence,
-    done: GuardTruth,
-    detail: Option<&str>,
-    skipped_loop: bool,
-    visited_loops: Option<&[String]>,
+    options: &CompleteMechanicalReplayOptions,
 ) -> Result<EventCursor, StoreError> {
     require_live_replay(tx, run_id, now)?;
     let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
     let run_str = run_id.to_string();
     let worker_str = replay_worker_id.to_string();
     let cur_run_state = parse_run_state(&row.run_state)?;
+    let done = options.done;
     let target_run_state = transition_run(cur_run_state, RunEvent::BodyClosed { done })?;
-    if let Some(visited) = visited_loops {
-        let mut stmt = tx.prepare(
-            "SELECT loop_id FROM for_each_cursors
-             WHERE step_id=?1 AND run_id=?2
-               AND item_count>0 AND next_index=0 AND batch_start=0 AND phase='body'
-               AND item_results_ref IS NULL AND revision=1",
-        )?;
-        let virgin_loops: Vec<String> = stmt
-            .query_map(params![row.step_id, run_str], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        for loop_id in virgin_loops {
-            if !visited.iter().any(|v| v == &loop_id) {
-                tx.execute(
-                    "DELETE FROM for_each_cursors WHERE step_id=?1 AND loop_id=?2 AND run_id=?3",
-                    params![row.step_id, loop_id, run_str],
-                )?;
-            }
-        }
-    } else if skipped_loop {
-        // Seule la boucle préarmée, jamais visitée et sans progression, peut être écartée.
-        tx.execute(
-            "DELETE FROM for_each_cursors WHERE step_id=?1 AND run_id=?2
-             AND item_count>0 AND next_index=0 AND batch_start=0 AND phase='body'
-             AND item_results_ref IS NULL AND revision=1",
-            params![row.step_id, run_str],
-        )?;
-    }
-    tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
+    let effective_stopped_loops =
+        collect_effective_stopped_loops_tx(tx, &run_str, &options.stopped_loops)?;
+    prune_virgin_for_each_cursors_tx(
+        tx,
+        &run_str,
+        &row.step_id,
+        options,
+        &effective_stopped_loops,
+    )?;
+    let stopped_loops_audit = tx_verify_complete_replay_preconditions(
+        tx,
+        &run_str,
+        &row.step_id,
+        &effective_stopped_loops,
+    )?;
 
     let next_worker_rev =
         Revision::new(u64::try_from(row.worker_rev).unwrap_or(0).saturating_add(1));
@@ -4878,8 +5185,9 @@ fn tx_complete_replay_run(
         ],
     )?;
     tx.execute(
-        "UPDATE step_instances SET state = 'succeeded', revision = revision + 1 WHERE step_id = ?1",
-        [&row.step_id],
+        "UPDATE step_instances SET state = 'succeeded', revision = revision + 1
+         WHERE run_id = ?1 AND (step_id = ?2 OR state = 'running')",
+        params![run_str, row.step_id],
     )?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
     let terminal = target_run_state.is_terminal();
@@ -4931,7 +5239,9 @@ fn tx_complete_replay_run(
         target_run_state,
         &row,
         done,
-        detail,
+        options.detail.as_deref(),
+        &stopped_loops_audit,
+        options.body_results.as_ref(),
     )
 }
 
@@ -5154,8 +5464,9 @@ fn tx_fail_replay_run(
         ],
     )?;
     tx.execute(
-        "UPDATE step_instances SET state = 'failed', revision = revision + 1 WHERE step_id = ?1",
-        [&row.step_id],
+        "UPDATE step_instances SET state = 'failed', revision = revision + 1
+         WHERE run_id = ?1 AND (step_id = ?2 OR state = 'running')",
+        params![run_str, row.step_id],
     )?;
     tx.execute(
         "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3 WHERE run_id = ?4",
@@ -5341,6 +5652,7 @@ fn read_mechanical_replay_state_conn(
     let cursors = read_for_each_cursors_conn(conn, worker.step_id)?;
     let cursor = cursors.first().cloned();
     let admitted_facts = read_admitted_facts_conn(conn, &run_str)?;
+    let committed_parallel_joins = read_committed_parallel_joins_conn(conn, &run_str)?;
     let active_reservation = read_active_reservation_conn(conn, worker.replay_worker_id)?;
     let actions = read_replay_actions_conn(conn, &run_str)?;
 
@@ -5367,6 +5679,7 @@ fn read_mechanical_replay_state_conn(
         worker,
         active_reservation,
         actions,
+        committed_parallel_joins,
     })
 }
 
@@ -5628,6 +5941,184 @@ fn read_for_each_cursors_conn(
     Ok(rows)
 }
 
+fn merge_fact_fields(
+    aggregate: &mut serde_json::Map<String, Value>,
+    additions: &serde_json::Map<String, Value>,
+) {
+    for (field, value) in additions {
+        if let (Some(Value::Object(nested)), Value::Object(delta)) =
+            (aggregate.get_mut(field), value)
+        {
+            merge_fact_fields(nested, delta);
+        } else {
+            let _ = aggregate.insert(field.clone(), value.clone());
+        }
+    }
+}
+
+fn tx_record_mechanical_block_activation(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    req: &RecordMechanicalBlockActivationRequest,
+) -> Result<RecordMechanicalBlockActivationOutcome, StoreError> {
+    if req.definition_node_id.trim().is_empty() {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "Une identité de bloc de contrôle ne peut être vide".to_owned(),
+        });
+    }
+    if req.step_attempt < 1 {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "step_attempt doit être supérieur ou égal à 1".to_owned(),
+        });
+    }
+    let run_str = req.run_id.to_string();
+    let worker_str = req.replay_worker_id.to_string();
+    let (run_state, used, max_acts, worker_state, worker_fence): (String, i64, i64, String, i64) =
+        tx.query_row(
+            "SELECT r.state, r.step_activations_used, r.max_step_activations, w.state, w.fence
+             FROM workflow_runs r
+             JOIN replay_workers w ON w.run_id = r.run_id
+             WHERE r.run_id = ?1 AND w.replay_worker_id = ?2",
+            params![run_str, worker_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound("worker/run de replay introuvable".to_owned()))?;
+
+    if run_state != "running" || worker_state != "running" {
+        return Err(invalid(
+            "run ou worker replay non running pour activation de bloc",
+        ));
+    }
+    if u64::try_from(worker_fence).unwrap_or(0) != req.fence.as_u64() {
+        return Err(StoreError::StaleFence {
+            message: "fence du worker replay obsolète".to_owned(),
+        });
+    }
+
+    let vector_json = serde_json::to_string(&req.iteration_vector)?;
+    let attempt_i64 = i64::from(req.step_attempt);
+    if let Some(existing_id) = tx
+        .query_row(
+            "SELECT step_id FROM step_instances
+             WHERE run_id = ?1 AND definition_node_id = ?2
+               AND iteration_vector = ?3 AND step_attempt = ?4",
+            params![run_str, req.definition_node_id, vector_json, attempt_i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(RecordMechanicalBlockActivationOutcome::AlreadyRecorded {
+            step_id: existing_id.parse()?,
+            activations_used: u64::try_from(used).unwrap_or(0),
+        });
+    }
+
+    if used >= max_acts {
+        return Err(StoreError::WorkflowActivationBudgetExhausted);
+    }
+
+    let step_id = StepId::from_uuid(cfg.id_generator.new_uuid());
+    tx.execute(
+        "INSERT INTO step_instances
+         (step_id, run_id, iteration_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, 'running', 1)",
+        params![
+            step_id.to_string(),
+            run_str,
+            req.definition_node_id,
+            vector_json,
+            attempt_i64,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE workflow_runs
+         SET step_activations_used = step_activations_used + 1
+         WHERE run_id = ?1",
+        [&run_str],
+    )?;
+    Ok(RecordMechanicalBlockActivationOutcome::Recorded {
+        step_id,
+        activations_used: u64::try_from(used.saturating_add(1)).unwrap_or(u64::MAX),
+    })
+}
+
+fn tx_record_mechanical_parallel_join_committed(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    replay_worker_id: ReplayWorkerId,
+    decision: &CommittedParallelJoin,
+) -> Result<bool, StoreError> {
+    if decision.join_activation_key.trim().is_empty() || decision.node_id.trim().is_empty() {
+        return Err(invalid(
+            "clé d'activation ou nœud de jointure parallel vide",
+        ));
+    }
+    require_live_replay(tx, run_id, now)?;
+    let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
+    let run_str = run_id.to_string();
+    let already_recorded: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events
+            WHERE aggregate_type = 'workflow_run'
+              AND aggregate_id = ?1
+              AND event_type = 'ParallelJoinCommitted'
+              AND payload_state = 'full'
+              AND json_extract(payload_json, '$.join_activation_key') = ?2
+        )",
+        params![run_str, decision.join_activation_key],
+        |r| r.get(0),
+    )?;
+    if already_recorded {
+        return Ok(false);
+    }
+    let project: ProjectId = row.proj_str.parse()?;
+    let run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(1).max(1));
+    let payload = serde_json::to_value(decision)?;
+    let _ = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        run_id.as_uuid(),
+        run_rev,
+        Some(project),
+        "ParallelJoinCommitted",
+        &payload,
+    )?;
+    Ok(true)
+}
+
+fn read_committed_parallel_joins_conn(
+    conn: &Connection,
+    run_str: &str,
+) -> Result<BTreeMap<String, CommittedParallelJoin>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM events
+         WHERE aggregate_type = 'workflow_run' AND aggregate_id = ?1
+           AND event_type = 'ParallelJoinCommitted' AND payload_state = 'full'
+         ORDER BY sequence ASC",
+    )?;
+    let mut joins = BTreeMap::new();
+    let payloads = stmt
+        .query_map([run_str], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for raw in payloads {
+        if let Ok(decision) = serde_json::from_str::<CommittedParallelJoin>(&raw) {
+            let _ = joins
+                .entry(decision.join_activation_key.clone())
+                .or_insert(decision);
+        }
+    }
+    Ok(joins)
+}
+
 fn read_admitted_facts_conn(
     conn: &Connection,
     run_str: &str,
@@ -5646,9 +6137,7 @@ fn read_admitted_facts_conn(
         if let Ok(val) = serde_json::from_str::<Value>(&raw)
             && let Some(facts) = val.get("admitted_facts").and_then(Value::as_object)
         {
-            for (k, v) in facts {
-                let _ = merged.insert(k.clone(), v.clone());
-            }
+            merge_fact_fields(&mut merged, facts);
         }
     }
     Ok(merged)
@@ -5729,9 +6218,10 @@ fn tx_verify_complete_replay_preconditions(
     tx: &Transaction<'_>,
     run_str: &str,
     step_id: &str,
-) -> Result<(), StoreError> {
+    stopped_loops: &BTreeMap<String, StoppedForEachLoop>,
+) -> Result<Vec<Value>, StoreError> {
     let mut stmt = tx.prepare(
-        "SELECT loop_id, item_count, next_index, batch_start, phase
+        "SELECT loop_id, item_count, next_index, batch_start, phase, item_results_ref
          FROM for_each_cursors WHERE step_id = ?1 ORDER BY rowid ASC",
     )?;
     let rows = stmt
@@ -5742,16 +6232,56 @@ fn tx_verify_complete_replay_preconditions(
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (loop_id, item_count, next_index, batch_start, phase) in rows {
-        if next_index != item_count || batch_start != item_count || phase != "body" {
+
+    for stopped in stopped_loops.values() {
+        if stopped.reason.trim().is_empty()
+            || stopped.parallel_node_id.trim().is_empty()
+            || stopped.branch_id.trim().is_empty()
+        {
+            return Err(invalid(
+                "motif d'arrêt de branche perdante incomplet lors de la clôture",
+            ));
+        }
+        if !rows.iter().any(|(lid, ..)| lid == &stopped.loop_id) {
             return Err(invalid(&format!(
-                "clôture du run refusée : le curseur for_each `{loop_id}` n'est pas terminé"
+                "clôture du run refusée : boucle arrêtée `{}` introuvable",
+                stopped.loop_id
             )));
         }
+    }
+
+    let mut stopped_audit = Vec::new();
+    for (loop_id, item_count, next_index, batch_start, phase, item_results_ref) in rows {
+        let completed = next_index == item_count && batch_start == item_count && phase == "body";
+        if completed {
+            continue;
+        }
+        if let Some(stopped) = stopped_loops.get(&loop_id)
+            && phase == "body"
+            && next_index >= 0
+            && next_index <= item_count
+            && batch_start >= 0
+            && batch_start <= item_count
+        {
+            stopped_audit.push(json!({
+                "loop_id": loop_id,
+                "parallel_node_id": stopped.parallel_node_id,
+                "branch_id": stopped.branch_id,
+                "reason": stopped.reason,
+                "confirmed_items": next_index,
+                "item_count": item_count,
+                "item_results_ref": item_results_ref,
+            }));
+            continue;
+        }
+        return Err(invalid(&format!(
+            "clôture du run refusée : le curseur for_each `{loop_id}` n'est pas terminé"
+        )));
     }
     let bad_actions: bool = tx.query_row(
         "SELECT EXISTS(
@@ -5768,7 +6298,7 @@ fn tx_verify_complete_replay_preconditions(
             "clôture du run refusée : actions non réussies ou non résolues",
         ));
     }
-    Ok(())
+    Ok(stopped_audit)
 }
 
 fn resolve_cursor_next_index_tx(
@@ -6128,20 +6658,10 @@ fn invalid(msg: &str) -> StoreError {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Helper transactionnel interne partagé entre resolve_mechanical_replay_need_evidence et AcceptStep"
-)]
-pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
-    tx: &Transaction<'_>,
-    cfg: &StoreConfig,
+fn ensure_ready_epoch_for_evidence(
     daemon: &crate::commands::DaemonStateRow,
-    now: TimestampMs,
-    run_id: RunId,
-    expected_definition_hash: Sha256Digest,
     expected_daemon_epoch: DaemonEpoch,
-    admitted_facts: serde_json::Map<String, Value>,
-) -> Result<EventCursor, StoreError> {
+) -> Result<(), StoreError> {
     if daemon.mode != DaemonMode::Ready {
         return Err(StoreError::RecoveryInProgress(
             "résolution need_evidence refusée hors mode ready".to_owned(),
@@ -6156,6 +6676,24 @@ pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
             ),
         });
     }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Helper transactionnel interne partagé entre resolve_mechanical_replay_need_evidence et AcceptStep"
+)]
+pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &crate::commands::DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    expected_definition_hash: Sha256Digest,
+    expected_daemon_epoch: DaemonEpoch,
+    admitted_facts: serde_json::Map<String, Value>,
+) -> Result<EventCursor, StoreError> {
+    ensure_ready_epoch_for_evidence(daemon, expected_daemon_epoch)?;
     require_live_replay(tx, run_id, now)?;
     let run_str = run_id.to_string();
     let (run_state, run_rev, def_hash_s, proj_s): (String, i64, String, String) = tx
@@ -6183,6 +6721,20 @@ pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound(format!("étape introuvable pour run {run_id}")))?;
+    if run_state == "blocked" && step_state == "succeeded" {
+        return tx_resolve_mechanical_replay_final_guard(
+            tx,
+            cfg,
+            daemon,
+            now,
+            run_id,
+            run_rev,
+            expected_definition_hash,
+            &proj_s,
+            &step_id,
+            admitted_facts,
+        );
+    }
     if run_state != "blocked" || step_state != "waiting_evidence" {
         return Err(invalid(&format!(
             "résolution need_evidence exige run=blocked et step=waiting_evidence (observé {run_state}/{step_state})"
@@ -6229,6 +6781,315 @@ pub(crate) fn tx_resolve_mechanical_replay_need_evidence(
     )?;
     let _ = tx_requeue_worker_for_run(tx, cfg, daemon, now, run_id)?;
     Ok(cursor)
+}
+
+fn load_final_guard_blocked_payload_tx(
+    tx: &Transaction<'_>,
+    run_str: &str,
+) -> Result<Value, StoreError> {
+    let worker_state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM replay_workers WHERE run_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [run_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if worker_state.as_deref() != Some("ended") {
+        return Err(invalid(
+            "résolution de garde finale exige un worker replay déjà clos (ended)",
+        ));
+    }
+    let blocked_payload_raw: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM events
+             WHERE aggregate_type = 'workflow_run' AND aggregate_id = ?1
+               AND event_type = 'RunBlocked' AND payload_state = 'full'
+             ORDER BY sequence DESC LIMIT 1",
+            [run_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(blocked_payload_raw) = blocked_payload_raw else {
+        return Err(invalid(
+            "résolution de garde finale refusée : aucun blocage GUARD_UNKNOWN enregistré",
+        ));
+    };
+    let blocked_payload: Value = serde_json::from_str(&blocked_payload_raw)?;
+    if blocked_payload.get("reason").and_then(Value::as_str) != Some("GUARD_UNKNOWN")
+        && blocked_payload.get("code").and_then(Value::as_str) != Some("GUARD_UNKNOWN")
+    {
+        return Err(invalid(
+            "résolution de garde finale réservée aux blocages GUARD_UNKNOWN",
+        ));
+    }
+    let open_actions: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM actions
+            WHERE run_id = ?1
+              AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
+              AND disposition IS NULL
+        )",
+        [run_str],
+        |r| r.get(0),
+    )?;
+    if open_actions {
+        return Err(invalid(
+            "résolution de garde finale refusée : actions encore ouvertes ou inconnues",
+        ));
+    }
+    Ok(blocked_payload)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Émission de RunTerminated après résolution d'une garde finale GUARD_UNKNOWN"
+)]
+fn append_final_guard_terminated_event_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &crate::commands::DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    run_str: &str,
+    step_id: &str,
+    project: ProjectId,
+    final_rev: Revision,
+    target_run_state: RunState,
+    resolved_guard: GuardTruth,
+) -> Result<EventCursor, StoreError> {
+    let (wf_ver_id, def_hash, bundle_hash, node_id): (String, String, String, String) = tx
+        .query_row(
+            "SELECT r.workflow_version_id, v.content_hash, r.effective_bundle_hash, s.definition_node_id
+             FROM workflow_runs r
+             JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+             JOIN step_instances s ON s.step_id = ?2
+             WHERE r.run_id = ?1",
+            params![run_str, step_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let term_payload = match resolved_guard {
+        GuardTruth::True => json!({
+            "run_id": run_id,
+            "workflow_version_id": wf_ver_id,
+            "definition_hash": def_hash,
+            "effective_bundle_hash": bundle_hash,
+            "definition_node_id": node_id,
+            "state": target_run_state.to_string(),
+            "ended_at_ms": now,
+            "model_dispatch_count": 0,
+        }),
+        GuardTruth::False => json!({
+            "run_id": run_id,
+            "workflow_version_id": wf_ver_id,
+            "definition_hash": def_hash,
+            "effective_bundle_hash": bundle_hash,
+            "definition_node_id": node_id,
+            "state": target_run_state.to_string(),
+            "code": "DONE_NOT_MET",
+            "reason": "DONE_NOT_MET",
+            "message": "condition finale success_when réfutée après apport de preuve",
+            "ended_at_ms": now,
+            "model_dispatch_count": 0,
+        }),
+        GuardTruth::Unknown => unreachable!("seul un verdict terminal émet RunTerminated"),
+    };
+    append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        run_id.as_uuid(),
+        final_rev,
+        Some(project),
+        "RunTerminated",
+        &term_payload,
+    )
+}
+
+fn evaluate_final_guard_for_run_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    run_id: RunId,
+    run_str: &str,
+    step_id: &str,
+    admitted_facts: &serde_json::Map<String, Value>,
+) -> Result<GuardTruth, StoreError> {
+    let blocked_payload = load_final_guard_blocked_payload_tx(tx, run_str)?;
+    let header = read_replay_run_header_conn(tx, cfg, run_str, run_id)?;
+    let success_when = header
+        .workflow_json
+        .pointer("/completion/success_when")
+        .ok_or_else(|| {
+            StoreError::StorageCorrupt(
+                "clause completion.success_when absente de la définition engagée".to_owned(),
+            )
+        })?;
+    let mut merged_facts = read_admitted_facts_conn(tx, run_str)?;
+    merge_fact_fields(&mut merged_facts, admitted_facts);
+    let body_results = if let Some(frozen) = blocked_payload
+        .get("body_results")
+        .and_then(Value::as_object)
+    {
+        frozen.clone()
+    } else {
+        reconstruct_fallback_body_results_conn(tx, run_str, step_id)?
+    };
+    evaluate_workflow_guard_json(
+        success_when,
+        header.pinned_inputs.as_ref(),
+        Some(&merged_facts),
+        Some(&body_results),
+        Some(&[]),
+    )
+    .map_err(|msg| {
+        invalid(&format!(
+            "échec de réévaluation de completion.success_when : {msg}"
+        ))
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Résolution transactionnelle atomique d'une garde finale GUARD_UNKNOWN après BodyClosed"
+)]
+fn tx_resolve_mechanical_replay_final_guard(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &crate::commands::DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    run_rev: i64,
+    expected_definition_hash: Sha256Digest,
+    proj_s: &str,
+    step_id: &str,
+    admitted_facts: serde_json::Map<String, Value>,
+) -> Result<EventCursor, StoreError> {
+    let run_str = run_id.to_string();
+    let resolved_guard =
+        evaluate_final_guard_for_run_tx(tx, cfg, run_id, &run_str, step_id, &admitted_facts)?;
+
+    let target_run_state = transition_run(
+        RunState::Blocked,
+        RunEvent::ResolveBlock {
+            resolved_guard: Some(resolved_guard),
+            pause_requested: false,
+        },
+    )?;
+    let terminal = target_run_state.is_terminal();
+    let rev_evidence = Revision::new(u64::try_from(run_rev).unwrap_or(0).saturating_add(1));
+    let final_rev = if terminal {
+        Revision::new(rev_evidence.as_u64().saturating_add(1))
+    } else {
+        rev_evidence
+    };
+    let ended_at = terminal.then_some(now.as_i64());
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = COALESCE(?3, ended_at_ms) WHERE run_id = ?4",
+        params![
+            target_run_state.to_string(),
+            i64::try_from(final_rev.as_u64()).unwrap_or(i64::MAX),
+            ended_at,
+            &run_str,
+        ],
+    )?;
+    if terminal {
+        tx.execute(
+            "UPDATE workflow_timers SET state = 'cancelled', revision = revision + 1
+             WHERE run_id = ?1 AND state = 'armed'
+               AND timer_kind = 'run_deadline' AND step_id IS NULL",
+            [&run_str],
+        )?;
+    }
+
+    let project: ProjectId = proj_s.parse()?;
+    let guard_label = match resolved_guard {
+        GuardTruth::True => "true",
+        GuardTruth::False => "false",
+        GuardTruth::Unknown => "unknown",
+    };
+    let evidence_cursor = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        run_id.as_uuid(),
+        rev_evidence,
+        Some(project),
+        "RunEvidenceResolved",
+        &json!({
+            "run_id": run_id,
+            "step_id": step_id,
+            "definition_hash": expected_definition_hash.as_prefixed_str(),
+            "daemon_epoch": daemon.daemon_epoch.as_u64(),
+            "resolution_kind": "final_guard",
+            "resolved_guard": guard_label,
+            "admitted_facts": Value::Object(admitted_facts),
+        }),
+    )?;
+    if !terminal {
+        return Ok(evidence_cursor);
+    }
+    append_final_guard_terminated_event_tx(
+        tx,
+        cfg,
+        daemon,
+        now,
+        run_id,
+        &run_str,
+        step_id,
+        project,
+        final_rev,
+        target_run_state,
+        resolved_guard,
+    )
+}
+
+fn reconstruct_fallback_body_results_conn(
+    conn: &Connection,
+    run_str: &str,
+    step_id: &str,
+) -> Result<serde_json::Map<String, Value>, StoreError> {
+    let mut results = serde_json::Map::new();
+    let actions = read_replay_actions_conn(conn, run_str)?;
+    for action in actions {
+        if action.state == "observed_success"
+            && let Some(key) = action.provider_idempotency_key.as_deref()
+            && let Some(node_id) = key.split(':').nth(1)
+            && !node_id.is_empty()
+        {
+            let _ = results.insert(
+                node_id.to_owned(),
+                json!({
+                    "status": "succeeded",
+                    "outputs": action.outputs.unwrap_or_else(|| json!({})),
+                }),
+            );
+        }
+    }
+    if let Ok(parsed_step) = step_id.parse::<StepId>() {
+        for cursor in read_for_each_cursors_conn(conn, parsed_step)? {
+            let mut outputs = json!({
+                "item_count": cursor.item_count,
+                "completed_count": cursor.next_index,
+                "all_items_completed": cursor.next_index == cursor.item_count,
+            });
+            if let Some(ref r) = cursor.item_results_ref
+                && let Some(obj) = outputs.as_object_mut()
+            {
+                let _ = obj.insert("item_results_ref".to_owned(), Value::String(r.clone()));
+            }
+            let _ = results.insert(
+                cursor.loop_id,
+                json!({
+                    "status": "succeeded",
+                    "outputs": outputs,
+                }),
+            );
+        }
+    }
+    Ok(results)
 }
 
 /// Retained exact outputs; absence never reconstructs a business result from an action status.

@@ -627,6 +627,11 @@ function ConnectedTimelinePanel({
 
   const countLabel =
     nextCursor !== null ? `${String(items.length)}+ affichés` : String(items.length);
+  const eventCount = items.length.toLocaleString("fr-FR");
+  const eventPlural = items.length > 1 ? "s" : "";
+  const compactEventCountLabel =
+    `${eventCount} événement${eventPlural}` +
+    (nextCursor !== null ? ` affiché${eventPlural} · suite disponible` : "");
 
   const metadata = (
     <>
@@ -659,7 +664,7 @@ function ConnectedTimelinePanel({
             {compact ? (
               <details className="workflow-timeline-details">
                 <summary>État du journal</summary>
-                <span className="badge">{countLabel} événements</span>
+                <span className="badge">{compactEventCountLabel}</span>
                 {metadata}
               </details>
             ) : (

@@ -20,12 +20,14 @@ export function sanitizeFilenameSegment(raw: string, fallback: string): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-function formatExportTimestamp(value: number | string | null | undefined): string {
+function formatExportTimestamp(value: number | string | null | undefined, exact = false): string {
   if (value === null || value === undefined) {
     return new Date().toLocaleString("fr-FR");
   }
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("fr-FR");
+  if (Number.isNaN(date.getTime())) return String(value);
+  const local = date.toLocaleString("fr-FR");
+  return exact ? `${local} [${date.toISOString()}]` : local;
 }
 
 export function buildChatMarkdown({
@@ -62,7 +64,10 @@ export function buildChatMarkdown({
           : msg.role === "system"
             ? "Système"
             : "Vous";
-      const when = msg.createdAt ? ` · ${formatExportTimestamp(msg.createdAt)}` : "";
+      const when =
+        msg.createdAt !== null && msg.createdAt !== undefined
+          ? ` · ${formatExportTimestamp(msg.createdAt, true)}`
+          : "";
       const safeBody = redactSecretsForAiPrompt(msg.body).redacted;
       lines.push(`## ${speaker}${when}`, "", safeBody, "");
     }
