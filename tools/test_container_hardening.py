@@ -321,7 +321,11 @@ class ContainerHardeningTests(unittest.TestCase):
                 f"Legacy ovpt/unleash reference still present in {label}",
             )
 
-        self.assertIn("runs-on: ubuntu-24.04", workflow_text)
+        expected_release_runs_on = (
+            "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork "
+            "&& fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"
+        )
+        self.assertIn(f"runs-on: {expected_release_runs_on}", workflow_text)
         self.assertNotIn("CI_RUNS_ON", workflow_text)
         self.assertNotIn("self-hosted", workflow_text)
         self.assertIn("branches: [main, dev]", workflow_text)
@@ -543,7 +547,10 @@ class ContainerHardeningTests(unittest.TestCase):
             self.assertIn("release", on_cfg)
             self.assertIn("workflow_dispatch", on_cfg)
             job = parsed["jobs"]["build-and-push"]
-            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            self.assertEqual(
+                job["runs-on"],
+                "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}",
+            )
             self.assertNotIn("dockerhub_ref", job["outputs"])
             self.assertIn("primary_tag", job["outputs"])
             self.assertIn("manifest_digest", job["outputs"])
