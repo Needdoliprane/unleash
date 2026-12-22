@@ -39,22 +39,24 @@ export function AgentTreePanel({
     () => new Map(toHierarchyAgents(agents).map((agent) => [agent.node.id, agent.name])),
     [agents],
   );
-  const searchIndex = useMemo(
-    () =>
-      agents.map((agent) => ({
+  const { searchIndex, activeCount, blockedCount, dormantCount } = useMemo(() => {
+    let activeCount = 0;
+    let blockedCount = 0;
+    let dormantCount = 0;
+    const searchIndex = agents.map((agent) => {
+      const state = agent.logicalState;
+      if (state === "active") activeCount++;
+      else if (state === "blocked") blockedCount++;
+      else if (state === "dormant") dormantCount++;
+      return {
         agent,
-        haystack: [
-          agent.name,
-          displayNames.get(agent.id) ?? "",
-          agent.role,
-          agent.logicalState,
-          agent.model,
-        ]
+        haystack: [agent.name, displayNames.get(agent.id) ?? "", agent.role, state, agent.model]
           .join("\0")
           .toLowerCase(),
-      })),
-    [agents, displayNames],
-  );
+      };
+    });
+    return { searchIndex, activeCount, blockedCount, dormantCount };
+  }, [agents, displayNames]);
 
   const visibleAgents = useMemo(() => {
     const query = committedFilter.trim().toLowerCase();
@@ -149,19 +151,6 @@ export function AgentTreePanel({
       return next;
     });
   };
-
-  const dormantCount = useMemo(
-    () => agents.filter((a) => a.logicalState === "dormant").length,
-    [agents],
-  );
-  const activeCount = useMemo(
-    () => agents.filter((a) => a.logicalState === "active").length,
-    [agents],
-  );
-  const blockedCount = useMemo(
-    () => agents.filter((a) => a.logicalState === "blocked").length,
-    [agents],
-  );
 
   return (
     <section className="panel-card agent-tree-panel" aria-labelledby="agents-panel-title">

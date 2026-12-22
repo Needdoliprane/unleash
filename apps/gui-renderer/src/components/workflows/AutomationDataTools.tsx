@@ -1352,16 +1352,11 @@ export function AutomationDataTools({
           <SmartField
             label="Identifiant du brouillon"
             value={automationEntryId}
-            options={catalog
-              .map((item) => ({
-                value: item.id,
-                label: workflowLabel(item.id),
-                keywords: [item.id],
-              }))
-              .filter(
-                (item, index, list) =>
-                  list.findIndex((other) => other.value === item.value) === index,
-              )}
+            options={Array.from(new Set(catalog.map((item) => item.id)), (id) => ({
+              value: id,
+              label: workflowLabel(id),
+              keywords: [id],
+            }))}
             onValueChange={setAutomationEntryId}
             allowCustomValue
             placeholder="auto.rapprochement"

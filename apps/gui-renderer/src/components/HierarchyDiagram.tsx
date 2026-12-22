@@ -70,6 +70,12 @@ export function HierarchyDiagram({
   onCreateAgent?: ((level: HierarchyAgent["node"]["level"]) => void) | undefined;
 }) {
   const arrowId = useId();
+  const invocationCounts = new Map<string, number>();
+  if (agents.length && invocations) {
+    for (const { agentId } of invocations) {
+      invocationCounts.set(agentId, (invocationCounts.get(agentId) ?? 0) + 1);
+    }
+  }
   const canvas = useRef<HTMLDivElement>(null);
   const [positions, setPositions] = useState<Record<string, Point>>({});
 
@@ -185,9 +191,9 @@ export function HierarchyDiagram({
                   const parent = agents.find((agent) => agent.node.id === node.parentId);
                   const relatedEvents =
                     events?.filter((item) => eventRelatesToAgent(item, node.id)) ?? [];
-                  const invocationCount = invocations?.filter(
-                    (item) => item.agentId === node.id,
-                  ).length;
+                  const invocationCount = invocations
+                    ? (invocationCounts.get(node.id) ?? 0)
+                    : undefined;
                   const invocationLabel =
                     invocationCount === 1 ? "exécution chargée" : "exécutions chargées";
                   const linkEvents = parent

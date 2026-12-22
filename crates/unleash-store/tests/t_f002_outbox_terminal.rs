@@ -82,7 +82,7 @@ fn repeated_ack_keeps_the_first_retention_boundary() {
         })
         .unwrap();
     store.ack_outbox_delivery(item.event_id, "a").unwrap();
-    clock.advance(Duration::from_secs(6 * 86400));
+    clock.advance(Duration::from_hours(6 * 24));
     store.ack_outbox_delivery(item.event_id, "a").unwrap();
     clock.advance(Duration::from_millis(86_399_999));
     assert_eq!(store.purge_expired_inbox().unwrap().affected_rows, 0);
