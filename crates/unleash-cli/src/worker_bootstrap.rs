@@ -1455,7 +1455,7 @@ mod opus_031_web_research_tests {
         task.abort();
     }
 
-    fn generate_test_docs_cert(dir: &Path) -> (PathBuf, PathBuf) {
+    fn generate_test_docs_cert(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         use std::process::Command;
 
         let openssl = if Path::new("/usr/bin/openssl").is_file() {
@@ -1466,36 +1466,11 @@ mod opus_031_web_research_tests {
         std::fs::write(
             dir.join("ext.cnf"),
             "[req]\ndistinguished_name=dn\n[dn]\n\
-             [v3_srv]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:docs.example.org\n",
+             [ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
+             [v3_srv]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:docs.example.org\n",
         )
         .unwrap();
-        let key_args = [
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            "srv.key",
-        ];
-        let cert_args = [
-            "req",
-            "-new",
-            "-x509",
-            "-key",
-            "srv.key",
-            "-out",
-            "srv.crt",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=docs.example.org",
-            "-config",
-            "ext.cnf",
-            "-extensions",
-            "v3_srv",
-        ];
-        for args in [key_args.as_slice(), cert_args.as_slice()] {
+        let run_ssl = |args: &[&str]| {
             let out = Command::new(openssl)
                 .args(args)
                 .current_dir(dir)
@@ -1506,8 +1481,75 @@ mod opus_031_web_research_tests {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-        }
-        (dir.join("srv.crt"), dir.join("srv.key"))
+        };
+        run_ssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            "ca.key",
+        ]);
+        run_ssl(&[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "ca.key",
+            "-out",
+            "ca.crt",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Unleash-OPUS031-Test-CA",
+            "-config",
+            "ext.cnf",
+            "-extensions",
+            "ca",
+        ]);
+        run_ssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            "srv.key",
+        ]);
+        run_ssl(&[
+            "req",
+            "-new",
+            "-key",
+            "srv.key",
+            "-out",
+            "srv.csr",
+            "-subj",
+            "/CN=docs.example.org",
+            "-config",
+            "ext.cnf",
+        ]);
+        run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "srv.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "srv.crt",
+            "-days",
+            "1",
+            "-sha256",
+            "-extfile",
+            "ext.cnf",
+            "-extensions",
+            "v3_srv",
+        ]);
+        (dir.join("ca.crt"), dir.join("srv.crt"), dir.join("srv.key"))
     }
 
     fn spawn_test_https_connect_proxy(
@@ -1516,7 +1558,7 @@ mod opus_031_web_research_tests {
         use std::io::BufRead as _;
         use std::process::{Command, Stdio};
 
-        let (crt_path, key_path) = generate_test_docs_cert(dir);
+        let (ca_path, crt_path, key_path) = generate_test_docs_cert(dir);
         let seen_file = dir.join("seen.txt");
         let py_script = dir.join("connect_proxy.py");
         std::fs::write(
@@ -1549,6 +1591,10 @@ mod opus_031_web_research_tests {
                 "        break\n",
                 "    req += chunk\n",
                 "tls.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: 21\\r\\nConnection: close\\r\\n\\r\\nmediated-web-response')\n",
+                "try:\n",
+                "    tls.unwrap()\n",
+                "except Exception:\n",
+                "    pass\n",
                 "tls.close()\n",
                 "srv.close()\n",
             ),
@@ -1570,7 +1616,7 @@ mod opus_031_web_research_tests {
         let mut reader = std::io::BufReader::new(owned.stdout.take().unwrap());
         reader.read_line(&mut line).unwrap();
         let port: u16 = line.trim().parse().unwrap();
-        (owned, port, crt_path, seen_file)
+        (owned, port, ca_path, seen_file)
     }
 
     #[tokio::test]
