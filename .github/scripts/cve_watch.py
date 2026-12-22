@@ -103,7 +103,10 @@ FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=(\S+)\s+)?(\S+?)(?:\s+AS\s+(\S+))?\s*$",
     re.IGNORECASE,
 )
-EXPECTED_RUNS_ON = "ubuntu-24.04"
+EXPECTED_RUNS_ON = (
+    "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork "
+    "&& fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"
+)
 VALID_MERGE_METHODS = frozenset({"MERGE", "SQUASH", "REBASE"})
 PINNED_IMAGE_RE = re.compile(r"^([^:@\s]+):([^@\s]+)@(sha256:[0-9a-f]{64})$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")

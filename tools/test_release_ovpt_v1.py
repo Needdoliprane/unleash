@@ -31,12 +31,18 @@ MANIFEST_PATH = REPO_ROOT / ".github" / "release-manifest.json"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 EXPECTED_RENDERER_SHA256 = "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
-GITHUB_HOSTED_RUNNERS = frozenset({
-    "ubuntu-latest",
-    "ubuntu-24.04",
+EXPECTED_RELEASE_LINUX_RUNNER = (
+    "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork "
+    "&& fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"
+)
+EXPECTED_BUILD_LINUX_RUNNER = (
+    "${{ matrix.runner == 'ubuntu-24.04' && vars.CI_RELEASE_RUNS_ON "
+    "&& !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || matrix.runner }}"
+)
+ALLOWED_RELEASE_RUNNERS = frozenset({
+    EXPECTED_RELEASE_LINUX_RUNNER,
     "ubuntu-24.04-arm",
     "macos-latest",
-    "windows-latest",
 })
 
 
@@ -881,7 +887,8 @@ class ReleaseOvptV1Tests(unittest.TestCase):
     def test_release_workflow_static_invariants_ovpt_v1_public_github_hosted(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
 
-        # 1. Public repository: 100% GitHub-hosted runners, ZERO self-hosted / NAS / CI_RUNS_ON.
+        # 1. CLD-066 isolation: isolated CI_RELEASE_RUNS_ON pool (anti-fork) with ubuntu-24.04 fallback,
+        # ZERO hardcoded self-hosted / NAS and ZERO shared CI_RUNS_ON pool on privileged release jobs.
         self.assertNotIn("self-hosted", text)
         self.assertNotIn("CI_RUNS_ON", text)
         self.assertNotRegex(text, r"(?i)\bnas\b(?=.*runs-on)|runs-on:.*nas")
@@ -919,12 +926,12 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             for job_name, job in parsed["jobs"].items():
                 runner = str(job["runs-on"])
                 if job_name == "build-linux":
-                    self.assertEqual(runner, "${{ matrix.runner }}")
+                    self.assertEqual(runner, EXPECTED_BUILD_LINUX_RUNNER)
                 else:
                     self.assertIn(
                         runner,
-                        GITHUB_HOSTED_RUNNERS,
-                        f"job {job_name} uses non-GitHub-hosted runner: {runner}",
+                        ALLOWED_RELEASE_RUNNERS,
+                        f"job {job_name} uses disallowed release runner: {runner}",
                     )
             publish_steps = parsed["jobs"]["publish-release"]["steps"]
             mutating_names = (

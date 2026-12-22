@@ -28,7 +28,7 @@ permissions:
 jobs:
   source-candidate:
     name: Reproducible source & SBOM candidate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:

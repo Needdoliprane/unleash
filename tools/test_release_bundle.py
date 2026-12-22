@@ -856,24 +856,27 @@ class ReleaseBundleTests(unittest.TestCase):
                     (503, 404, 1), (404, 503, 1), (0, 404, 1), (404, 0, 1),
                 ):
                     with self.subTest(stage=name, tag=tag, release=release):
+                        sub_env = {
+                            "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
+                            "EVENT_NAME": "workflow_dispatch",
+                            "TAG": "v26.12.20.0",
+                            "INPUT_TAG": "v26.12.20.0",
+                            "INPUT_PREVIOUS_TAG": "v1.0.0",
+                            "INPUT_DRY_RUN": "false",
+                            "INPUT_DRAFT": "false",
+                            "INPUT_PRERELEASE": "auto",
+                            "INPUT_INCLUDE_LINUX_ARM64": "false",
+                            "GITHUB_REPOSITORY": "synthetic/unleash",
+                            "GITHUB_OUTPUT": str(fixture / "output"),
+                            "TAG_STATUS": str(tag),
+                            "RELEASE_STATUS": str(release),
+                        }
+                        if os.environ.get("LD_LIBRARY_PATH"):
+                            sub_env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
                         result = subprocess.run(
                             ["bash", "-c", block],
                             cwd=WORKTREE_ROOT,
-                            env={
-                                "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
-                                "EVENT_NAME": "workflow_dispatch",
-                                "TAG": "v26.12.20.0",
-                                "INPUT_TAG": "v26.12.20.0",
-                                "INPUT_PREVIOUS_TAG": "v1.0.0",
-                                "INPUT_DRY_RUN": "false",
-                                "INPUT_DRAFT": "false",
-                                "INPUT_PRERELEASE": "auto",
-                                "INPUT_INCLUDE_LINUX_ARM64": "false",
-                                "GITHUB_REPOSITORY": "synthetic/unleash",
-                                "GITHUB_OUTPUT": str(fixture / "output"),
-                                "TAG_STATUS": str(tag),
-                                "RELEASE_STATUS": str(release),
-                            },
+                            env=sub_env,
                             capture_output=True,
                             text=True,
                             timeout=10,
