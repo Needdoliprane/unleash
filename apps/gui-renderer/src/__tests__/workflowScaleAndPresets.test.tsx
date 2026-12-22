@@ -214,6 +214,14 @@ describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) &
       reader.readAsText(file);
     });
     const parsed = JSON.parse(exported) as Record<string, unknown>;
+    const sourceField = screen.getByLabelText(/^Définition du workflow/u);
+    if (!(sourceField instanceof HTMLTextAreaElement)) throw new Error("Source éditée absente");
+    const draft = JSON.parse(sourceField.value) as Record<string, unknown>;
+    expect(draft.budget).toHaveProperty("max_step_activations");
+    expect(parsed.budget, "FIAB-1485 (T8-11): budget du fichier après modification").toEqual(
+      draft.budget,
+    );
+    expect(parsed).toEqual(draft);
     expect(summarizeWorkflowScale(parsed)).toMatchObject({ actionSteps: 27, parallelBranches: 4 });
     expect(flattenWorkflowSteps(parsed)[0]?.id).toBe("step_01_init_contexte_v2_copie");
 

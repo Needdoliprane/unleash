@@ -1211,6 +1211,71 @@ impl UnleashStore {
         Ok((item_results_ref, res?))
     }
 
+    /// Relit les références observées pour chaque élément déjà confirmé d’une boucle (`FIAB-1434`).
+    ///
+    /// # Errors
+    /// Propage une erreur de lecture du journal.
+    pub fn confirmed_item_refs(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        loop_id: &str,
+    ) -> Result<std::collections::BTreeMap<u64, String>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let mut query = conn.prepare(
+                "SELECT json_extract(payload_json,'$.item_index'),
+                        json_extract(payload_json,'$.item_results_ref')
+                 FROM events
+                 WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+                   AND event_type='ForEachItemCompleted' AND payload_state='full'
+                   AND json_extract(payload_json,'$.step_id')=?2
+                   AND json_extract(payload_json,'$.loop_id')=?3
+                   AND json_type(payload_json,'$.item_results_ref')='text'
+                 ORDER BY sequence ASC",
+            )?;
+            let rows = query.query_map(
+                params![run_id.to_string(), step_id.to_string(), loop_id],
+                |r| Ok((u64::from(r.get::<_, u32>(0)?), r.get::<_, String>(1)?)),
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Relit l'entrée `ForEachItemCompleted` par index (y compris `None` si l'item a été avancé
+    /// explicitement sans artefact `item_results_ref`, distingué d'un événement absent/élagué).
+    ///
+    /// # Errors
+    /// Propage une erreur de lecture du journal.
+    pub fn confirmed_item_ref_entries(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        loop_id: &str,
+    ) -> Result<std::collections::BTreeMap<u64, Option<String>>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let mut query = conn.prepare(
+                "SELECT json_extract(payload_json,'$.item_index'),
+                        json_extract(payload_json,'$.item_results_ref')
+                 FROM events
+                 WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+                   AND event_type='ForEachItemCompleted' AND payload_state='full'
+                   AND json_extract(payload_json,'$.step_id')=?2
+                   AND json_extract(payload_json,'$.loop_id')=?3
+                 ORDER BY sequence ASC",
+            )?;
+            let rows = query.query_map(
+                params![run_id.to_string(), step_id.to_string(), loop_id],
+                |r| {
+                    Ok((
+                        u64::from(r.get::<_, u32>(0)?),
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
     /// Publie la référence finale immuable `item_results_ref` d'une boucle `for_each` close
     /// (y compris pour une collection vide `[]`, `ASTRA-035`) et la rattache au curseur durable.
     ///

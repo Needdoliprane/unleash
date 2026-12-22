@@ -1083,11 +1083,11 @@ struct DurableReplayPort<'a> {
     committed_parallel_joins: BTreeMap<String, CommittedParallelJoin>,
     stopped_loops: Vec<StoppedForEachLoop>,
     body_results: Option<serde_json::Map<String, Value>>,
-    loop_ids: Vec<String>,
     loop_next_index: HashMap<String, u64>,
     loop_batch_start: HashMap<String, u64>,
     loop_data_revision_refs: HashMap<String, String>,
-    loop_last_results_ref: HashMap<String, String>,
+    loop_results_by_item: HashMap<String, BTreeMap<u64, Option<String>>>,
+    loop_expects_results_ref: HashSet<String>,
     project_id: ProjectId,
     reconciliation_inputs: Option<MechanicalAutomationInputs>,
     reconciliation_nodes: BTreeMap<String, ActionNode>,
@@ -1115,11 +1115,7 @@ impl<'a> DurableReplayPort<'a> {
         let mut node_timeouts = BTreeMap::new();
         let mut reconciliation_nodes = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
-        let mut loop_ids = Vec::new();
         for node in definition.body().walk() {
-            if matches!(node.kind(), NodeKind::ForEach(_)) {
-                loop_ids.push(node.id().as_str().to_owned());
-            }
             if let NodeKind::Action(action) = node.kind() {
                 if action.operation().id.as_str() == "demo.data.reconcile" {
                     reconciliation_nodes.insert(node.id().as_str().to_owned(), action.clone());
@@ -1141,7 +1137,8 @@ impl<'a> DurableReplayPort<'a> {
         let mut loop_next_index = HashMap::new();
         let mut loop_batch_start = HashMap::new();
         let mut loop_data_revision_refs = HashMap::new();
-        let mut loop_last_results_ref = HashMap::new();
+        let loop_results_by_item = HashMap::new();
+        let mut loop_expects_results_ref = HashSet::new();
         for c in &state.cursors {
             let _ =
                 loop_next_index.insert(c.loop_id.clone(), u64::try_from(c.next_index).unwrap_or(0));
@@ -1150,8 +1147,8 @@ impl<'a> DurableReplayPort<'a> {
             if let Some(ref rev_ref) = c.data_revision_ref {
                 let _ = loop_data_revision_refs.insert(c.loop_id.clone(), rev_ref.clone());
             }
-            if let Some(ref res_ref) = c.item_results_ref {
-                let _ = loop_last_results_ref.insert(c.loop_id.clone(), res_ref.clone());
+            if c.item_results_ref.is_some() {
+                let _ = loop_expects_results_ref.insert(c.loop_id.clone());
             }
         }
         let mut confirmed_keys = HashSet::new();
@@ -1182,11 +1179,11 @@ impl<'a> DurableReplayPort<'a> {
             committed_parallel_joins: state.committed_parallel_joins.clone(),
             stopped_loops: Vec::new(),
             body_results: None,
-            loop_ids,
             loop_next_index,
             loop_batch_start,
             loop_data_revision_refs,
-            loop_last_results_ref,
+            loop_results_by_item,
+            loop_expects_results_ref,
             project_id: state.project_id,
             reconciliation_inputs: state.automation.clone(),
             reconciliation_nodes,
@@ -1413,11 +1410,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         self.body_results = Some(map);
     }
 
-    fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
-        if self.loop_ids.iter().any(|id| id == node_id) {
-            let _ = self.visited_loops.insert(node_id.to_owned());
-        }
-    }
+    // FIAB-1433 : seule l’entrée de boucle fournit la clé exacte de son activation.
 
     fn on_for_each_loop_started(
         &mut self,
@@ -1637,7 +1630,38 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         if let Some(&cur_next) = self.loop_next_index.get(loop_activation_key)
             && idx_u64 < cur_next
         {
-            return Ok(self.loop_last_results_ref.get(loop_activation_key).cloned());
+            if !self.loop_results_by_item.contains_key(loop_activation_key) {
+                let loaded = self.runtime.store.confirmed_item_ref_entries(
+                    self.run_id,
+                    self.step_id,
+                    loop_activation_key,
+                );
+                let refs = self.check_interrupted_on_err(loaded)?;
+                let _ = self
+                    .loop_results_by_item
+                    .insert(loop_activation_key.to_owned(), refs);
+            }
+            let Some(entries) = self.loop_results_by_item.get(loop_activation_key) else {
+                return Err(AutomationError::ContractViolation {
+                    reason: format!(
+                        "Référence de résultat absente pour {loop_activation_key} à {idx_u64}"
+                    ),
+                });
+            };
+            return match entries.get(&idx_u64) {
+                Some(Some(item_ref)) => Ok(Some(item_ref.clone())),
+                Some(None)
+                    if !self.loop_expects_results_ref.contains(loop_activation_key)
+                        && !entries.values().any(Option::is_some) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(AutomationError::ContractViolation {
+                    reason: format!(
+                        "Référence de résultat absente pour {loop_activation_key} à {idx_u64}"
+                    ),
+                }),
+            };
         }
         let data_rev_ref = self
             .loop_data_revision_refs
@@ -1665,9 +1689,6 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 batch_results,
             );
         let (item_results_ref, cursor_opt) = self.check_interrupted_on_err(pub_res)?;
-        let _ = self
-            .loop_last_results_ref
-            .insert(loop_activation_key.to_owned(), item_results_ref.clone());
         if let Some(cursor) = cursor_opt {
             let _ = self
                 .loop_next_index
@@ -1715,6 +1736,32 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             let _ = self.confirmed_keys.insert(effect_key.to_owned());
             return Ok(());
         };
+        if self
+            .node_operations
+            .get(leaf_id)
+            .is_some_and(|id| id == "demo.data.observe")
+        {
+            let outputs = serde_json::json!({"mutation_count": 0});
+            let observed = self
+                .runtime
+                .store
+                .finish_mechanical_item_action_with_outputs(
+                    FinishMechanicalItemActionRequest {
+                        action_id,
+                        replay_worker_id: self.worker_id,
+                        lease_id: self.lease_id,
+                        fence: self.fence,
+                        outcome_state: "observed_success".to_owned(),
+                        advance_item: None,
+                    },
+                    outputs.clone(),
+                );
+            let cursor = self.handle_finish_action_result(action_id, observed)?;
+            let _ = self.ev_tx.blocking_send(cursor);
+            let _ = self.confirmed_keys.insert(effect_key.to_owned());
+            let _ = self.observed_outputs.insert(effect_key.to_owned(), outputs);
+            return Ok(());
+        }
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
         let cursor_res = self.runtime.store.finish_mechanical_after_batch_action(
             FinishMechanicalAfterBatchRequest {
@@ -2878,4 +2925,5 @@ mod tests {
     include!("replay_reconcile_tests.rs");
     include!("m241_r6_fiab1266_tests.rs");
     include!("m250_r7_replay_tests.rs");
+    include!("m265_r8_replay_tests.rs");
 }
