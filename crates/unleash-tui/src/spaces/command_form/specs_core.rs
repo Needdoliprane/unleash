@@ -2229,29 +2229,44 @@ fn spec_automation_versions(state: &TuiState, op: OperationName) -> Option<Comma
                 ],
             }
         }
-        OperationName::RepairAutomation => CommandSpec {
-            summary: "Ouvrir un nouveau brouillon de réparation séparée mandatée",
-            project_id: pid,
-            aggregate_id: fresh,
-            expected_revision: Revision::INITIAL,
-            requires_confirmation: true,
-            fields: vec![
-                txt(
-                    "source_automation_version_id",
-                    "Version source",
-                    "auto.reconcile.csv@1",
-                    false,
-                    "Version à réparer",
-                ),
-                txt(
-                    "reason",
-                    "Motif",
-                    "Réparation suite incident observé",
-                    true,
-                    "Justification",
-                ),
-            ],
-        },
+        OperationName::RepairAutomation => {
+            let selected_report_id = state
+                .spaces
+                .reports
+                .reports
+                .get(state.spaces.reports.selected)
+                .map_or("", |r| r.report_id.as_str());
+            CommandSpec {
+                summary: "Ouvrir un nouveau brouillon de réparation séparée mandatée",
+                project_id: pid,
+                aggregate_id: fresh,
+                expected_revision: Revision::INITIAL,
+                requires_confirmation: true,
+                fields: vec![
+                    txt(
+                        "source_automation_version_id",
+                        "Version source",
+                        "",
+                        true,
+                        "Version d'automatisation source obligatoire",
+                    ),
+                    txt(
+                        "source_report_id",
+                        "Rapport source",
+                        selected_report_id,
+                        false,
+                        "Rapport d'incident associé (optionnel)",
+                    ),
+                    txt(
+                        "reason",
+                        "Motif",
+                        "Réparation suite incident observé",
+                        true,
+                        "Justification",
+                    ),
+                ],
+            }
+        }
         _ => return None,
     })
 }

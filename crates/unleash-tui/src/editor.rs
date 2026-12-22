@@ -369,7 +369,20 @@ impl TuiEditor {
                         .fg(Color::Black)
                         .add_modifier(Modifier::BOLD)
                 };
-                let _display_w = before.width();
+                let available = usize::from(inner.width).saturating_sub(line_num.width());
+                let budget = available.saturating_sub(cursor_cell.width().max(1));
+                if before.width() > budget {
+                    let mut skip = 0;
+                    let mut width = before.width();
+                    for g in before.graphemes(true) {
+                        if width <= budget {
+                            break;
+                        }
+                        width = width.saturating_sub(g.width());
+                        skip += g.len();
+                    }
+                    before.drain(..skip);
+                }
                 lines.push(Line::from(vec![
                     Span::styled(line_num, num_style),
                     Span::raw(before),

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { civilDayIndex } from "../../utils/civilDay";
+
 const EXACT_DATE_FORMAT = new Intl.DateTimeFormat("fr-FR", {
   dateStyle: "medium",
   timeStyle: "medium",
@@ -33,7 +35,8 @@ export function formatRelativeTimeFr(value: string | number | Date, nowMs = Date
   if (diffMin < 60) return `il y a ${String(diffMin)} min`;
   const diffHours = Math.round(diffMin / 60);
   if (diffHours < 24) return `il y a ${String(diffHours)} h`;
-  const diffDays = Math.round(diffHours / 24);
+  const diffDays = civilDayIndex(nowMs) - civilDayIndex(date.getTime());
+  if (diffDays === 0) return "aujourd’hui";
   if (diffDays === 1) return "hier";
   if (diffDays === 2) return "avant-hier";
   if (diffDays < 30) return `il y a ${String(diffDays)} j`;

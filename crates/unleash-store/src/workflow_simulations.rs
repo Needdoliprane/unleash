@@ -2161,7 +2161,15 @@ pub(crate) fn cancel_run_children_tx(
          WHERE run_id = ?1 AND state IN ('queued', 'waiting_durable')",
         [&run_id_str],
     )?;
-    cancel_run_queued_invocations_tx(tx, cfg, daemon, now, run_id, project_id, reason)?;
+    close_unstarted_tasks_tx(
+        tx,
+        cfg,
+        daemon,
+        now,
+        run_id,
+        project_id,
+        (StepState::Cancelled, reason),
+    )?;
     tx.execute(
         "UPDATE step_instances SET state = 'cancelled', revision = revision + 1
          WHERE run_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')",
@@ -2175,16 +2183,24 @@ pub(crate) fn cancel_run_children_tx(
     Ok(())
 }
 
-fn cancel_run_queued_invocations_tx(
+/// Close work still waiting for its first admission, preserving any live attempt.
+pub(crate) fn close_unstarted_tasks_tx(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
     daemon: &crate::commands::DaemonStateRow,
     now: TimestampMs,
     run_id: RunId,
     project_id: ProjectId,
-    reason: &str,
+    (outcome, reason): (StepState, &str),
 ) -> Result<(), StoreError> {
     let run_id_str = run_id.to_string();
+    tx.execute(
+        "UPDATE tasks SET state = ?2, revision = revision + 1
+         WHERE run_id = ?1 AND state IN ('ready', 'queued')
+           AND NOT EXISTS (SELECT 1 FROM invocations i WHERE i.task_id = tasks.task_id
+             AND i.state IN ('admitted', 'running', 'checkpointing', 'reconciling'))",
+        params![run_id_str, outcome.to_string()],
+    )?;
     let invs: Vec<(String, i64)> = {
         let mut stmt = tx.prepare(
             "SELECT invocation_id, revision FROM invocations

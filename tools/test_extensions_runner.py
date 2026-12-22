@@ -48,6 +48,33 @@ test result: ok. 11 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; fin
         with self.assertRaises(ValueError):
             runner.select_suites("ext-does-not-exist")
 
+    def test_fiab_211_mixed_selection_reports_unknown_token(self) -> None:
+        """FIAB-211: mixed valid + unknown CSV filter must diagnose the unmatched token."""
+        with self.assertRaises(ValueError) as ctx:
+            runner.select_suites("ext-connectors-f013,ext-tui-paritx")
+        self.assertIn("ext-tui-paritx", str(ctx.exception))
+
+    def test_fiab_242_journey_profiles_reports_has_no_unused_imports(self) -> None:
+        """FIAB-242: qualification/probes/gui_v2/journey_profiles_reports.py has zero unused imports."""
+        import ast
+
+        target = ROOT / "qualification" / "probes" / "gui_v2" / "journey_profiles_reports.py"
+        tree = ast.parse(target.read_text(encoding="utf-8"))
+        imported: dict[str, int] = {}
+        used: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported[alias.asname or alias.name.split(".")[0]] = node.lineno
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        imported[alias.asname or alias.name] = node.lineno
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                used.add(node.id)
+        unused = sorted(name for name in imported if name not in used)
+        self.assertEqual(unused, [], f"unused imports in {target}: {unused}")
+
     def test_render_markdown_report_contains_totals_and_commands(self) -> None:
         res = [
             runner.SuiteRunResult(

@@ -1047,6 +1047,13 @@ impl UnleashStore {
                 lease_id,
                 fence,
             )?;
+            let (resolved_loop_id, cur_next) =
+                resolve_cursor_next_index_tx(tx, step_id, run_id, Some(&loop_owned))?
+                    .ok_or_else(|| invalid("curseur de publication absent"))?;
+            let next = u64::try_from(cur_next).map_err(|_| invalid("index du curseur négatif"))?;
+            if adv.item_index > next {
+                return Err(invalid("résultats reçus avant la confirmation des lignes précédentes"));
+            }
             let _ = tx_publish_owned_reference(
                 tx,
                 cfg.id_generator.as_ref(),
@@ -1054,12 +1061,7 @@ impl UnleashStore {
                 &staged.pub_req,
                 daemon.authority_generation,
             )?;
-            let Some((resolved_loop_id, cur_next)) =
-                resolve_cursor_next_index_tx(tx, step_id, run_id, Some(&loop_owned))?
-            else {
-                return Ok(None);
-            };
-            if u64::try_from(cur_next).unwrap_or(0) != adv.item_index {
+            if adv.item_index < next {
                 // Reprise idempotente sur un item déjà commité : ne pas régresser, mettre à jour
                 // la référence uniquement si elle était absente.
                 tx.execute(
@@ -1120,6 +1122,8 @@ impl UnleashStore {
         fence: Fence,
         all_entries: &[Value],
     ) -> Result<String, StoreError> {
+        let count = validated_final_item_count(all_entries, data_revision_ref)?;
+        let source = data_revision_ref.to_owned();
         let cfg = self.config().clone();
         let artifact_doc = json!({
             "schema_version": "unleash.for-each-item-results.v1",
@@ -1157,6 +1161,38 @@ impl UnleashStore {
                 lease_id,
                 fence,
             )?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT item_results_ref FROM for_each_cursors
+                 WHERE step_id=?1 AND loop_id=?2 AND run_id=?3 AND data_revision_ref=?4
+                   AND item_count=?5 AND next_index=item_count AND batch_start=item_count
+                   AND phase='body'",
+                    params![
+                        step_id.to_string(),
+                        &loop_owned,
+                        run_id.to_string(),
+                        source,
+                        count
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| invalid("curseur absent, incomplet ou résultats incohérents"))?;
+            if let Some(previous) = previous {
+                if previous == ref_for_tx {
+                    return tx_release_pin(tx, now, &staged.handle.pin_id);
+                }
+                // A batch result may be replaced by the final report, but a
+                // subsequent callback must never replace a committed final report.
+                let hash = previous
+                    .strip_prefix("obj:")
+                    .ok_or_else(|| invalid("référence de lot invalide"))?;
+                let bytes = read_verified_object_bytes_conn(tx, &cfg, hash.parse()?)?;
+                let doc: Value = serde_json::from_slice(&bytes)?;
+                if doc.get("final").and_then(Value::as_bool) == Some(true) {
+                    return Err(invalid("résultats finaux déjà publiés pour cette boucle"));
+                }
+            }
             let _ = tx_publish_owned_reference(
                 tx,
                 cfg.id_generator.as_ref(),
@@ -1917,6 +1953,23 @@ struct DueWorkflowTimerRow {
     project_id_str: String,
 }
 
+fn validated_final_item_count(
+    all_entries: &[Value],
+    data_revision_ref: &str,
+) -> Result<i64, StoreError> {
+    let count = i64::try_from(all_entries.len()).map_err(|_| invalid("trop de résultats"))?;
+    for (index, item) in all_entries.iter().enumerate() {
+        if item.get("item_index").and_then(Value::as_u64) != u64::try_from(index).ok()
+            || item.get("data_revision_ref").and_then(Value::as_str) != Some(data_revision_ref)
+        {
+            return Err(invalid(
+                "résultats finaux hors séquence ou de source différente",
+            ));
+        }
+    }
+    Ok(count)
+}
+
 fn require_live_replay(
     tx: &Transaction<'_>,
     run_id: RunId,
@@ -2082,6 +2135,15 @@ fn tx_expire_due_workflow_timers(
         }
 
         if activities_closed {
+            crate::workflow_simulations::close_unstarted_tasks_tx(
+                tx,
+                cfg,
+                &daemon,
+                now,
+                run_id,
+                project_id,
+                (unleash_domain::StepState::Failed, "DEADLINE_EXCEEDED"),
+            )?;
             tx.execute(
                 "UPDATE step_instances SET state = 'failed', revision = revision + 1
                  WHERE run_id = ?1 AND state IN ('queued','ready','running','waiting_evidence','awaiting_decision','blocked')",

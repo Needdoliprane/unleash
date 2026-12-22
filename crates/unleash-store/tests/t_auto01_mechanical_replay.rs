@@ -2322,3 +2322,233 @@ fn t_f005_cancel_checkpoint_closes_activation_after_pause_resume_and_preserves_u
         );
     }
 }
+
+fn run_with_items(count: usize) -> (tempfile::TempDir, UnleashStore, AdmissionCommit) {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, mut create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:workflow-fixture").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id":p,"scope_revision":1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds":86400,"max_step_activations":20,
+                "max_llm_calls":0,"max_output_tokens":0,"max_cost_microusd":0,
+                "max_agent_executions":0,"max_concurrent_action_executions":1
+            });
+            w["body"] = json!({
+                "id":"rows","kind":"for_each","items":{"source":"path","path":"/input/rows"},
+                "max_items":10,"batch_size":2,
+                "body":{"id":"observe","kind":"action",
+                  "operation":{"id":"demo.data.observe","version":1},
+                  "contract_profile":{"id":"demo.contract.observe","version":1},
+                  "scope_key":"implementation","inputs":{},"timeout_seconds":30,
+                  "max_attempts":1,"retry_policy":"never"}
+            });
+            w["completion"] =
+                json!({"success_when":{"op":"exists","path":"/results/rows/outputs"}});
+        },
+    );
+    let rows: Vec<_> = (0..count).map(|i| json!({"id":i})).collect();
+    create.payload.insert("inputs".into(), json!({"rows":rows}));
+    let pool = PoolId::from_u128(0xF019_0501);
+    let run = workflow_run::RUN;
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    f.store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(23, run.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    let worker = f
+        .store
+        .inspect_mechanical_replay_state(run)
+        .unwrap()
+        .worker
+        .replay_worker_id;
+    let commit = admit_replay(&f.store, pool, worker);
+    f.store
+        .start_mechanical_replay_worker(
+            worker,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+        )
+        .unwrap();
+    (dir, f.store, commit)
+}
+
+// REQ-WF-009 / T-F019-012. A delayed fragment must not replace the complete loop result.
+#[test]
+fn final_results_survive_duplicate_and_late_partial_publication() {
+    for count in [2, 0] {
+        let (dir, store, admission) = run_with_items(count);
+        let run = workflow_run::RUN;
+        let s = store.inspect_mechanical_replay_state(run).unwrap();
+        let lease = &admission.lease;
+        let worker = s.worker.replay_worker_id;
+        let cursor = s.cursor.unwrap();
+        let data = cursor.data_revision_ref.as_deref().unwrap();
+        assert_eq!(cursor.item_count, i64::try_from(count).unwrap());
+        let mut rows = Vec::new();
+        for i in 0..count {
+            rows.push(json!({"item_index":i,"data_revision_ref":data,"outputs":{"id":i}}));
+            let (_, event) = store
+                .publish_for_each_item_results_and_advance(
+                    run,
+                    s.step_id,
+                    "rows",
+                    data,
+                    worker,
+                    lease.lease_id,
+                    lease.fence,
+                    ItemCursorAdvance {
+                        item_index: i as u64,
+                        batch_size: 2,
+                        has_after_batch: false,
+                        item_results_ref: None,
+                    },
+                    0,
+                    &rows,
+                )
+                .unwrap();
+            assert!(event.is_some());
+        }
+        let publish = |items: &[serde_json::Value]| {
+            store.publish_for_each_final_item_results(
+                run,
+                s.step_id,
+                "rows",
+                data,
+                worker,
+                lease.lease_id,
+                lease.fence,
+                items,
+            )
+        };
+        let first = publish(&rows).unwrap();
+        let revision = store
+            .inspect_mechanical_replay_state(run)
+            .unwrap()
+            .cursor
+            .unwrap()
+            .revision;
+        assert_eq!(first, publish(&rows).unwrap());
+        let changed = count > 0 && {
+            let mut other = rows.clone();
+            other[0]["outputs"]["id"] = json!(999);
+            publish(&other).is_ok()
+        };
+        let lost = count > 0 && publish(&rows[..count - 1]).is_ok();
+        store
+            .complete_mechanical_replay_run(
+                run,
+                worker,
+                admission.reservation_id,
+                lease.lease_id,
+                lease.fence,
+            )
+            .unwrap();
+        store.shutdown().unwrap();
+        let reopened = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let view = reopened
+            .get_run_snapshot(run, s.project_id, None)
+            .unwrap()
+            .value;
+        assert_eq!(view.state, "succeeded");
+        let retained = &view.for_each_cursors[0];
+        let reference = retained.item_results_ref.as_deref().unwrap();
+        let page = reopened
+            .read_for_each_item_results_page(run, reference, 0, 10)
+            .unwrap();
+        assert_eq!(page.items, rows);
+        assert_eq!(reference, first);
+        assert_eq!(retained.revision, revision);
+        assert!(!lost && !changed);
+        reopened.shutdown().unwrap();
+    }
+}
+
+// T-F019-012 / REQ-WF-009. Arriving early is not a replay of a committed item.
+#[test]
+fn out_of_order_publication_must_not_advertise_uncommitted_items() {
+    let (_dir, store, admission) = run_with_items(2);
+    let run = workflow_run::RUN;
+    let s = store.inspect_mechanical_replay_state(run).unwrap();
+    let worker = s.worker.replay_worker_id;
+    let lease = &admission.lease;
+    let initial = s.cursor.unwrap();
+    let data = initial.data_revision_ref.as_deref().unwrap();
+    let entries = [
+        json!({"item_index":0,"data_revision_ref":data,"outputs":{"id":10}}),
+        json!({"item_index":1,"data_revision_ref":data,"outputs":{"id":20}}),
+    ];
+    let publish = |i: usize, items: &[serde_json::Value]| {
+        store.publish_for_each_item_results_and_advance(
+            run,
+            s.step_id,
+            "rows",
+            data,
+            worker,
+            lease.lease_id,
+            lease.fence,
+            ItemCursorAdvance {
+                item_index: i as u64,
+                batch_size: 2,
+                has_after_batch: false,
+                item_results_ref: None,
+            },
+            0,
+            items,
+        )
+    };
+    let early = publish(1, &entries);
+    let view = store
+        .get_run_snapshot(run, s.project_id, None)
+        .unwrap()
+        .value;
+    let cursor = &view.for_each_cursors[0];
+    let shown = cursor.item_results_ref.as_deref().map_or(0, |reference| {
+        store
+            .read_for_each_item_results_page(run, reference, 0, 10)
+            .unwrap()
+            .total_items
+    });
+    assert_eq!(cursor.next_index, 0);
+    assert_eq!(shown, 0);
+    assert!(matches!(early, Err(StoreError::InvalidArgument { .. })));
+    assert_eq!(cursor, &initial);
+
+    let (first, event) = publish(0, &entries[..1]).unwrap();
+    assert!(event.is_some());
+    let (same, duplicate) = publish(0, &entries[..1]).unwrap();
+    assert!(duplicate.is_none());
+    assert_eq!(same, first);
+    let (both, last) = publish(1, &entries).unwrap();
+    assert!(last.is_some());
+    let page = store
+        .read_for_each_item_results_page(run, &both, 0, 10)
+        .unwrap();
+    assert_eq!(page.items, entries);
+    assert_eq!(
+        store
+            .inspect_mechanical_replay_state(run)
+            .unwrap()
+            .cursor
+            .unwrap()
+            .next_index,
+        2
+    );
+    store.shutdown().unwrap();
+}

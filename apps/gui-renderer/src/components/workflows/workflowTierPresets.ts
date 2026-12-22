@@ -10,8 +10,17 @@ import {
 import {
   estimateStaticStepActivations,
   moveWorkflowNode,
+  remapWorkflowReferences,
+  suggestedActivations,
   type WorkflowDocument,
 } from "./visualWorkflowEditorModel";
+
+const WORKFLOW_COST_USD_FORMAT = new Intl.NumberFormat("fr-FR", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 6,
+});
 
 export type WorkflowTierId = "tier-1-debutant" | "tier-2-pro" | "tier-3-avance" | "tier-4-enfer-26";
 
@@ -645,20 +654,8 @@ export function summarizeWorkflowScale(doc: WorkflowDocument | null): WorkflowSc
   const choiceCount = flat.filter((s) => s.kind === "choice").length;
   const loopCount = flat.filter((s) => s.kind === "for_each" || s.kind === "repeat").length;
 
-  let parallelBranches = 0;
-  function countBranches(value: unknown) {
-    if (Array.isArray(value)) {
-      value.forEach(countBranches);
-      return;
-    }
-    const rec = asOptionalRecord(value);
-    if (!rec) return;
-    if (rec.kind === "parallel" && Array.isArray(rec.branches)) {
-      parallelBranches += rec.branches.length;
-    }
-    Object.values(rec).forEach(countBranches);
-  }
-  if (doc?.body) countBranches(doc.body);
+  // Every direct child of a parallel block contributes one branch, including nested groups.
+  const parallelBranches = flat.filter((step) => /\/branches\/\d+$/u.test(step.path)).length;
 
   const budget = asOptionalRecord(doc?.budget);
   const modelPolicy = readString(doc ?? {}, "model_policy", "forbidden");
@@ -666,7 +663,7 @@ export function summarizeWorkflowScale(doc: WorkflowDocument | null): WorkflowSc
   const maxOutputTokens = budget ? readNumber(budget, "max_output_tokens", 0) : 0;
   const maxDurationSeconds = budget ? readNumber(budget, "max_duration_seconds", 60) : 60;
   const maxCostMicroUsd = budget ? readNumber(budget, "max_cost_microusd", 0) : 0;
-  const costUsd = maxCostMicroUsd > 0 ? `$${(maxCostMicroUsd / 1_000_000).toFixed(2)}` : "$0.00";
+  const costUsd = WORKFLOW_COST_USD_FORMAT.format(Math.max(0, maxCostMicroUsd) / 1_000_000);
 
   const criticalSteps = flat.filter((s) => s.kind !== "sequence");
   const criticalPathLabels = criticalSteps.map((s) => s.label);
@@ -689,6 +686,17 @@ export function summarizeWorkflowScale(doc: WorkflowDocument | null): WorkflowSc
   };
 }
 
+// Follow only the workflow tree. Literal inputs may themselves contain kind, id and inputs.
+const workflowChildKeys = [
+  "steps",
+  "branches",
+  "cases",
+  "then",
+  "otherwise",
+  "body",
+  "after_batch",
+];
+
 function collectAllNodeIds(value: unknown, ids: Set<string>) {
   if (Array.isArray(value)) {
     value.forEach((item) => {
@@ -700,17 +708,21 @@ function collectAllNodeIds(value: unknown, ids: Set<string>) {
   if (!rec) return;
   const id = readOptionalString(rec, "id");
   if (id) ids.add(id);
-  Object.values(rec).forEach((child) => {
-    collectAllNodeIds(child, ids);
-  });
+  for (const key of workflowChildKeys) {
+    if (Object.hasOwn(rec, key)) collectAllNodeIds(rec[key], ids);
+  }
 }
 
 function makeUniqueCopyId(baseId: string, existingIds: Set<string>): string {
   const cleanBase = baseId.replace(/_copie(_\d+)?$/u, "");
-  let candidate = `${cleanBase}_copie`;
+  const copyId = (suffix: string) => {
+    const prefix = cleanBase.slice(0, Math.max(0, 128 - suffix.length)).replace(/[._-]+$/u, "");
+    return prefix ? `${prefix}${suffix}` : suffix.replace(/^_+/u, "");
+  };
+  let candidate = copyId("_copie");
   let counter = 2;
   while (existingIds.has(candidate)) {
-    candidate = `${cleanBase}_copie_${String(counter)}`;
+    candidate = copyId(`_copie_${String(counter)}`);
     counter += 1;
   }
   existingIds.add(candidate);
@@ -722,6 +734,8 @@ function cloneNodeWithUniqueIds(
   existingIds: Set<string>,
 ): WorkflowDocument {
   const cloned = JSON.parse(JSON.stringify(node)) as WorkflowDocument;
+  const copies = new Map<string, string>();
+  const branchParents = new Map<string, string>();
   function rewrite(val: unknown) {
     if (Array.isArray(val)) {
       val.forEach(rewrite);
@@ -734,7 +748,16 @@ function cloneNodeWithUniqueIds(
     // sinon la validation `ValidateWorkflowDraft` rejette la capacité inconnue en 403.
     if (typeof rec.kind === "string") {
       if (typeof rec.id === "string" && rec.id.length > 0) {
-        rec.id = makeUniqueCopyId(rec.id, existingIds);
+        const before = rec.id;
+        if (rec.kind === "parallel" && Array.isArray(rec.branches)) {
+          for (const child of rec.branches as unknown[]) {
+            const branchId = readOptionalString(asOptionalRecord(child) ?? {}, "id");
+            if (branchId) branchParents.set(branchId, before);
+          }
+        }
+        const after = makeUniqueCopyId(before, existingIds);
+        copies.set(before, after);
+        rec.id = after;
       }
       const inputs = asOptionalRecord(rec.inputs);
       if (inputs) {
@@ -752,10 +775,12 @@ function cloneNodeWithUniqueIds(
         }
       }
     }
-    Object.values(rec).forEach(rewrite);
+    for (const key of workflowChildKeys) {
+      if (Object.hasOwn(rec, key)) rewrite(rec[key]);
+    }
   }
   rewrite(cloned);
-  return cloned;
+  return remapWorkflowReferences(cloned, copies, branchParents) as WorkflowDocument;
 }
 
 function pointerParts(path: string): string[] {
@@ -842,7 +867,11 @@ export function duplicateWorkflowStepAtPath(
       ...updatedDoc,
       budget: {
         ...budget,
-        max_step_activations: Math.max(prevActivations, flatCount * 4, staticBound + 8),
+        max_step_activations: Math.max(
+          prevActivations,
+          flatCount * 4,
+          suggestedActivations(staticBound),
+        ),
       },
     };
   }

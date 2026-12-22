@@ -1947,7 +1947,9 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             let (summary, batch_entries) = self.execute_for_each_batch(&ctx, chunk, meta_chunk)?;
             all_loop_results.extend(batch_entries);
             loop_completed += chunk.len();
-            if is_top_level || !self.is_root_for_each {
+            // Count the same collection as total_items and total_completed,
+            // even when a sequence or choice wraps the outer loop.
+            if is_top_level {
                 self.batches.push(summary);
             }
         }
@@ -2604,6 +2606,7 @@ pub fn execute_reconcile_csv<P: ModelCallPort>(
     }
 
     let compare_columns = resolve_compare_columns(config, &left_rev, &right_rev)?;
+    let amount_columns = unique_columns(&config.amount_columns);
     let (left_map, left_dups) = index_rows_by_key(&left_rev, &config.join_key);
     let (right_map, right_dups) = index_rows_by_key(&right_rev, &config.join_key);
 
@@ -2648,17 +2651,17 @@ pub fn execute_reconcile_csv<P: ModelCallPort>(
     let mut mismatch_count = 0_usize;
 
     for key in all_keys {
-        if left_dups.contains_key(key) || right_dups.contains_key(key) {
-            continue;
-        }
         match (left_map.get(key), right_map.get(key)) {
+            (Some(_), Some(_)) if left_dups.contains_key(key) || right_dups.contains_key(key) => {
+                // Both exports contain this key, but there is no unique pairing.
+            }
             (Some(left_row), Some(right_row)) => {
                 let row_mismatches = compare_matched_rows(
                     key,
                     left_row,
                     right_row,
                     &compare_columns,
-                    &config.amount_columns,
+                    &amount_columns,
                 )?;
                 if row_mismatches.is_empty() {
                     matched_count += 1;
@@ -2687,7 +2690,7 @@ pub fn execute_reconcile_csv<P: ModelCallPort>(
         }
     }
 
-    let amount_totals = compute_amount_totals(&config.amount_columns, &left_rev, &right_rev)?;
+    let amount_totals = compute_amount_totals(&amount_columns, &left_rev, &right_rev)?;
     let summary = ReconciliationSummary {
         left_row_count: left_rev.rows.len(),
         right_row_count: right_rev.rows.len(),
@@ -2706,7 +2709,7 @@ pub fn execute_reconcile_csv<P: ModelCallPort>(
         right_source_digest: right_rev.normalized_digest,
         join_key: &config.join_key,
         compare_columns: &compare_columns,
-        amount_columns: &config.amount_columns,
+        amount_columns: &amount_columns,
         duplicate_policy: config.duplicate_policy,
         summary: &summary,
         discrepancies: &discrepancies,
@@ -2719,7 +2722,7 @@ pub fn execute_reconcile_csv<P: ModelCallPort>(
         right_source_digest: right_rev.normalized_digest,
         join_key: config.join_key.clone(),
         compare_columns,
-        amount_columns: config.amount_columns.clone(),
+        amount_columns,
         duplicate_policy: config.duplicate_policy,
         summary,
         discrepancies,
@@ -2783,6 +2786,17 @@ fn build_reconcile_schema(config: &ReconcileCsvConfig) -> CsvSchema {
     }
 }
 
+// A user can select the same column repeatedly. Keep its first position for
+// comparisons, totals and the report, as the import schema already does.
+fn unique_columns(columns: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    columns
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
+}
+
 fn resolve_compare_columns(
     config: &ReconcileCsvConfig,
     left: &AutomationDataRevision,
@@ -2796,7 +2810,7 @@ fn resolve_compare_columns(
         }
     }
     if !config.compare_columns.is_empty() || !config.amount_columns.is_empty() {
-        return Ok(config.compare_columns.clone());
+        return Ok(unique_columns(&config.compare_columns));
     }
     let right_set: BTreeSet<&str> = right.headers.iter().map(String::as_str).collect();
     let common: Vec<String> = left
@@ -2825,17 +2839,19 @@ fn index_rows_by_key<'a>(
         let key = row.raw_cells.get(join_key).cloned().unwrap_or_default();
         positions.entry(key).or_default().push(row);
     }
-    let mut unique_rows = BTreeMap::new();
+    let mut representatives = BTreeMap::new();
     let mut duplicates = BTreeMap::new();
     for (key, group) in positions {
         if group.len() > 1 {
             let indices = group.iter().map(|r| r.row_index).collect();
-            let _ = duplicates.insert(key, indices);
-        } else if let Some(row) = group.into_iter().next() {
-            let _ = unique_rows.insert(key, row);
+            let _ = duplicates.insert(key.clone(), indices);
+        }
+        // Keep the first occurrence as provenance for a missing-key detail.
+        if let Some(row) = group.into_iter().next() {
+            let _ = representatives.insert(key, row);
         }
     }
-    (unique_rows, duplicates)
+    (representatives, duplicates)
 }
 
 fn compare_matched_rows(

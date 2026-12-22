@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Suspense, useContext, useEffect, useId, useRef, useState } from "react";
+import { Suspense, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { Sparkles } from "lucide-react";
 import { Skeleton } from "../components/Skeleton";
@@ -62,8 +62,12 @@ export function WorkflowsSpace({
   const [createdDraft, setCreatedDraft] = useState<{
     id: string;
     source: string;
+    projectId: string;
     nonce: number;
   } | null>(null);
+  const handleCreatedDraftConsumed = useCallback((nonce: number) => {
+    setCreatedDraft((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
   const handledWizardReq = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (intentRequest) setSubView("drafts");
@@ -155,8 +159,8 @@ export function WorkflowsSpace({
         }}
         transport={transport}
         initialProjectId={selectedProjectId}
-        onCreated={(id, source) => {
-          setCreatedDraft({ id, source, nonce: Date.now() });
+        onCreated={(id, source, projectId) => {
+          setCreatedDraft({ id, source, projectId, nonce: Date.now() });
           setSubView("drafts");
           setAttempt((n) => n + 1);
           onMutation?.();
@@ -201,7 +205,9 @@ export function WorkflowsSpace({
           {...(initialIntent !== undefined ? { initialIntent } : {})}
           {...(intentRequest !== undefined ? { intentRequest } : {})}
           {...(sourceRef !== undefined ? { sourceRef } : {})}
-          {...(createdDraft !== null ? { createdDraft } : {})}
+          {...(createdDraft && createdDraft.projectId === selectedProjectId
+            ? { createdDraft, onCreatedDraftConsumed: handleCreatedDraftConsumed }
+            : {})}
           key={selectedProjectId ?? "none"}
           transport={transport}
           projectId={selectedProjectId}

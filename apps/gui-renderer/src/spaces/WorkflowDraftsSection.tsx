@@ -14,11 +14,15 @@ import {
 } from "../utils/markdownExport";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
-import { decodeWorkflowActionCatalogue } from "../components/workflows/visualWorkflowEditorModel";
+import {
+  decodeWorkflowActionCatalogue,
+  workflowNodeAt,
+} from "../components/workflows/visualWorkflowEditorModel";
 import { WorkflowScaleWorkbench } from "../components/workflows/WorkflowScaleWorkbench";
 import { WorkflowTierGallery } from "../components/workflows/WorkflowTierGallery";
 import {
   buildWorkflowTierSource,
+  flattenWorkflowSteps,
   type WorkflowTierPresetSpec,
 } from "../components/workflows/workflowTierPresets";
 import {
@@ -228,6 +232,7 @@ export function WorkflowDraftsSection({
   intentRequest,
   sourceRef,
   createdDraft,
+  onCreatedDraftConsumed,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
@@ -237,6 +242,7 @@ export function WorkflowDraftsSection({
   intentRequest?: number;
   sourceRef?: string;
   createdDraft?: { readonly id: string; readonly source: string; readonly nonce: number };
+  onCreatedDraftConsumed?: (nonce: number) => void;
 }) {
   const navigationTarget = useContext(NavigationTargetContext);
   const library = useRef<HTMLElement>(null);
@@ -612,6 +618,16 @@ export function WorkflowDraftsSection({
   );
 
   const updateSource = (source: string) => {
+    const parsed = parseWorkflowSource(source);
+    if (
+      parsed &&
+      typeof parsed.workflow_id === "string" &&
+      parsed.workflow_id.length > 0 &&
+      parsed.workflow_id !== definition?.workflow_id
+    ) {
+      setWorkflowId(parsed.workflow_id);
+      setExpectedPrevVersion(Math.max(0, readNumber(parsed, "version", 1) - 1));
+    }
     setDraftSource(source);
     setDirty(true);
     clearValidation();
@@ -633,8 +649,9 @@ export function WorkflowDraftsSection({
       clearValidation();
       setStage("graph");
       setAttempt((n) => n + 1);
+      onCreatedDraftConsumed?.(createdDraft.nonce);
     }
-  }, [createdDraft]);
+  }, [createdDraft, onCreatedDraftConsumed]);
 
   function activateDraftSource(
     nextSource: string,
@@ -645,8 +662,11 @@ export function WorkflowDraftsSection({
     const publishedVersion = workflowRows
       .filter((row) => row.id === nextWorkflowId)
       .reduce((max, row) => Math.max(max, row.version), 0);
+    const catalogKnown =
+      workflowsRead.state === "ready" ||
+      (workflowsRead.state === "loading" && workflowsRead.previousData !== undefined);
     const effectiveSource =
-      parsed && publishedVersion > 0 && readNumber(parsed, "version", 1) !== publishedVersion + 1
+      parsed && catalogKnown && readNumber(parsed, "version", 1) !== publishedVersion + 1
         ? JSON.stringify({ ...parsed, version: publishedVersion + 1 }, null, 2)
         : nextSource;
     const freshDraftId = newUuid();
@@ -748,16 +768,12 @@ export function WorkflowDraftsSection({
     const title = readString(definition ?? {}, "name", workflowLabel(workflowId));
     const description = readOptionalString(definition ?? {}, "description");
     const policy = readOptionalString(definition ?? {}, "model_policy");
-    const body = asOptionalRecord(definition?.body);
-    const steps: { id: string; label: string; kind: string; detail?: string | null }[] = [];
-    if (body) {
-      steps.push({
-        id: readString(body, "id", "root"),
-        label: readString(body, "label", readString(body, "id", "Étape principale")),
-        kind: readString(body, "kind", "action"),
-        detail: readOptionalString(body, "message"),
-      });
-    }
+    const steps = flattenWorkflowSteps(definition).map(({ id, label, kind, summary }) => ({
+      id,
+      label,
+      kind,
+      detail: summary,
+    }));
     const md = buildWorkflowMarkdown({
       name: title,
       description,
@@ -780,26 +796,13 @@ export function WorkflowDraftsSection({
           ...definition,
           workflow_id: `wf.${slug}`,
           name: copyName,
+          version: 1,
         },
         null,
         2,
       );
     }
-    const cloneId = newUuid();
-    latestDraftIdRef.current = cloneId;
-    latestRevisionRef.current = 0;
-    setDraftId(cloneId);
-    setDraftSource(nextSource);
-    setDraftRevision(0);
-    setDirty(false);
-    setSelectedEditorPath(null);
-    clearValidation();
-    void cmd.submit("CreateWorkflowDraft", {
-      projectId: activeProject,
-      aggregateId: cloneId,
-      expectedRevision: 0,
-      payload: { source: { kind: "text", text: nextSource } },
-    });
+    activateDraftSource(nextSource);
   }
 
   const currentModelPolicy = readOptionalString(definition ?? {}, "model_policy") ?? "forbidden";
@@ -1036,6 +1039,14 @@ export function WorkflowDraftsSection({
               definition={definition}
               sourceText={draftSource}
               onUpdateDocument={(nextDoc) => {
+                // Inserting or moving a sibling can change the selected node's JSON pointer.
+                if (selectedEditorPath && selectedEditorPath !== "/body") {
+                  const selectedId = workflowNodeAt(definition, selectedEditorPath)?.id;
+                  const matches = flattenWorkflowSteps(nextDoc).filter(
+                    (step) => step.id === selectedId,
+                  );
+                  setSelectedEditorPath(matches.length === 1 ? (matches[0]?.path ?? null) : null);
+                }
                 updateSource(JSON.stringify(nextDoc, null, 2));
               }}
               onCloneWorkflow={duplicateCurrentDraft}
