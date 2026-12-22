@@ -15,8 +15,8 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use unleash_domain::{
-    ActionId, DaemonMode, Fence, GuardTruth, LeaseId, ProjectId, ReplayWorkerId, RunId,
-    Sha256Digest, StepId, StreamId, WaitReason,
+    ActionId, CommittedParallelJoin, DaemonMode, Fence, GuardTruth, LeaseId, ProjectId,
+    ReplayWorkerId, RunId, Sha256Digest, StepId, StoppedForEachLoop, StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;
@@ -30,9 +30,9 @@ use unleash_harness::engine::automation::{
 };
 use unleash_protocol::EventCursor;
 use unleash_store::{
-    BeginMechanicalActionOutcome, BeginMechanicalActionRequest, FinishMechanicalAfterBatchRequest,
-    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalAutomationInputs,
-    MechanicalReplayState, NeutralizeAdmittedReplayBeforeStartRequest,
+    BeginMechanicalActionOutcome, BeginMechanicalActionRequest, CompleteMechanicalReplayOptions,
+    FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
+    MechanicalAutomationInputs, MechanicalReplayState, NeutralizeAdmittedReplayBeforeStartRequest,
     PauseAdmittedReplayBeforeStartRequest, StoreError, SuspendReplayForEvidenceRequest,
     UnleashStore,
 };
@@ -781,15 +781,22 @@ async fn execute_replay_body(
             done,
             detail,
             visited_loops,
+            stopped_loops,
+            body_results,
         } => {
             complete_run_and_notify(
                 runtime,
                 run_id,
                 worker_id,
                 &active,
-                done,
-                detail,
-                visited_loops,
+                CompleteMechanicalReplayOptions {
+                    done,
+                    detail,
+                    skipped_loop: false,
+                    visited_loops: Some(visited_loops),
+                    stopped_loops,
+                    body_results,
+                },
             )
             .await;
         }
@@ -834,6 +841,8 @@ enum BlockingReplayOutcome {
     Expired(EventCursor),
     Completed {
         visited_loops: Vec<String>,
+        stopped_loops: Vec<StoppedForEachLoop>,
+        body_results: Option<serde_json::Map<String, Value>>,
         done: GuardTruth,
         detail: Option<String>,
     },
@@ -947,9 +956,13 @@ fn map_replay_outcome(
         return BlockingReplayOutcome::Expired(cursor);
     }
     let visited_loops: Vec<String> = port.visited_loops.iter().cloned().collect();
+    let stopped_loops = port.stopped_loops.clone();
+    let body_results = port.body_results.clone();
     match result {
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
             visited_loops,
+            stopped_loops,
+            body_results,
             done: GuardTruth::True,
             detail: None,
         },
@@ -975,11 +988,15 @@ fn map_replay_outcome(
         },
         Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
             visited_loops,
+            stopped_loops,
+            body_results,
             done: GuardTruth::False,
             detail: Some(reason),
         },
         Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
             visited_loops,
+            stopped_loops,
+            body_results,
             done: GuardTruth::Unknown,
             detail: Some(reason),
         },
@@ -1063,6 +1080,9 @@ struct DurableReplayPort<'a> {
     lease_id: LeaseId,
     fence: Fence,
     visited_loops: BTreeSet<String>,
+    committed_parallel_joins: BTreeMap<String, CommittedParallelJoin>,
+    stopped_loops: Vec<StoppedForEachLoop>,
+    body_results: Option<serde_json::Map<String, Value>>,
     loop_ids: Vec<String>,
     loop_next_index: HashMap<String, u64>,
     loop_batch_start: HashMap<String, u64>,
@@ -1159,6 +1179,9 @@ impl<'a> DurableReplayPort<'a> {
             lease_id: active.lease_id,
             fence: active.fence,
             visited_loops: BTreeSet::new(),
+            committed_parallel_joins: state.committed_parallel_joins.clone(),
+            stopped_loops: Vec::new(),
+            body_results: None,
             loop_ids,
             loop_next_index,
             loop_batch_start,
@@ -1320,6 +1343,74 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         );
         self.check_interrupted_on_err(res)?;
         Ok(())
+    }
+
+    fn committed_parallel_join(
+        &mut self,
+        join_activation_key: &str,
+    ) -> Option<CommittedParallelJoin> {
+        let decision = self
+            .committed_parallel_joins
+            .get(join_activation_key)?
+            .clone();
+        for loop_id in &decision.visited_loops {
+            let _ = self.visited_loops.insert(loop_id.clone());
+        }
+        for stopped in &decision.stopped_loops {
+            if !self
+                .stopped_loops
+                .iter()
+                .any(|existing| existing.loop_id == stopped.loop_id)
+            {
+                self.stopped_loops.push(stopped.clone());
+            }
+        }
+        Some(decision)
+    }
+
+    fn on_parallel_join_committed(
+        &mut self,
+        decision: &CommittedParallelJoin,
+    ) -> Result<(), AutomationError> {
+        let res = self
+            .runtime
+            .store
+            .record_mechanical_parallel_join_committed(
+                self.run_id,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                decision,
+            );
+        let _ = self.check_interrupted_on_err(res)?;
+        let _ = self
+            .committed_parallel_joins
+            .insert(decision.join_activation_key.clone(), decision.clone());
+        Ok(())
+    }
+
+    fn on_parallel_losing_branch_loops_stopped(
+        &mut self,
+        stopped: &[StoppedForEachLoop],
+    ) -> Result<(), AutomationError> {
+        for entry in stopped {
+            if !self
+                .stopped_loops
+                .iter()
+                .any(|existing| existing.loop_id == entry.loop_id)
+            {
+                self.stopped_loops.push(entry.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn on_body_closed_results(&mut self, results: &BTreeMap<String, Value>) {
+        let mut map = serde_json::Map::with_capacity(results.len());
+        for (k, v) in results {
+            let _ = map.insert(k.clone(), v.clone());
+        }
+        self.body_results = Some(map);
     }
 
     fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
@@ -1715,25 +1806,15 @@ async fn complete_run_and_notify(
     run_id: RunId,
     worker_id: ReplayWorkerId,
     active: &unleash_store::ActiveMechanicalReservation,
-    done: GuardTruth,
-    detail: Option<String>,
-    visited_loops: Vec<String>,
+    options: CompleteMechanicalReplayOptions,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
     let lease_id = active.lease_id;
     let fence = active.fence;
     let res = tokio::task::spawn_blocking(move || {
-        store.complete_mechanical_replay_run_with_visited_loops(
-            run_id,
-            worker_id,
-            res_id,
-            lease_id,
-            fence,
-            done,
-            detail.as_deref(),
-            false,
-            Some(&visited_loops),
+        store.complete_mechanical_replay_run_with_options(
+            run_id, worker_id, res_id, lease_id, fence, options,
         )
     })
     .await;
@@ -2796,4 +2877,5 @@ mod tests {
     }
     include!("replay_reconcile_tests.rs");
     include!("m241_r6_fiab1266_tests.rs");
+    include!("m250_r7_replay_tests.rs");
 }

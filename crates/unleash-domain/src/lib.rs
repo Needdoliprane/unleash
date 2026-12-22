@@ -23,6 +23,7 @@ pub mod ids;
 pub mod ports;
 pub mod skill;
 pub mod states;
+pub mod workflow_guard;
 
 pub use errors::{DomainTransitionError, FenceError, IdValidationError};
 pub use fences::{
@@ -39,3 +40,4 @@ pub use ids::{
 };
 pub use ports::{ClockPort, IdGeneratorPort};
 pub use states::*;
+pub use workflow_guard::{CommittedParallelJoin, StoppedForEachLoop, evaluate_workflow_guard_json};
