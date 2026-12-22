@@ -2160,7 +2160,8 @@ fn tx_request_interruption(
         req.authority_generation,
         command_digest,
     )? {
-        let (observed_state, rev) = read_interruption_target_conn(tx, req.target)?;
+        let rev = receipt.new_revision;
+        let observed_state = read_interruption_observation(tx, &receipt)?;
         return Ok(RequestInterruptionResult {
             receipt,
             target: req.target,
@@ -2289,31 +2290,30 @@ fn tx_request_interruption(
     })
 }
 
-fn read_interruption_target_conn(
+fn read_interruption_observation(
     conn: &Connection,
-    target: InterruptionTarget,
-) -> Result<(String, Revision), StoreError> {
-    match target {
-        InterruptionTarget::Invocation(inv_id) => {
-            let row: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT state, revision FROM invocations WHERE invocation_id = ?1",
-                    [inv_id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((state, rev)) = row else {
-                return Err(StoreError::NotFound(format!(
-                    "invocation {inv_id} introuvable"
-                )));
-            };
-            Ok((state, Revision::new(u64::try_from(rev).unwrap_or(0))))
-        }
-        InterruptionTarget::Mission(mission_id) => {
-            let mission = read_mission_conn(conn, mission_id)?;
-            Ok((mission.state, mission.revision))
-        }
-    }
+    receipt: &CommandReceipt,
+) -> Result<String, StoreError> {
+    let seq = i64::try_from(receipt.event_cursor.sequence.as_u64())
+        .map_err(|_| StoreError::InvariantViolation("séquence hors limites".to_owned()))?;
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.observed_state') FROM events
+             WHERE stream_id=?1 AND sequence=?2 AND command_id=?3
+               AND aggregate_id=?4 AND event_type='InterruptionRequested'
+               AND payload_state='full' AND json_type(payload_json,'$.observed_state')='text'",
+            params![
+                receipt.event_cursor.stream_id.to_string(),
+                seq,
+                receipt.command_id.to_string(),
+                receipt.aggregate_id.to_string(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    state.ok_or_else(|| {
+        StoreError::EvidenceUnavailable("observation d’interruption absente".to_owned())
+    })
 }
 
 fn read_conversation_conn(

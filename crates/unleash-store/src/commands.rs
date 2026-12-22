@@ -1587,9 +1587,32 @@ pub(crate) fn tx_commit_command(
         ),
         _ => None,
     };
+    let mission_transition_pending_stop = matches!(
+        req.mutation,
+        CommandMutation::TransitionMission {
+            target_state: MissionState::Paused | MissionState::Cancelled,
+            ..
+        }
+    ) && (generated_events.iter().any(|ev| {
+        ev.aggregate_type == AggregateKind::WorkflowRun
+            && matches!(ev.event_type.as_str(), "RunCancelRequested" | "RunBlocked")
+    }) || matches!(
+        req.mutation,
+        CommandMutation::TransitionMission {
+            mission_id,
+            target_state: MissionState::Cancelled,
+        } if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE mission_id = ?1 AND state = 'cancelling')",
+                [mission_id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(StoreError::from_rusqlite)?
+    ));
     let effective_receipt_state = if purge_id.is_some()
         || reserved_backup.is_some()
         || prepared_probe.is_some()
+        || mission_transition_pending_stop
         || matches!(req.mutation, CommandMutation::SetProviderProfile { .. })
         || matches!(
             req.mutation,
@@ -1723,6 +1746,19 @@ pub(crate) fn tx_commit_command(
     } else {
         None
     };
+    let mission_transition_result = if let CommandMutation::TransitionMission {
+        mission_id,
+        target_state,
+    } = &req.mutation
+    {
+        if mission_transition_pending_stop {
+            Some(format!("mission:{mission_id}:pending_stop"))
+        } else {
+            Some(format!("mission:{mission_id}:{target_state}"))
+        }
+    } else {
+        None
+    };
     let receipt = CommandReceipt {
         receipt_id,
         command_id: req.envelope.command_id,
@@ -1744,6 +1780,7 @@ pub(crate) fn tx_commit_command(
             .or(model_policy_result)
             .or(workspace_result)
             .or(release_result)
+            .or(mission_transition_result)
             .or_else(|| {
                 if matches!(req.mutation, CommandMutation::SetProviderProfile { .. }) {
                     Some(format!(
@@ -2519,6 +2556,14 @@ fn apply_command_mutation(
                 rusqlite::params![target_state.to_string(), next_rev, mission_id.to_string()],
             )
             .map_err(StoreError::from_rusqlite)?;
+            let _ = crate::workflow_simulations::propagate_mission_transition_to_runs_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                *mission_id,
+                *target_state,
+                generated_events,
+            )?;
             Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
         }
         CommandMutation::CreateWorkflowRun {

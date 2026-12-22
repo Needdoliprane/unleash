@@ -32,10 +32,11 @@ function summary(reportId: string, createdAt: number) {
   };
 }
 
-function snapshot({ payload }: GuiQueryInput) {
+function snapshot({ payload }: GuiQueryInput, missing: string[] = []) {
   const second = payload.report_id === RIGHT;
   return reply({
     ...summary(second ? RIGHT : LEFT, second ? 1796423813437 : 1796423798535),
+    status: missing.length ? "partial" : "complete",
     subject_kind: "project",
     subject_id: PROJECT,
     project_id: PROJECT,
@@ -53,18 +54,35 @@ function snapshot({ payload }: GuiQueryInput) {
       evidence: { status: "complete", observations_count: 0 },
     },
     rows: [{ key: "000001d1-01ff-4a6b-8000-000000000022", verdict: "observed_success" }],
-    missing_sources: [],
+    missing_sources: missing,
     content_hash: second ? AFTER_DIGEST : BEFORE_DIGEST,
   });
 }
 
-function transport(withComparison: boolean, leftIsMarkdown = false) {
+function transport(withComparison: boolean, leftIsMarkdown = false, missing: string[] = []) {
   return new FixtureTransport({
+    commands: {
+      ExportReport: ({ command_id, aggregate_id }) => ({
+        receipt_id: STREAM,
+        command_id,
+        aggregate_id,
+        state: "completed",
+        new_revision: 1,
+        result_ref: null,
+        operation_id: null,
+        accepted_at: "2026-12-04T20:00:00Z",
+        event_cursor: { stream_id: STREAM, sequence: 24 },
+      }),
+    },
     queries: {
       ListProjects: reply([{ project_id: PROJECT, name: "Atlas" }]),
       ListReports: reply({
         items: [
-          { ...summary(LEFT, 1796423798535), format: leftIsMarkdown ? "markdown" : "json" },
+          {
+            ...summary(LEFT, 1796423798535),
+            status: missing.length ? "partial" : "complete",
+            format: leftIsMarkdown ? "markdown" : "json",
+          },
           ...(withComparison ? [summary(RIGHT, 1796423813437)] : []),
         ],
       }),
@@ -79,7 +97,7 @@ function transport(withComparison: boolean, leftIsMarkdown = false) {
               rows: [],
               missing_sources: [],
             })
-          : snapshot(request),
+          : snapshot(request, request.payload.report_id === LEFT ? missing : []),
       CompareReports: ({ payload }) => {
         const markdownFirst = payload.left_report_id === LEFT;
         const status = leftIsMarkdown ? (markdownFirst ? "added" : "removed") : "modified";
@@ -117,6 +135,12 @@ describe("Rapports projetés par le daemon", () => {
     expect(first).not.toBe(second);
     expect(first).toMatch(/^#000000000004 · Rapport · /);
     expect(second).toMatch(/^#00000000000d · Rapport · /);
+    const date = new Date(shared.capturedAt).toLocaleString("fr-FR", {
+      dateStyle: "medium",
+      timeStyle: "medium",
+    });
+    expect(first, "FIAB-1552 (T9-19): instant du rapport dans la sélection").toContain(date);
+    expect(second).toContain(date);
   });
   it("ouvre le rapport ciblé par une activité puis conserve le choix manuel", async () => {
     const user = userEvent.setup();
@@ -131,10 +155,39 @@ describe("Rapports projetés par le daemon", () => {
     await screen.findByRole("region", { name: "Résultat" });
     expect(fixture.queries("GetReportSnapshot").at(-1)?.request.payload.report_id).toBe(RIGHT);
     const reports = screen.getByRole("region", { name: "Rapports disponibles" });
+    const selected = () =>
+      within(reports)
+        .getAllByRole("button", { name: /Rapport du projet Atlas/ })
+        .map((row) => row.getAttribute("aria-pressed"));
+    expect(selected(), "FIAB-1550 (T9-17): rapport ciblé depuis l’activité").toEqual([
+      "false",
+      "true",
+    ]);
     const first = within(reports).getAllByRole("button", { name: /Rapport du projet Atlas/ })[0];
     if (!first) throw new Error("Rapport absent");
     await user.click(first);
     expect(fixture.queries("GetReportSnapshot").at(-1)?.request.payload.report_id).toBe(LEFT);
+    expect(selected(), "FIAB-1550 (T9-17): rapport sélectionné manuellement").toEqual([
+      "true",
+      "false",
+    ]);
+    const actions = screen.getByRole("region", { name: "Actions pour le rapport sélectionné" });
+    await user.selectOptions(within(actions).getByLabelText("Format d’export"), "json");
+    await user.click(within(actions).getByRole("button", { name: "Exporter" }));
+    const sent = fixture.commands("ExportReport");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.request, "FIAB-1549 (T9-16): format choisi et rapport courant").toMatchObject({
+      aggregate_id: LEFT,
+      payload: { format: "json" },
+    });
+  });
+  it("décrit les deux sources manquantes du rapport partiel (FIAB-1551)", async () => {
+    render(<ReportsSpace transport={transport(false, false, ["observations", "livrables"])} />);
+    await screen.findByTestId("markdown-ast-report");
+    expect(
+      screen.queryByText(/sources? indisponibles? pour ce rapport/i)?.textContent,
+      "FIAB-1551 (T9-18): nombre de sources absentes du relevé",
+    ).toBe("2 sources indisponibles pour ce rapport.");
   });
   it("affiche les mesures d’un rapport scellé et traduit ses verdicts", async () => {
     render(<ReportsSpace transport={transport(false)} />);

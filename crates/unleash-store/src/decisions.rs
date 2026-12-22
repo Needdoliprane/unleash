@@ -4087,7 +4087,7 @@ fn close_decision_chain_for_subject_tx(
             });
         }
         resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
-        emitted_cursors.extend(cancel_waiting_owner_invocations_for_closed_chain_tx(
+        emitted_cursors.extend(cancel_queued_invocations_for_closed_chain_tx(
             tx,
             config,
             now_ms,
@@ -4388,7 +4388,7 @@ fn unpark_waiting_owner_invocations_tx(
     Ok(cursors)
 }
 
-fn cancel_waiting_owner_invocations_for_closed_chain_tx(
+fn cancel_queued_invocations_for_closed_chain_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
@@ -4402,7 +4402,8 @@ fn cancel_waiting_owner_invocations_for_closed_chain_tx(
            JOIN agents a ON a.agent_id = i.agent_id
            JOIN events e ON e.event_id = i.trigger_event_id
           WHERE i.state = 'queued'
-            AND i.wait_reason = 'waiting_owner'
+            AND (i.wait_reason = 'waiting_owner'
+                 OR (i.admission_class = 'control' AND e.event_type = 'ManagerWakeupQueued'))
             AND json_extract(e.payload_json, '$.decision_chain_id') = ?1
           ORDER BY i.created_at_ms ASC, i.invocation_id ASC",
     )?;
@@ -4783,6 +4784,7 @@ fn load_open_reserved_invocation_ids_tx(
 
 struct PendingMessageRow {
     message_id: Uuid,
+    created_at_ms: i64,
     project_id: Option<ProjectId>,
     mission_id: Option<MissionId>,
     subject_kind: String,
@@ -4801,7 +4803,7 @@ struct PendingMailboxRow {
     payload_raw: String,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct WakeupGroupKey {
     subject_kind: String,
     subject_id: String,
@@ -4810,6 +4812,7 @@ struct WakeupGroupKey {
 
 #[derive(Default)]
 struct WakeupGroup {
+    first_message_ms: Option<i64>,
     project_id: Option<ProjectId>,
     mission_id: Option<MissionId>,
     message_ids: Vec<Uuid>,
@@ -4982,7 +4985,10 @@ fn tx_consume_pending_manager_wakeups(
     }
 
     let mut groups: BTreeMap<WakeupGroupKey, WakeupGroup> = BTreeMap::new();
+    let mut arrival: BTreeMap<AgentId, std::collections::VecDeque<WakeupGroupKey>> =
+        BTreeMap::new();
     let mut non_waking_messages = Vec::new();
+    let mut deferred_events = BTreeSet::new();
 
     for msg in pending_messages {
         let resolved_mission = resolve_message_mission_opt(&msg)?;
@@ -4992,6 +4998,9 @@ fn tx_consume_pending_manager_wakeups(
             non_waking_messages.push(msg.message_id);
             continue;
         };
+        if let Some(event_id) = msg.causation_event_id {
+            let _ = message_recipients_by_event.insert(event_id, recipient_agent_id);
+        }
         let (sk, sid, eff_proj) = resolve_message_chain_subject_conn(
             tx,
             resolved_mission,
@@ -5010,12 +5019,25 @@ fn tx_consume_pending_manager_wakeups(
             subject_id: sid,
             recipient_agent_id,
         };
-        let group = groups.entry(key).or_default();
+        let group = groups.entry(key.clone()).or_default();
+        if group.message_ids.is_empty() {
+            arrival
+                .entry(recipient_agent_id)
+                .or_default()
+                .push_back(key);
+        }
         if group.project_id.is_none() {
             group.project_id = eff_proj;
         }
         if group.mission_id.is_none() {
             group.mission_id = resolved_mission;
+        }
+        let start = group.first_message_ms.get_or_insert(msg.created_at_ms);
+        if msg.created_at_ms.saturating_sub(*start) > 2_000 {
+            if let Some(event) = msg.causation_event_id {
+                let _ = deferred_events.insert(event);
+            }
+            continue;
         }
         group.message_ids.push(msg.message_id);
         let ev_id = msg.causation_event_id.unwrap_or(msg.message_id);
@@ -5028,6 +5050,9 @@ fn tx_consume_pending_manager_wakeups(
     }
 
     for mb in pending_mailbox {
+        if deferred_events.contains(&mb.event_id) {
+            continue;
+        }
         if mb.wake_rule != "wake_eligible" {
             mark_mailbox_state_tx(tx, mb.mailbox_item_id, "delivered")?;
             continue;
@@ -5042,9 +5067,10 @@ fn tx_consume_pending_manager_wakeups(
         }
         if let Some(primary) = message_recipients_by_event.get(&mb.event_id)
             && *primary == mb.recipient_agent_id
-            && let Some((_, group)) = groups
-                .iter_mut()
-                .find(|(k, _)| k.recipient_agent_id == mb.recipient_agent_id)
+            && let Some((_, group)) = groups.iter_mut().find(|(key, group)| {
+                key.recipient_agent_id == mb.recipient_agent_id
+                    && group.source_event_ids.contains(&mb.event_id)
+            })
         {
             group.mailbox_item_ids.push(mb.mailbox_item_id);
             continue;
@@ -5112,7 +5138,24 @@ fn tx_consume_pending_manager_wakeups(
     let mut cas_published = false;
     let mut manifest_hash_opt: Option<Sha256Digest> = None;
 
-    for (key, group) in groups {
+    // Préserver les autres positions et classer les demandes humaines
+    // du même destinataire selon la première arrivée de chaque groupe (`FIAB-1561`).
+    let ordered: Vec<_> = groups
+        .iter()
+        .map(|(key, group)| {
+            if group.message_ids.is_empty() {
+                return key.clone();
+            }
+            arrival
+                .get_mut(&key.recipient_agent_id)
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or_else(|| key.clone())
+        })
+        .collect();
+    for key in ordered {
+        let Some(group) = groups.remove(&key) else {
+            continue;
+        };
         let coalesced = policy.coalesce_wakeups(&group.coalesce_inputs)?;
         if !coalesced.requires_immediate_wake {
             for msg_id in &group.message_ids {
@@ -5356,7 +5399,7 @@ fn tx_consume_pending_manager_wakeups(
 fn load_pending_messages_tx(conn: &Connection) -> Result<Vec<PendingMessageRow>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT cm.message_id, c.project_id, c.mission_id, c.subject_kind, c.subject_id,
-                cm.recipient_agent_id, cm.causation_event_id
+                cm.recipient_agent_id, cm.causation_event_id, cm.created_at_ms
            FROM conversation_messages cm
            JOIN conversations c ON c.conversation_id = cm.conversation_id
           WHERE cm.needs_processing = 1
@@ -5372,12 +5415,14 @@ fn load_pending_messages_tx(conn: &Connection) -> Result<Vec<PendingMessageRow>,
             r.get::<_, String>(4)?,
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (msg_id, proj, miss, sk, sid, rec, cause) = row?;
+        let (msg_id, proj, miss, sk, sid, rec, cause, created_at_ms) = row?;
         out.push(PendingMessageRow {
+            created_at_ms,
             message_id: parse_uuid(&msg_id)?,
             project_id: proj.map(|s| s.parse::<ProjectId>()).transpose()?,
             mission_id: miss.map(|s| s.parse::<MissionId>()).transpose()?,

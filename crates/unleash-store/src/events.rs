@@ -682,12 +682,39 @@ pub(crate) fn tx_record_non_transient_failure(
         let id_str = agg_id.to_string();
         match agg_kind {
             "mission" => {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE missions SET state = 'blocked', revision = revision + 1
                      WHERE mission_id = ?1 AND state NOT IN ('succeeded','failed','cancelled')",
                     [&id_str],
-                )
-                .map_err(StoreError::from_rusqlite)?;
+                )?;
+                if changed == 1 {
+                    let (project, revision): (String, i64) = tx.query_row(
+                        "SELECT project_id, revision FROM missions WHERE mission_id=?1",
+                        [&id_str],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let revision = u64::try_from(revision).map_err(|_| {
+                        StoreError::InvariantViolation("révision de mission négative".to_owned())
+                    })?;
+                    crate::mechanical_replay::append_internal_event(
+                        tx,
+                        config,
+                        &read_daemon_state_conn(tx)?,
+                        config.clock.now_ms(),
+                        "mission",
+                        agg_id,
+                        Revision::new(revision),
+                        Some(project.parse()?),
+                        "MissionBlocked",
+                        &serde_json::json!({
+                            "mission_id": agg_id,
+                            "state": "blocked",
+                            "reason": "DELIVERY_DEAD_LETTER",
+                            "source_event_id": event_id,
+                            "destination": destination,
+                        }),
+                    )?;
+                }
             }
             "workflow_run" => {
                 tx.execute(
