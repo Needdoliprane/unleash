@@ -101,7 +101,11 @@ export function WorkflowGuardFields({
                 : {
                     op: next,
                     path: readString(guard, "path", "/input/ready"),
-                    value: guard.value ?? true,
+                    value: ["gt", "gte", "lt", "lte"].includes(next)
+                      ? Number.isSafeInteger(guard.value)
+                        ? guard.value
+                        : 0
+                      : (guard.value ?? true),
                   },
             );
           }}
@@ -152,6 +156,7 @@ function WorkflowScalarField({
   value: unknown;
   onChange: (next: unknown) => void;
 }) {
+  const [numericDraft, setNumericDraft] = useState<string | null>(null);
   const type = value === null ? "null" : typeof value;
   const scalar = ["string", "number", "boolean", "null", "undefined"].includes(type);
   if (!scalar)
@@ -165,22 +170,45 @@ function WorkflowScalarField({
     <div className="visual-workflow-scalar">
       <label className="space-field">
         <span>{label}</span>
-        <input
-          className="control-input"
-          aria-label={label}
-          value={
-            typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-              ? String(value)
-              : ""
-          }
-          disabled={type === "null"}
-          onChange={(event) => {
-            const text = event.currentTarget.value;
-            onChange(
-              type === "number" ? Number(text) : type === "boolean" ? text === "true" : text,
-            );
-          }}
-        />
+        {typeof value === "boolean" ? (
+          <select
+            className="control-input"
+            aria-label={label}
+            value={String(value)}
+            onChange={(event) => {
+              onChange(event.currentTarget.value === "true");
+            }}
+          >
+            <option value="false">Non (false)</option>
+            <option value="true">Oui (true)</option>
+          </select>
+        ) : (
+          <input
+            className="control-input"
+            aria-label={label}
+            value={
+              typeof value === "number"
+                ? (numericDraft ?? String(value))
+                : typeof value === "string"
+                  ? value
+                  : ""
+            }
+            disabled={type === "null"}
+            onBlur={() => {
+              setNumericDraft(null);
+            }}
+            onChange={(event) => {
+              const text = event.currentTarget.value;
+              if (typeof value !== "number") {
+                onChange(text);
+                return;
+              }
+              // A partial number such as "-" must never enter the JSON as NaN (null).
+              setNumericDraft(text);
+              if (text.trim() && Number.isFinite(Number(text))) onChange(Number(text));
+            }}
+          />
+        )}
       </label>
       <label className="space-field">
         <span>Type de {label.toLocaleLowerCase("fr")}</span>
@@ -189,6 +217,7 @@ function WorkflowScalarField({
           value={type === "undefined" ? "string" : type}
           onChange={(event) => {
             const next = event.currentTarget.value;
+            setNumericDraft(null);
             onChange(
               next === "number" ? 0 : next === "boolean" ? true : next === "null" ? null : "",
             );

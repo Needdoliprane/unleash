@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { memo, useCallback, useId, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import {
   ArrowDown,
@@ -228,6 +228,12 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   const [filterKind, setFilterKind] = useState<WorkflowFilterKind>("all");
   const [defaultExpanded, setDefaultExpanded] = useState(false);
   const [manualExpanded, setManualExpanded] = useState<Readonly<Record<string, boolean>>>({});
+  const importEpoch = useRef(0);
+  useEffect(() => {
+    return () => {
+      importEpoch.current += 1;
+    };
+  }, []);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
@@ -321,16 +327,18 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   }
 
   function handleApplyImport() {
+    if (disabled || !canEditProject) return;
     const parsed = parseImportedWorkflowJson(importText);
     if (!parsed.ok) {
       setImportError(parsed.error);
       return;
     }
+    importEpoch.current += 1;
     setImportError(null);
     setImportOpen(false);
     setImportText("");
     onImportWorkflowJson(parsed.formattedJson);
-    setStepNotice("Workflow JSON importé et soumis à validation.");
+    setStepNotice("JSON chargé dans l’éditeur. Consultez le résultat de la commande.");
   }
 
   return (
@@ -405,6 +413,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
           aria-expanded={importOpen}
           isDisabled={disabled || !canEditProject}
           onPress={() => {
+            importEpoch.current += 1;
             setImportOpen((open) => !open);
             setImportError(null);
           }}
@@ -425,6 +434,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
               value={importText}
               placeholder='{"schema_version": "unleash.workflow.v1.2", ...}'
               onChange={(event) => {
+                importEpoch.current += 1;
                 setImportText(event.currentTarget.value);
                 setImportError(null);
               }}
@@ -440,16 +450,26 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
                 onChange={(event) => {
                   const file = event.currentTarget.files?.[0];
                   if (!file) return;
-                  void file.text().then((content) => {
-                    setImportText(content);
-                    setImportError(null);
-                  });
+                  const epoch = ++importEpoch.current;
+                  void file.text().then(
+                    (content) => {
+                      if (epoch !== importEpoch.current) return;
+                      setImportText(content);
+                      setImportError(null);
+                    },
+                    () => {
+                      if (epoch === importEpoch.current) {
+                        setImportError("Lecture du fichier impossible.");
+                      }
+                    },
+                  );
                 }}
               />
             </label>
             <Button
               className="control-button control-button-primary"
               data-testid="workflow-import-submit"
+              isDisabled={disabled || !canEditProject}
               onPress={handleApplyImport}
             >
               Importer et valider
@@ -457,6 +477,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
             <Button
               className="control-button"
               onPress={() => {
+                importEpoch.current += 1;
                 setImportOpen(false);
                 setImportError(null);
               }}
@@ -516,11 +537,11 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
               </dd>
             </div>
             <div>
-              <dt>Chemin critique estimé</dt>
+              <dt>Étapes déclarées (tous chemins)</dt>
               <dd>
-                {summary.criticalPathLabels.slice(0, 5).join(" → ")}
+                {summary.criticalPathLabels.slice(0, 5).join(" · ")}
                 {summary.criticalPathLabels.length > 5
-                  ? ` → … → ${summary.criticalPathLabels[summary.criticalPathLabels.length - 1] ?? ""}`
+                  ? ` · … · ${summary.criticalPathLabels[summary.criticalPathLabels.length - 1] ?? ""}`
                   : ""}
               </dd>
             </div>

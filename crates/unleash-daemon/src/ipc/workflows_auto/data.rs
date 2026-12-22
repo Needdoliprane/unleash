@@ -1358,6 +1358,20 @@ fn apply_validate_parameters(
     if let Some(tpl) = template_params {
         apply_separator_constraint(profile, tpl.get("separator"), cid)?;
         apply_max_rows_constraint(profile, tpl.get("max_items"), cid)?;
+        if let Some(raw) = tpl.get("max_bytes") {
+            let bytes = raw
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|v| (1..=MAX_CSV_BYTES).contains(v))
+                .ok_or_else(|| {
+                    reason_cmd_err(
+                        cid,
+                        ReasonCode::AutomationInputInvalid,
+                        "max_bytes hors bornes",
+                    )
+                })?;
+            profile.max_bytes = profile.max_bytes.min(bytes);
+        }
     }
     if let Some(p) = payload_params {
         apply_separator_constraint(profile, p.get("separator"), cid)?;
@@ -1462,14 +1476,18 @@ fn build_validate_csv_schema(
     let mut seen = BTreeSet::new();
     let mut row_id_column = None;
 
-    for source in [template_params, payload_params].into_iter().flatten() {
+    for (params, from_template) in [(template_params, true), (payload_params, false)] {
+        let Some(source) = params else { continue };
         if let Some(rk) = source.get("row_id_column").and_then(Value::as_str) {
             row_id_column = Some(rk.to_owned());
         }
         if let Some(jk) = source.get("join_key").and_then(Value::as_str)
             && seen.insert(jk.to_owned())
         {
-            let unique = source.get("duplicate_policy").and_then(Value::as_str) == Some("block");
+            let unique = match source.get("duplicate_policy").and_then(Value::as_str) {
+                Some(policy) => policy == "block",
+                None => from_template,
+            };
             columns.push(CsvColumnSchema {
                 name: jk.to_owned(),
                 column_type: ColumnType::IdentifierString,
@@ -1856,5 +1874,112 @@ mod tests {
         }
 
         Arc::into_inner(store).unwrap().shutdown().unwrap();
+    }
+
+    /// FIAB-240 : la validation préalable reporte la borne `max_bytes` du modèle de rapprochement.
+    #[test]
+    fn fiab_240_prevalidation_enforces_template_max_bytes_limit() {
+        use unleash_harness::engine::automation::{
+            ModelDispatchGate, NullModelPort,
+            replay::{ReconcileCsvConfig, execute_reconcile_csv},
+        };
+        use unleash_harness::templates::{
+            GuidedTemplateId, GuidedTemplateParams, validate_template_params,
+        };
+
+        let data = b"id,minor\n01,123\n";
+        let cid = CommandId::from_u128(0x202_0240);
+        for max_bytes in [data.len() + 1, data.len(), data.len() - 1] {
+            let params = json!({
+                "left_source": "a.csv",
+                "right_source": "b.csv",
+                "join_key": "id",
+                "amount_columns": ["minor"],
+                "max_bytes": max_bytes,
+            });
+            let GuidedTemplateParams::ReconcileCsv(parsed) =
+                validate_template_params(GuidedTemplateId::ReconcileCsv, &params).unwrap()
+            else {
+                panic!("ReconcileCsv expected");
+            };
+            let mut profile = CsvParseProfile::default();
+            let doc = json!({"template_id": "template.reconcile-csv", "parameters": params});
+            let schema = apply_validate_parameters(&mut profile, Some(&doc), None, cid).unwrap();
+            let pre_ok = import_csv_revision(data, &profile, schema.as_ref(), 1, None).is_ok();
+            let cfg = ReconcileCsvConfig {
+                left_profile: CsvParseProfile::default(),
+                right_profile: CsvParseProfile::default(),
+                join_key: parsed.join_key,
+                compare_columns: parsed.compare_columns,
+                amount_columns: parsed.amount_columns,
+                duplicate_policy: parsed.duplicate_policy,
+                max_items: usize::try_from(parsed.max_items).unwrap(),
+                max_bytes: parsed.max_bytes,
+                max_steps: 50_000,
+            };
+            let mut port = NullModelPort;
+            let mut gate = ModelDispatchGate::forbidden(&mut port);
+            let run_ok = execute_reconcile_csv(data, data, &cfg, &mut gate).is_ok();
+            assert_eq!(gate.dispatch_count(), 0);
+            assert_eq!(
+                (pre_ok, run_ok),
+                (data.len() <= max_bytes, data.len() <= max_bytes)
+            );
+        }
+    }
+
+    /// FIAB-241 : une politique `duplicate_policy` omise dans le modèle équivaut à `block` dès la prévalidation.
+    #[test]
+    fn fiab_241_prevalidation_enforces_default_block_join_policy() {
+        use unleash_harness::engine::automation::{
+            ModelDispatchGate, NullModelPort,
+            replay::{ReconcileCsvConfig, execute_reconcile_csv},
+        };
+        use unleash_harness::templates::{
+            GuidedTemplateId, GuidedTemplateParams, validate_template_params,
+        };
+
+        let data = b"id,minor\n01,10\n01,20\n";
+        let cid = CommandId::from_u128(0x202_0241);
+        for (policy, expected_accept) in [
+            (Some("report"), true),
+            (Some("block"), false),
+            (None, false),
+        ] {
+            let mut params = json!({
+                "left_source": "a.csv",
+                "right_source": "b.csv",
+                "join_key": "id",
+                "amount_columns": ["minor"],
+            });
+            if let Some(p) = policy {
+                params["duplicate_policy"] = json!(p);
+            }
+            let GuidedTemplateParams::ReconcileCsv(parsed) =
+                validate_template_params(GuidedTemplateId::ReconcileCsv, &params).unwrap()
+            else {
+                panic!("ReconcileCsv expected");
+            };
+            let mut profile = CsvParseProfile::default();
+            let doc = json!({"template_id": "template.reconcile-csv", "parameters": params});
+            let schema = apply_validate_parameters(&mut profile, Some(&doc), None, cid).unwrap();
+            let pre_ok = import_csv_revision(data, &profile, schema.as_ref(), 1, None).is_ok();
+            let cfg = ReconcileCsvConfig {
+                left_profile: CsvParseProfile::default(),
+                right_profile: CsvParseProfile::default(),
+                join_key: parsed.join_key,
+                compare_columns: parsed.compare_columns,
+                amount_columns: parsed.amount_columns,
+                duplicate_policy: parsed.duplicate_policy,
+                max_items: usize::try_from(parsed.max_items).unwrap(),
+                max_bytes: parsed.max_bytes,
+                max_steps: 50_000,
+            };
+            let mut port = NullModelPort;
+            let mut gate = ModelDispatchGate::forbidden(&mut port);
+            let run_ok = execute_reconcile_csv(data, data, &cfg, &mut gate).is_ok();
+            assert_eq!(gate.dispatch_count(), 0);
+            assert_eq!((pre_ok, run_ok), (expected_accept, expected_accept));
+        }
     }
 }

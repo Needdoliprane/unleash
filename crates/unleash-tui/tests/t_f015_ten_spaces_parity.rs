@@ -289,6 +289,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
     rep.reports = vec![ReportSummary {
         report_id: String::from("rep-01"),
         title: String::from("Rapprochement CSV"),
+        status: String::from("partial"),
         verdict: String::from("partial"),
         cost_summary: String::from("est 0.00 / eng 0.00 / conf 0.00"),
         revision: Revision::new(1),

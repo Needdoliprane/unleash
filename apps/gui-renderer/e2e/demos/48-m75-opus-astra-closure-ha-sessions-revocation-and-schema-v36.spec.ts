@@ -201,7 +201,7 @@ async function waitForPersistSyncGeneration(
       if (
         target.length > 0 &&
         typeof parsed.db_sha256 === "string" &&
-        parsed.sqlite_user_version === 37
+        parsed.sqlite_user_version === 38
       ) {
         return { generation: target, complete_json: parsed };
       }
@@ -592,7 +592,7 @@ test.describe("Demo 48 (Mandat 75) — Clôture Opus 5.5 + Astra 6.3 (SQLite v36
       // 5. Sondes SQLite v36 (`ASTRA-023`/`035`) + persist-sync (`ASTRA-135`) + drain gracieux (`ASTRA-134`)
       const persistGen = await waitForPersistSyncGeneration(persistDir);
       const sqliteProbe = probeSqliteV36(dataDir);
-      expect(sqliteProbe.user_version).toBe(37);
+      expect(sqliteProbe.user_version).toBe(38);
       expect(sqliteProbe.integrity_ok).toBe(true);
       expect(sqliteProbe.projects_total).toBeGreaterThanOrEqual(1);
       expect(sqliteProbe.replay_workers_active).toBe(0);

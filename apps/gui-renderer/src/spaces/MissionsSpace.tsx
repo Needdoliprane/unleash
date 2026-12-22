@@ -112,7 +112,7 @@ export function MissionsSpace({
   const [showExchanges, setShowExchanges] = useState<boolean | null>(null);
   const [showDecisions, setShowDecisions] = useState(false);
   const [verdict, setVerdict] = useState<Verdict>("accept");
-  const [reason, setReason] = useState("");
+  const [reasonDraft, setReasonDraft] = useState<{ id: string; value: string } | null>(null);
   const [confirmed, setConfirmed] = useState<{ id: string; revision: number } | null>(null);
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const projectId = projectsDir.selectedProjectId;
@@ -132,7 +132,17 @@ export function MissionsSpace({
     () => (daemonReady && projectId ? { project_id: projectId, payload: {} } : null),
     [daemonReady, projectId],
   );
-  const missionsRead = useIpcRead(transport, "ListMissions", request, decodeMissionRows, attempt);
+  const missionsRequest = useMemo<GuiQueryInput | null>(
+    () => (activeOnly && request ? { ...request, payload: { state: "active" } } : request),
+    [activeOnly, request],
+  );
+  const missionsRead = useIpcRead(
+    transport,
+    "ListMissions",
+    missionsRequest,
+    decodeMissionRows,
+    attempt,
+  );
   const missionRows =
     missionsRead.state === "ready" ? missionsRead.data : (missionsRead.previousData ?? []);
   const missions = missionRows
@@ -143,6 +153,7 @@ export function MissionsSpace({
     }));
   const mission = missions.find((item) => item.id === selectedMissionId) ?? missions[0] ?? null;
   const missionId = mission?.id ?? null;
+  const reason = reasonDraft?.id === missionId ? reasonDraft.value : "";
   const decisionsRequest = useMemo<GuiQueryInput | null>(
     () =>
       showDecisions && request && missionId
@@ -178,7 +189,7 @@ export function MissionsSpace({
   function chooseMission(id: string) {
     setSelection({ id, nonce: missionTarget?.nonce ?? null });
     setConfirmed(null);
-    setReason("");
+    setReasonDraft(null);
     setVerdict("accept");
   }
 
@@ -216,7 +227,7 @@ export function MissionsSpace({
       </div>
 
       <section className="mission-selection" aria-label="Mission active">
-        {missionRows.length > 0 ? (
+        {missionRows.length > 0 || activeOnly ? (
           <label className="space-checkbox">
             <input
               type="checkbox"
@@ -390,7 +401,7 @@ export function MissionsSpace({
                 className="control-input"
                 value={reason}
                 onChange={(event) => {
-                  setReason(event.currentTarget.value);
+                  setReasonDraft({ id: mission.id, value: event.currentTarget.value });
                   setConfirmed(null);
                 }}
               />

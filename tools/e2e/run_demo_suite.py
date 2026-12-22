@@ -522,6 +522,7 @@ class DemoGuardV11Server:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
         self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -2058,6 +2059,40 @@ def export_k8s_dev_oidc_storage_state(
     return st_k8s_dev, meta, [dev_password, dev_session_token]
 
 
+_KEYCHAIN_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _resolve_confined_tmp_keychain_path(raw_path: str) -> Path:
+    """Confine a user-supplied keychain_path strictly to an existing .keychain-db under /tmp."""
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+    normalized = os.path.normpath(raw_path)
+    rel: str | None = None
+    for prefix in ("/private/tmp/", "/tmp/"):
+        if normalized.startswith(prefix):
+            rel = normalized[len(prefix) :]
+            break
+    if not rel:
+        raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+    parts = [seg for seg in rel.split("/") if seg]
+    if (
+        not parts
+        or any(seg in (".", "..") or not _KEYCHAIN_SEGMENT_RE.fullmatch(seg) for seg in parts)
+        or not parts[-1].endswith(".keychain-db")
+    ):
+        raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+    tmp_root = os.path.realpath("/tmp")
+    candidate = os.path.normpath(os.path.join(tmp_root, *parts))
+    if not candidate.startswith(tmp_root + os.sep):
+        raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+    real_candidate = os.path.realpath(candidate)
+    if not real_candidate.startswith(tmp_root + os.sep) or not real_candidate.endswith(".keychain-db"):
+        raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
+    if not os.path.isfile(real_candidate):
+        raise ValueError("keychain_path introuvable")
+    return Path(real_candidate)
+
+
 def build_provision_provider_key_fn(
     llm_keys: dict[str, str],
     default_keychain_path: Path | None,
@@ -2097,13 +2132,7 @@ def build_provision_provider_key_fn(
         req_kc = str(body.get("keychain_path") or "").strip()
         target_kc: Path | None
         if req_kc:
-            cand = Path(req_kc).resolve()
-            allowed_roots = (Path("/tmp").resolve(), Path("/private/tmp").resolve())
-            if not any(str(cand).startswith(f"{r}/") for r in allowed_roots) or not cand.name.endswith(".keychain-db"):
-                raise ValueError("keychain_path doit cibler un fichier .keychain-db temporaire sous /tmp/")
-            if not cand.is_file():
-                raise ValueError("keychain_path introuvable")
-            target_kc = cand
+            target_kc = _resolve_confined_tmp_keychain_path(req_kc)
         else:
             target_kc = default_keychain_path
 

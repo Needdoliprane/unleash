@@ -435,7 +435,13 @@ function ConnectedTimelinePanel({
           if (notification.kind === "snapshot_loaded") {
             setLiveState((prev) => ({
               key: streamKey,
-              events: prev.key === streamKey ? prev.events : [],
+              events:
+                prev.key === streamKey &&
+                !notification.resync_reason &&
+                prev.watermark?.stream_id === notification.watermark.stream_id &&
+                prev.watermark.sequence <= notification.watermark.sequence
+                  ? prev.events
+                  : [],
               watermark: notification.watermark,
               streamStatus: "live",
               disconnectReason: notification.resync_reason,
@@ -448,7 +454,10 @@ function ConnectedTimelinePanel({
             setLiveState((prev) => {
               const base = prev.key === streamKey ? prev.events : [];
               const seen = new Set(base.map((item) => item.envelope.event_id));
-              const merged = [...incoming.filter((i) => !seen.has(i.envelope.event_id)), ...base];
+              const merged = [
+                ...incoming.filter((i) => !seen.has(i.envelope.event_id)),
+                ...base,
+              ].sort((a, b) => b.envelope.sequence - a.envelope.sequence);
               return {
                 key: streamKey,
                 events: merged.slice(0, pageSize),
@@ -520,7 +529,8 @@ function ConnectedTimelinePanel({
       !needle ||
       item.summary.toLowerCase().includes(needle) ||
       item.envelope.event_type.toLowerCase().includes(needle) ||
-      item.envelope.aggregate_id.toLowerCase().includes(needle);
+      item.envelope.aggregate_id.toLowerCase().includes(needle) ||
+      JSON.stringify(item.envelope.payload).toLowerCase().includes(needle);
 
     if (searchRead.state === "ready") {
       const serverItems = searchRead.data.items;
@@ -543,7 +553,8 @@ function ConnectedTimelinePanel({
       };
     }
 
-    if (activityRead.state === "ready") {
+    const useRecent = activeCursor === null && needle === "";
+    if (useRecent && activityRead.state === "ready") {
       const base = activityRead.data.recentEvents;
       const merged = [
         ...activeLiveEvents.filter(
@@ -559,7 +570,7 @@ function ConnectedTimelinePanel({
       };
     }
 
-    if (searchRead.state === "error" && activityRead.state === "error") {
+    if (searchRead.state === "error" && (!useRecent || activityRead.state === "error")) {
       return { items: [], nextCursor: null as string | null, isLoading: false, hasError: true };
     }
 
@@ -913,6 +924,10 @@ export function TimelinePanel({
         onSelectEvent={onSelectEvent}
       />
     );
+  }
+
+  if (!enabled && connectionStatus === "connected") {
+    return <p role="status">Lecture du journal en attente.</p>;
   }
 
   return (

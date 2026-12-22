@@ -40,3 +40,58 @@ fn explicit_column_must_exist_even_when_its_cells_are_empty() {
         );
     }
 }
+
+// T-F019-005 / REQ-AUTO-015. A duplicated selection must not invent discrepancies or totals.
+#[test]
+fn repeated_column_names_count_each_invoice_difference_only_once() {
+    use unleash_harness::templates::{
+        GuidedTemplateId, GuidedTemplateParams, validate_template_params,
+    };
+
+    let parameters = serde_json::json!({
+        "left_source": "a.csv", "right_source": "b.csv", "join_key": "id",
+        "compare_columns": ["note","status","note"],
+        "amount_columns": ["tax","net","tax"]
+    });
+    let GuidedTemplateParams::ReconcileCsv(params) =
+        validate_template_params(GuidedTemplateId::ReconcileCsv, &parameters)
+            .expect("guided input")
+    else {
+        unreachable!()
+    };
+    let config = ReconcileCsvConfig {
+        left_profile: CsvParseProfile::default(),
+        right_profile: CsvParseProfile::default(),
+        join_key: params.join_key,
+        compare_columns: params.compare_columns,
+        amount_columns: params.amount_columns,
+        duplicate_policy: params.duplicate_policy,
+        max_items: 10,
+        max_bytes: 4096,
+        max_steps: 20,
+    };
+    let left = b"id,note,status,tax,net\n01,A,OK,10,90\n02,B,OK,20,180\n";
+    let right = b"id,note,status,tax,net\n01,C,OK,10,90\n02,B,OK,25,180\n";
+    let mut port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut port);
+    let report = execute_reconcile_csv(left, right, &config, &mut gate).expect("report");
+    let totals: Vec<_> = report
+        .summary
+        .amount_totals
+        .iter()
+        .map(|t| {
+            (
+                t.column.as_str(),
+                t.left_total_minor,
+                t.right_total_minor,
+                t.delta_minor,
+            )
+        })
+        .collect();
+    assert_eq!(report.summary.mismatch_count, 2); // 01.note and 02.tax
+    assert_eq!(report.discrepancies.len(), 2);
+    assert_eq!(totals, vec![("tax", 30, 35, -5), ("net", 270, 270, 0)]);
+    assert_eq!(report.compare_columns, ["note", "status"]);
+    assert_eq!(report.amount_columns, ["tax", "net"]);
+    assert_eq!(gate.dispatch_count(), 0);
+}

@@ -46,11 +46,16 @@ export function ChatProvenance({ turn }: { turn: AssistantTurn }) {
       </span>
       {turn.latencyMs === null ? null : (
         <span>
-          {(turn.latencyMs / 1000).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} s
+          {turn.latencyMs > 0 && turn.latencyMs < 1000
+            ? `${turn.latencyMs.toLocaleString("fr-FR")} ms`
+            : `${(turn.latencyMs / 1000).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} s`}
         </span>
       )}
       {turn.outputTokens === null ? null : (
-        <span>{turn.outputTokens.toLocaleString("fr-FR")} jetons en sortie</span>
+        <span>
+          {turn.outputTokens.toLocaleString("fr-FR")} jeton{turn.outputTokens > 1 ? "s" : ""} en
+          sortie
+        </span>
       )}
       <details className="chat-technical">
         <summary>Provenance complète</summary>

@@ -737,12 +737,15 @@ fn run_reconcile_csv_dry_run(
         .saturating_add(gate.denied_attempt_count());
     match result {
         Ok(report) => {
-            if let Some(claim) = &request.claim_check
-                && claim.expected_all_matched == Some(true)
-                && !report.all_matched
+            if let Some(expected) = request
+                .claim_check
+                .as_ref()
+                .and_then(|c| c.expected_all_matched)
+                && expected != report.all_matched
             {
                 let msg = format!(
-                    "contradiction oracle : claim attendait concordance complète mais {} écart(s) détecté(s)",
+                    "contradiction oracle : all_matched attendu {expected}, obtenu {} ({} écart(s))",
+                    report.all_matched,
                     report.discrepancies.len()
                 );
                 contradictions.push(msg.clone());

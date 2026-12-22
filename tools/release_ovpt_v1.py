@@ -32,7 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
 import release_bundle  # noqa: E402
 
 CANONICAL_RENDERER_REL = Path(".github/scripts/render_release_notes.py")
-CANONICAL_RENDERER_SHA256 = "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
+CANONICAL_RENDERER_SHA256 = "b98a4ecc8f7f988f8518567659f5ac7db85cf8b1cddeb4e0b8c82fdefdd4095a"
 
 CALVER_TAG_RE = re.compile(
     r"^v[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
@@ -1667,16 +1667,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(name)
         elif args.command == "audit-secrets":
             env_secrets = _collect_env_secrets()
-            findings: list[str] = []
+            finding_count = 0
             for raw_path in args.paths:
                 p = Path(raw_path)
                 if not p.exists():
                     raise FileNotFoundError(f"audit-secrets path does not exist: {p}")
-                findings.extend(scan_path_for_secrets(p, env_secrets))
-            if findings:
-                print("SECRET_LEAK_DETECTED (fail-closed):", file=sys.stderr)
-                for item in findings:
-                    print(f"  - {item}", file=sys.stderr)
+                finding_count += len(scan_path_for_secrets(p, env_secrets))
+            if finding_count > 0:
+                print(
+                    f"SECRET_LEAK_DETECTED (fail-closed): {finding_count} finding(s) across "
+                    f"{len(args.paths)} target(s); details redacted",
+                    file=sys.stderr,
+                )
                 return 1
             print(f"SECRET_AUDIT_PASS: 0 secret leaks across {len(args.paths)} target(s)")
     except (ValueError, FileNotFoundError, NotADirectoryError, RuntimeError, json.JSONDecodeError) as err:

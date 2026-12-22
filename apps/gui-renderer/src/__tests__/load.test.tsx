@@ -73,7 +73,10 @@ describe("AC-F014-011 — Charge GUI (1 000 agents, 100 000 événements, diff 1
       fireEvent.click(btn);
       pageJumpSamples.push(performance.now() - t0);
     }
-    expect(screen.getByText(/Fenêtre : 99/)).toBeInTheDocument();
+    expect(screen.getByText(/Fenêtre : 99/).textContent, "R3-15: move back one full page").toBe(
+      "Fenêtre : 99601..99800",
+    );
+    expect(screen.getByTestId("event-row-99601")).toBeInTheDocument();
 
     agentSamples.sort((a, b) => a - b);
     timelineSamples.sort((a, b) => a - b);

@@ -4161,6 +4161,9 @@ pub(crate) fn record_admissible_progress_in_tx(
         return Ok(None);
     };
     verify_admissible_progress_event_tx(tx, &chain, project_id, progress_event_id, Some(kind))?;
+    if progress_already_credited(tx, chain.decision_chain_id, progress_event_id)? {
+        return Ok(None);
+    }
     let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
     let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
     let PolicyProgressDecision::Applied {
@@ -4763,12 +4766,9 @@ fn load_open_reserved_invocation_ids_tx(
             AND r.event_type = 'DecisionChainTurnReserved'
             AND NOT EXISTS (
                 SELECT 1
-                  FROM events f
-                 WHERE f.aggregate_type = 'decision_chain'
-                   AND f.aggregate_id = ?1
-                   AND f.event_type = 'DecisionChainTurnFinished'
-                   AND json_extract(f.payload_json, '$.invocation_id')
-                       = json_extract(r.payload_json, '$.invocation_id')
+                  FROM decision_chain_turns f
+                 WHERE f.decision_chain_id = ?1
+                   AND f.invocation_id = json_extract(r.payload_json, '$.invocation_id')
             )",
     )?;
     let raw_ids: Vec<Option<String>> = stmt
@@ -5979,20 +5979,17 @@ fn hydrate_decision_chain_record(
     project_id: Option<ProjectId>,
 ) -> Result<DecisionChainRecord, StoreError> {
     let chain_id = parse_uuid(&raw.decision_chain_id)?;
-    let cumulative_cost_raw: i64 = conn.query_row(
-        "SELECT COALESCE(
-            (SELECT CAST(json_extract(payload_json, '$.cumulative_cost_micros') AS INTEGER)
-               FROM events
-              WHERE aggregate_type = 'decision_chain'
-                AND aggregate_id = ?1
-                AND json_extract(payload_json, '$.cumulative_cost_micros') IS NOT NULL
-              ORDER BY sequence DESC
-              LIMIT 1),
-            0
-         )",
-        [chain_id.to_string()],
-        |r| r.get(0),
-    )?;
+    let cumulative_cost_raw: Option<String> = conn
+        .query_row(
+            "SELECT cumulative_cost_micros
+               FROM decision_chain_turns
+              WHERE decision_chain_id = ?1
+              ORDER BY event_sequence DESC
+              LIMIT 1",
+            [chain_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
     let max_turns = read_max_no_progress_turns_conn(conn, project_id)?;
     let consecutive_turns = u32::try_from(raw.consecutive_turns).map_err(|_| {
         StoreError::InvariantViolation("consecutive_turns hors plage u32 en base".to_owned())
@@ -6003,9 +6000,30 @@ fn hydrate_decision_chain_record(
     let reserved_turns = u32::try_from(raw.reserved_turns).map_err(|_| {
         StoreError::InvariantViolation("reserved_turns hors plage u32 en base".to_owned())
     })?;
-    let cumulative_cost_micros = u64::try_from(cumulative_cost_raw).map_err(|_| {
-        StoreError::InvariantViolation("cumulative_cost_micros négatif en base".to_owned())
-    })?;
+    let cumulative_cost_micros = match cumulative_cost_raw {
+        Some(val) => val
+            .parse::<u64>()
+            .map_err(|_| StoreError::InvariantViolation("cumul de tours illisible".to_owned()))?,
+        None if cumulative_turns == 0 => 0,
+        None => {
+            let has_recorded_turn: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events
+                     WHERE aggregate_type = 'decision_chain'
+                       AND aggregate_id = ?1
+                       AND event_type = 'DecisionChainTurnFinished'
+                 )",
+                [chain_id.to_string()],
+                |r| r.get(0),
+            )?;
+            if has_recorded_turn {
+                return Err(StoreError::InvariantViolation(
+                    "cumul de tours indisponible".to_owned(),
+                ));
+            }
+            0
+        }
+    };
     let revision = parse_non_negative_rev(raw.revision, "decision_chain")?;
     let _state = DecisionChainStateKind::parse(&raw.state)?;
 
@@ -6431,6 +6449,25 @@ fn domain_decision_belongs_to_mission_tx(
     Ok(belongs)
 }
 
+// A previously credited observation can be redelivered after a different event.
+fn progress_already_credited(
+    tx: &Transaction<'_>,
+    chain: Uuid,
+    event: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events
+          WHERE aggregate_type='decision_chain' AND aggregate_id=?1
+            AND ((event_type='DecisionChainTurnFinished'
+                  AND json_extract(payload_json,'$.progressed')=1
+                  AND json_extract(payload_json,'$.progress_event_id')=?2)
+              OR (event_type IN ('DecisionChainProgressRecorded','DecisionChainRearmed')
+                  AND json_extract(payload_json,'$.last_progress_event_id')=?2)))",
+        params![chain.to_string(), event.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
 fn event_matches_progress_kind(event_type: &str, kind: DecisionChainProgressKind) -> bool {
     match kind {
         DecisionChainProgressKind::StepTransitionWithEvidence => matches!(
@@ -6638,14 +6675,9 @@ fn tx_record_decision_chain_turn_outcome(
 
     let existing_finish_seq: Option<i64> = tx
         .query_row(
-            "SELECT sequence
-               FROM events
-              WHERE aggregate_type = 'decision_chain'
-                AND aggregate_id = ?1
-                AND event_type = 'DecisionChainTurnFinished'
-                AND json_extract(payload_json, '$.invocation_id') = ?2
-              ORDER BY sequence DESC
-              LIMIT 1",
+            "SELECT event_sequence
+               FROM decision_chain_turns
+              WHERE decision_chain_id = ?1 AND invocation_id = ?2",
             params![
                 chain.decision_chain_id.to_string(),
                 req.invocation_id.to_string()
@@ -6684,6 +6716,10 @@ fn tx_record_decision_chain_turn_outcome(
 
     let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
     let was_reserved = reserved_ids.contains(&req.invocation_id);
+    let new_progress = match req.progress_event_id {
+        Some(id) if progress_already_credited(tx, chain.decision_chain_id, id)? => None,
+        id => id,
+    };
     let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
     let decision = policy.finish_turn(
         &policy_state,
@@ -6691,7 +6727,7 @@ fn tx_record_decision_chain_turn_outcome(
             invocation_id: req.invocation_id,
             release_reservation: was_reserved,
             cost_micros: req.cost_micros,
-            progress_event_id: req.progress_event_id,
+            progress_event_id: new_progress,
             progress_kind: req.progress_kind,
         },
     )?;
@@ -6795,13 +6831,24 @@ fn tx_record_decision_chain_turn_outcome(
         }),
     )?;
 
-    let mut updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, req.project_id)?
+    tx.execute(
+        "INSERT INTO decision_chain_turns(decision_chain_id, invocation_id, event_sequence, cumulative_cost_micros)
+         VALUES(?1, ?2, ?3, ?4)",
+        params![
+            chain.decision_chain_id.to_string(),
+            req.invocation_id.to_string(),
+            i64::try_from(finish_cursor.sequence.as_u64())
+                .map_err(|_| StoreError::InvariantViolation("séquence hors plage".to_owned()))?,
+            decision.next_cumulative_cost_micros.to_string(),
+        ],
+    )?;
+
+    let updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, req.project_id)?
         .ok_or_else(|| {
             StoreError::InvariantViolation(
                 "chaîne de décision introuvable après règlement du tour".to_owned(),
             )
         })?;
-    updated.cumulative_cost_micros = decision.next_cumulative_cost_micros;
     Ok((updated, finish_cursor, extra_cursors))
 }
 

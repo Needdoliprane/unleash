@@ -51,12 +51,24 @@ with DaemonSession() as cli:
         proj_items = projs
     else:
         proj_items = projs.get("projects") or projs.get("items") or snap_body.get("projects") or []
-    print(f"3/4 Snapshot lu     : daemon_epoch={snap_body.get('daemon_epoch', 1)}, {len(proj_items)} projet(s) visibles")
+    print(f"3/4 Snapshot lu     : daemon_epoch={snap_body.get('daemon', {}).get('daemon_epoch', 'inconnu')}, {len(proj_items)} projet(s) visibles")
 
+    if not any(item.get("project_id") == proj_id for item in snap_body.get("projects", [])):
+        raise RuntimeError("Projet absent de l’instantané")
+    if not any(
+        item.get("mission_id") == mission_id
+        and item.get("project_id") == proj_id
+        and item.get("state") == "active"
+        for item in snap_body.get("missions", [])
+    ):
+        raise RuntimeError("Mission active absente de l’instantané")
     command_id = m_rcpt.get("command_id")
-    if command_id:
-        rec = cli.run_json("receipt", str(command_id))
-        rec_body = rec.get("receipt", rec) if isinstance(rec, dict) else {}
-        print(f"4/4 Reçu relu       : command_id={command_id} state={rec_body.get('state')}")
+    if not command_id:
+        raise RuntimeError("Commande de mission manquante")
+    rec = cli.run_json("receipt", str(command_id))
+    rec_body = rec.get("receipt", rec) if isinstance(rec, dict) else {}
+    if rec_body.get("command_id") != command_id or rec_body.get("state") != "completed":
+        raise RuntimeError("Reçu terminal de mission non confirmé")
+    print(f"4/4 Reçu relu       : command_id={command_id} state={rec_body.get('state')}")
 print("[OK] Exemple 01 terminé avec succès.")
 PY

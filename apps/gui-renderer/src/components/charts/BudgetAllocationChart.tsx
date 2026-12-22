@@ -42,7 +42,7 @@ export function BudgetAllocationChart({
   readonly modelPolicyCount: number;
 }) {
   const animate = !prefersReducedMotion();
-  const baseLimit = previewLimitUsd !== null && previewLimitUsd > 0 ? previewLimitUsd : 10;
+  const baseLimit = previewLimitUsd !== null && previewLimitUsd >= 0 ? previewLimitUsd : 10;
   const isPreview = previewLimitUsd !== null && previewLimitUsd >= 0;
 
   const data = [

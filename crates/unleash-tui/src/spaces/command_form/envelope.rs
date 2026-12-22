@@ -1065,6 +1065,9 @@ fn payload_automation_lifecycle(
                     Value::String(v),
                 );
             }
+            if let Some(rep) = opt_str(map, "source_report_id") {
+                payload.insert(String::from("source_report_id"), Value::String(rep));
+            }
             if let Some(r) = opt_str(map, "reason") {
                 payload.insert(String::from("reason"), Value::String(r));
             }

@@ -242,8 +242,11 @@ function validateCellByType(value: string, columnType: CsvColumnType): string | 
       if (!/^-?\d+$/.test(trimmed)) {
         return `Quantité entière attendue (« ${value} » invalide).`;
       }
-      const parsed = Number.parseInt(trimmed, 10);
-      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      const parsed = BigInt(trimmed);
+      if (parsed > 9223372036854775807n) {
+        return "Quantité hors de la plage des entiers signés de 64 bits.";
+      }
+      if (parsed <= 0n) {
         return `Quantité <= 0 interdite (« ${trimmed} ») : entier strictement positif (> 0) requis.`;
       }
       return null;
@@ -252,8 +255,11 @@ function validateCellByType(value: string, columnType: CsvColumnType): string | 
       if (!/^-?\d+$/.test(trimmed)) {
         return `Entier attendu (« ${value} » invalide).`;
       }
-      const parsed = Number.parseInt(trimmed, 10);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      const parsed = BigInt(trimmed);
+      if (parsed > 9223372036854775807n) {
+        return "Entier hors de la plage des entiers signés de 64 bits.";
+      }
+      if (parsed < 0n) {
         return `Entier négatif interdit (« ${trimmed} ») : valeur >= 0 requise.`;
       }
       return null;
@@ -261,6 +267,10 @@ function validateCellByType(value: string, columnType: CsvColumnType): string | 
     case "integer_minor_units": {
       if (!/^-?\d+$/.test(trimmed)) {
         return `Montant entier en unités mineures attendu (« ${value} » invalide).`;
+      }
+      const amount = BigInt(trimmed);
+      if (amount < -9223372036854775808n || amount > 9223372036854775807n) {
+        return "Montant hors de la plage des entiers signés de 64 bits.";
       }
       return null;
     }
@@ -322,6 +332,20 @@ export function validateCsvTable(
       });
     }
   }
+  const rowIdColumn = schema?.row_id_column;
+  if (
+    rowIdColumn &&
+    !table.headers.includes(rowIdColumn) &&
+    !rulesByName.get(rowIdColumn)?.required
+  ) {
+    issues.push({
+      rowIndex: -1,
+      colIndex: -1,
+      columnName: rowIdColumn,
+      value: "",
+      reason: "Colonne identifiant de ligne absente du CSV.",
+    });
+  }
   const uniqueTracker = new Map<number, Set<string>>();
 
   for (let rowIndex = 0; rowIndex < table.rows.length; rowIndex += 1) {
@@ -332,7 +356,7 @@ export function validateCsvTable(
       const rule = rulesByName.get(colName);
       const colType = rule ? rule.column_type : inferColumnTypeFromName(colName);
 
-      if (rule?.required && cell.trim().length === 0) {
+      if ((rule?.required || colName === rowIdColumn) && cell.trim().length === 0) {
         issues.push({
           rowIndex,
           colIndex,
@@ -356,13 +380,13 @@ export function validateCsvTable(
         }
       }
 
-      if (rule?.unique) {
+      if (rule?.unique || colName === rowIdColumn) {
         let seen = uniqueTracker.get(colIndex);
         if (!seen) {
           seen = new Set<string>();
           uniqueTracker.set(colIndex, seen);
         }
-        const key = cell.trim();
+        const key = colName === rowIdColumn && !rule?.unique ? cell : cell.trim();
         if (key && seen.has(key)) {
           issues.push({
             rowIndex,

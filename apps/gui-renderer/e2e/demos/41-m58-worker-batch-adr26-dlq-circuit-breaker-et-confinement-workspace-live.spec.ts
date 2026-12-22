@@ -1129,7 +1129,7 @@ test.describe("Démo 41 — Shards ADR-26 (DLQ + Circuit-Breaker + Reprise + Fen
       );
 
       const storeProbe = probeSqliteDataDir(atelierStateDir);
-      expect(storeProbe.user_version).toBe(37);
+      expect(storeProbe.user_version).toBe(38);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);

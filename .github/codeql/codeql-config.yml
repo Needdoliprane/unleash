@@ -1,0 +1,21 @@
+name: "OVPT Unleash CodeQL Config"
+
+# Exclut exclusivement les suites de tests, fixtures, benchmarks et harnais E2E
+# (arbitrage explicite Louis 2026-12-22 — Mandat M287 / M291 / M293).
+# Tout code de production (`crates/*/src/**`, `apps/gui-renderer/src/**`,
+# `.github/workflows/**`, `.github/scripts/**`, `tools/release_*.py`) reste 100 % analysé.
+paths-ignore:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.*"
+  - "**/*_tests.*"
+  - "**/*.test.*"
+  - "**/*.spec.*"
+  - "**/__tests__/**"
+  - "**/e2e/**"
+  - "**/fixtures/**"
+  - "**/testdata/**"
+  - "**/benches/**"
+  - "tools/test_*.py"
+  - "tools/e2e/**"
+  - "qualification/probes/**"

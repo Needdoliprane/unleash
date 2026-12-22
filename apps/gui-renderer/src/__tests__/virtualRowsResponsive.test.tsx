@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { AgentTreePanel } from "../components/AgentTreePanel";
 import { TimelinePanel } from "../components/TimelinePanel";
 import { buildAgentTree } from "../data/m0Fixtures";
+import type { TimelineEventItem } from "../ipc/types";
 
 it("déplace le focus avec la sélection dans l’arbre et conserve les noms complets", async () => {
   const user = userEvent.setup();
@@ -43,7 +44,7 @@ it("garde un DOM borné pour mille agents avec des lignes mesurées", () => {
 
 it("ouvre au clavier un événement du journal compact virtualisé", async () => {
   const user = userEvent.setup();
-  const select = vi.fn();
+  const select = vi.fn<(item: TimelineEventItem) => void>();
   render(
     <TimelinePanel
       compact
@@ -57,5 +58,7 @@ it("ouvre au clavier un événement du journal compact virtualisé", async () =>
   row?.focus();
   await user.keyboard("{Enter}");
   expect(select).toHaveBeenCalledOnce();
+  expect(select.mock.calls[0]?.[0].envelope.sequence, "R3-11: open the focused event").toBe(1);
+  expect(select.mock.calls[0]?.[0].envelope.event_id).toBe("00000000-0000-4000-8000-000000000001");
   expect(screen.getAllByRole("listitem").length).toBeLessThan(80);
 });

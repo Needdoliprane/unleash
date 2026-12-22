@@ -810,11 +810,16 @@ impl AutomationsState {
 
 fn refresh_automations(state: &mut TuiState, transport: Transport<'_>) {
     let project_id = state.spaces.overview.selected_project;
+    let mut payload = Map::new();
+    let query = state.filter_query.trim();
+    if !query.is_empty() {
+        payload.insert(String::from("query"), Value::String(query.to_owned()));
+    }
     let sent = request_query(
         transport,
         OperationName::SearchAutomations,
         project_id,
-        Map::new(),
+        payload,
     );
     let _ = request_query(
         transport,

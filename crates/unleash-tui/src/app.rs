@@ -171,6 +171,10 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::SearchEvents, project_id, ev_payload);
         }
         Space::Reports => {
+            state
+                .spaces
+                .reports
+                .note_fresh_list_requested(project_id, &state.filter_query);
             send_q(OperationName::ListReports, project_id, Map::new());
         }
         Space::Settings => {
@@ -608,13 +612,19 @@ fn dispatch_palette_query(
         OperationName::DiscoverTerminals if state.active_space == Space::Agents => {
             dispatch_agent_terminal_discovery(state, tx);
         }
+        OperationName::ListReports => {
+            state
+                .spaces
+                .reports
+                .note_fresh_list_requested(selected_project, &state.filter_query);
+            emit_palette_query(state, op, selected_project, Map::new(), tx);
+        }
         OperationName::ListAgents
         | OperationName::ListInvocations
         | OperationName::ListConversations
         | OperationName::ListDecisions
         | OperationName::ListAlerts
         | OperationName::ListDependencies
-        | OperationName::ListReports
         | OperationName::ListGoals
         | OperationName::ListMissions
         | OperationName::ListWorkflows
@@ -1361,14 +1371,20 @@ fn dispatch_palette_knowledge_report_query(
                         Value::String(rep.report_id.clone()),
                     );
                 } else {
-                    let right = state
+                    let Some(peer) = state
                         .spaces
                         .reports
                         .reports
-                        .get(1)
-                        .unwrap_or(rep)
-                        .report_id
-                        .clone();
+                        .iter()
+                        .find(|other| other.report_id != rep.report_id)
+                    else {
+                        state.status_line = String::from(
+                            "Deux rapports distincts sont nécessaires pour CompareReports",
+                        );
+                        return;
+                    };
+                    let right = peer.report_id.clone();
+                    state.status_line = format!("CompareReports : {} <> {right}", rep.report_id);
                     payload.insert(
                         String::from("left_report_id"),
                         Value::String(rep.report_id.clone()),

@@ -1099,6 +1099,25 @@ def select_best_tag(tags: list[str], prefixes: list[str]) -> str | None:
     return clean[0]
 
 
+_OCI_REPO_PATH_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$")
+
+
+def _parse_registry_host_and_repo(base_ref: str) -> tuple[str, str] | None:
+    """Parse an OCI image base_ref and return (registry_hostname, repo_path) for allowlisted hosts."""
+    if not base_ref or "://" in base_ref or "@" in base_ref or "\\" in base_ref:
+        return None
+    parsed = urllib.parse.urlparse(f"https://{base_ref}")
+    if parsed.username or parsed.password or parsed.port is not None or parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in ("docker.io", "ghcr.io"):
+        return None
+    repo_path = parsed.path.lstrip("/")
+    if not repo_path or ".." in repo_path.split("/") or not _OCI_REPO_PATH_RE.fullmatch(repo_path):
+        return None
+    return host, repo_path
+
+
 def resolve_registry_ref(
     base_ref: str,
     prefixes: list[str],
@@ -1116,8 +1135,12 @@ def resolve_registry_ref(
             return base_ref
         base_ref = base_ref[: -len(":auto")]
 
-    if base_ref.startswith("docker.io/"):
-        repo_path = base_ref[len("docker.io/"):]
+    parsed_reg = _parse_registry_host_and_repo(base_ref)
+    if parsed_reg is None:
+        return None
+    registry_host, repo_path = parsed_reg
+
+    if registry_host == "docker.io":
         if "/" not in repo_path:
             repo_path = f"library/{repo_path}"
         url = f"https://hub.docker.com/v2/repositories/{repo_path}/tags?page_size=40&ordering=last_updated"
@@ -1135,8 +1158,7 @@ def resolve_registry_ref(
                 return None
         return None
 
-    if base_ref.startswith("ghcr.io/"):
-        repo_path = base_ref[len("ghcr.io/"):]
+    if registry_host == "ghcr.io":
         tok_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo_path}:pull"
         hdrs: dict[str, str] = {}
         if github_token:

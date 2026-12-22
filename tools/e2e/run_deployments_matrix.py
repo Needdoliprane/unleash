@@ -739,6 +739,7 @@ class LiveGuardV11Server:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
         self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -1024,7 +1025,8 @@ def check_c4_oidc(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
     kc_ca = OVPT_OPS_ROOT / ".state/public/ca.crt"
     assert handoff_path.is_file() and kc_ca.is_file(), "ovtp-ops state missing"
     handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
-    client_secret = Path(handoff["clients"]["web"]["client_secret_file"]).read_text(encoding="utf-8").strip()
+    existing_secret_file = Path(handoff["clients"]["web"]["client_secret_file"]).resolve()
+    assert existing_secret_file.is_file(), f"OIDC client secret file missing: {existing_secret_file}"
     users = {u["username"]: u["password"] for u in handoff["test_users"]}
 
     d_root = tmp_root / "c4-data"
@@ -1039,9 +1041,6 @@ def check_c4_oidc(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
             "unleash-native.ovpt.localhost",
             ["DNS:unleash-native.ovpt.localhost", "IP:127.0.0.1"],
         )
-        secret_file = tmp_root / "c4-oidc.secret"
-        secret_file.write_text(client_secret, encoding="utf-8")
-        os.chmod(secret_file, 0o600)
 
         origin = f"https://unleash-native.ovpt.localhost:{port}"
         cfg_file = tmp_root / "c4-oidc.toml"
@@ -1049,7 +1048,7 @@ def check_c4_oidc(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
             f'[web]\nlisten_addr = "127.0.0.1:{port}"\npublic_origin = "{origin}"\nauth_mode = "oidc"\n\n'
             f'[web.tls]\ncert_file = "{cert_file}"\nkey_file = "{key_file}"\n\n'
             f'[web.auth.oidc]\nissuer_url = "https://sso.ovpt.test:18440/realms/unleash"\nclient_id = "unleash-web"\n'
-            f'client_secret_file = "{secret_file}"\nca_cert_file = "{kc_ca}"\nallowed_roles = ["unleash-operator"]\n',
+            f'client_secret_file = "{existing_secret_file}"\nca_cert_file = "{kc_ca}"\nallowed_roles = ["unleash-operator"]\n',
             encoding="utf-8",
         )
         os.chmod(cfg_file, 0o600)

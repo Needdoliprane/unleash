@@ -105,7 +105,7 @@ export function BudgetSettings({
             <div className="ui-budget-layout">
               <CapacityGaugeChart
                 activeSlots={null}
-                configuredLimit={canSaveLimit ? limit : loaded.maxActiveExecutions}
+                configuredLimit={loaded.maxActiveExecutions}
                 hardMaxLimit={50}
                 controlReservedUnits={loaded.controlReservedUnits}
                 controlReserveMode={loaded.controlReserveMode}

@@ -594,7 +594,7 @@ test.describe("Démo 47 — Studio Rôle Canonique Guidé (N+2), Zéro UUID & D�
       );
 
       const metrics = probeSqlite(dataDir);
-      expect(metrics.user_version).toBe(37);
+      expect(metrics.user_version).toBe(38);
       expect(metrics.integrity_ok).toBe(true);
       expect(metrics.agents_total).toBeGreaterThanOrEqual(1);
       expect(metrics.replay_workers_active).toBe(0);

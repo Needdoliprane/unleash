@@ -333,7 +333,7 @@ fn t_f019_astra_036_recovery_preserves_a_blocking_csv_bound_inside_any_success()
     let before = run_blocking_ast_replay(&bench.runtime, &state, &initial, &tx);
     assert!(
         matches!(before, BlockingReplayOutcome::Failed { ref code, ref message }
-        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 3, maximum 2"))
+        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 2, maximum 1"))
     );
     let store = &bench.runtime.store;
     let interrupted = store.inspect_mechanical_replay_state(state.run_id).unwrap();
@@ -358,7 +358,7 @@ fn t_f019_astra_036_recovery_preserves_a_blocking_csv_bound_inside_any_success()
     );
     assert!(
         matches!(after, BlockingReplayOutcome::Failed { ref code, ref message }
-        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 3, maximum 2"))
+        if code == "AUTOMATION_INPUT_INVALID" && message.contains("observé 2, maximum 1"))
     );
 }
 

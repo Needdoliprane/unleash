@@ -4574,3 +4574,362 @@ fn t_f019_012_dispatched_call_is_counted_after_port_failure_and_resume() {
     ));
     assert_eq!(second.dispatch_count(), 0);
 }
+
+// T-F019-002. A sample meant to exhibit a difference cannot qualify identical exports.
+#[test]
+fn t_f019_002_checks_both_truth_values_of_the_reconciliation_claim() {
+    let mut failures = Vec::new();
+    for (actual, right) in [(true, "100"), (false, "101")] {
+        for expected in [None, Some(true), Some(false)] {
+            let req = AutomationEvaluationRequest {
+                draft_id: "invoice-qa".into(),
+                draft_revision: 1,
+                template_id: GuidedTemplateId::ReconcileCsv,
+                parameters: json!({
+                    "left_source": "left.csv", "right_source": "right.csv",
+                    "join_key": "id", "amount_columns": ["minor"]
+                }),
+                requested_mode: ExecutionMode::DeterministicReplay,
+                requested_model_policy: ModelPolicy::Forbidden,
+                expected_compiled_digest: None,
+                sample_data: EvaluationSampleData::ReconcileCsv {
+                    left_csv: b"id,minor\n01,100\n".to_vec(),
+                    right_csv: format!("id,minor\n01,{right}\n").into_bytes(),
+                },
+                claim_check: Some(EvaluationClaimCheck {
+                    claimed_success: true,
+                    expected_all_matched: expected,
+                    evaluated_candidate_digest: None,
+                }),
+            };
+            let report = evaluate_automation_draft(&req).expect("evaluate fixture");
+            let contradicted = expected.is_some_and(|value| value != actual);
+            let mismatch = report
+                .checks
+                .iter()
+                .any(|c| c.reason_code.as_deref() == Some("CLAIM_CONTRADICTED"));
+            assert!(report.qualification_only);
+            assert_eq!(report.model_dispatch_count, 0);
+            if report.publish_eligible == contradicted
+                || mismatch != contradicted
+                || report.contradictions.is_empty() == contradicted
+                || (report.overall_verdict == VerdictStatus::Pass) == contradicted
+            {
+                failures.push((actual, expected));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "incorrect claim verdicts: {failures:?}"
+    );
+}
+
+// T-F019-012 / REQ-AUTO-001. A new port after resume does not reset the cumulative cost.
+#[test]
+fn t_f019_012_actual_supervision_cost_controls_the_last_block_after_resume() {
+    struct Charged(u64, usize);
+    impl ModelCallPort for Charged {
+        fn invoke(&mut self, _: &ModelCallRequest) -> Result<ModelCallOutcome, AutomationError> {
+            let revision = self.1 + 1;
+            Ok(ModelCallOutcome {
+                payload: json!({"decision":"continue", "reason":"observed",
+                    "evidence_bundle_id":format!("block-{}:{revision}",self.1),
+                    "observed_revision":revision}),
+                cost_microusd: self.0,
+                output_tokens: 1,
+            })
+        }
+    }
+    let wf = Sha256Digest::from_bytes(b"workflow");
+    let data = Sha256Digest::from_bytes(b"rows");
+    let blocks: Vec<_> = three_blocks_of_four().into_iter().take(2).collect();
+    let budget = SupervisionBudget {
+        max_iterations: 2,
+        max_supervisor_calls: 2,
+        max_escalations: 0,
+        max_cost_microusd: 100,
+    };
+    for last_cost in [49, 50, 51] {
+        let mut session = SupervisionSession::new(
+            ExecutionMode::SupervisedBlocks,
+            ModelPolicy::AllowedBounded,
+            "fixture.cost".into(),
+            1,
+            wf,
+            data,
+            blocks.clone(),
+            budget.clone(),
+        )
+        .unwrap();
+        for (i, cost) in [50, last_cost].into_iter().enumerate() {
+            let fence = session.fence();
+            session
+                .step_block(
+                    fence,
+                    observed_ok(&format!("act-{i}"), i as u64 + 1, vec![]),
+                )
+                .unwrap();
+            let mut billed = Charged(cost, i);
+            let mut gate =
+                ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 1, 100, &mut billed)
+                    .unwrap();
+            let result = session.invoke_supervisor(
+                fence,
+                &mut gate,
+                &ModelCallRequest {
+                    kind: ModelRequestKind::TextGeneration,
+                    caller_step: format!("block-{i}"),
+                    request_ref: format!("review-{i}"),
+                    estimated_cost_microusd: 40,
+                },
+            );
+            assert_eq!(gate.dispatch_count(), 1);
+            let bytes = serde_json::to_vec(&session.to_checkpoint().unwrap()).unwrap();
+            session = SupervisionSession::resume_from_checkpoint(
+                serde_json::from_slice(&bytes).unwrap(),
+                blocks.clone(),
+                budget.clone(),
+                wf,
+                data,
+            )
+            .unwrap();
+            let cumulative = if i == 0 { 50 } else { 50 + last_cost };
+            assert_eq!(
+                session.to_checkpoint().unwrap().cost_microusd_used,
+                cumulative
+            );
+            if cumulative > 100 {
+                assert!(matches!(
+                    result,
+                    Err(AutomationError::SupervisionBudgetExhausted { .. })
+                ));
+                assert_eq!(session.completed_blocks().len(), 1);
+                assert!(matches!(
+                    session.state(),
+                    SupervisionState::SuspendedFailure { .. }
+                ));
+            } else {
+                result.unwrap();
+                assert_eq!(session.completed_blocks().len(), i + 1);
+            }
+        }
+        assert_eq!(session.supervisor_calls_used(), 2);
+    }
+}
+
+// T-F019-015. A single-step sequence must not change the outer collection's totals.
+#[test]
+fn t_f019_015_nested_batches_do_not_inflate_wrapped_outer_totals() {
+    let outer = json!({
+        "id":"orders","kind":"for_each",
+        "items":{"source":"path","path":"/input/rows"},
+        "max_items":3,"batch_size":2,
+        "body":{
+            "id":"lines","kind":"for_each",
+            "items":{"source":"path","path":"/items/orders/value/lines"},
+            "max_items":4,"batch_size":2,
+            "body":action_json("line","fixture.observe-row","sample")
+        }
+    });
+    let items = [json!({"lines":["a","b","c"]}), json!({"lines":["d"]})];
+    let wrapper = json!({"id":"all-orders","kind":"sequence","steps":[outer.clone()]});
+    for body in [outer, wrapper] {
+        let doc = replay_v1_2_workflow(
+            "fixture.invoices",
+            50,
+            &body,
+            "/results/orders/outputs/all_items_completed",
+        );
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert_valid_v1_2_schema(&bytes);
+        let definition = decode(&bytes).unwrap();
+        let mut port = RecordingReplayPort::default();
+        let mut model = NullModelPort;
+        let result = execute_for_each_replay(
+            &definition,
+            &items,
+            &ReplayExecutionBudget::default(),
+            &mut port,
+            &mut ModelDispatchGate::forbidden(&mut model),
+            &mut EffectBarrierRegistry::default(),
+        )
+        .unwrap();
+        let reported: usize = result.batches.iter().map(|b| b.completed_count).sum();
+        assert_eq!(port.calls.len(), 4);
+        assert_eq!((result.item_count, result.completed_count), (2, 2));
+        assert_eq!((result.batch_count, reported), (1, 2));
+        assert_eq!(result.batches.len(), 1);
+        assert_eq!(
+            (
+                result.batches[0].start_index,
+                result.batches[0].end_exclusive
+            ),
+            (0, 2)
+        );
+        assert!(result.batches[0].is_last);
+    }
+}
+
+// R3-R053 (reprise FIAB-167, REQ-AUTO-015): Nested imported rows must yield the same totals as pinned rows.
+#[test]
+fn r3_r053_nested_imported_rows_have_same_totals_as_pinned_rows() {
+    use unleash_harness::engine::automation::replay::{
+        ReplayExecutionContext, execute_mechanical_replay_with_context,
+    };
+    let body = json!({
+        "id": "orders", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+        "max_items": 3, "batch_size": 2,
+        "body": {
+            "id": "other", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 3, "batch_size": 2, "body": action_json("pair", "fixture.observe-row", "sample")
+        }
+    });
+    let bytes = serde_json::to_vec(&replay_v1_2_workflow(
+        "fixture.pair",
+        60,
+        &body,
+        "/results/orders/outputs/all_items_completed",
+    ))
+    .unwrap();
+    assert_valid_v1_2_schema(&bytes);
+    let definition = decode(&bytes).unwrap();
+    let items = [
+        json!({"row_id": "A", "cells": {"amount": "10"}}),
+        json!({"row_id": "B", "cells": {"amount": "20"}}),
+    ];
+    let pinned = json!({"rows": items});
+    for imported in [false, true] {
+        let context = ReplayExecutionContext {
+            pinned_inputs: if imported { None } else { pinned.as_object() },
+            has_automation_rows: imported,
+            automation_data_revision_ref: imported.then_some("revision-42"),
+            ..ReplayExecutionContext::default()
+        };
+        let mut port = RecordingReplayPort::default();
+        let mut model = NullModelPort;
+        let result = execute_mechanical_replay_with_context(
+            &definition,
+            &items,
+            &context,
+            &ReplayExecutionBudget::default(),
+            &mut port,
+            &mut ModelDispatchGate::forbidden(&mut model),
+            &mut EffectBarrierRegistry::default(),
+            &builtin_replay_capabilities(),
+        )
+        .unwrap();
+        assert_eq!(port.calls.len(), 4);
+        assert_eq!(
+            (
+                result.item_count,
+                result.completed_count,
+                result.batch_count
+            ),
+            (2, 2, 1)
+        );
+    }
+}
+
+#[derive(Default)]
+struct BatchHookRetryFeed {
+    writes: usize,
+    hooks: usize,
+    wrong_hook_shape: bool,
+}
+
+impl ReplayActionPort for BatchHookRetryFeed {
+    fn execute_item(
+        &mut self,
+        _: &str,
+        _: usize,
+        _: &Value,
+        _: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.writes += 1;
+        Ok(ActionInvocationOutcome {
+            target: TargetObservation::UniqueMatch {
+                target_id: "stock".into(),
+                business_identity: "item-42".into(),
+            },
+            effect: EffectStatus::Succeeded,
+            mutation_count: 1,
+        })
+    }
+
+    fn execute_batch_hook(
+        &mut self,
+        _: &str,
+        _: &unleash_harness::engine::automation::replay::BatchSummary,
+    ) -> Result<(), AutomationError> {
+        self.hooks += 1;
+        Ok(())
+    }
+
+    fn observed_outputs(&self, key: &str) -> Option<Value> {
+        if key.contains(":batch:") {
+            Some(if self.wrong_hook_shape {
+                json!("no structured report yet")
+            } else {
+                json!({"rows": 1})
+            })
+        } else {
+            None
+        }
+    }
+}
+
+// FIAB-833 (REQ-WF-009): Completed batch hook is not dispatched twice after output decode error.
+#[test]
+fn fiab_833_completed_batch_hook_is_not_sent_twice_after_output_read_error() {
+    let body = json!({
+        "id": "rows", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+        "max_items": 2, "batch_size": 1,
+        "body": action_json("record", "fixture.observe-row", "sample"),
+        "after_batch": action_json("publish", "fixture.record-batch", "sample")
+    });
+    let bytes = serde_json::to_vec(&replay_v1_2_workflow(
+        "fixture.resume",
+        20,
+        &body,
+        "/results/rows/outputs/all_items_completed",
+    ))
+    .unwrap();
+    assert_valid_v1_2_schema(&bytes);
+    let def = decode(&bytes).unwrap();
+    let items = [json!({"sku": "A"})];
+
+    let mut port = BatchHookRetryFeed {
+        wrong_hook_shape: true,
+        ..Default::default()
+    };
+    let mut registry = EffectBarrierRegistry::default();
+    let mut model = NullModelPort;
+    let first = execute_for_each_replay(
+        &def,
+        &items,
+        &ReplayExecutionBudget::default(),
+        &mut port,
+        &mut ModelDispatchGate::forbidden(&mut model),
+        &mut registry,
+    );
+    assert!(matches!(
+        first,
+        Err(AutomationError::ContractViolation { .. })
+    ));
+    assert_eq!((port.writes, port.hooks), (1, 1));
+
+    let serialized = serde_json::to_vec(&registry).unwrap();
+    let mut reopened: EffectBarrierRegistry = serde_json::from_slice(&serialized).unwrap();
+    port.wrong_hook_shape = false;
+    execute_for_each_replay(
+        &def,
+        &items,
+        &ReplayExecutionBudget::default(),
+        &mut port,
+        &mut ModelDispatchGate::forbidden(&mut model),
+        &mut reopened,
+    )
+    .unwrap();
+    assert_eq!((port.writes, port.hooks), (1, 1));
+}

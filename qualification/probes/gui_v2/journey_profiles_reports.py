@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Exercise profiles and immutable report snapshots through Chromium and real IPC."""
-import argparse
 import json
 from pathlib import Path
 import re
 import time
 
-from playwright.sync_api import expect, sync_playwright
-from browser_runtime import ARTIFACTS, DIST, PROJECT, BrowserSession, query, serve
+from playwright.sync_api import expect
+from browser_runtime import PROJECT, query
 
 
 def rows(value, *keys):

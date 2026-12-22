@@ -1529,3 +1529,193 @@ fn resolves_a_new_bundle_after_the_session_revision_changes() {
         .read_verified_object_bytes(first.effective_bundle_hash)
         .unwrap();
 }
+
+// T-F005-001 / REQ-WF-001. A run that expires in the queue has no work left to admit.
+#[test]
+fn expired_entry_leaves_no_queued_invocation_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::new(dir.path());
+    let clock = Arc::new(unleash_testkit::ManualClock::default());
+    config.clock = clock.clone();
+    let (fixture, _, _, invocation) =
+        queue_prepared_port_entry_skill_task(config.clone(), AgentLevel::N);
+    let store = &fixture.store;
+    store
+        .configure_execution_pool(ExecutionPoolParams::default())
+        .unwrap();
+    let pool = store.global_execution_pool_id().unwrap();
+    let run = workflow_run::RUN;
+    let due: i64 = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT MIN(due_at_ms) FROM workflow_timers WHERE run_id=?1 AND state='armed'",
+                [run.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    clock.set_utc_ms(due - 1);
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+    let before = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(before.queued.len(), 1);
+    assert_eq!(
+        before.queued.first().unwrap().unit,
+        AdmissionUnit::Invocation(invocation)
+    );
+    clock.set_utc_ms(due);
+    assert_eq!(store.expire_due_workflow_timers().unwrap().len(), 1);
+    fixture.store.shutdown().unwrap();
+
+    let store = UnleashStore::open(config).unwrap();
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    let facts: (String, String, String, String, i64) = store.read_snapshot(|db, _| {
+        Ok(db.query_row(
+            "SELECT r.state,s.state,t.state,i.state,
+             (SELECT COUNT(*) FROM events WHERE aggregate_id=i.invocation_id AND event_type='InvocationCancelled')
+             FROM workflow_runs r JOIN step_instances s USING(run_id)
+             JOIN tasks t USING(run_id,step_id) JOIN invocations i USING(run_id,step_id,task_id)
+             WHERE i.invocation_id=?1",
+            [invocation.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        )?)
+    }).unwrap();
+    assert_eq!(
+        facts,
+        (
+            "failed".into(),
+            "failed".into(),
+            "failed".into(),
+            "cancelled".into(),
+            1
+        )
+    );
+    assert!(after.queued.is_empty());
+    store.shutdown().unwrap();
+}
+
+// T-F005-002. Cancelling before the first assignment closes its materialized task as well.
+#[test]
+fn cancelled_entry_leaves_no_ready_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, _, _, caller) =
+        prepare_local_entry_skill_run(StoreConfig::new(dir.path()), AgentLevel::N);
+    let store = &fixture.store;
+    let run = workflow_run::RUN;
+    let request = unleash_store::workflow_simulations::CancelRunRequest {
+        command_id: unleash_domain::CommandId::from_u128(0x5812),
+        request_id: RequestId::from_u128(0x5813),
+        actor_id: caller.actor_id,
+        authority_generation: store.active_authority_generation().unwrap(),
+        run_id: run,
+        expected_revision: Revision::new(2),
+        reconcile_immediately: true,
+        reason: "cancel before assignment".into(),
+    };
+    let cancelled = store.cancel_run(request.clone()).unwrap();
+    assert_eq!(cancelled.state, unleash_domain::RunState::Cancelled);
+    assert!(store.cancel_run(request).unwrap().replayed);
+    let facts: (String, String, i64) = store.read_snapshot(|db, _| {
+        Ok(db.query_row(
+            "SELECT s.state,t.state,t.revision FROM step_instances s JOIN tasks t USING(run_id,step_id)
+             WHERE s.run_id=?1", [run.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        )?)
+    }).unwrap();
+    assert_eq!(facts, ("cancelled".into(), "cancelled".into(), 2));
+    fixture.store.shutdown().unwrap();
+}
+
+// FIAB-831 (T-F005-004): Admission precedes a later parent transition or deadline; launch preparation must fail closed.
+#[test]
+fn fiab_831_launch_preparation_respects_later_parent_transition_or_deadline() {
+    use unleash_domain::{CommandId, RunState};
+    use unleash_store::workflow_simulations::{CancelRunRequest, PauseRunRequest};
+    let mut discrepancies = Vec::new();
+    for mode in ["normal", "paused", "cancelled", "due", "expired"] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(unleash_testkit::ManualClock::default());
+        let mut config = StoreConfig::new(dir.path());
+        config.clock = clock.clone();
+        let (f, project, _, caller) = prepare_local_entry_skill_run(config, AgentLevel::N);
+        let run = workflow_run::RUN;
+        let invocation = queue_published_entry_task(&f, &caller, AgentLevel::N, true);
+        let store = &f.store;
+        let due: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT MIN(due_at_ms) FROM workflow_timers WHERE run_id=?1 AND state='armed'",
+                    [run.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        clock.set_utc_ms(due - 1);
+        let admission = admit_workflow_invocation(&f, invocation);
+        let rev = store
+            .get_run_snapshot(run, project, None)
+            .unwrap()
+            .value
+            .revision;
+        let expected_revision = Revision::new(u64::try_from(rev).unwrap());
+        let authority_generation = store.active_authority_generation().unwrap();
+        let command_id = CommandId::from_u128(6200);
+        let request_id = RequestId::from_u128(6201);
+        match mode {
+            "paused" => assert_eq!(
+                store
+                    .pause_run(PauseRunRequest {
+                        command_id,
+                        request_id,
+                        run_id: run,
+                        authority_generation,
+                        expected_revision,
+                        activities_reconciled: true,
+                        actor_id: caller.actor_id,
+                        reason: "wait".into(),
+                    })
+                    .unwrap()
+                    .state,
+                RunState::Blocked
+            ),
+            "cancelled" => assert_eq!(
+                store
+                    .cancel_run(CancelRunRequest {
+                        command_id,
+                        request_id,
+                        run_id: run,
+                        authority_generation,
+                        expected_revision,
+                        reconcile_immediately: true,
+                        actor_id: caller.actor_id,
+                        reason: "stop".into(),
+                    })
+                    .unwrap()
+                    .state,
+                RunState::Cancelling
+            ),
+            "due" => clock.set_utc_ms(due),
+            "expired" => {
+                clock.set_utc_ms(due);
+                assert_eq!(store.expire_due_workflow_timers().unwrap().len(), 1);
+            }
+            _ => {}
+        }
+        let claimed = store.claim_invocation_worker(admission).is_ok();
+        let count: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE aggregate_id=?1 AND event_type='InvocationWorkerLaunchPrepared'",
+                    [invocation.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        if (claimed, count) != (mode == "normal", i64::from(mode == "normal")) {
+            discrepancies.push(mode);
+        }
+        f.store.shutdown().unwrap();
+    }
+    assert!(
+        discrepancies.is_empty(),
+        "FIAB-831: late launch accepted for {discrepancies:?}"
+    );
+}

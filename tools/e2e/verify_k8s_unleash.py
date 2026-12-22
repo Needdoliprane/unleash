@@ -112,6 +112,7 @@ def make_strict_ssl_context(ca_file: Path) -> ssl.SSLContext:
     """Build a strict TLS SSLContext pinned to the cluster CA (never disables verification)."""
     assert ca_file.is_file(), f"Missing cluster CA file: {ca_file}"
     ctx = ssl.create_default_context(cafile=str(ca_file))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
@@ -269,6 +270,7 @@ def get_pod_container_digests(homelab_dir: Path, env: str) -> tuple[str, dict[st
 
 
 def fetch_leaf_cert_sha256(connect_ip: str, hostname: str, ssl_ctx: ssl.SSLContext) -> str:
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection((connect_ip, 443), timeout=15) as raw_sock:
         with ssl_ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
             der = tls_sock.getpeercert(binary_form=True)

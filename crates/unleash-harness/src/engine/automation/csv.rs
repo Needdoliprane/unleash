@@ -237,7 +237,10 @@ pub fn import_csv_revision(
                 message: "fichier CSV vide : ligne d'en-tête requise".to_owned(),
             });
         }
-        None if profile.allow_empty => Vec::new(),
+        None if profile.allow_empty => {
+            validate_schema_headers(&[], schema)?;
+            Vec::new()
+        }
         None => {
             return Err(AutomationError::InputInvalid {
                 message: "fichier CSV vide refusé par le profil".to_owned(),
@@ -333,10 +336,8 @@ fn decode_utf8_no_bom(bytes: &[u8]) -> Result<&str, AutomationError> {
 
 struct CsvParserState {
     sep: u8,
-    max_records: usize,
     max_columns: usize,
     max_cell_bytes: usize,
-    records_emitted: usize,
     current_row: Vec<String>,
     cell: String,
     in_quotes: bool,
@@ -351,15 +352,7 @@ impl CsvParserState {
         F: FnMut(Vec<String>) -> Result<(), AutomationError>,
     {
         push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
-        if self.records_emitted >= self.max_records {
-            return Err(AutomationError::BoundExceeded {
-                resource: "csv_rows",
-                actual: u64::try_from(self.records_emitted + 1).unwrap_or(u64::MAX),
-                limit: u64::try_from(self.max_records).unwrap_or(u64::MAX),
-            });
-        }
         let row = std::mem::take(&mut self.current_row);
-        self.records_emitted += 1;
         on_record(row)?;
         self.field_start = true;
         self.after_closing_quote = false;
@@ -473,10 +466,8 @@ where
     }
     let mut state = CsvParserState {
         sep: profile.separator.as_byte(),
-        max_records: profile.max_rows + usize::from(profile.has_header),
         max_columns: profile.max_columns,
         max_cell_bytes: profile.max_cell_bytes,
-        records_emitted: 0,
         current_row: Vec::new(),
         cell: String::new(),
         in_quotes: false,
@@ -594,9 +585,14 @@ fn build_and_validate_row(
                     ),
                 });
             }
+            let typed = parse_typed_cell(raw, col_rule.column_type, row_index, &col_rule.name)?;
             if col_rule.unique {
+                let key = match &typed {
+                    TypedCellValue::Integer(value) => value.to_string(),
+                    TypedCellValue::Text(value) => value.clone(),
+                };
                 let tracker = unique_trackers.entry(col_rule.name.clone()).or_default();
-                if !tracker.insert(raw.clone()) {
+                if !tracker.insert(key) {
                     return Err(AutomationError::InputInvalid {
                         message: format!(
                             "doublon détecté sur la colonne unique `{}` (valeur `{raw}`, ligne {})",
@@ -606,7 +602,6 @@ fn build_and_validate_row(
                     });
                 }
             }
-            let typed = parse_typed_cell(raw, col_rule.column_type, row_index, &col_rule.name)?;
             let _ = typed_cells.insert(col_rule.name.clone(), typed);
         }
     } else {

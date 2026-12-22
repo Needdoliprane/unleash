@@ -662,7 +662,7 @@ test.describe("Démo 46 — Décisions Gouvernées, Déclassification, Garde Ép
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(37);
+      expect(storeProbe.user_version).toBe(38);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.decisions_total).toBeGreaterThanOrEqual(1);
       expect(storeProbe.declassification_total).toBeGreaterThanOrEqual(1);

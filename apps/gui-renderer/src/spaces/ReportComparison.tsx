@@ -231,12 +231,22 @@ export function ReportComparison({
                 </p>
               ) : null}
               {page.truncated ? <p role="status">Comparaison partielle.</p> : null}
+              {!rightSnapshot ? (
+                <p role="status">
+                  {comparisonSnapshot.state === "loading"
+                    ? "Lecture des mesures du second rapport…"
+                    : "Mesures du second rapport indisponibles."}
+                </p>
+              ) : null}
               {page.entries.length > 0 ? (
                 <ul className="catalog-list">
                   {page.entries.map((entry, index) => {
-                    const measures = ["modified", "added", "removed"].includes(entry.status)
-                      ? changedMeasures(entry.key, left, rightSnapshot)
-                      : [];
+                    const measures =
+                      left &&
+                      rightSnapshot &&
+                      ["modified", "added", "removed"].includes(entry.status)
+                        ? changedMeasures(entry.key, left, rightSnapshot)
+                        : [];
                     return (
                       <li key={`${entry.key}-${String(index)}`}>
                         <div className="catalog-row">

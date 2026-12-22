@@ -136,7 +136,8 @@ function buildWorkflowJson(
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, ".")
       .replace(/^\.+|\.+$/g, "")
-      .slice(0, 32) || template.id.replace(/-/g, ".");
+      .slice(0, 32)
+      .replace(/\.+$/u, "") || template.id.replace(/-/g, ".");
   const allowModel = policy !== "forbidden";
   return JSON.stringify(
     {
@@ -177,7 +178,7 @@ export function WorkflowCreationWizard({
   readonly onClose: () => void;
   readonly transport: TransportAdapter;
   readonly initialProjectId: string | null;
-  readonly onCreated: (draftId: string, source: string) => void;
+  readonly onCreated: (draftId: string, source: string, projectId: string) => void;
 }) {
   const [wasOpen, setWasOpen] = useState(isOpen);
   const [step, setStep] = useState<1 | 2>(1);
@@ -193,11 +194,13 @@ export function WorkflowCreationWizard({
   const [customSource, setCustomSource] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [chosenProjectId, setChosenProjectId] = useState<string | null>(initialProjectId);
 
   if (isOpen !== wasOpen) {
     setWasOpen(isOpen);
     if (isOpen) {
       const initialTemplate = WORKFLOW_TEMPLATES[0];
+      setChosenProjectId(initialProjectId);
       setStep(1);
       setSelectedTemplateId(initialTemplate.id);
       setName(initialTemplate.title);
@@ -210,7 +213,6 @@ export function WorkflowCreationWizard({
   }
 
   const projectsDir = useProjectDirectory(transport, initialProjectId, 0, isOpen);
-  const [chosenProjectId, setChosenProjectId] = useState<string | null>(initialProjectId);
   const activeProjectId = chosenProjectId ?? projectsDir.selectedProjectId;
 
   const generatedSource = useMemo(
@@ -268,7 +270,7 @@ export function WorkflowCreationWizard({
           // La validation complète reste consultable dans l’éditeur.
         }
       }
-      onCreated(draftId, generatedSource);
+      onCreated(draftId, generatedSource, activeProjectId);
       onClose();
     } catch (error) {
       setSaveError(extractErrorDetails(error).message);

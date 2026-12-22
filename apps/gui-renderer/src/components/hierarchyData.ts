@@ -11,6 +11,7 @@ import {
   readOptionalString,
   readString,
 } from "../spaces/shared";
+import { civilDayIndex } from "../utils/civilDay";
 
 export type HierarchyAgent = {
   node: AgentNode;
@@ -310,7 +311,8 @@ export function eventDate(occurredAt: string): { relative: string; exact: string
   if (!Number.isFinite(timestamp)) {
     return null;
   }
-  const elapsedMinutes = Math.round((timestamp - Date.now()) / 60_000);
+  const nowMs = Date.now();
+  const elapsedMinutes = Math.round((timestamp - nowMs) / 60_000);
   const magnitude = Math.abs(elapsedMinutes);
   const relative =
     magnitude < 1
@@ -319,7 +321,7 @@ export function eventDate(occurredAt: string): { relative: string; exact: string
         ? RELATIVE_TIME.format(elapsedMinutes, "minute")
         : magnitude < 1_440
           ? RELATIVE_TIME.format(Math.round(elapsedMinutes / 60), "hour")
-          : RELATIVE_TIME.format(Math.round(elapsedMinutes / 1_440), "day");
+          : RELATIVE_TIME.format(civilDayIndex(timestamp) - civilDayIndex(nowMs), "day");
   return { relative, exact: ABSOLUTE_TIME.format(timestamp) };
 }
 export type MissionRow = {
