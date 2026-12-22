@@ -79,6 +79,16 @@ it("FIAB-601: preserves literal records and nested IDs when duplicating a workfl
   expect(result.body).toMatchObject({
     steps: [group, { id: "group_copie", steps: [{ ...step, id: "collect_copie" }] }],
   });
+  const second = duplicateWorkflowStepAtPath(result, "/body/steps/0");
+  if (!second) throw new Error("Missing second copy");
+  const third = duplicateWorkflowStepAtPath(second.document, "/body/steps/0");
+  if (!third) throw new Error("Missing third copy");
+  const body = JSON.parse(JSON.stringify(third.document.body)) as {
+    steps: Array<typeof group>;
+  };
+  const ids = body.steps.flatMap((item) => [item.id, ...item.steps.map((child) => child.id)]);
+  expect(ids).toHaveLength(8);
+  expect(new Set(ids).size, "FIAB-1293: unique nested step IDs after repeated copies").toBe(8);
 });
 
 it("FIAB-602: renames references but leaves host paths in user literals intact", () => {
@@ -205,6 +215,11 @@ it("FIAB-605: charges after_batch once per batch including a partial final batch
   // 1 loop + 31 bodies + 16 batches, each with a sequence and two leaves.
   expect(estimateStaticStepActivations(result.body)).toBe(80);
   expect(result.budget).toMatchObject({ max_step_activations: 88 });
+  const exact = workflow({ ...loop(action("work"), 30), id: "root", after_batch: action("close") });
+  const copied = duplicate(exact, "/body/after_batch");
+  // 1 + 30 + 15 × (1 + 2), sans seizième clôture.
+  expect(estimateStaticStepActivations(copied.body), "FIAB-1283: no partial batch").toBe(76);
+  expect(copied.budget).toMatchObject({ max_step_activations: 84 });
 });
 
 it("FIAB-605 (attempts): includes every allowed attempt in the draft activation suggestion", () => {
@@ -214,6 +229,11 @@ it("FIAB-605 (attempts): includes every allowed attempt in the draft activation 
   const result = duplicate(doc, "/body/steps/0");
   expect(estimateStaticStepActivations(result.body)).toBe(31);
   expect(result.budget).toMatchObject({ max_step_activations: 39 });
+  doc.budget.max_step_activations = 70;
+  const preserved = duplicate(doc, "/body/steps/0");
+  expect(preserved.budget, "FIAB-1284: keep the larger configured allowance").toMatchObject({
+    max_step_activations: 70,
+  });
 });
 
 function repeat(id: string, max_iterations: number) {
@@ -242,6 +262,17 @@ it("FIAB-605 (choice): charges only the costliest alternative on each of ten tho
   const result = duplicate(doc, "/body/steps/1");
   expect(estimateStaticStepActivations(result.body)).toBe(70004);
   expect(result.budget).toMatchObject({ max_step_activations: 70012 });
+
+  // Une branche plus courte ne réduit pas le coût de la branche par défaut.
+  const firstCase = choice.cases[0];
+  if (!firstCase) throw new Error("Missing first choice case");
+  firstCase.then = repeat("first", 2);
+  const asymmetric = duplicate(doc, "/body/steps/1");
+  expect(
+    estimateStaticStepActivations(asymmetric.body),
+    "FIAB-1282: maximum including otherwise",
+  ).toBe(70004);
+  expect(asymmetric.budget).toMatchObject({ max_step_activations: 70012 });
 });
 
 it("FIAB-605 (ceiling): does not invalidate a legal bound with the editor's eight-step margin", () => {
@@ -286,6 +317,13 @@ it("FIAB-615: keeps a negative number through the intermediate minus sign and JS
     JSON.stringify({ amount: { source: "literal", value: -7 } }),
   );
   expect(field).toBeEnabled();
+  await user.click(field);
+  await user.keyboard("{Control>}a{/Control}-7.25");
+  await user.tab();
+  expect(
+    screen.getByTestId("serialized-input").textContent,
+    "FIAB-1285: negative decimal after a second edit",
+  ).toBe(JSON.stringify({ amount: { source: "literal", value: -7.25 } }));
 });
 
 it("FIAB-615 (boolean): persists both boolean choices without resetting intermediate keystrokes to false", async () => {
@@ -340,6 +378,8 @@ it("FIAB-603: counts only workflow branches and ignores literal arrays in the in
   expect(
     [first, group, nested].map((body) => summarizeWorkflowScale(workflow(body)).parallelBranches),
   ).toEqual([0, 2, 4]);
+  // Trois actions et deux groupes parallèles, sans les données littérales.
+  expect(estimateStaticStepActivations(nested), "FIAB-1287: nested parallel activations").toBe(5);
 });
 
 it("FIAB-611: edits the selected step after moving it from the list", async () => {
@@ -372,6 +412,19 @@ it("FIAB-611: edits the selected step after moving it from the list", async () =
       steps: [
         { id: "sum", timeout_seconds: 30 },
         { id: "collect", timeout_seconds: 42 },
+      ],
+    },
+  });
+  await user.click(screen.getByTestId("step-move-up-collect"));
+  fireEvent.change(screen.getByLabelText("Délai maximal en secondes"), { target: { value: "53" } });
+  expect(
+    JSON.parse(editor.value) as unknown,
+    "FIAB-1286: restore order and edit the same step",
+  ).toMatchObject({
+    body: {
+      steps: [
+        { id: "collect", timeout_seconds: 53 },
+        { id: "sum", timeout_seconds: 30 },
       ],
     },
   });

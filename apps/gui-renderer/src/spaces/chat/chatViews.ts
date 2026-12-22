@@ -61,6 +61,7 @@ function readConversation(value: unknown) {
 }
 
 export const CHAT_DATE = new Intl.DateTimeFormat("fr-FR", {
+  year: "numeric",
   day: "numeric",
   month: "short",
   hour: "2-digit",

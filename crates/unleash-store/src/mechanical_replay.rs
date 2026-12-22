@@ -258,6 +258,45 @@ pub enum BeginMechanicalActionOutcome {
     },
 }
 
+/// Requête d'enregistrement durable d'une activation de bloc de contrôle mécanique (`FIAB-1266`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordMechanicalBlockActivationRequest {
+    /// Identité du run mécanique actif.
+    pub run_id: RunId,
+    /// Worker replay propriétaire de l'exécution.
+    pub replay_worker_id: ReplayWorkerId,
+    /// Bail actif du worker.
+    pub lease_id: LeaseId,
+    /// Fence courant du worker.
+    pub fence: Fence,
+    /// Identité du nœud AST de contrôle (séquence, choix, parallèle, répétition, boucle, fail).
+    pub definition_node_id: String,
+    /// Vecteur logique d'itérations imbriquées (`[]`, `[0]`, `[1, 2]`, ...).
+    pub iteration_vector: Vec<u32>,
+    /// Tentative logique de l'étape (`>= 1`).
+    pub step_attempt: u32,
+}
+
+/// Issue de l'enregistrement atomique d'une activation de bloc mécanique (`FIAB-1266`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordMechanicalBlockActivationOutcome {
+    /// Première activation logique persistée et débitée dans `step_activations_used`.
+    Recorded {
+        /// Identité durable de l'activation insérée dans `step_instances`.
+        step_id: StepId,
+        /// Nouveau compteur durable `step_activations_used`.
+        activations_used: u64,
+    },
+    /// Activation logique déjà enregistrée (racine de `StartRun` ou bloc repris après suspension) :
+    /// aucun second débit.
+    AlreadyRecorded {
+        /// Identité durable existante dans `step_instances`.
+        step_id: StepId,
+        /// Compteur durable inchangé `step_activations_used`.
+        activations_used: u64,
+    },
+}
+
 /// Paramètres d'avancement du curseur `for_each_cursors` après confirmation d'un item.
 #[derive(Debug, Clone)]
 pub struct ItemCursorAdvance {
@@ -594,6 +633,36 @@ impl UnleashStore {
                     )?;
                 }
                 Ok(outcome)
+            },
+        )
+    }
+
+    /// Enregistre de manière atomique et idempotente l'entrée dans un bloc de contrôle
+    /// intermédiaire (`FIAB-1266`) : vérifie le bail/fence, le plafond `max_step_activations`,
+    /// déduplique par `(run_id, definition_node_id, iteration_vector, step_attempt)` dans
+    /// `step_instances`, et n'incrémente `workflow_runs.step_activations_used` qu'une seule fois
+    /// par identité logique.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::WorkflowActivationBudgetExhausted`] si le plafond est atteint,
+    /// [`StoreError::StaleFence`] / [`StoreError::ReplayExpired`] / [`StoreError::InvalidArgument`]
+    /// si le bail, le worker ou le run ne sont plus actifs.
+    pub fn record_mechanical_block_activation(
+        &self,
+        req: RecordMechanicalBlockActivationRequest,
+    ) -> Result<RecordMechanicalBlockActivationOutcome, StoreError> {
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if daemon.mode != DaemonMode::Ready {
+                    return Err(StoreError::RecoveryInProgress(
+                        "activation de bloc replay refusée hors mode ready".to_owned(),
+                    ));
+                }
+                require_live_replay(tx, req.run_id, now)?;
+                tx_record_mechanical_block_activation(tx, &cfg, &req)
             },
         )
     }
@@ -4878,8 +4947,9 @@ fn tx_complete_replay_run(
         ],
     )?;
     tx.execute(
-        "UPDATE step_instances SET state = 'succeeded', revision = revision + 1 WHERE step_id = ?1",
-        [&row.step_id],
+        "UPDATE step_instances SET state = 'succeeded', revision = revision + 1
+         WHERE run_id = ?1 AND (step_id = ?2 OR state = 'running')",
+        params![run_str, row.step_id],
     )?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
     let terminal = target_run_state.is_terminal();
@@ -5154,8 +5224,9 @@ fn tx_fail_replay_run(
         ],
     )?;
     tx.execute(
-        "UPDATE step_instances SET state = 'failed', revision = revision + 1 WHERE step_id = ?1",
-        [&row.step_id],
+        "UPDATE step_instances SET state = 'failed', revision = revision + 1
+         WHERE run_id = ?1 AND (step_id = ?2 OR state = 'running')",
+        params![run_str, row.step_id],
     )?;
     tx.execute(
         "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3 WHERE run_id = ?4",
@@ -5628,6 +5699,110 @@ fn read_for_each_cursors_conn(
     Ok(rows)
 }
 
+fn merge_fact_fields(
+    aggregate: &mut serde_json::Map<String, Value>,
+    additions: &serde_json::Map<String, Value>,
+) {
+    for (field, value) in additions {
+        if let (Some(Value::Object(nested)), Value::Object(delta)) =
+            (aggregate.get_mut(field), value)
+        {
+            merge_fact_fields(nested, delta);
+        } else {
+            let _ = aggregate.insert(field.clone(), value.clone());
+        }
+    }
+}
+
+fn tx_record_mechanical_block_activation(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    req: &RecordMechanicalBlockActivationRequest,
+) -> Result<RecordMechanicalBlockActivationOutcome, StoreError> {
+    if req.definition_node_id.trim().is_empty() {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "Une identité de bloc de contrôle ne peut être vide".to_owned(),
+        });
+    }
+    if req.step_attempt < 1 {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "step_attempt doit être supérieur ou égal à 1".to_owned(),
+        });
+    }
+    let run_str = req.run_id.to_string();
+    let worker_str = req.replay_worker_id.to_string();
+    let (run_state, used, max_acts, worker_state, worker_fence): (String, i64, i64, String, i64) =
+        tx.query_row(
+            "SELECT r.state, r.step_activations_used, r.max_step_activations, w.state, w.fence
+             FROM workflow_runs r
+             JOIN replay_workers w ON w.run_id = r.run_id
+             WHERE r.run_id = ?1 AND w.replay_worker_id = ?2",
+            params![run_str, worker_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound("worker/run de replay introuvable".to_owned()))?;
+
+    if run_state != "running" || worker_state != "running" {
+        return Err(invalid(
+            "run ou worker replay non running pour activation de bloc",
+        ));
+    }
+    if u64::try_from(worker_fence).unwrap_or(0) != req.fence.as_u64() {
+        return Err(StoreError::StaleFence {
+            message: "fence du worker replay obsolète".to_owned(),
+        });
+    }
+
+    let vector_json = serde_json::to_string(&req.iteration_vector)?;
+    let attempt_i64 = i64::from(req.step_attempt);
+    if let Some(existing_id) = tx
+        .query_row(
+            "SELECT step_id FROM step_instances
+             WHERE run_id = ?1 AND definition_node_id = ?2
+               AND iteration_vector = ?3 AND step_attempt = ?4",
+            params![run_str, req.definition_node_id, vector_json, attempt_i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(RecordMechanicalBlockActivationOutcome::AlreadyRecorded {
+            step_id: existing_id.parse()?,
+            activations_used: u64::try_from(used).unwrap_or(0),
+        });
+    }
+
+    if used >= max_acts {
+        return Err(StoreError::WorkflowActivationBudgetExhausted);
+    }
+
+    let step_id = StepId::from_uuid(cfg.id_generator.new_uuid());
+    tx.execute(
+        "INSERT INTO step_instances
+         (step_id, run_id, iteration_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, 'running', 1)",
+        params![
+            step_id.to_string(),
+            run_str,
+            req.definition_node_id,
+            vector_json,
+            attempt_i64,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE workflow_runs
+         SET step_activations_used = step_activations_used + 1
+         WHERE run_id = ?1",
+        [&run_str],
+    )?;
+    Ok(RecordMechanicalBlockActivationOutcome::Recorded {
+        step_id,
+        activations_used: u64::try_from(used.saturating_add(1)).unwrap_or(u64::MAX),
+    })
+}
+
 fn read_admitted_facts_conn(
     conn: &Connection,
     run_str: &str,
@@ -5646,9 +5821,7 @@ fn read_admitted_facts_conn(
         if let Ok(val) = serde_json::from_str::<Value>(&raw)
             && let Some(facts) = val.get("admitted_facts").and_then(Value::as_object)
         {
-            for (k, v) in facts {
-                let _ = merged.insert(k.clone(), v.clone());
-            }
+            merge_fact_fields(&mut merged, facts);
         }
     }
     Ok(merged)

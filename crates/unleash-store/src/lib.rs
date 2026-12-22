@@ -160,6 +160,7 @@ pub use mechanical_replay::{
     ItemCursorAdvance, MechanicalAutomationInputs, MechanicalReplayState,
     MechanicalReplayWorkerRow, NeutralizeAdmittedReplayBeforeStartRequest,
     PauseAdmittedReplayBeforeStartRequest, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL,
+    RecordMechanicalBlockActivationOutcome, RecordMechanicalBlockActivationRequest,
     ReplayActionRecord, SuspendReplayForEvidenceRequest,
 };
 pub use mission_scope::PreparedMissionScope;

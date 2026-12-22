@@ -1862,7 +1862,9 @@ impl RunPlan {
             (entry_failure(body)?, 1)
         } else if mechanical_zero_agents {
             let entry = self.entry_mechanical_replay(conn, run_id, &workflow, body)?;
-            (RunEntryKind::MechanicalReplay(entry), 1)
+            // Une racine action est débitée lors de son premier envoi (FIAB-1267).
+            let initial = u32::from(body.get("kind").and_then(Value::as_str) != Some("action"));
+            (RunEntryKind::MechanicalReplay(entry), initial)
         } else {
             let (node_id, activations) = entry_task_path(body)?;
             let task = self.entry_task(
@@ -2004,27 +2006,23 @@ impl RunPlan {
             .optional()?;
         let top_loops = collect_top_level_for_each_specs(body);
         let mut cursors = Vec::with_capacity(top_loops.len());
-        let mut total_unconditional_items = 0_u64;
+        let mut counts = std::collections::BTreeMap::new();
         for spec in top_loops {
-            let seed = resolve_for_each_cursor_seed(
-                &spec,
-                auto_data.as_ref(),
-                self.automation
-                    .as_ref()
-                    .map_or("replay", |a| a.automation_mode.as_str()),
-                self.inputs.as_ref(),
-                workflow,
-            )?;
+            let seed =
+                resolve_for_each_cursor_seed(&spec, auto_data.as_ref(), self.inputs.as_ref())?;
             if let Some(seed) = seed {
-                if !spec.in_choice_branch {
-                    total_unconditional_items =
-                        total_unconditional_items.saturating_add(seed.item_count);
-                }
+                counts.insert(seed.loop_id.clone(), seed.item_count);
                 cursors.push(seed);
             }
         }
-        if total_unconditional_items > 0 {
-            verify_automation_workflow_bounds(workflow, "replay", total_unconditional_items)?;
+        if !counts.is_empty() {
+            let mode = self
+                .automation
+                .as_ref()
+                .map_or("replay", |a| a.automation_mode.as_str());
+            verify_sized_automation_bounds(workflow, mode, &|node| {
+                counts.get(node.get("id")?.as_str()?).copied()
+            })?;
         }
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
         Ok(EntryMechanicalReplay {
@@ -2137,9 +2135,7 @@ fn collect_top_level_for_each_preorder(
 fn resolve_for_each_cursor_seed(
     spec: &TopLevelForEachSpec,
     auto_data: Option<&(String, String, i64)>,
-    auto_mode: &str,
     inputs: Option<&Map<String, Value>>,
-    workflow: &Value,
 ) -> Result<Option<ForEachCursorSeed>, StoreError> {
     if !spec.items_path.starts_with("/input") {
         // Collection dérivée (`/items/...` ou `/results/...`) : validée et créée à l'activation.
@@ -2159,7 +2155,6 @@ fn resolve_for_each_cursor_seed(
                 spec.loop_id
             )));
         }
-        verify_automation_workflow_bounds(workflow, auto_mode, count)?;
         let digest = parse_hash(hash_str)?;
         let rev_ref = format!("data_revision:{data_rev_id}:{}", digest.as_prefixed_str());
         return Ok(Some(ForEachCursorSeed {
@@ -2184,7 +2179,6 @@ fn resolve_for_each_cursor_seed(
             spec.loop_id
         )));
     }
-    verify_automation_workflow_bounds(workflow, "replay", count)?;
     let digest = canonical_sha256(&Value::Array(items))?;
     let rev_ref = format!(
         "pinned_input:{}:{}",
@@ -2326,6 +2320,14 @@ fn verify_automation_workflow_bounds(
     mode_str: &str,
     row_count: u64,
 ) -> Result<(), StoreError> {
+    verify_sized_automation_bounds(workflow, mode_str, &|_| Some(row_count))
+}
+
+fn verify_sized_automation_bounds(
+    workflow: &Value,
+    mode_str: &str,
+    row_count: &dyn Fn(&Value) -> Option<u64>,
+) -> Result<(), StoreError> {
     if !matches!(
         workflow.get("schema_version").and_then(Value::as_str),
         Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
@@ -2362,7 +2364,7 @@ fn verify_automation_workflow_bounds(
         });
     }
 
-    let required = compute_json_node_activations(body, Some(row_count))?;
+    let required = compute_json_node_activations(body, row_count)?;
     if required > max_step_activations {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
@@ -2374,7 +2376,10 @@ fn verify_automation_workflow_bounds(
     Ok(())
 }
 
-fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result<u64, StoreError> {
+fn compute_json_node_activations(
+    node: &Value,
+    row_count: &dyn Fn(&Value) -> Option<u64>,
+) -> Result<u64, StoreError> {
     let kind = node
         .get("kind")
         .and_then(Value::as_str)
@@ -2441,7 +2446,7 @@ fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result
                 .unwrap_or(0);
             1_u64.saturating_add(iters.saturating_mul(body_cost))
         }
-        "for_each" => compute_for_each_json_activations(node, row_count)?,
+        "for_each" => compute_for_each_json_activations(node, row_count(node))?,
         _ => return Err(invalid("unsupported workflow node kind")),
     };
     if bound > 100_000 {
@@ -2482,11 +2487,11 @@ fn compute_for_each_json_activations(
     };
     let body_cost = node
         .get("body")
-        .map(|b| compute_json_node_activations(b, None))
+        .map(|b| compute_json_node_activations(b, &|_| None))
         .transpose()?
         .unwrap_or(0);
     let after_cost = match node.get("after_batch") {
-        Some(after) => compute_json_node_activations(after, None)?,
+        Some(after) => compute_json_node_activations(after, &|_| None)?,
         None => 0,
     };
     let batches = if effective_n == 0 {

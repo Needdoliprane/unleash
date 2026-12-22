@@ -1300,6 +1300,28 @@ pub(super) fn validate_builtin_replay_action_implementation(
 }
 
 impl ReplayActionPort for DurableReplayPort<'_> {
+    fn on_block_entered(
+        &mut self,
+        node_id: &str,
+        _node_kind: &'static str,
+        iteration_vector: &[u32],
+        step_attempt: u32,
+    ) -> Result<(), AutomationError> {
+        let res = self.runtime.store.record_mechanical_block_activation(
+            unleash_store::RecordMechanicalBlockActivationRequest {
+                run_id: self.run_id,
+                replay_worker_id: self.worker_id,
+                lease_id: self.lease_id,
+                fence: self.fence,
+                definition_node_id: node_id.to_owned(),
+                iteration_vector: iteration_vector.to_vec(),
+                step_attempt,
+            },
+        );
+        self.check_interrupted_on_err(res)?;
+        Ok(())
+    }
+
     fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
         if self.loop_ids.iter().any(|id| id == node_id) {
             let _ = self.visited_loops.insert(node_id.to_owned());
@@ -2773,4 +2795,5 @@ mod tests {
         assert!(action.disposition.is_none());
     }
     include!("replay_reconcile_tests.rs");
+    include!("m241_r6_fiab1266_tests.rs");
 }

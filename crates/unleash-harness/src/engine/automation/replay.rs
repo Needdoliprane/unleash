@@ -216,6 +216,23 @@ pub trait ReplayActionPort {
         Ok(())
     }
 
+    /// Notifie l'entrée dans un bloc de contrôle (séquence, choix, parallèle, répétition,
+    /// boucle `for_each`, nœud `fail`) avec son vecteur d'itération logique et sa tentative
+    /// (`FIAB-1266`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le plafond d'activations est dépassé ou si le pilote
+    /// doit interrompre l'exécution.
+    fn on_block_entered(
+        &mut self,
+        _node_id: &str,
+        _node_kind: &'static str,
+        _iteration_vector: &[u32],
+        _step_attempt: u32,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
     /// Variante d'exécution d'élément recevant la clé d'effet logique calculée par l'AST.
     ///
     /// # Errors
@@ -1095,7 +1112,15 @@ fn precheck_replay_bounds(
         true,
         false,
     )?;
-    if required > step_limit {
+    // Hors itération de données, la borne d’une route conditionnelle
+    // n’est pas sa consommation. account_step débite chaque activation (FIAB-1265).
+    let dynamic = !contains_for_each(node)
+        && node.walk().any(|part| match part.kind() {
+            NodeKind::Choice(_) | NodeKind::Repeat(_) => true,
+            NodeKind::Parallel(par) => matches!(par.join(), Join::AnySuccess | Join::Quorum),
+            _ => false,
+        });
+    if required > step_limit && !dynamic {
         return Err(AutomationError::BoundExceeded {
             resource: "step_activations",
             actual: required,
@@ -1301,18 +1326,34 @@ enum ExecutionFrame {
         item_digest: Sha256Digest,
         occurrence: usize,
         nested_suffix: String,
+        iteration_vector: Vec<u32>,
     },
     AfterBatch {
         input_digest: Sha256Digest,
         summary: BatchSummary,
         is_composite_after: bool,
         nested_suffix: String,
+        iteration_vector: Vec<u32>,
     },
 }
 
 impl ExecutionFrame {
+    fn iteration_vector(&self) -> &[u32] {
+        match self {
+            Self::Root => &[],
+            Self::Item {
+                iteration_vector, ..
+            }
+            | Self::AfterBatch {
+                iteration_vector, ..
+            } => iteration_vector.as_slice(),
+        }
+    }
+
     fn with_repeat_iter(&self, iter: u64) -> Self {
         let suffix_part = format!("@r{iter}");
+        let mut next_vec = self.iteration_vector().to_vec();
+        next_vec.push(u32::try_from(iter).unwrap_or(u32::MAX));
         match self {
             Self::Root => Self::Item {
                 item_index: 0,
@@ -1320,6 +1361,7 @@ impl ExecutionFrame {
                 item_digest: Sha256Digest::from_bytes(b"root"),
                 occurrence: 0,
                 nested_suffix: suffix_part,
+                iteration_vector: next_vec,
             },
             Self::Item {
                 item_index,
@@ -1327,23 +1369,27 @@ impl ExecutionFrame {
                 item_digest,
                 occurrence,
                 nested_suffix,
+                ..
             } => Self::Item {
                 item_index: *item_index,
                 item: item.clone(),
                 item_digest: *item_digest,
                 occurrence: *occurrence,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
+                iteration_vector: next_vec,
             },
             Self::AfterBatch {
                 input_digest,
                 summary,
                 is_composite_after,
                 nested_suffix,
+                ..
             } => Self::AfterBatch {
                 input_digest: *input_digest,
                 summary: summary.clone(),
                 is_composite_after: *is_composite_after,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
+                iteration_vector: next_vec,
             },
         }
     }
@@ -1410,6 +1456,7 @@ struct ForEachBatchContext<'a> {
     data_revision_ref: &'a str,
     fe: &'a ForEachNode,
     parent_nested_suffix: &'a str,
+    parent_iteration_vector: &'a [u32],
     batch_idx: usize,
     batch_size: usize,
     total_batches: usize,
@@ -1543,6 +1590,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             NodeKind::Action(action) => self.execute_action_node(node.id().as_str(), action, frame),
             NodeKind::Sequence(seq) => (|| {
                 self.account_step()?;
+                self.action_port.on_block_entered(
+                    node.id().as_str(),
+                    "sequence",
+                    frame.iteration_vector(),
+                    1,
+                )?;
                 let mut last_out = Value::Null;
                 for child in seq.steps() {
                     last_out = self.execute_node(child, frame)?;
@@ -1560,6 +1613,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             NodeKind::ForEach(fe) => self.execute_for_each_node(node.id().as_str(), fe, frame),
             NodeKind::Fail(fail) => {
                 self.account_step()?;
+                self.action_port.on_block_entered(
+                    node.id().as_str(),
+                    "fail",
+                    frame.iteration_vector(),
+                    1,
+                )?;
                 Err(AutomationError::ContractViolation {
                     reason: format!("{}: {}", fail.code(), fail.message().as_str()),
                 })
@@ -1592,6 +1651,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "parallel", frame.iteration_vector(), 1)?;
         let total_branches = par.branches().len();
         let threshold = match par.join() {
             Join::All => total_branches,
@@ -1699,6 +1760,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "choice", frame.iteration_vector(), 1)?;
         let selection =
             select_choice(choice, &|path| self.read_projection(path)).map_err(|err| {
                 AutomationError::ContractViolation {
@@ -1728,6 +1791,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        self.action_port
+            .on_block_entered(node_id, "repeat", frame.iteration_vector(), 1)?;
         let max_iter = repeat.max_iterations().get();
         let baseline_results = self.results.clone();
         for iter in 0..max_iter {
@@ -1894,6 +1959,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             format!("{loop_id}{parent_nested_suffix}")
         };
         self.account_step()?;
+        self.action_port.on_block_entered(
+            loop_id,
+            "for_each",
+            outer_frame.iteration_vector(),
+            1,
+        )?;
         let (loop_items, is_top_level, data_revision_ref, collection_digest) =
             self.resolve_for_each_items(&loop_activation_key, fe)?;
         let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
@@ -1944,6 +2015,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 data_revision_ref: &data_revision_ref,
                 fe,
                 parent_nested_suffix: &parent_nested_suffix,
+                parent_iteration_vector: outer_frame.iteration_vector(),
                 batch_idx,
                 batch_size,
                 total_batches,
@@ -2006,11 +2078,14 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             ctx.loop_id.to_owned(),
             serde_json::json!({ "batch": batch_scope }),
         );
+        let mut after_vec = ctx.parent_iteration_vector.to_vec();
+        after_vec.push(u32::try_from(ctx.batch_idx).unwrap_or(u32::MAX));
         let after_frame = ExecutionFrame::AfterBatch {
             input_digest: canonical_jcs_digest(&inputs)?,
             summary: summary.clone(),
             is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
             nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            iteration_vector: after_vec,
         };
         let after_res = self.execute_node(after_node, &after_frame);
         let _ = self.item_scopes.remove(ctx.loop_id);
@@ -2046,12 +2121,15 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     "data_revision_ref": ctx.data_revision_ref,
                 }),
             );
+            let mut item_vec = ctx.parent_iteration_vector.to_vec();
+            item_vec.push(u32::try_from(item_index).unwrap_or(u32::MAX));
             let item_frame = ExecutionFrame::Item {
                 item_index,
                 item: item.clone(),
                 item_digest: *item_digest,
                 occurrence: *occ,
                 nested_suffix: ctx.parent_nested_suffix.to_owned(),
+                iteration_vector: item_vec,
             };
             let step_res = self.execute_node(ctx.fe.body(), &item_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
@@ -2994,6 +3072,7 @@ fn t_f019_m16_item_digest_binds_observed_output() {
             },
             is_composite_after: false,
             nested_suffix: String::new(),
+            iteration_vector: vec![0],
         }
         .with_repeat_iter(2)
         .item_barrier_key("wf", "hook")
