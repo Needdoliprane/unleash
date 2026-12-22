@@ -75,14 +75,11 @@ def _load_secret_canaries_in_ram() -> list[str]:
     return sorted(canaries, key=len, reverse=True)
 
 
-def _scan_text_zero_secret(text: str, canaries: list[str]) -> list[str]:
-    hits: list[str] = []
-    if p3.SECRET_RE.search(text):
-        hits.append("regex_secret_pattern")
-    for idx, secret_val in enumerate(canaries):
-        if secret_val in text:
-            hits.append(f"env_canary_#{idx}")
-    return hits
+def _count_leak_indicators(text: str, canaries: list[str]) -> tuple[bool, int]:
+    """Return (regex_hit, canary_match_count) without ever propagating sensitive values."""
+    regex_hit = bool(p3.SECRET_RE.search(text))
+    canary_matches = sum(1 for canary_val in canaries if canary_val in text)
+    return regex_hit, canary_matches
 
 
 def generate_manifest(media_root: Path) -> dict[str, Any]:
@@ -182,9 +179,11 @@ def verify_all(media_root: Path, require_envs: list[str]) -> int:
                     all_ok = False
                 else:
                     raw_probe = probe_path.read_text(encoding="utf-8")
-                    leaks = _scan_text_zero_secret(raw_probe, canaries)
-                    if leaks:
-                        errors.append(f"Fuite potentielle de secret ({leaks}) dans {probe_path}")
+                    has_rx, canary_hits = _count_leak_indicators(raw_probe, canaries)
+                    if has_rx or canary_hits > 0:
+                        errors.append(
+                            f"Indicateur de fuite (regex={int(has_rx)}, env={canary_hits}) dans {probe_path}"
+                        )
                         all_ok = False
                     probe_doc = json.loads(raw_probe)
                     if (
@@ -206,16 +205,19 @@ def verify_all(media_root: Path, require_envs: list[str]) -> int:
 
     # 4. Double scan zéro-secret sur 100 % des fichiers textuels sous media_root
     text_files_scanned = 0
-    secret_leaks_total = 0
+    leak_findings_total = 0
     for f in sorted(media_root.rglob("*")):
         if not f.is_file() or f.suffix.lower() not in TEXT_EXTENSIONS:
             continue
         text_files_scanned += 1
         content = f.read_text(encoding="utf-8", errors="ignore")
-        leaks = _scan_text_zero_secret(content, canaries)
-        if leaks:
-            secret_leaks_total += len(leaks)
-            errors.append(f"Fuite potentielle de secret ({leaks}) dans {f.relative_to(media_root)}")
+        has_rx, canary_hits = _count_leak_indicators(content, canaries)
+        hit_total = int(has_rx) + canary_hits
+        if hit_total > 0:
+            leak_findings_total += hit_total
+            errors.append(
+                f"Indicateur de fuite (count={hit_total}) dans {f.relative_to(media_root)}"
+            )
 
     # 5. Collecte DOM live
     live_dom_total = 0
@@ -239,7 +241,7 @@ def verify_all(media_root: Path, require_envs: list[str]) -> int:
     manifest["coverage_percent"] = cov_pct
     manifest["secret_scan_files"] = text_files_scanned
     manifest["secret_scan_canaries_loaded"] = len(canaries)
-    manifest["secret_leaks"] = secret_leaks_total
+    manifest["secret_leaks"] = leak_findings_total
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # 6. Écrire e2e-pass4-trace-probes.json agrégé
@@ -253,35 +255,32 @@ def verify_all(media_root: Path, require_envs: list[str]) -> int:
         "ui_inventory_coverage_percent": cov_pct,
         "orphans_count": len(orphaned_controls),
         "secret_scan_files": text_files_scanned,
-        "secret_leaks": secret_leaks_total,
+        "secret_leaks": leak_findings_total,
         "videos": verified_videos,
         "probes": aggregated_probes,
     }
     probes_text = json.dumps(probes_out, indent=2, ensure_ascii=False) + "\n"
-    agg_leaks = _scan_text_zero_secret(probes_text, canaries)
-    if agg_leaks:
-        errors.append(f"Fuite potentielle de secret ({agg_leaks}) dans e2e-pass4-trace-probes.json")
+    agg_rx, agg_canary_hits = _count_leak_indicators(probes_text, canaries)
+    if agg_rx or agg_canary_hits > 0:
+        errors.append(
+            f"Indicateur de fuite (regex={int(agg_rx)}, env={agg_canary_hits}) dans e2e-pass4-trace-probes.json"
+        )
     (media_root / "e2e-pass4-trace-probes.json").write_text(probes_text, encoding="utf-8")
 
-    print(
-        json.dumps(
-            {
-                "status": "PASS" if not errors and cov_pct == 100.0 else "FAIL",
-                "coverage_percent": cov_pct,
-                "covered_controls": covered_controls,
-                "total_controls": total_items,
-                "orphans_count": len(orphaned_controls),
-                "verified_videos": len(verified_videos),
-                "live_dom_controls_observed": live_dom_total,
-                "secret_scan_files": text_files_scanned,
-                "secret_leaks": secret_leaks_total,
-                "errors_count": len(errors),
-                "errors": errors[:30],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    summary_payload = {
+        "status": "PASS" if not errors and cov_pct == 100.0 else "FAIL",
+        "coverage_percent": cov_pct,
+        "covered_controls": covered_controls,
+        "total_controls": total_items,
+        "orphans_count": len(orphaned_controls),
+        "verified_videos": len(verified_videos),
+        "live_dom_controls_observed": live_dom_total,
+        "secret_scan_files": text_files_scanned,
+        "secret_leaks": int(leak_findings_total),
+        "errors_count": len(errors),
+        "errors": errors[:30],
+    }
+    print(json.dumps(summary_payload, indent=2, ensure_ascii=False))
     return 0 if not errors and cov_pct == 100.0 else 1
 
 

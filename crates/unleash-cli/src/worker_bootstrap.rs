@@ -493,10 +493,52 @@ pub struct WebFetchOutcome {
 }
 
 struct WebResearchEnvConfig {
+    https_url: reqwest::Url,
     proxy_host: String,
     proxy_port: u16,
     policy: EgressPolicy,
     bearer_token: Option<String>,
+    extra_ca_pem: Option<Vec<u8>>,
+}
+
+fn parse_https_web_research_url(raw_url: &str) -> Result<reqwest::Url, CliError> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("URL --web-fetch-url invalide : {err}"),
+        })
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!(
+                "web_research exige HTTPS (schéma '{}' interdit pour --web-fetch-url)",
+                parsed.scheme()
+            ),
+        }));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: String::from("URL --web-fetch-url avec identifiants intégrés interdite"),
+        }));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: String::from("URL --web-fetch-url sans hôte valide"),
+        })
+    })?;
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let mut canonical = format!("https://{authority}{}", parsed.path());
+    if let Some(query) = parsed.query() {
+        canonical.push('?');
+        canonical.push_str(query);
+    }
+    reqwest::Url::parse(&canonical).map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("URL HTTPS --web-fetch-url invalide : {err}"),
+        })
+    })
 }
 
 fn parse_web_research_env(
@@ -522,7 +564,8 @@ fn parse_web_research_env(
             })
         })?;
     let (proxy_host, proxy_port) = parse_upstream_proxy_host_port(&raw_proxy)?;
-    let policy = EgressPolicy::from_urls(&[url]).map_err(|err| {
+    let https_url = parse_https_web_research_url(url)?;
+    let policy = EgressPolicy::from_urls(&[https_url.as_str()]).map_err(|err| {
         CliError::Bootstrap(BootstrapError::ConfigValidation {
             reason: format!("URL --web-fetch-url refusée : {err}"),
         })
@@ -545,11 +588,26 @@ fn parse_web_research_env(
         }
         None => None,
     };
+    let extra_ca_pem = match get_env("AIGUARD_WEB_EGRESS_CA_FILE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(path_str) => {
+            let path = PathBuf::from(path_str);
+            assert_not_under_claude(&path)?;
+            let raw =
+                read_confined_cli_input_file(&path, 128 * 1024, "AIGUARD_WEB_EGRESS_CA_FILE")?;
+            Some(raw)
+        }
+        None => None,
+    };
     Ok(WebResearchEnvConfig {
+        https_url,
         proxy_host,
         proxy_port,
         policy,
         bearer_token,
+        extra_ca_pem,
     })
 }
 
@@ -628,25 +686,34 @@ pub async fn execute_web_research_fetch_with_env(
     get_env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<WebFetchOutcome, CliError> {
     let cfg = parse_web_research_env(url, get_env)?;
+    let https_url = cfg.https_url.clone();
+    let extra_ca_pem = cfg.extra_ca_pem.clone();
     let local_proxy = start_chained_web_proxy(cfg).await?;
     let proxy = reqwest::Proxy::all(local_proxy.proxy_url_string()).map_err(|err| {
         CliError::Bootstrap(BootstrapError::ConfigValidation {
             reason: format!("Configuration client proxy local impossible : {err}"),
         })
     })?;
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| {
+        .timeout(Duration::from_secs(15));
+    if let Some(ca_pem) = extra_ca_pem {
+        let cert = reqwest::Certificate::from_pem(&ca_pem).map_err(|err| {
             CliError::Bootstrap(BootstrapError::ConfigValidation {
-                reason: format!("Initialisation client HTTP web_fetch impossible : {err}"),
+                reason: format!("Certificat CA AIGUARD_WEB_EGRESS_CA_FILE invalide : {err}"),
             })
         })?;
+        client_builder = client_builder.add_root_certificate(cert);
+    }
+    let client = client_builder.build().map_err(|err| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: format!("Initialisation client HTTP web_fetch impossible : {err}"),
+        })
+    })?;
 
-    let safe_url = redact_url_for_audit(url);
-    let resp_res = client.get(url).send().await;
+    let safe_url = redact_url_for_audit(https_url.as_str());
+    let resp_res = client.get(https_url).send().await;
     let connect_denied = local_proxy
         .audit_events()
         .iter()
@@ -1365,7 +1432,7 @@ mod opus_031_web_research_tests {
             "HTTPS_PROXY" => Some(proxy_url.clone()),
             _ => None,
         };
-        let outcome = execute_web_research_fetch_with_env("http://blocked.example.org/doc", &env)
+        let outcome = execute_web_research_fetch_with_env("https://blocked.example.org/doc", &env)
             .await
             .unwrap();
         assert!(outcome.denied);
@@ -1388,35 +1455,138 @@ mod opus_031_web_research_tests {
         task.abort();
     }
 
+    fn generate_test_docs_cert(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::process::Command;
+
+        let openssl = if Path::new("/usr/bin/openssl").is_file() {
+            "/usr/bin/openssl"
+        } else {
+            "openssl"
+        };
+        std::fs::write(
+            dir.join("ext.cnf"),
+            "[req]\ndistinguished_name=dn\n[dn]\n\
+             [v3_srv]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:docs.example.org\n",
+        )
+        .unwrap();
+        let key_args = [
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            "srv.key",
+        ];
+        let cert_args = [
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "srv.key",
+            "-out",
+            "srv.crt",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=docs.example.org",
+            "-config",
+            "ext.cnf",
+            "-extensions",
+            "v3_srv",
+        ];
+        for args in [key_args.as_slice(), cert_args.as_slice()] {
+            let out = Command::new(openssl)
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        (dir.join("srv.crt"), dir.join("srv.key"))
+    }
+
+    fn spawn_test_https_connect_proxy(
+        dir: &Path,
+    ) -> (unleash_testkit::OwnedChild, u16, PathBuf, PathBuf) {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+
+        let (crt_path, key_path) = generate_test_docs_cert(dir);
+        let seen_file = dir.join("seen.txt");
+        let py_script = dir.join("connect_proxy.py");
+        std::fs::write(
+            &py_script,
+            concat!(
+                "import socket, ssl, sys\n",
+                "cert, key, seen_path = sys.argv[1], sys.argv[2], sys.argv[3]\n",
+                "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+                "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n",
+                "srv.bind(('127.0.0.1', 0))\n",
+                "srv.listen(4)\n",
+                "print(srv.getsockname()[1], flush=True)\n",
+                "conn, _ = srv.accept()\n",
+                "head = b''\n",
+                "while b'\\r\\n\\r\\n' not in head:\n",
+                "    chunk = conn.recv(4096)\n",
+                "    if not chunk:\n",
+                "        break\n",
+                "    head += chunk\n",
+                "open(seen_path, 'wb').write(head)\n",
+                "conn.sendall(b'HTTP/1.1 200 Connection Established\\r\\n\\r\\n')\n",
+                "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n",
+                "ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n",
+                "ctx.load_cert_chain(cert, key)\n",
+                "tls = ctx.wrap_socket(conn, server_side=True)\n",
+                "req = b''\n",
+                "while b'\\r\\n\\r\\n' not in req:\n",
+                "    chunk = tls.recv(4096)\n",
+                "    if not chunk:\n",
+                "        break\n",
+                "    req += chunk\n",
+                "tls.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: 21\\r\\nConnection: close\\r\\n\\r\\nmediated-web-response')\n",
+                "tls.close()\n",
+                "srv.close()\n",
+            ),
+        )
+        .unwrap();
+        let child = Command::new("python3")
+            .args([
+                py_script.to_str().unwrap(),
+                crt_path.to_str().unwrap(),
+                key_path.to_str().unwrap(),
+                seen_file.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut owned = unleash_testkit::OwnedChild::new(child);
+        let mut line = String::new();
+        let mut reader = std::io::BufReader::new(owned.stdout.take().unwrap());
+        reader.read_line(&mut line).unwrap();
+        let port: u16 = line.trim().parse().unwrap();
+        (owned, port, crt_path, seen_file)
+    }
+
     #[tokio::test]
     async fn opus_031_web_research_upstream_200_fetches_via_chained_local_proxy_without_direct_dial()
      {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let seen_bg = std::sync::Arc::clone(&seen_head);
-        let task = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                if let Ok(n) = sock.read(&mut buf).await {
-                    *seen_bg.lock().unwrap() =
-                        String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).to_string();
-                }
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\nmediated-web-response",
-                    )
-                    .await;
-            }
-        });
-
-        let proxy_url = format!("http://{addr}");
+        let dir = unleash_testkit::local_test_dir("opus-031-https-200").unwrap();
+        let (owned, port, crt_path, seen_file) = spawn_test_https_connect_proxy(dir.path());
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let ca_path = crt_path.display().to_string();
         let env = |k: &str| match k {
             "AIGUARD_WORKER_EGRESS_MODE" => Some(String::from("c12-and-web-permits")),
             "HTTPS_PROXY" => Some(proxy_url.clone()),
+            "AIGUARD_WEB_EGRESS_CA_FILE" => Some(ca_path.clone()),
             _ => None,
         };
-        let outcome = execute_web_research_fetch_with_env("http://docs.example.org/article", &env)
+        let outcome = execute_web_research_fetch_with_env("https://docs.example.org/article", &env)
             .await
             .unwrap();
         assert!(!outcome.denied);
@@ -1432,12 +1602,11 @@ mod opus_031_web_research_tests {
             outcome.artifact.pointer("/sources/0/excerpt"),
             Some(&serde_json::json!("mediated-web-response"))
         );
+        let seen_head = std::fs::read_to_string(&seen_file).unwrap();
         assert!(
-            seen_head
-                .lock()
-                .unwrap()
-                .starts_with("GET http://docs.example.org/article ")
+            seen_head.starts_with("CONNECT docs.example.org:443 "),
+            "expected CONNECT tunnel, observed: {seen_head:?}"
         );
-        task.abort();
+        drop(owned);
     }
 }

@@ -1667,16 +1667,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(name)
         elif args.command == "audit-secrets":
             env_secrets = _collect_env_secrets()
-            findings: list[str] = []
+            finding_count = 0
             for raw_path in args.paths:
                 p = Path(raw_path)
                 if not p.exists():
                     raise FileNotFoundError(f"audit-secrets path does not exist: {p}")
-                findings.extend(scan_path_for_secrets(p, env_secrets))
-            if findings:
-                print("SECRET_LEAK_DETECTED (fail-closed):", file=sys.stderr)
-                for item in findings:
-                    print(f"  - {item}", file=sys.stderr)
+                finding_count += len(scan_path_for_secrets(p, env_secrets))
+            if finding_count > 0:
+                print(
+                    f"SECRET_LEAK_DETECTED (fail-closed): {finding_count} finding(s) across "
+                    f"{len(args.paths)} target(s); details redacted",
+                    file=sys.stderr,
+                )
                 return 1
             print(f"SECRET_AUDIT_PASS: 0 secret leaks across {len(args.paths)} target(s)")
     except (ValueError, FileNotFoundError, NotADirectoryError, RuntimeError, json.JSONDecodeError) as err:

@@ -596,9 +596,12 @@ class ReleaseOvptV1Tests(unittest.TestCase):
 
         # 3. Docker Hub digest mismatch fails closed even in dry_run=True.
         def inspect_raw_mismatch(ref: str, _auth: str | None) -> bytes | None:
-            if "ghcr.io" in ref and ancestor_sha[:8] in ref:
+            from urllib.parse import urlparse
+
+            reg_host = urlparse(ref if "://" in ref else f"docker://{ref}").hostname
+            if reg_host == "ghcr.io" and ancestor_sha[:8] in ref:
                 return raw_index
-            if "docker.io" in ref and ancestor_sha[:8] in ref:
+            if reg_host == "docker.io" and ancestor_sha[:8] in ref:
                 return _make_fake_oci_index("sha256:" + ("d" * 64))
             return None
 
@@ -883,6 +886,26 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             )
             self.assertEqual(len(tar_hits), 1)
             self.assertIn("DOCKERHUB_BASIC_B64", tar_hits[0])
+
+            # M287 (#247): audit-secrets CLI must fail closed without logging any secret or key name.
+            err_buf = io.StringIO()
+            old_stderr = sys.stderr
+            old_tok = os.environ.get("DOCKERHUB_TOKEN")
+            os.environ["DOCKERHUB_TOKEN"] = secret_val
+            try:
+                sys.stderr = err_buf
+                rc = helper.main(["audit-secrets", "--paths", str(leaked)])
+            finally:
+                sys.stderr = old_stderr
+                if old_tok is None:
+                    os.environ.pop("DOCKERHUB_TOKEN", None)
+                else:
+                    os.environ["DOCKERHUB_TOKEN"] = old_tok
+            self.assertEqual(rc, 1)
+            stderr_out = err_buf.getvalue()
+            self.assertIn("SECRET_LEAK_DETECTED", stderr_out)
+            self.assertNotIn("dckr_oat_abcdefghijklmnop", stderr_out)
+            self.assertNotIn(secret_val, stderr_out)
 
     def test_release_workflow_static_invariants_ovpt_v1_public_github_hosted(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
