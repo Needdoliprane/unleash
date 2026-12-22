@@ -620,13 +620,14 @@ pub(crate) fn tx_record_transient_failure(
     error_message: &str,
     jitter_bps: i16,
 ) -> Result<TimestampMs, StoreError> {
+    const MAX_DELAY_MS: i64 = 60_000;
     let (attempt, _) = open_delivery_counters(tx, event_id, destination)?;
     let next_attempt = attempt.saturating_add(1);
     let shift = u32::try_from(attempt.clamp(0, 10)).unwrap_or(10);
-    let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(60_000);
+    let base_ms = 200_i64.saturating_mul(1_i64 << shift).min(MAX_DELAY_MS);
     let clamped_jitter = i64::from(jitter_bps.clamp(-2000, 2000));
     let jittered = base_ms.saturating_add(base_ms.saturating_mul(clamped_jitter) / 10_000);
-    let next_at = now_ms.as_i64().saturating_add(jittered);
+    let next_at = now_ms.as_i64().saturating_add(jittered.min(MAX_DELAY_MS));
 
     tx.execute(
         "UPDATE outbox

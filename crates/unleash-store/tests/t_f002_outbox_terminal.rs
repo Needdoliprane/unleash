@@ -556,7 +556,7 @@ fn fiab_113_mixed_transient_counts_check_constraint_and_v36_compat() {
     store.shutdown().unwrap();
 
     // 3. Existing v36 DB compatibility boundary (ADR-23 / FIAB-113 §5): fail-closed without mutation.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 38);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.pragma_update(None, "user_version", 36_i64).unwrap();
@@ -568,7 +568,7 @@ fn fiab_113_mixed_transient_counts_check_constraint_and_v36_compat() {
         err.error,
         StoreError::UnsupportedSchemaVersion {
             found: 36,
-            supported_max: 38
+            supported_max: 39
         }
     ));
     assert_eq!(
@@ -577,6 +577,6 @@ fn fiab_113_mixed_transient_counts_check_constraint_and_v36_compat() {
         "v36 database bytes must stay untouched on refusal"
     );
     println!(
-        "v36 compatibility boundary verified: ReadOnlyPreflight UnsupportedSchemaVersion(36 -> 38), 0 bytes mutated"
+        "v36 compatibility boundary verified: ReadOnlyPreflight UnsupportedSchemaVersion(36 -> 39), 0 bytes mutated"
     );
 }

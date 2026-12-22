@@ -639,6 +639,7 @@ struct CapturedReportData {
     as_of_sequence: Sequence,
     access_policy_revision: Revision,
     missing_sources: Vec<MissingSourceEntry>,
+    source_evidence_ids_json: String,
     rendered_bytes: Vec<u8>,
 }
 
@@ -1508,7 +1509,9 @@ fn compute_costs_section_conn(
                        br.action_id AS action_id,
                        MAX(CASE WHEN br.state = 'unknown'
                                   OR (br.state = 'settled' AND br.settled_micros IS NULL)
-                                  OR sa.action_state IN ('outcome_unknown', 'cancel_requested')
+                                  OR sa.action_state = 'cancel_requested'
+                                  OR (sa.action_state = 'outcome_unknown'
+                                      AND COALESCE(sa.disposition, '') != 'external_effect_confirmed_by_evidence')
                                 THEN 1 ELSE 0 END) AS is_unknown,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN 1 ELSE 0 END) AS has_settled,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END) AS settled_micros,
@@ -1517,7 +1520,7 @@ fn compute_costs_section_conn(
                   FROM budget_reservations br
                   JOIN budget_accounts bacc ON bacc.account_id = br.account_id
                   JOIN (
-                       SELECT a.action_id AS scoped_action_id, a.state AS action_state
+                       SELECT a.action_id AS scoped_action_id, a.state AS action_state, a.disposition
                          {ACTION_SCOPE_JOIN_AND_WHERE}
                   ) sa ON sa.scoped_action_id = br.action_id
                  GROUP BY br.action_id, bacc.currency
@@ -1725,8 +1728,10 @@ fn capture_report_snapshot_conn(
         params![proj],
         |r| r.get(0),
     )?;
-    let unk_sql =
-        format!("SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE} AND a.state = 'outcome_unknown'");
+    let unk_sql = format!(
+        "SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE} AND a.state = 'outcome_unknown'
+         AND COALESCE(a.disposition, '') != 'external_effect_confirmed_by_evidence'"
+    );
     let unknown_actions_count: i64 = conn.query_row(
         &unk_sql,
         params![proj, req.subject_kind, req.subject_id],
@@ -1771,11 +1776,36 @@ fn capture_report_snapshot_conn(
         &payload_value,
     )?;
 
+    // Fixer les pièces visibles à la capture, sans déduire leur arrivée
+    // de l’heure d’observation communiquée par le producteur.
+    let source_evidence_ids_json: String = conn.query_row(
+        "SELECT json_group_array(e.evidence_id ORDER BY e.evidence_id)
+           FROM evidence e
+           LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
+           LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
+           LEFT JOIN actions a ON a.action_id = e.action_id
+           LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
+           LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
+          WHERE (?1 IS NULL OR COALESCE(wm.project_id, a.project_id, awm.project_id) = ?1)
+            AND (
+                (?2 IN ('run', 'automation') AND COALESCE(e.run_id, a.run_id) = ?3)
+                OR (?2 = 'mission' AND COALESCE(wr.mission_id, awr.mission_id) = ?3)
+                OR (?2 = 'goal' AND COALESCE(wm.goal_id, awm.goal_id) = ?3)
+                OR (?2 = 'project' AND COALESCE(wm.project_id, a.project_id, awm.project_id) = ?3)
+                OR (?2 = 'action' AND e.action_id = ?3)
+                OR (?2 IN ('global', 'daemon'))
+                OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action', 'global', 'daemon')
+                    AND a.subject_kind = ?2 AND a.subject_id = ?3)
+            )",
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
     Ok(CapturedReportData {
         as_of_stream_id: daemon.stream_id,
         as_of_sequence,
         access_policy_revision,
         missing_sources,
+        source_evidence_ids_json,
         rendered_bytes,
     })
 }
@@ -1999,8 +2029,9 @@ fn tx_insert_report_snapshot(
             report_id, project_id, subject_kind, subject_id, schema_version,
             boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
             format, sections_json, missing_sources_json, content_hash,
-            created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
-         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id,
+            source_evidence_ids_json
+         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             report_id.to_string(),
             req.project_id.map(|id| id.to_string()),
@@ -2018,6 +2049,7 @@ fn tx_insert_report_snapshot(
             committed.receipt.receipt_id.to_string(),
             now_ms.as_i64(),
             report_workspace_id,
+            captured.source_evidence_ids_json,
         ],
     )?;
 
@@ -2547,6 +2579,31 @@ fn read_report_detail_conn(
 ) -> Result<ReportSnapshotDetail, StoreError> {
     let report = read_report_record_conn(conn, report_id)?;
     let mut missing_sources = report.missing_sources.clone();
+    let mut query = conn.prepare(
+        "SELECT source.value, COALESCE(e.availability, 'missing')
+         FROM report_snapshots s, json_each(s.source_evidence_ids_json) source
+         LEFT JOIN evidence e ON e.evidence_id = source.value
+         WHERE s.report_id = ?1 AND COALESCE(e.availability, 'missing') != 'available'
+         ORDER BY source.value",
+    )?;
+    let unavailable = query.query_map([report_id.to_string()], |row| {
+        Ok(MissingSourceEntry {
+            kind: "evidence".to_owned(),
+            reference: row.get(0)?,
+            reason: row.get(1)?,
+        })
+    })?;
+    let recorded: BTreeSet<_> = report
+        .missing_sources
+        .iter()
+        .map(|entry| entry.reference.as_str())
+        .collect();
+    for row in unavailable {
+        let entry = row?;
+        if !recorded.contains(entry.reference.as_str()) {
+            missing_sources.push(entry);
+        }
+    }
     let (content_available, content_utf8) =
         if let Ok(bytes) = read_verified_object_bytes_conn(conn, config, report.content_hash) {
             (true, Some(String::from_utf8_lossy(&bytes).into_owned()))

@@ -17,8 +17,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[test]
 fn m56_ext_adr23_rejects_stale_v34_and_future_v99_schema_without_touching_db_bytes() -> TestResult {
     assert_eq!(
-        CURRENT_SCHEMA_VERSION, 38,
-        "schema v38 expected (FIAB-830 decision_chain_turns)"
+        CURRENT_SCHEMA_VERSION, 39,
+        "schema v39 expected (FIAB-1602 report_snapshots.source_evidence_ids_json)"
     );
 
     for wrong_version in [35_i64, 36_i64, 37_i64, 99_i64] {

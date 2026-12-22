@@ -204,6 +204,7 @@ impl ReaderContext {
 #[derive(Debug)]
 pub(crate) struct ReaderRegistry {
     next_id: AtomicU64,
+    expired_released: AtomicU64,
     active: Mutex<BTreeMap<u64, Arc<ReaderControl>>>,
 }
 
@@ -211,6 +212,7 @@ impl ReaderRegistry {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
+            expired_released: AtomicU64::new(0),
             active: Mutex::new(BTreeMap::new()),
         })
     }
@@ -242,6 +244,10 @@ impl ReaderRegistry {
     pub(crate) fn unregister(&self, reader_id: u64) {
         let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ctrl) = guard.remove(&reader_id) {
+            // Le lecteur a fermé la connexion avant de se désinscrire.
+            if ctrl.is_aborted() {
+                self.expired_released.fetch_add(1, Ordering::Relaxed);
+            }
             ctrl.released.store(true, Ordering::Release);
             let (lock, cv) = &*ctrl.released_cv;
             let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -256,19 +262,15 @@ impl ReaderRegistry {
             guard
                 .values()
                 .filter(|c| now_monotonic >= c.deadline_at)
+                .inspect(|c| c.aborted.store(true, Ordering::Release))
                 .cloned()
                 .collect()
         };
 
-        let mut terminated = 0_u64;
-        let mut blocked = false;
-
         for ctrl in expired {
-            ctrl.aborted.store(true, Ordering::Release);
             ctrl.interrupt_handle.interrupt();
 
             if ctrl.block_neutralization.load(Ordering::Acquire) {
-                blocked = true;
                 continue;
             }
 
@@ -289,26 +291,10 @@ impl ReaderRegistry {
                         .unwrap_or_else(PoisonError::into_inner);
                     done = next_done;
                 }
-                if *done {
-                    terminated += 1;
-                } else {
-                    blocked = true;
-                }
-            } else {
-                terminated += 1;
             }
         }
 
-        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        let active_count = guard.len();
-        let oldest_age = guard
-            .values()
-            .map(|c| {
-                u64::try_from(now_monotonic.saturating_sub(c.started_at).as_millis())
-                    .unwrap_or(u64::MAX)
-            })
-            .max();
-        (terminated, blocked, active_count, oldest_age)
+        self.reap_expired_read_only(now_monotonic)
     }
 }
 
@@ -529,7 +515,8 @@ impl StoreWriterHandle {
 
     pub(crate) fn telemetry(&self) -> WalTelemetry {
         let now_mono = self.config.monotonic_clock.monotonic_now();
-        let (_, _, active_readers, oldest_age) = self.readers.reap_expired_read_only(now_mono);
+        let (released, blocked, active_readers, oldest_age) =
+            self.readers.reap_expired_read_only(now_mono);
         let wal = wal_file_bytes(&self.config.db_path);
         let (lock, _) = &*self.queue;
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -539,7 +526,10 @@ impl StoreWriterHandle {
         }
         guard.telemetry.active_readers = active_readers;
         guard.telemetry.oldest_reader_age_ms = oldest_age;
-        guard.telemetry.clone()
+        let mut snapshot = guard.telemetry.clone();
+        snapshot.expired_readers_terminated = released;
+        snapshot.reader_neutralization_blocked = blocked;
+        snapshot
     }
 
     /// Handle de soumission sans propriété du thread, pour un post-traitement bloquant borné.
@@ -591,7 +581,9 @@ impl ReaderRegistry {
                     .unwrap_or(u64::MAX)
             })
             .max();
-        (0, false, active_count, oldest_age)
+        let released = self.expired_released.load(Ordering::Relaxed);
+        let blocked = guard.values().any(|ctrl| ctrl.is_aborted());
+        (released, blocked, active_count, oldest_age)
     }
 }
 
@@ -924,16 +916,7 @@ fn run_checkpoint_and_reap(
     truncate: bool,
 ) {
     let now_mono = config.monotonic_clock.monotonic_now();
-    let (term, blocked, active_cnt, oldest_age) = readers.reap_expired(now_mono);
-    if term > 0 || blocked {
-        tracing::warn!(
-            expired_readers_terminated = term,
-            reader_neutralization_blocked = blocked,
-            active_readers = active_cnt,
-            "récolte des lecteurs SQLite expirés"
-        );
-    }
-
+    let (released, blocked, active_cnt, oldest_age) = readers.reap_expired(now_mono);
     let ckpt_res = run_wal_checkpoint(conn, truncate);
     let physical = wal_file_bytes(&config.db_path);
     let wal_after = if truncate {
@@ -944,7 +927,8 @@ fn run_checkpoint_and_reap(
 
     let (lock, _) = &**queue;
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.telemetry.expired_readers_terminated += term;
+    let term = released.saturating_sub(guard.telemetry.expired_readers_terminated);
+    guard.telemetry.expired_readers_terminated = released;
     guard.telemetry.reader_neutralization_blocked = blocked;
     guard.telemetry.active_readers = active_cnt;
     guard.telemetry.oldest_reader_age_ms = oldest_age;
@@ -961,6 +945,15 @@ fn run_checkpoint_and_reap(
     }
     if let Some((_, n_log, n_ckpt)) = ckpt_res {
         guard.telemetry.last_checkpoint_frames = Some((n_log, n_ckpt));
+    }
+    drop(guard);
+    if term > 0 || blocked {
+        tracing::warn!(
+            expired_readers_terminated = term,
+            reader_neutralization_blocked = blocked,
+            active_readers = active_cnt,
+            "récolte des lecteurs SQLite expirés"
+        );
     }
 }
 
