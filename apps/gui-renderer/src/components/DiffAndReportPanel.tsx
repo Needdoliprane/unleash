@@ -211,7 +211,7 @@ export function DiffAndReportPanel({
             <div>
               <h2 id={diffTitleId} className="panel-title">
                 {diff
-                  ? `${diff.title} (${diff.totalLines.toLocaleString("fr-FR")} lignes)`
+                  ? `${diff.title} (${diff.totalLines.toLocaleString("fr-FR")} ligne${diff.totalLines > 1 ? "s" : ""})`
                   : "Modifications Git"}
               </h2>
               {diff ? (
@@ -238,7 +238,7 @@ export function DiffAndReportPanel({
               ref={mergeHostRef}
               className="codemirror-host"
               data-testid="codemirror-diff-host"
-              aria-label={`Diff CodeMirror de ${String(diff.totalLines)} lignes`}
+              aria-label={`Diff CodeMirror de ${diff.totalLines.toLocaleString("fr-FR")} ligne${diff.totalLines > 1 ? "s" : ""}`}
             />
           ) : diffErrorLabel ? (
             <div className="space-error-box" role="alert" data-testid="diff-error-state">

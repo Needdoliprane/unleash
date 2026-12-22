@@ -865,6 +865,34 @@ impl ModelCallPort for DryRunSupervisorPort<'_> {
     }
 }
 
+fn invoke_dry_run_supervisor_decision(
+    session: &mut SupervisionSession,
+    fence: u64,
+    sup_gate: &mut ModelDispatchGate<'_, DryRunSupervisorPort<'_>>,
+    params: &GuidedTemplateParams,
+    dec_idx: usize,
+) -> Option<EvaluationCheckVerdict> {
+    let call_req = ModelCallRequest {
+        kind: ModelRequestKind::TextGeneration,
+        caller_step: format!("dry_run.leader_decision.{dec_idx}"),
+        request_ref: format!("dry-run-dec-{dec_idx}"),
+        estimated_cost_microusd: 0,
+    };
+    match session.invoke_supervisor(fence, sup_gate, &call_req) {
+        Err(err) => Some(dry_run_fail(err.reason_code(), err.to_string())),
+        Ok(SupervisorDecision::Correct { .. })
+            if matches!(params, GuidedTemplateParams::SupervisedReport(_)) =>
+        {
+            Some(dry_run_fail(
+                "SUPERVISION_REQUIRES_FOLLOWUP",
+                "Le rapport supervisé requiert une nouvelle observation après correction."
+                    .to_owned(),
+            ))
+        }
+        Ok(_) => None,
+    }
+}
+
 fn run_supervised_dry_run(
     request: &AutomationEvaluationRequest,
     params: &GuidedTemplateParams,
@@ -937,15 +965,16 @@ fn run_supervised_dry_run(
             session.state(),
             SupervisionState::AwaitingSupervisorDecision { .. }
         ) {
-            let call_req = ModelCallRequest {
-                kind: ModelRequestKind::TextGeneration,
-                caller_step: format!("dry_run.leader_decision.{dec_idx}"),
-                request_ref: format!("dry-run-dec-{dec_idx}"),
-                estimated_cost_microusd: 0,
-            };
+            let current_idx = dec_idx;
             dec_idx += 1;
-            if let Err(err) = session.invoke_supervisor(fence, &mut sup_gate, &call_req) {
-                checks.push(dry_run_fail(err.reason_code(), err.to_string()));
+            if let Some(fail) = invoke_dry_run_supervisor_decision(
+                &mut session,
+                fence,
+                &mut sup_gate,
+                params,
+                current_idx,
+            ) {
+                checks.push(fail);
                 return;
             }
         }

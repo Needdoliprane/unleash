@@ -419,9 +419,15 @@ impl EffectBarrierRegistry {
 
     /// Marque un effet comme observé réussi.
     pub fn mark_succeeded(&mut self, effect_key: impl Into<String>) {
-        let _ = self
-            .effects
-            .insert(effect_key.into(), ActionState::ObservedSuccess);
+        let key = effect_key.into();
+        if self.effects.get(&key) == Some(&ActionState::ObservedFailure) {
+            for alias in self.connected_keys(&key) {
+                if self.effects.get(&alias) == Some(&ActionState::ObservedFailure) {
+                    let _ = self.effects.insert(alias, ActionState::ObservedSuccess);
+                }
+            }
+        }
+        let _ = self.effects.insert(key, ActionState::ObservedSuccess);
     }
 
     /// Marque un effet comme abandonné/refusé (`abandon_effect`) afin d'interdire tout re-dispatch.
@@ -1535,7 +1541,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
     ) -> Result<Value, AutomationError> {
         let res = match node.kind() {
             NodeKind::Action(action) => self.execute_action_node(node.id().as_str(), action, frame),
-            NodeKind::Sequence(seq) => {
+            NodeKind::Sequence(seq) => (|| {
                 self.account_step()?;
                 let mut last_out = Value::Null;
                 for child in seq.steps() {
@@ -1547,7 +1553,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     .results
                     .insert(node.id().as_str().to_owned(), val.clone());
                 Ok(val)
-            }
+            })(),
             NodeKind::Parallel(par) => self.execute_parallel_node(node.id().as_str(), par, frame),
             NodeKind::Choice(choice) => self.execute_choice_node(node.id().as_str(), choice, frame),
             NodeKind::Repeat(repeat) => self.execute_repeat_node(node.id().as_str(), repeat, frame),
@@ -2159,6 +2165,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             ) => {}
         }
 
+        // Les séquences sans boucle ont elles aussi une frontière entre actions.
+        self.action_port.checkpoint_poll()?;
         self.action_port.validate_action_implementation(leaf_id)?;
         match frame {
             ExecutionFrame::AfterBatch {
