@@ -106,6 +106,7 @@ def _load_handoff_and_ctx(ovtp_ops: pathlib.Path, proxy_cert: pathlib.Path):
         tf.write(proxy_crt + "\n" + ovtp_ca)
         ca_bundle_path = pathlib.Path(tf.name)
     ssl_ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     handoff = {
         "demo_users": {
             "operator": {"username": "unleash-operator", "password": users["unleash-operator"]},
@@ -261,6 +262,7 @@ def test_rt01_access_matrix_and_boundaries(handoff: dict, ssl_ctx: ssl.SSLContex
     assert checked_foreign, "expected at least one foreign ovtp-ops realm JWKS verified"
 
     # 6. Forged Host (421), Origin (403), Sec-Fetch-Site (403), CSRF (403)
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     raw_conn = http.client.HTTPSConnection("127.0.0.1", base.WEB_PORT, context=ssl_ctx, timeout=10)
     # Bypass host check on raw TLS socket by connecting with SNI = unleash.ovpt.localhost but sending evil Host header
     raw_sock = socket.create_connection(("127.0.0.1", base.WEB_PORT), timeout=10)
@@ -374,6 +376,7 @@ def test_rt02_adversarial_payloads(op_opener, csrf: str, session_cookie_val: str
     assert st in (400, 413), f"RT-02 >256KiB markdown expected 400/413, got {st}"
 
     # 3. Giant >1 MiB HTTP payload -> clean 413 + Connection: close (zero TCP RST)
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     giant_body = b'{"project_id":null,"payload":{"pad":"' + (b"X" * (1100 * 1024)) + b'"}}'
     raw_sock = socket.create_connection(("127.0.0.1", base.WEB_PORT), timeout=15)
     tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=base.WEB_HOST)
@@ -736,6 +739,7 @@ print(f"RT03_OK redir_hits={redir_hits} sentinel_hits={sentinel_hits}")
 
 
 def test_rt04_sse_burst_429_and_immediate_slot_release(session_cookie_val: str, csrf: str, ssl_ctx: ssl.SSLContext) -> None:
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     conns: list[http.client.HTTPSConnection] = []
     try:
         for idx in range(8):

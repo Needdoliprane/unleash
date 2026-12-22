@@ -226,9 +226,13 @@ pub struct TerminalsState {
     pub log_byte_offset: u64,
     /// Identifiant du terminal actuellement reflété par le tampon de journal.
     log_terminal_id: Option<String>,
+    /// Identifiant de génération processus actuellement reflété par le tampon de journal.
+    log_process_run_uuid: Option<String>,
+    /// Octets UTF-8 incomplets (0..=3) conservés en fin de page contiguë (`FIAB-598`).
+    log_pending_utf8: Vec<u8>,
     /// Vrai si le dernier morceau de texte reçu ne se terminait pas par un saut de ligne.
     log_tail_incomplete: bool,
-    /// Total estimé de lignes ou séquence durable côté daemon.
+    /// Nombre de lignes de journal actuellement en mémoire (`FIAB-599`).
     pub log_total: usize,
     /// Checkpoints de supervision (`leader_decision`, assertions).
     pub checkpoints: Vec<String>,
@@ -309,6 +313,8 @@ impl TerminalsState {
         self.log_scroll_line = 0;
         self.log_byte_offset = 0;
         self.log_terminal_id = None;
+        self.log_process_run_uuid = None;
+        self.log_pending_utf8.clear();
         self.log_tail_incomplete = false;
         self.log_total = 0;
     }
@@ -734,6 +740,8 @@ impl TerminalsState {
         let Some(arr) = result.get("items").and_then(Value::as_array) else {
             return;
         };
+        self.cost_summary = None;
+        self.last_observation = None;
         let mut latest_cost: Option<(u64, String)> = None;
         self.timeline_events = arr
             .iter()
@@ -832,12 +840,27 @@ impl TerminalsState {
         self.load_state = self.compute_load_state();
     }
 
-    fn project_read_terminal_log(&mut self, result: &Value) {
+    fn append_log_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let ends_with_nl = text.ends_with('\n');
+        let mut iter = text.lines().map(sanitize_single_line);
+        if self.log_tail_incomplete
+            && let (Some(last), Some(first)) = (self.log_lines.last_mut(), iter.next())
+        {
+            last.push_str(&first);
+        }
+        self.log_lines.extend(iter);
+        self.log_tail_incomplete = !ends_with_nl;
+    }
+
+    fn sync_log_stream_identity(&mut self, result: &Value) -> bool {
         if let Some(resp_tid) = result.get("terminal_id").and_then(Value::as_str) {
             if let Some(selected) = self.processes.get(self.selected_process)
                 && selected.terminal_id != resp_tid
             {
-                return;
+                return false;
             }
             if self.log_terminal_id.as_deref() != Some(resp_tid) {
                 if self.log_terminal_id.is_some() {
@@ -846,26 +869,23 @@ impl TerminalsState {
                 self.log_terminal_id = Some(resp_tid.to_owned());
             }
         }
-        let (lines, ends_with_nl, starts_with_nl) =
-            if let Some(text) = result.get("text").and_then(Value::as_str) {
-                (
-                    text.lines().map(sanitize_single_line).collect::<Vec<_>>(),
-                    text.ends_with('\n'),
-                    text.starts_with('\n'),
-                )
-            } else if let Some(arr) = result.get("lines").and_then(Value::as_array) {
-                (
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(sanitize_single_line)
-                        .collect::<Vec<_>>(),
-                    true,
-                    false,
-                )
-            } else {
-                return;
-            };
+        if let Some(resp_run) = result.get("process_run_uuid").and_then(Value::as_str)
+            && self.log_process_run_uuid.as_deref() != Some(resp_run)
+        {
+            if self.log_process_run_uuid.is_some() {
+                let kept_tid = self.log_terminal_id.clone();
+                self.reset_log_stream();
+                self.log_terminal_id = kept_tid;
+            }
+            self.log_process_run_uuid = Some(resp_run.to_owned());
+        }
+        true
+    }
 
+    fn project_read_terminal_log(&mut self, result: &Value) {
+        if !self.sync_log_stream_identity(result) {
+            return;
+        }
         let log_meta = result.get("log");
         let segments = log_meta
             .and_then(|l| l.get("segments"))
@@ -883,25 +903,62 @@ impl TerminalsState {
         let oldest_available = log_meta
             .and_then(|l| l.get("oldest_available_offset"))
             .and_then(Value::as_u64);
-
         let incremental = self.log_byte_offset > 0
             && seg_min_start.is_none_or(|start| start >= self.log_byte_offset);
-        if incremental {
-            if !lines.is_empty() {
-                let mut iter = lines.into_iter();
-                if self.log_tail_incomplete
-                    && !starts_with_nl
-                    && let (Some(last), Some(first)) = (self.log_lines.last_mut(), iter.next())
-                {
-                    last.push_str(&first);
-                }
-                self.log_lines.extend(iter);
-                self.log_tail_incomplete = !ends_with_nl;
+
+        if let Some(raw_segments) = extract_raw_log_segments(segments) {
+            if !incremental {
+                self.log_lines.clear();
+                self.log_pending_utf8.clear();
+                self.log_tail_incomplete = false;
+                self.log_byte_offset = 0;
             }
+            let mut expected_offset = if incremental {
+                Some(self.log_byte_offset)
+            } else {
+                seg_min_start
+            };
+            for seg in raw_segments {
+                if let (Some(exp), Some(st)) = (expected_offset, seg.start_offset)
+                    && st != exp
+                {
+                    self.log_pending_utf8.clear();
+                    self.log_tail_incomplete = false;
+                }
+                let decoded = decode_utf8_streaming(&mut self.log_pending_utf8, &seg.bytes);
+                self.append_log_text(&decoded);
+                expected_offset = seg.end_offset.or_else(|| {
+                    expected_offset.map(|e| {
+                        e.saturating_add(u64::try_from(seg.bytes.len()).unwrap_or(u64::MAX))
+                    })
+                });
+            }
+        } else if let Some(text) = result.get("text").and_then(Value::as_str) {
+            self.log_pending_utf8.clear();
+            if !incremental {
+                self.log_lines.clear();
+                self.log_tail_incomplete = false;
+            } else if seg_min_start.is_some_and(|start| start > self.log_byte_offset) {
+                self.log_tail_incomplete = false;
+            }
+            self.append_log_text(text);
+        } else if let Some(arr) = result.get("lines").and_then(Value::as_array) {
+            self.log_pending_utf8.clear();
+            let lines: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(sanitize_single_line)
+                .collect();
+            if incremental {
+                self.log_lines.extend(lines);
+            } else {
+                self.log_lines = lines;
+            }
+            self.log_tail_incomplete = false;
         } else {
-            self.log_tail_incomplete = !lines.is_empty() && !ends_with_nl;
-            self.log_lines = lines;
+            return;
         }
+
         if let Some(end_off) = seg_max_end {
             self.log_byte_offset = self.log_byte_offset.max(end_off);
         } else if let Some(oldest) = oldest_available {
@@ -915,15 +972,7 @@ impl TerminalsState {
         self.log_scroll_line = self
             .log_scroll_line
             .min(self.log_lines.len().saturating_sub(1));
-        let daemon_seq = usize::try_from(
-            result
-                .get("durable_log_seq")
-                .or_else(|| result.get("total"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
-        .unwrap_or(self.log_lines.len());
-        self.log_total = daemon_seq.max(self.log_lines.len());
+        self.log_total = self.log_lines.len();
         self.load_state = self.compute_load_state();
     }
 
@@ -1118,6 +1167,63 @@ impl TerminalsState {
         }
         self.load_state = self.compute_load_state();
     }
+}
+
+struct RawLogSegment {
+    start_offset: Option<u64>,
+    end_offset: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+fn extract_raw_log_segments(segments: Option<&Vec<Value>>) -> Option<Vec<RawLogSegment>> {
+    let arr = segments?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for seg in arr {
+        let byte_arr = seg.get("bytes").and_then(Value::as_array)?;
+        let mut bytes = Vec::with_capacity(byte_arr.len());
+        for val in byte_arr {
+            let b = val.as_u64().and_then(|v| u8::try_from(v).ok())?;
+            bytes.push(b);
+        }
+        out.push(RawLogSegment {
+            start_offset: seg.get("start_offset").and_then(Value::as_u64),
+            end_offset: seg.get("end_offset").and_then(Value::as_u64),
+            bytes,
+        });
+    }
+    Some(out)
+}
+
+fn decode_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    let mut buf = std::mem::take(pending);
+    buf.extend_from_slice(chunk);
+    let mut out = String::with_capacity(buf.len());
+    let mut slice = buf.as_slice();
+    while !slice.is_empty() {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let (valid_bytes, rest) = slice.split_at(err.valid_up_to());
+                if let Ok(valid) = std::str::from_utf8(valid_bytes) {
+                    out.push_str(valid);
+                }
+                if let Some(error_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    slice = rest.get(error_len..).unwrap_or_default();
+                } else {
+                    pending.extend_from_slice(rest);
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_terminal_process_entry(
@@ -2132,7 +2238,7 @@ fn draw_wide(
                 frame,
                 area,
                 &format!(
-                    " Logs paginés (ligne {}, total {}, {} o) ",
+                    " Logs paginés (ligne {}, lignes en mémoire {}, {} o) ",
                     term.log_scroll_line, term.log_total, term.log_byte_offset
                 ),
                 log_view,
@@ -2430,8 +2536,9 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             p.revision.as_u64()
         )));
     }
+    let mem_lbl = ascii_fold_opt(ascii, "lignes en mémoire");
     lines.push(Line::from(format!(
-        "Extrait logs (ligne {}, total {}, {} o) :",
+        "Extrait logs (ligne {}, {mem_lbl} {}, {} o) :",
         term.log_scroll_line, term.log_total, term.log_byte_offset
     )));
     for l in term.log_lines.iter().skip(term.log_scroll_line).take(8) {

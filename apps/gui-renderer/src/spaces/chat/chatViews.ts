@@ -4,6 +4,7 @@ import { list, number, record, text } from "../../ipc/projections";
 import type { GuiCommandInput } from "../../ipc/types";
 import type { ConversationAssistantRequest } from "../../generated";
 import { asOptionalRecord, isValidUuid } from "../shared";
+import { civilDayIndex } from "../../utils/civilDay";
 
 export function operatorUidFromDaemonStatus(value: unknown): number | null {
   const uid = record(value).owner_uid;
@@ -73,7 +74,7 @@ export function relativeChatDate(timestamp: number, now = Date.now()) {
   if (Math.abs(minutes) < 60) return RELATIVE_DATE.format(minutes, "minute");
   const hours = Math.round(minutes / 60);
   if (Math.abs(hours) < 24) return RELATIVE_DATE.format(hours, "hour");
-  const days = Math.round(hours / 24);
+  const days = civilDayIndex(timestamp) - civilDayIndex(now);
   return Math.abs(days) < 7 ? RELATIVE_DATE.format(days, "day") : CHAT_DATE.format(timestamp);
 }
 

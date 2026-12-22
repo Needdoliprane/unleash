@@ -1720,11 +1720,8 @@ fn merge_guided_draft_fields(
     {
         server_draft.provider_profile_ref = None;
     }
-    if let Some(budget) = result.get("budget_micros").and_then(Value::as_u64) {
-        server_draft.budget_micros = Some(budget);
-    } else if result.get("budget_micros").is_some_and(Value::is_null) {
-        server_draft.budget_micros = None;
-    }
+    // Une lecture complète omet ce champ dès que le plafond a été retiré.
+    server_draft.budget_micros = result.get("budget_micros").and_then(Value::as_u64);
     if let Some(arr) = result.get("policy_refs").and_then(Value::as_array) {
         server_draft.policy_refs = arr
             .iter()
@@ -2215,9 +2212,12 @@ fn build_save_guided_draft_payload(
         edited_names.push("provider_profile_ref");
     }
     if has("budget_micros")
-        && let Some(budget) = draft.budget_micros
+        && (draft.budget_micros.is_some() || draft.dirty_fields.contains("budget_micros"))
     {
-        payload.insert(String::from("budget_micros"), Value::from(budget));
+        payload.insert(
+            String::from("budget_micros"),
+            draft.budget_micros.map_or(Value::Null, Value::from),
+        );
         edited_names.push("budget_micros");
     }
     if has("policy_refs")

@@ -190,12 +190,29 @@ pub fn parse_rfc4180_csv(raw: &str) -> Result<(Vec<String>, Vec<Vec<String>>), S
 
 fn detect_csv_separator(raw: &str) -> char {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let first_line = text.lines().next().unwrap_or("");
-    if first_line.contains(';') && !first_line.contains(',') {
-        ';'
-    } else {
-        ','
+    let mut quoted = false;
+    let mut semicolon = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '\r' | '\n' => break,
+            ',' => return ',',
+            ';' => semicolon = true,
+            _ => {}
+        }
     }
+    if semicolon { ';' } else { ',' }
 }
 
 fn parse_csv_with_separator(
@@ -281,6 +298,7 @@ fn parse_csv_with_separator(
     if headers.is_empty() || headers.iter().any(|h| h.trim().is_empty()) {
         return Err(String::from("En-tête CSV vide"));
     }
+    validate_unique_headers(&headers)?;
     let width = headers.len();
     let mut rows = Vec::with_capacity(records.len().saturating_sub(1));
     for (idx, row) in records.into_iter().skip(1).enumerate() {
@@ -304,11 +322,15 @@ fn push_parsed_record(
     current_cell: &mut String,
 ) {
     current_row.push(std::mem::take(current_cell));
-    if current_row.iter().any(|cell| !cell.is_empty()) || current_row.len() > 1 {
-        records.push(std::mem::take(current_row));
-    } else {
-        current_row.clear();
+    records.push(std::mem::take(current_row));
+}
+
+fn validate_unique_headers(headers: &[String]) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    if let Some(duplicate) = headers.iter().find(|h| !names.insert(h.as_str())) {
+        return Err(format!("Nom de colonne dupliqué `{duplicate}`"));
     }
+    Ok(())
 }
 
 fn validate_csv_bounds(headers: &[String], rows: &[Vec<String>]) -> Result<(), String> {
@@ -356,7 +378,10 @@ fn header_requires_non_negative_number(header: &str) -> bool {
         "budget", "count", "nombre", "stock", "units",
     ]
     .iter()
-    .any(|kw| norm.contains(kw))
+    .any(|kw| {
+        norm.split(|ch: char| !ch.is_alphanumeric())
+            .any(|part| part == *kw)
+    })
 }
 
 fn header_requires_numeric(header: &str) -> bool {
@@ -613,6 +638,45 @@ impl CsvRepairModalState {
             headers: doc.headers,
             rows: doc.rows,
             issues: doc.issues,
+            cursor_row: 0,
+            cursor_col: 0,
+            editing: false,
+            edit_buf: String::new(),
+            edit_cursor: 0,
+            path_prompt: false,
+            path_buf: String::new(),
+            path_cursor: 0,
+            dirty: false,
+            last_error: None,
+            last_upload_sha256: None,
+            last_correction_provenance_ref: None,
+        };
+        st.focus_first_issue();
+        Ok(st)
+    }
+
+    /// Charge et analyse un contenu CSV brut en mémoire avec un séparateur explicite (`','` ou `';'`).
+    ///
+    /// # Errors
+    /// Retourne une erreur si le CSV n'est pas valide selon RFC 4180 ou dépasse les bornes daemon.
+    pub fn from_csv_str_with_separator(
+        project_id: Option<ProjectId>,
+        source_label: impl Into<String>,
+        raw_csv: &str,
+        separator: char,
+        parent_data_revision_ref: Option<String>,
+    ) -> Result<Self, String> {
+        let (headers, rows) = parse_csv_with_separator(raw_csv, separator)?;
+        let issues = validate_csv_cells(&headers, &rows);
+        let mut st = Self {
+            project_id,
+            source_path: None,
+            source_label: source_label.into(),
+            parent_data_revision_ref,
+            separator,
+            headers,
+            rows,
+            issues,
             cursor_row: 0,
             cursor_col: 0,
             editing: false,
@@ -936,6 +1000,10 @@ impl CsvRepairModalState {
             return CsvModalAction::Stay(Some(msg));
         };
 
+        if let Err(err) = validate_unique_headers(&self.headers) {
+            self.last_error = Some(err.clone());
+            return CsvModalAction::Stay(Some(err));
+        }
         if let Err(err) = validate_csv_bounds(&self.headers, &self.rows) {
             self.last_error = Some(err.clone());
             return CsvModalAction::Stay(Some(err));

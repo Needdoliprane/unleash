@@ -184,6 +184,20 @@ fn resync_required(
     }
 }
 
+fn read_event_watermark(conn: &Connection, stream_id: StreamId) -> Result<EventCursor, StoreError> {
+    let max_seq_i64: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+            [stream_id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    Ok(EventCursor::new(
+        stream_id,
+        Sequence::new(u64::try_from(max_seq_i64).unwrap_or(0)),
+    ))
+}
+
 pub(crate) fn read_events_with_window(
     conn: &Connection,
     now_ms: TimestampMs,
@@ -193,17 +207,7 @@ pub(crate) fn read_events_with_window(
     cursor_recorded_at_ms: Option<TimestampMs>,
 ) -> Result<ReadEventsOutcome, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
-    let max_seq_i64: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
-            [daemon.stream_id.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    let watermark = EventCursor::new(
-        daemon.stream_id,
-        Sequence::new(u64::try_from(max_seq_i64).unwrap_or(0)),
-    );
+    let watermark = read_event_watermark(conn, daemon.stream_id)?;
 
     if requested_stream_id != daemon.stream_id {
         return Ok(resync_required(

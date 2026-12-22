@@ -25,6 +25,7 @@ unleash-update.workspace = true
 # les enveloppes IPC, identifiants domaine et le chemin de rendez-vous canonique.
 unleash-protocol.workspace = true
 unleash-domain.workspace = true
+unicode-width.workspace = true
 unleash-platform.workspace = true
 # `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) et exécute la
 # vérification post-swap de `unleash update apply` ; `tokio::io-std` sert `unleash op` (F015) ;

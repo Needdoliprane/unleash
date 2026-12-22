@@ -165,7 +165,9 @@ function nodeActivity(node: WorkflowGraphNode) {
   const actions =
     node.observation && Array.isArray(technical?.actions)
       ? decodeRecordList(technical.actions)
-      : [];
+      : node.kind === "action" && typeof technical?.action_id === "string"
+        ? [technical]
+        : [];
   return { attempts, actions };
 }
 

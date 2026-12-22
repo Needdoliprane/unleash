@@ -510,11 +510,13 @@ export function buildRunObservationGraph(snapshot: unknown): WorkflowGraphData {
     });
   }
   for (const cursor of cursors) {
-    const id = readOptionalString(cursor, "step_id");
-    if (!id) continue;
+    const stepId = readOptionalString(cursor, "step_id");
+    if (!stepId) continue;
+    const loopId = readOptionalString(cursor, "loop_id");
+    const id = loopId ? `${stepId}/loop/${loopId}` : stepId;
     nodes.push({
       id,
-      label: "Traitement par ligne",
+      label: loopId ? `Traitement par ligne · ${loopId}` : "Traitement par ligne",
       kind: "loop",
       column: 1,
       row: row++,
@@ -539,6 +541,14 @@ export function overlayRunObservations(
     Array.isArray(run.for_each_cursors) ? run.for_each_cursors : [],
     [],
   );
+  const stepsByDefinition = new Map<string, typeof steps>();
+  for (const step of steps) {
+    const id = step.definition_node_id;
+    if (typeof id !== "string" || !id) continue;
+    const instances = stepsByDefinition.get(id);
+    if (instances) instances.push(step);
+    else stepsByDefinition.set(id, [step]);
+  }
   const terminal = asOptionalRecord(run.terminal_observation);
   return {
     ...graph,
@@ -563,7 +573,7 @@ export function overlayRunObservations(
         ...node.technical,
         ...(nodeTerminal ? { terminal_observation: nodeTerminal } : {}),
       };
-      const instances = steps.filter((step) => step.definition_node_id === definitionId);
+      const instances = stepsByDefinition.get(definitionId) ?? [];
       if (!instances.length) {
         const exactActions = actions.filter((action) => action.definition_node_id === definitionId);
         if (exactActions.length) {

@@ -46,7 +46,21 @@ function parseRunInputs(
   const trimmed = raw.trim();
   if (!trimmed) return { value: undefined };
   try {
-    const parsed: unknown = JSON.parse(trimmed);
+    const check = { unsafeNumber: false };
+    const parsed: unknown = JSON.parse(trimmed, (_key: string, value: unknown) => {
+      if (
+        typeof value === "number" &&
+        (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
+      ) {
+        check.unsafeNumber = true;
+      }
+      return value;
+    });
+    if (check.unsafeNumber) {
+      return {
+        error: "Nombre JSON non représentable. Écrivez les grands identifiants entre guillemets.",
+      };
+    }
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return { error: 'Les données d’entrée doivent être un objet JSON (ex. {"items": []}).' };
     }
@@ -290,13 +304,19 @@ function useMissionScope(transport: TransportAdapter, projectId: string, mission
 
 function ExpertFields({
   defaults,
+  inputsDraft,
+  onInputsChange,
   submit,
 }: {
   defaults: Readonly<Record<string, string>>;
+  inputsDraft: string;
+  onInputsChange: (text: string) => void;
   submit: (preparation: Preparation) => void;
 }) {
   function prepare(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    const inputs = parseRunInputs(inputsDraft);
+    if ("error" in inputs) return;
     const values = new FormData(event.currentTarget);
     const field = (name: string) => {
       const value = values.get(name);
@@ -310,9 +330,11 @@ function ExpertFields({
       scope: field("scope"),
       reason: field("reason"),
       predecessor: field("predecessor").toLowerCase(),
+      ...(inputs.value ? { inputs: inputs.value } : {}),
     });
   }
 
+  const parsed = parseRunInputs(inputsDraft);
   return (
     <form onSubmit={prepare}>
       <fieldset className="workflow-run-form workflow-run-create-fields">
@@ -331,7 +353,22 @@ function ExpertFields({
             />
           </label>
         ))}
-        <Button className="control-button control-button-primary" type="submit">
+        <label className="workflow-run-field">
+          Données d’entrée (JSON)
+          <textarea
+            className="control-input"
+            value={inputsDraft}
+            onChange={(event) => {
+              onInputsChange(event.currentTarget.value);
+            }}
+          />
+        </label>
+        {"error" in parsed ? <p role="alert">{parsed.error}</p> : null}
+        <Button
+          className="control-button control-button-primary"
+          type="submit"
+          isDisabled={"error" in parsed}
+        >
           Préparer le run
         </Button>
       </fieldset>
@@ -456,7 +493,13 @@ export function WorkflowRunPreparationFields({
   return (
     <div className="workflow-run-preparation" hidden={!enabled}>
       {expert ? (
-        <ExpertFields key={projectId} defaults={expertDefaults} submit={submit} />
+        <ExpertFields
+          key={projectId}
+          defaults={expertDefaults}
+          inputsDraft={inputsDraft}
+          onInputsChange={setInputsDraft}
+          submit={submit}
+        />
       ) : (
         <form className="space-form-stack" onSubmit={prepare}>
           <div className="space-form-grid">

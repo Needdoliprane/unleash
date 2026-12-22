@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005, schéma 37, ADR-23) : catalogue V1 complet (137 tables STRICT).
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 38, ADR-23) : catalogue V1 complet (138 tables STRICT).
 -- Inclut le socle M2/M3/M4, les tables V1 F004/F006/F008/F009/F010/F013/F016/F017/F018/F019
 -- et les enrichissements ADR-23 de `guided_setup_drafts` et `automation_data_revisions`.
 
@@ -337,6 +337,15 @@ CREATE TABLE decision_chains (
     last_progress_event_id TEXT REFERENCES events(event_id),
     state TEXT NOT NULL CHECK (state IN ('open', 'stalled', 'closed')),
     revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT;
+
+CREATE TABLE decision_chain_turns (
+    decision_chain_id TEXT NOT NULL REFERENCES decision_chains(decision_chain_id),
+    invocation_id TEXT NOT NULL,
+    event_sequence INTEGER NOT NULL REFERENCES events(sequence),
+    cumulative_cost_micros TEXT NOT NULL,
+    PRIMARY KEY (decision_chain_id, invocation_id),
+    UNIQUE (decision_chain_id, event_sequence)
 ) STRICT;
 
 CREATE TABLE discovery_queries (

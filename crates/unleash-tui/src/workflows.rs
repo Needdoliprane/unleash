@@ -716,6 +716,13 @@ impl Detail {
             ascii_only,
         )));
 
+        // Les titres trop larges ne doivent pas déplacer la dernière observation
+        // au-delà du nombre de lignes réservé par le défilement.
+        for line in &mut lines {
+            if line.width() > width {
+                *line = Line::from(fit(&line.to_string(), width, ascii_only));
+            }
+        }
         let body_rows = rows.saturating_sub(lines.len()).max(1);
         let total = meta.line_count();
         let selected = self.selected_line.min(total.saturating_sub(1));

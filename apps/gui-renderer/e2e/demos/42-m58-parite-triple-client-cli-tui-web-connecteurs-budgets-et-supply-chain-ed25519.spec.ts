@@ -882,7 +882,7 @@ test.describe("Démo 42 — Parité Triple-Client (CLI + TUI PTY + Web), Supply-
       );
 
       const storeProbe = probeSqliteDataDir(dataDir);
-      expect(storeProbe.user_version).toBe(37);
+      expect(storeProbe.user_version).toBe(38);
       expect(storeProbe.integrity_ok).toBe(true);
       expect(storeProbe.replay_workers_active).toBe(0);
       expect(storeProbe.capacity_reservations_held).toBe(0);

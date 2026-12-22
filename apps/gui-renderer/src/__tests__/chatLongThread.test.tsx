@@ -129,6 +129,11 @@ describe("Historique long de Poser une question", () => {
     await user.click(screen.getByRole("button", { name: "Afficher les messages précédents" }));
     const transcript = screen.getByRole("group", { name: "Messages de la conversation" });
     expect(within(transcript).getAllByRole("article")).toHaveLength(43);
+    const notes = within(transcript).getAllByText(/^Note de la conversation \d+$/);
+    expect(
+      notes.map((note) => note.textContent),
+      "R3-12: preserve chronology across pages",
+    ).toEqual(Array.from({ length: 43 }, (_, i) => `Note de la conversation ${String(i + 1)}`));
     expect(within(transcript).getByText("Note de la conversation 1")).toBeVisible();
     expect(within(transcript).getByText("Note de la conversation 43")).toBeVisible();
 

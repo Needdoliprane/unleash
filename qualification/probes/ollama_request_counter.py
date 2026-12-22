@@ -2,6 +2,7 @@
 """Private loopback HTTP relay counter, with distinct TCP and HTTP observations."""
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import re
 import socket
 import threading
 import time
@@ -10,6 +11,21 @@ from urllib.parse import urlsplit
 
 GENERATION_PATHS = frozenset(('/api/chat', '/api/generate', '/v1/chat/completions',
                               '/v1/completions', '/v1/responses'))
+_SAFE_CONTENT_TYPE_RE = re.compile(
+    r'^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+'
+    r'(?:\s*;\s*[A-Za-z0-9._-]+=(?:[A-Za-z0-9._+-]+|"[^"\r\n\\]*"))*$'
+)
+
+
+def sanitize_content_type(raw_value):
+    if not isinstance(raw_value, str):
+        return 'application/json'
+    if '\r' in raw_value or '\n' in raw_value:
+        return 'application/json'
+    cleaned = raw_value.strip()
+    if not cleaned or len(cleaned) > 256 or not _SAFE_CONTENT_TYPE_RE.fullmatch(cleaned):
+        return 'application/json'
+    return cleaned
 
 
 class RequestCounter:
@@ -71,7 +87,8 @@ class RequestCounter:
                         event['status'] = response.status
                         event['response_bytes'] = len(content)
                     self.send_response(response.status)
-                    self.send_header('Content-Type', response.getheader('Content-Type', 'application/json'))
+                    safe_ct = sanitize_content_type(response.getheader('Content-Type'))
+                    self.send_header('Content-Type', safe_ct)
                     self.send_header('Content-Length', str(len(content)))
                     self.send_header('Connection', 'close')
                     self.end_headers()

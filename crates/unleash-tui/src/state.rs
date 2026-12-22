@@ -455,6 +455,9 @@ impl TuiState {
 
     /// Recalcule les indices visibles de l'arbre des 1 000 agents selon pliage et filtre.
     pub fn recompute_visible_agents(&mut self) {
+        if !self.fixture {
+            self.spaces.agents.clamp_after_filter(&self.filter_query);
+        }
         let needle = self.filter_query.trim().to_lowercase();
         let mut visible = Vec::new();
         for (idx, agent) in self.agents.iter().enumerate() {

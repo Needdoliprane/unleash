@@ -125,9 +125,18 @@ function extractLiveSteps(
   const byId = new Map<string, LiveWorkflowStepProgress>();
   const stepIdToNodeId = new Map<string, string>();
   const rawSteps = Array.isArray(fields.steps) ? fields.steps : [];
+  // Keep history in the graph, and show the latest attempt for each iteration in the strip.
+  const latestAttempts = new Map<string, Record<string, unknown>>();
   for (const entry of rawSteps) {
     const rec = asOptionalRecord(entry);
     if (!rec) continue;
+    const id = readString(rec, "definition_node_id") || readString(rec, "step_id");
+    const key = JSON.stringify([id, rec.iteration_vector ?? rec.iteration_id ?? null]);
+    const previous = latestAttempts.get(key);
+    if (!previous || readNumber(rec, "step_attempt", 0) >= readNumber(previous, "step_attempt", 0))
+      latestAttempts.set(key, rec);
+  }
+  for (const rec of latestAttempts.values()) {
     const rawStepId = readString(rec, "step_id");
     const defNodeId = readString(rec, "definition_node_id");
     if (rawStepId && defNodeId) {
@@ -148,6 +157,7 @@ function extractLiveSteps(
       });
     }
   }
+  const stepNodes = new Set(byId.keys());
   const rawActions = Array.isArray(fields.replay_actions) ? fields.replay_actions : [];
   for (const entry of rawActions) {
     const rec = asOptionalRecord(entry);
@@ -157,7 +167,8 @@ function extractLiveSteps(
       "definition_node_id",
       readString(rec, "action_type", readString(rec, "action_id")),
     );
-    if (!nodeId || byId.has(nodeId)) continue;
+    // Replay actions arrive in recorded order. A previous action on the same node is not a step projection.
+    if (!nodeId || stepNodes.has(nodeId)) continue;
     byId.set(nodeId, {
       id: nodeId,
       label: workflowLabel(nodeId),
@@ -313,9 +324,9 @@ function ObservedCsvReports({ snapshot }: { snapshot: Record<string, unknown> })
         <dd>{count(summary.missing_left_count)}</dd>
         <dt>Absentes à droite</dt>
         <dd>{count(summary.missing_right_count)}</dd>
-        <dt>Lignes différentes</dt>
+        <dt>Écarts de colonnes ou de montants</dt>
         <dd>{count(summary.mismatch_count)}</dd>
-        <dt>Doublons</dt>
+        <dt>Groupes de clés en doublon</dt>
         <dd>{count(summary.duplicate_count)}</dd>
         <dt>Mutations appliquées</dt>
         <dd>{count(outputs.mutation_count)}</dd>
@@ -893,7 +904,7 @@ function RunDetail({
             { label: "État", value: detail.state },
             { label: "Usage", value: detail.purpose },
             { label: "Révision", value: String(detail.revision) },
-            { label: "Étapes suivies", value: String(detail.forEachCursors.length) },
+            { label: "Étapes suivies", value: String(detail.liveSteps.length) },
             { label: "Workers de replay observés", value: String(detail.replayWorkersCount) },
           ]}
           rawData={detail.snapshot}

@@ -919,10 +919,11 @@ impl SupervisionSession {
                 ),
             });
         }
-        let next_cost = self
-            .cost_microusd_used
-            .saturating_add(request.estimated_cost_microusd);
-        if next_cost > self.budget.max_cost_microusd {
+        let remaining = self
+            .budget
+            .max_cost_microusd
+            .checked_sub(self.cost_microusd_used);
+        if remaining.is_none_or(|left| request.estimated_cost_microusd > left) {
             return Err(AutomationError::SupervisionBudgetExhausted {
                 reason: "budget monétaire de supervision insuffisant".to_owned(),
             });
@@ -939,6 +940,17 @@ impl SupervisionSession {
         self.cost_microusd_used = self
             .cost_microusd_used
             .saturating_add(outcome.cost_microusd);
+        // Keep the observed charge in the checkpoint, but do not close this
+        // block or start the next one on an underestimated supervisor call.
+        if remaining.is_none_or(|left| outcome.cost_microusd > left) {
+            let reason = "coût observé supérieur au budget de supervision restant".to_owned();
+            self.state = SupervisionState::SuspendedFailure {
+                block_index: self.next_block_index,
+                code: "SUPERVISION_BUDGET_EXHAUSTED".to_owned(),
+                reason: reason.clone(),
+            };
+            return Err(AutomationError::SupervisionBudgetExhausted { reason });
+        }
         let decision: SupervisorDecision =
             serde_json::from_value(outcome.payload).map_err(|err| {
                 AutomationError::ContractViolation {

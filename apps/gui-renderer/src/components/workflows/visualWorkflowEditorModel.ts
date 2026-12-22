@@ -95,22 +95,41 @@ function replaceAt(value: unknown, keys: readonly string[], replacement: unknown
   return { ...record, [key]: replaceAt(record[key], keys.slice(1), replacement) };
 }
 
-function replaceReference(value: unknown, oldId: string, newId: string): unknown {
+// A task's inputs and a literal binding contain user data, never DSL references.
+export function remapWorkflowReferences(
+  value: unknown,
+  ids: ReadonlyMap<string, string>,
+  branchParents: ReadonlyMap<string, string>,
+): unknown {
   if (Array.isArray(value))
-    return value.map((child: unknown) => replaceReference(child, oldId, newId));
+    return value.map((child: unknown) => remapWorkflowReferences(child, ids, branchParents));
   const record = asOptionalRecord(value);
-  if (!record) return value;
+  if (!record || record.source === "literal") return value;
   return Object.fromEntries(
     Object.entries(record).map(([key, child]) => {
-      if (key === "path" && typeof child === "string") {
-        for (const root of ["results", "items"]) {
-          const prefix = `/${root}/${oldId}`;
-          if (child === prefix || child.startsWith(`${prefix}/`)) {
-            return [key, `/${root}/${newId}${child.slice(prefix.length)}`];
+      if (key === "inputs" && record.kind === "task") return [key, child];
+      if (
+        key === "path" &&
+        typeof child === "string" &&
+        (record.source === "path" || typeof record.op === "string")
+      ) {
+        const parts = child.split("/");
+        const [, root, id, outputs, branches, branch] = parts;
+        if (id && (root === "results" || root === "items")) {
+          parts[2] = ids.get(id) ?? id;
+          if (
+            root === "results" &&
+            outputs === "outputs" &&
+            branches === "branches" &&
+            branch &&
+            branchParents.get(branch) === id
+          ) {
+            parts[5] = ids.get(branch) ?? branch;
           }
         }
+        return [key, parts.join("/")];
       }
-      return [key, replaceReference(child, oldId, newId)];
+      return [key, remapWorkflowReferences(child, ids, branchParents)];
     }),
   );
 }
@@ -124,9 +143,18 @@ export function editWorkflowNode(
   if (!node) return document;
   const updated = replaceAt(document, parts(path), { ...node, ...patch }) as WorkflowDocument;
   const id = readString(node, "id");
-  return id && typeof patch.id === "string" && patch.id !== id
-    ? (replaceReference(updated, id, patch.id) as WorkflowDocument)
-    : updated;
+  if (!id || typeof patch.id !== "string" || patch.id === id) return updated;
+  const keys = parts(path);
+  const parent =
+    keys.at(-2) === "branches" ? asOptionalRecord(at(document, keys.slice(0, -2))) : null;
+  const branchParents = new Map<string, string>();
+  if (parent?.kind === "parallel" && typeof parent.id === "string")
+    branchParents.set(id, parent.id);
+  return remapWorkflowReferences(
+    updated,
+    new Map([[id, patch.id]]),
+    branchParents,
+  ) as WorkflowDocument;
 }
 
 export function nextWorkflowNodeId(document: WorkflowDocument, prefix = "step"): string {
@@ -159,32 +187,38 @@ export function estimateStaticStepActivations(value: unknown): number {
   const rec = asOptionalRecord(value);
   if (!rec) return 0;
   const kind = readString(rec, "kind");
+  if (kind === "action" || kind === "task") {
+    return Math.max(1, readNumber(rec, "max_attempts", 1));
+  }
+  if (kind === "choice") {
+    let largest = estimateStaticStepActivations(rec.otherwise);
+    const cases: unknown[] = Array.isArray(rec.cases) ? rec.cases : [];
+    for (const entry of cases) {
+      largest = Math.max(largest, estimateStaticStepActivations(asOptionalRecord(entry)?.then));
+    }
+    return 1 + largest;
+  }
   if (kind === "for_each") {
     const maxItems = Math.max(1, readNumber(rec, "max_items", 1));
     const bodyCost = Math.max(1, estimateStaticStepActivations(rec.body));
     const afterBatchCost = rec.after_batch ? estimateStaticStepActivations(rec.after_batch) : 0;
-    return 1 + maxItems * bodyCost + afterBatchCost;
+    const batchSize = Math.max(1, readNumber(rec, "batch_size", 1));
+    return 1 + maxItems * bodyCost + Math.ceil(maxItems / batchSize) * afterBatchCost;
   }
   if (kind === "repeat") {
     const maxIter = Math.max(1, readNumber(rec, "max_iterations", 1));
     const bodyCost = Math.max(1, estimateStaticStepActivations(rec.body));
     return 1 + maxIter * bodyCost;
   }
-  let total = kind ? 1 : 0;
-  for (const [key, child] of Object.entries(rec)) {
-    if (
-      key === "steps" ||
-      key === "branches" ||
-      key === "cases" ||
-      key === "body" ||
-      key === "then" ||
-      key === "otherwise" ||
-      key === "after_batch"
-    ) {
-      total += estimateStaticStepActivations(child);
-    }
-  }
-  return total;
+  if (kind === "sequence") return 1 + estimateStaticStepActivations(rec.steps);
+  if (kind === "parallel") return 1 + estimateStaticStepActivations(rec.branches);
+  return kind ? 1 : 0;
+}
+
+// Leave out-of-range definitions to authoritative validation. The editor's optional
+// margin must not itself push an admissible draft past the v1.2 schema ceiling.
+export function suggestedActivations(bound: number): number {
+  return bound > 100_000 ? bound : Math.min(100_000, bound + 8);
 }
 
 function ensureBudgetForAddedNode(updated: WorkflowDocument, addedKind: string): WorkflowDocument {
@@ -192,7 +226,7 @@ function ensureBudgetForAddedNode(updated: WorkflowDocument, addedKind: string):
   if (!budget) return updated;
   const staticBound = Math.max(1, estimateStaticStepActivations(updated.body));
   const prevActivations = readNumber(budget, "max_step_activations", 0);
-  const nextActivations = Math.max(prevActivations, staticBound + 8);
+  const nextActivations = Math.max(prevActivations, suggestedActivations(staticBound));
   const prevConcurrent = readNumber(budget, "max_concurrent_action_executions", 0);
   const nextConcurrent = addedKind === "parallel" ? Math.max(prevConcurrent, 4) : prevConcurrent;
   if (nextActivations === prevActivations && nextConcurrent === prevConcurrent) {

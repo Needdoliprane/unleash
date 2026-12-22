@@ -424,16 +424,24 @@ fn describe_probe_summary(profile: &Value) -> String {
 }
 
 fn render_provider_list_human(value: &Value) -> Option<String> {
+    use unicode_width::UnicodeWidthStr;
     let profiles = value
         .pointer("/result/profiles")
         .and_then(Value::as_array)?;
+    let model_width = profiles
+        .iter()
+        .filter_map(|row| row.get("model").and_then(Value::as_str))
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0)
+        .max(24);
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<36} {:>4}  {:<20} {:<24} {:<20} {:<12} {:>8}  {:<12} PROBE",
+        "{:<36} {:>4}  {:<20} {:<model_width$} {:<20} {:<12} {:>8}  {:<12} PROBE",
         "PROFILE_ID", "VER", "PROVIDER", "MODEL", "PLACEMENT", "TLS", "INFLIGHT", "QUALIF"
     );
-    let _ = writeln!(out, "{}", "-".repeat(150));
+    let _ = writeln!(out, "{}", "-".repeat(150 + model_width - 24));
     for item in profiles {
         let id = item
             .get("profile_id")
@@ -448,6 +456,7 @@ fn render_provider_list_human(value: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .unwrap_or("-");
         let model = item.get("model").and_then(Value::as_str).unwrap_or("-");
+        let padding = " ".repeat(model_width.saturating_sub(model.width()));
         let placement = describe_placement_class(item);
         let tls = describe_tls_presence(item);
         let inflight = describe_max_inflight(item);
@@ -458,7 +467,7 @@ fn render_provider_list_human(value: &Value) -> Option<String> {
         let probe = describe_probe_summary(item);
         let _ = writeln!(
             out,
-            "{id:<36} {ver:>4}  {kind:<20} {model:<24} {placement:<20} {tls:<12} {inflight:>8}  {qual:<12} {probe}"
+            "{id:<36} {ver:>4}  {kind:<20} {model}{padding} {placement:<20} {tls:<12} {inflight:>8}  {qual:<12} {probe}"
         );
     }
     if let Some(next) = value

@@ -851,7 +851,7 @@ test.describe("Démo 50 — Mandat 86 : RES-014 (Rejeu Normalisation WAL) & Back
       const walSqlPreRestore = probeSqliteWal(dataDir, c1);
       expect(walSqlPreRestore.receipts_for_c1).toBe(1);
       const restoredSql = probeSqliteWal(restoredDataDir, c1);
-      expect(restoredSql.user_version).toBe(37);
+      expect(restoredSql.user_version).toBe(38);
       expect(restoredSql.integrity_ok).toBe(true);
       expect(restoredSql.projects_names).toContain("Astérive Avant-Backup");
       expect(restoredSql.projects_names).not.toContain("Astérive Après-Backup");

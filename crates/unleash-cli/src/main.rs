@@ -389,9 +389,84 @@ fn auto_entrypoint_exit(persistent_ui: bool, mission: bool) -> Option<CliExit> {
     Some(CliExit::Success)
 }
 
+fn parse_cli_matches() -> Result<clap::ArgMatches, ExitCode> {
+    let argv: Vec<_> = std::env::args_os().collect();
+    match op::with_subcommand(Cli::command()).try_get_matches_from(&argv) {
+        Ok(arguments) => Ok(arguments),
+        Err(error) => {
+            let mut first = true;
+            let mut skip = false;
+            let structured = argv.iter().skip(1).take_while(|a| *a != "--").any(|arg| {
+                if skip {
+                    skip = false;
+                    return false;
+                }
+                if arg == "--json" {
+                    return true;
+                }
+                if first {
+                    if arg == "--socket" || arg == "--timeout-ms" {
+                        skip = true;
+                    } else if !arg.to_string_lossy().starts_with('-') {
+                        first = false;
+                        return arg == "op";
+                    }
+                }
+                false
+            });
+            if error.exit_code() != 2 || !structured {
+                error.exit();
+            }
+            let diagnostic = json!({
+                "code": "InvalidArgument",
+                "exit_code": CliExit::Usage as u8,
+                "retry_class": "never",
+                "reason_code": null,
+                "error": error.to_string()
+            });
+            let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+            Err(CliExit::Usage.into())
+        }
+    }
+}
+
+fn write_cli_success_output(cli: &Cli, val: &Value, emit_json: bool) -> Result<(), ExitCode> {
+    let mut out = std::io::stdout().lock();
+    let write_result = if !emit_json
+        && let Commands::Provider { action } = &cli.command
+        && let Some(human) = unleash_cli::provider::render_provider_human(action, val)
+    {
+        writeln!(out, "{human}")
+    } else {
+        let rendered = serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_owned());
+        writeln!(out, "{rendered}")
+    };
+    if let Err(error) = write_result.and_then(|()| out.flush())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let mut err = std::io::stderr().lock();
+        if emit_json {
+            let diagnostic = json!({
+                "code": "InternalFailure",
+                "error": format!("Écriture de la sortie impossible : {error}"),
+                "exit_code": CliExit::Busy as u8,
+                "retry_class": "never"
+            });
+            let _ = writeln!(err, "{diagnostic}");
+        } else {
+            let _ = writeln!(err, "Écriture de la sortie impossible : {error}");
+        }
+        return Err(CliExit::Busy.into());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut arguments = op::with_subcommand(Cli::command()).get_matches();
+    let mut arguments = match parse_cli_matches() {
+        Ok(arguments) => arguments,
+        Err(code) => return code,
+    };
     if arguments.subcommand_name() == Some("op") {
         unleash_platform::logging::init_stderr_tracing(unleash_platform::logging::LogLevel::Warn);
         if let Some(code) = op::delegate(&mut arguments).await {
@@ -449,20 +524,11 @@ async fn main() -> ExitCode {
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
-            if (!matches!(cli.command, Commands::Tui { .. }) && !is_long_running_service)
-                || emit_json
+            if ((!matches!(cli.command, Commands::Tui { .. }) && !is_long_running_service)
+                || emit_json)
+                && let Err(code) = write_cli_success_output(&cli, &val, emit_json)
             {
-                let mut out = std::io::stdout().lock();
-                if !emit_json
-                    && let Commands::Provider { action } = &cli.command
-                    && let Some(human) = unleash_cli::provider::render_provider_human(action, &val)
-                {
-                    let _ = writeln!(out, "{human}");
-                } else {
-                    let rendered =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
-                    let _ = writeln!(out, "{rendered}");
-                }
+                return code;
             }
             success_exit(&val).into()
         }

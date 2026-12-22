@@ -558,16 +558,27 @@ def select_suites(only: str | None) -> list[ExtensionSuite]:
     """Filtre les suites par sous-chaîne/CSV (ou retourne l'intégralité si `only` est vide)."""
     if not only or not only.strip():
         return list(EXTENSION_SUITES)
-    tokens = [tok.strip().lower() for tok in only.split(",") if tok.strip()]
-    selected = [
-        suite
-        for suite in EXTENSION_SUITES
-        if any(tok in suite.slug.lower() or tok in suite.title.lower() for tok in tokens)
-    ]
-    if not selected:
+    raw_tokens = [tok.strip() for tok in only.split(",") if tok.strip()]
+    unmatched: list[str] = []
+    matched_slugs: set[str] = set()
+    for raw_tok in raw_tokens:
+        tok = raw_tok.lower()
+        hits = [
+            suite.slug
+            for suite in EXTENSION_SUITES
+            if tok in suite.slug.lower() or tok in suite.title.lower()
+        ]
+        if not hits:
+            unmatched.append(raw_tok)
+        else:
+            matched_slugs.update(hits)
+    if unmatched:
         available = ", ".join(s.slug for s in EXTENSION_SUITES)
-        raise ValueError(f"Aucune extension ne correspond à `{only}`. Disponibles : {available}")
-    return selected
+        missing = ", ".join(unmatched)
+        raise ValueError(
+            f"Filtre(s) d'extension sans correspondance : `{missing}` (sélection `{only}`). Disponibles : {available}"
+        )
+    return [suite for suite in EXTENSION_SUITES if suite.slug in matched_slugs]
 
 
 def build_cargo_env(repo_root: Path) -> dict[str, str]:

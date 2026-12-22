@@ -41,7 +41,7 @@ base64 = "0.23"
 ring.workspace = true
 serde_jcs.workspace = true
 sha2.workspace = true
-tauri = { version = "2.12.6", features = ["test"] }
+tauri = { version = "2.13.1", features = ["test"] }
 unleash-testkit.workspace = true
 chrono.workspace = true
 tokio.workspace = true

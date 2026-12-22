@@ -51,7 +51,7 @@ export function ModelCostComparisonChart({
   const localOnly = runtime.localOnlyEnforced;
 
   const activeProfiles = profiles.filter((p) => p.subjectStatus !== "revoked");
-  const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
+  const profileRows: CostRow[] = activeProfiles.map((profile) => {
     const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
     const est = estimateModelUsdPerMillion(profile.model, tier);
     const shortName = compactModelChartLabel(profile.model);
@@ -72,7 +72,7 @@ export function ModelCostComparisonChart({
         : [...REFERENCE_COMPARISON]
       : allLocalZero && !localOnly
         ? [...profileRows.slice(0, 3), ...CLOUD_REFERENCE_BARS]
-        : profileRows;
+        : profileRows.slice(0, 6);
 
   const freeCount = profileRows.filter((r) => r.inputUsd === 0 && r.outputUsd === 0).length;
 
@@ -105,6 +105,9 @@ export function ModelCostComparisonChart({
           </div>
         </div>
         <span className="ui-chart-pill">Entrée vs Sortie</span>
+        {profileRows.length > 6 && !allLocalZero ? (
+          <span className="ui-chart-caption">Graphique limité aux six premiers profils.</span>
+        ) : null}
       </div>
 
       <ChartFrame height={184} defaultWidth={360}>

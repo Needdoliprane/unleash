@@ -341,6 +341,7 @@ pub(crate) fn notify_selected_project_changed(
         return;
     }
     state.spaces.conversations.change_project();
+    state.spaces.reports.on_project_changed(next);
     studio::clear_role_version_read(state);
     settings::on_selected_project_changed(state, previous, next, transport);
     if previous.is_some()
@@ -439,7 +440,7 @@ fn collect_space_notes(
         spaces.studio.apply_update(update),
         spaces.knowledge.apply_update(update),
         spaces.terminals.apply_update(update),
-        spaces.reports.apply_update(update),
+        spaces.reports.apply_update(update, selected_project),
         spaces.settings.apply_update_with_context(
             update,
             selected_project,
