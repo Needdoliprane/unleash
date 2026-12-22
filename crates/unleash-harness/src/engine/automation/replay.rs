@@ -1781,7 +1781,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     || format!("data_revision:{}", digest.as_prefixed_str()),
                     ToOwned::to_owned,
                 );
-                return Ok((arr, true, rev_ref, digest));
+                return Ok((arr, self.item_scopes.is_empty(), rev_ref, digest));
             }
             if self.pinned_inputs_value.is_some() {
                 match self.read_projection(path) {
@@ -2199,6 +2199,9 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             .execute_batch_hook_with_key(leaf_id, summary, &key)
         {
             Ok(()) => {
+                // Commit the successful callback before decoding the optional result.
+                // A report read error must not cause another call on resume.
+                self.effect_barrier.mark_succeeded(key.clone());
                 let outputs = self.action_outputs(
                     &key,
                     serde_json::json!({
@@ -2206,7 +2209,6 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                         "batch_end": summary.end_exclusive,
                     }),
                 )?;
-                self.effect_barrier.mark_succeeded(key);
                 let out = serde_json::json!({
                     "status": "succeeded",
                     "outputs": outputs,

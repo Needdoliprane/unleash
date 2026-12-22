@@ -5825,6 +5825,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-width",
  "unleash-aifm-bootstrap",
  "unleash-client",
  "unleash-domain",

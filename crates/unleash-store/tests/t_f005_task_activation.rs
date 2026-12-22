@@ -1623,3 +1623,99 @@ fn cancelled_entry_leaves_no_ready_task() {
     assert_eq!(facts, ("cancelled".into(), "cancelled".into(), 2));
     fixture.store.shutdown().unwrap();
 }
+
+// FIAB-831 (T-F005-004): Admission precedes a later parent transition or deadline; launch preparation must fail closed.
+#[test]
+fn fiab_831_launch_preparation_respects_later_parent_transition_or_deadline() {
+    use unleash_domain::{CommandId, RunState};
+    use unleash_store::workflow_simulations::{CancelRunRequest, PauseRunRequest};
+    let mut discrepancies = Vec::new();
+    for mode in ["normal", "paused", "cancelled", "due", "expired"] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(unleash_testkit::ManualClock::default());
+        let mut config = StoreConfig::new(dir.path());
+        config.clock = clock.clone();
+        let (f, project, _, caller) = prepare_local_entry_skill_run(config, AgentLevel::N);
+        let run = workflow_run::RUN;
+        let invocation = queue_published_entry_task(&f, &caller, AgentLevel::N, true);
+        let store = &f.store;
+        let due: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT MIN(due_at_ms) FROM workflow_timers WHERE run_id=?1 AND state='armed'",
+                    [run.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        clock.set_utc_ms(due - 1);
+        let admission = admit_workflow_invocation(&f, invocation);
+        let rev = store
+            .get_run_snapshot(run, project, None)
+            .unwrap()
+            .value
+            .revision;
+        let expected_revision = Revision::new(u64::try_from(rev).unwrap());
+        let authority_generation = store.active_authority_generation().unwrap();
+        let command_id = CommandId::from_u128(6200);
+        let request_id = RequestId::from_u128(6201);
+        match mode {
+            "paused" => assert_eq!(
+                store
+                    .pause_run(PauseRunRequest {
+                        command_id,
+                        request_id,
+                        run_id: run,
+                        authority_generation,
+                        expected_revision,
+                        activities_reconciled: true,
+                        actor_id: caller.actor_id,
+                        reason: "wait".into(),
+                    })
+                    .unwrap()
+                    .state,
+                RunState::Blocked
+            ),
+            "cancelled" => assert_eq!(
+                store
+                    .cancel_run(CancelRunRequest {
+                        command_id,
+                        request_id,
+                        run_id: run,
+                        authority_generation,
+                        expected_revision,
+                        reconcile_immediately: true,
+                        actor_id: caller.actor_id,
+                        reason: "stop".into(),
+                    })
+                    .unwrap()
+                    .state,
+                RunState::Cancelling
+            ),
+            "due" => clock.set_utc_ms(due),
+            "expired" => {
+                clock.set_utc_ms(due);
+                assert_eq!(store.expire_due_workflow_timers().unwrap().len(), 1);
+            }
+            _ => {}
+        }
+        let claimed = store.claim_invocation_worker(admission).is_ok();
+        let count: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE aggregate_id=?1 AND event_type='InvocationWorkerLaunchPrepared'",
+                    [invocation.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        if (claimed, count) != (mode == "normal", i64::from(mode == "normal")) {
+            discrepancies.push(mode);
+        }
+        f.store.shutdown().unwrap();
+    }
+    assert!(
+        discrepancies.is_empty(),
+        "FIAB-831: late launch accepted for {discrepancies:?}"
+    );
+}

@@ -652,6 +652,13 @@ async fn run(
     streams: &mut Streams,
     context: &mut Context,
 ) -> Result<OpExit, OpError> {
+    context.operation = Some(match action {
+        OpCommand::Query { operation, .. } | OpCommand::Command { operation, .. } => {
+            operation.clone()
+        }
+        OpCommand::Receipt { .. } => String::from("GetCommandReceipt"),
+        OpCommand::Watch { .. } => String::from("SubscribeEvents"),
+    });
     let prepared = match action {
         OpCommand::Query {
             operation,
@@ -679,7 +686,6 @@ async fn run(
                 context.command_id = Some(command_id);
                 context.authority_generation = Some(authority_generation);
             }
-            context.operation = Some(operation.clone());
             Prepared::Command(PreparedCommand {
                 operation: operation.clone(),
                 aggregate: options.aggregate,
@@ -692,7 +698,6 @@ async fn run(
         }
         OpCommand::Receipt { command_id } => {
             let command_id = CommandId::from_uuid(*command_id);
-            context.operation = Some(String::from("GetCommandReceipt"));
             context.command_id = Some(command_id);
             Prepared::Receipt { command_id }
         }
@@ -711,22 +716,14 @@ async fn run(
             operation,
             project,
             payload,
-        } => {
-            context.operation = Some(operation.clone());
-            query(&mut client, streams, context, &operation, project, payload).await
-        }
+        } => query(&mut client, streams, context, &operation, project, payload).await,
         Prepared::Command(request) => {
-            context.operation = Some(request.operation.clone());
             command(&mut client, streams, context, request, timeout).await
         }
         Prepared::Receipt { command_id } => {
-            context.operation = Some(String::from("GetCommandReceipt"));
             receipt(&mut client, streams, context, command_id).await
         }
-        Prepared::Watch { start } => {
-            context.operation = Some(String::from("SubscribeEvents"));
-            watch(&mut client, streams, context, start).await
-        }
+        Prepared::Watch { start } => watch(&mut client, streams, context, start).await,
     }
 }
 

@@ -2552,3 +2552,91 @@ fn out_of_order_publication_must_not_advertise_uncommitted_items() {
     );
     store.shutdown().unwrap();
 }
+
+// FIAB-832 (REQ-WF-009): Next index must still include intact prior rows of the batch from the pinned revision.
+#[test]
+fn fiab_832_next_index_does_not_authorize_incomplete_batch_result() {
+    let mut accepted = Vec::new();
+    for variant in [
+        "full",
+        "last_only",
+        "shifted",
+        "reversed",
+        "other_revision",
+        "empty",
+        "altered_prefix",
+    ] {
+        let (dir, store, admission) = run_with_items(2);
+        let run = workflow_run::RUN;
+        let s = store.inspect_mechanical_replay_state(run).unwrap();
+        let lease = &admission.lease;
+        let c = s.cursor.unwrap();
+        let source = c.data_revision_ref.as_deref().unwrap();
+        let first = json!({"item_index": 0, "data_revision_ref": source, "outputs": {"id": 100}});
+        let second = json!({"item_index": 1, "data_revision_ref": source, "outputs": {"id": 101}});
+        let publish = |i, start, rows: &[serde_json::Value], data: &str| {
+            store.publish_for_each_item_results_and_advance(
+                run,
+                s.step_id,
+                "rows",
+                data,
+                s.worker.replay_worker_id,
+                lease.lease_id,
+                lease.fence,
+                ItemCursorAdvance {
+                    item_index: i,
+                    batch_size: 2,
+                    has_after_batch: false,
+                    item_results_ref: None,
+                },
+                start,
+                rows,
+            )
+        };
+        let (first_ref, first_event) = publish(0, 0, std::slice::from_ref(&first), source).unwrap();
+        assert!(first_event.is_some());
+        let next = match variant {
+            "last_only" => publish(1, 0, std::slice::from_ref(&second), source),
+            "shifted" => publish(1, 1, std::slice::from_ref(&second), source),
+            "reversed" => publish(1, 0, &[second.clone(), first.clone()], source),
+            "other_revision" => {
+                publish(1, 0, &[first.clone(), second.clone()], "different-revision")
+            }
+            "empty" => publish(1, 0, &[], source),
+            "altered_prefix" => {
+                let mut other = first.clone();
+                other["outputs"]["id"] = json!(999);
+                publish(1, 0, &[other, second.clone()], source)
+            }
+            _ => publish(1, 0, &[first.clone(), second.clone()], source),
+        };
+        store.shutdown().unwrap();
+        let reopened = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let snapshot = reopened
+            .get_run_snapshot(run, s.project_id, None)
+            .unwrap()
+            .value;
+        let cursor = &snapshot.for_each_cursors[0];
+        let reference = cursor.item_results_ref.as_deref().unwrap();
+        let page = reopened
+            .read_for_each_item_results_page(run, reference, 0, 10)
+            .unwrap();
+        if variant == "full" {
+            assert!(next.unwrap().1.is_some());
+            assert_eq!(cursor.next_index, 2);
+            assert_eq!(page.items, [first, second]);
+        } else if next.is_ok()
+            || cursor.next_index != 1
+            || reference != first_ref
+            || page.items != [first]
+            || page.data_revision_ref != source
+        {
+            accepted.push(variant);
+        }
+        reopened.shutdown().unwrap();
+    }
+    assert!(
+        accepted.is_empty(),
+        "FIAB-832: incorrectly committed {accepted:?}"
+    );
+}

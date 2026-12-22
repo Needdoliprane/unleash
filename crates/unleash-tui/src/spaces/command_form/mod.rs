@@ -1389,14 +1389,22 @@ fn sync_guided_edit_if_needed(state: &mut TuiState) {
     };
     let name = map.get("name").cloned().unwrap_or_default();
     let goal = map.get("goal").cloned().unwrap_or_default();
-    let criteria = parse_csv(map.get("completion_criteria").map_or("", String::as_str));
-    let sources = parse_csv(map.get("sources").map_or("", String::as_str));
     let model_policy = map
         .get("model_policy")
         .cloned()
         .unwrap_or_else(|| String::from("forbidden"));
 
     if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+        let criteria = if field_edited("completion_criteria") {
+            parse_csv(map.get("completion_criteria").map_or("", String::as_str))
+        } else {
+            draft.completion_criteria.clone()
+        };
+        let sources = if field_edited("sources") {
+            parse_csv(map.get("sources").map_or("", String::as_str))
+        } else {
+            draft.sources.clone()
+        };
         let parameters = if field_edited("parameters") {
             let raw = map.get("parameters").map_or("", String::as_str).trim();
             if raw.is_empty() {

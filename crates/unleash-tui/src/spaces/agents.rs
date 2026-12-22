@@ -5,7 +5,7 @@
 //! (`PauseMission`, `ResumeMission`, `RequestInterruption`, `RequestAgentReassignment`,
 //! `CreateAgent`, `AssignTask`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -220,8 +220,18 @@ impl AgentsState {
             .copied()
     }
 
+    pub(crate) fn clamp_after_filter(&mut self, filter: &str) {
+        let n = self.visible_entries(filter).len();
+        self.selected_agent = self.selected_agent.min(n.saturating_sub(1));
+    }
+
     fn visible_entries(&self, filter: &str) -> Vec<&AgentProjection> {
         let needle = filter.trim().to_lowercase();
+        let parents: HashMap<&str, &str> = self
+            .entries
+            .iter()
+            .filter_map(|entry| Some((entry.agent_id.as_str(), entry.parent_id.as_deref()?)))
+            .collect();
         self.entries
             .iter()
             .filter(|entry| {
@@ -230,10 +240,15 @@ impl AgentsState {
                         || entry.role.to_lowercase().contains(&needle)
                         || entry.logical_state.to_lowercase().contains(&needle);
                 }
-                !entry
-                    .parent_id
-                    .as_ref()
-                    .is_some_and(|p| self.collapsed_ids.contains(p))
+                let mut ancestor = entry.parent_id.as_deref();
+                for _ in 0..self.entries.len() {
+                    let Some(id) = ancestor else { break };
+                    if self.collapsed_ids.contains(id) {
+                        return false;
+                    }
+                    ancestor = parents.get(id).copied();
+                }
+                true
             })
             .collect()
     }

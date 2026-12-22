@@ -204,6 +204,7 @@ export function AutomationDataTools({
   const [stepId, setStepId] = useState("");
   const [stepRevision, setStepRevision] = useState("");
   const [automationVersionId, setAutomationVersionId] = useState("");
+  const evaluationReadSequence = useRef(0);
   const [evaluationView, setEvaluationView] = useState<AutomationEvaluationView | null>(null);
   const [evaluationQueryError, setEvaluationQueryError] = useState<string | null>(null);
 
@@ -291,7 +292,7 @@ export function AutomationDataTools({
     (validatedData?.revision === dataRevisionId &&
       validatedData.version === targetVersionId &&
       validatedData.mode === targetMode &&
-      importedContent === csvContent);
+      importedContent === editorSnapshot);
   const runSource: AutomationRunSource | null =
     dataReady &&
     version &&
@@ -460,6 +461,7 @@ export function AutomationDataTools({
         const wasInline = inlineImport.current;
         const imported = csvPath.trim();
         if (!wasInline && imported) setKnownPaths((paths) => [...new Set([...paths, imported])]);
+        setCsvRevisionView(null);
         setDataRevisionId(drId);
         setImportedContent(importingContent.current);
         setValidatedData(null);
@@ -505,6 +507,8 @@ export function AutomationDataTools({
         ? receipt.result_ref.slice("automation-evaluation:".length).trim()
         : "";
       if (evalId) {
+        const sequence = ++evaluationReadSequence.current;
+        setEvaluationView(null);
         setEvaluationQueryError(null);
         void transport
           .executeQuery("GetAutomationEvaluation", {
@@ -512,9 +516,11 @@ export function AutomationDataTools({
             payload: { evaluation_id: evalId },
           })
           .then((resp) => {
+            if (sequence !== evaluationReadSequence.current) return;
             setEvaluationView(decodeAutomationEvaluationView(resp.result));
           })
           .catch((err: unknown) => {
+            if (sequence !== evaluationReadSequence.current) return;
             setEvaluationQueryError(extractErrorDetails(err).message);
           });
       }
@@ -609,6 +615,7 @@ export function AutomationDataTools({
       if (!parsedCsv.ok) {
         return;
       }
+      ++localFileRead.current;
       const nextRows = parsedCsv.table.rows.map((row, rIdx) =>
         rIdx === rowIdx ? row.map((cell, cIdx) => (cIdx === colIdx ? nextValue : cell)) : row,
       );
@@ -623,6 +630,7 @@ export function AutomationDataTools({
     if (!parsedCsv.ok) {
       return;
     }
+    ++localFileRead.current;
     const blankRow = parsedCsv.table.headers.map(() => "");
     setCsvContent(
       serializeCsvTable(
@@ -637,6 +645,7 @@ export function AutomationDataTools({
       if (!parsedCsv.ok) {
         return;
       }
+      ++localFileRead.current;
       const nextRows = parsedCsv.table.rows.filter((_, idx) => idx !== rowIdx);
       setCsvContent(
         serializeCsvTable({ headers: parsedCsv.table.headers, rows: nextRows }, csvSeparator),
@@ -993,7 +1002,7 @@ export function AutomationDataTools({
                   setRestoreBusy(false);
                   ++restoreSequence.current;
                   inlineImport.current = true;
-                  importingContent.current = csvContent;
+                  importingContent.current = editorSnapshot;
                   void cmd.submit("ImportAutomationData", {
                     projectId,
                     aggregateId: newUuid(),
@@ -1187,7 +1196,7 @@ export function AutomationDataTools({
             setRestoreBusy(false);
             ++restoreSequence.current;
             inlineImport.current = false;
-            importingContent.current = csvContent;
+            importingContent.current = editorSnapshot;
             void cmd.submit("ImportAutomationData", {
               projectId,
               aggregateId: newUuid(),
@@ -1446,11 +1455,11 @@ export function AutomationDataTools({
                               .split(",")
                               .map((column) => column.trim())
                               .filter(Boolean),
-                            amount_columns: [],
-                            separator: "comma",
-                            duplicate_policy: "block",
-                            max_items: 100,
-                            max_bytes: 1048576,
+                            amount_columns: parameters.amount_columns ?? [],
+                            separator: parameters.separator ?? "comma",
+                            duplicate_policy: parameters.duplicate_policy ?? "block",
+                            max_items: parameters.max_items ?? 100,
+                            max_bytes: parameters.max_bytes ?? 1048576,
                           }
                         : parameters,
                   }),

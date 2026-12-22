@@ -300,6 +300,11 @@ fn read_launch_context(
                        AND json_extract(e.payload_json, '$.scope_id')=b.scope_id
                        AND json_extract(e.payload_json, '$.scope_revision')=b.scope_revision))
              WHERE i.invocation_id=:invocation AND i.state='admitted'
+                  AND (i.task_id IS NULL OR i.admission_class!='work' OR EXISTS (
+                      SELECT 1 FROM workflow_runs w WHERE w.run_id=i.run_id AND w.state='running'
+                      AND NOT EXISTS (SELECT 1 FROM workflow_timers wt WHERE wt.run_id=i.run_id
+                        AND (wt.step_id IS NULL OR wt.step_id=i.step_id)
+                        AND (wt.state='fired' OR (wt.state='armed' AND wt.due_at_ms<=:now)))))
                   AND t.state='admitted' AND t.process_id IS NULL
                   AND t.authority_generation=:authority AND t.daemon_epoch=:epoch AND t.fence=:fence
                   AND l.state='held' AND l.owner_type='agent_invocation' AND l.resource_kind='execution'

@@ -1054,6 +1054,9 @@ impl UnleashStore {
             if adv.item_index > next {
                 return Err(invalid("résultats reçus avant la confirmation des lignes précédentes"));
             }
+            if adv.item_index == next {
+                validate_batch_snapshot(tx, &cfg, step_id, &resolved_loop_id, next, &artifact_doc)?;
+            }
             let _ = tx_publish_owned_reference(
                 tx,
                 cfg.id_generator.as_ref(),
@@ -1951,6 +1954,60 @@ struct DueWorkflowTimerRow {
     def_hash: String,
     bundle_hash: String,
     project_id_str: String,
+}
+
+fn validate_batch_snapshot(
+    db: &Connection,
+    cfg: &StoreConfig,
+    step_id: StepId,
+    loop_id: &str,
+    next: u64,
+    doc: &Value,
+) -> Result<(), StoreError> {
+    let bad = || invalid("résultats du lot incompatibles avec les lignes déjà confirmées");
+    let (start, source, prior): (i64, Option<String>, Option<String>) = db.query_row(
+        "SELECT batch_start, data_revision_ref, item_results_ref FROM for_each_cursors
+         WHERE step_id=?1 AND loop_id=?2",
+        params![step_id.to_string(), loop_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let start = u64::try_from(start).map_err(|_| bad())?;
+    let rows = doc.get("items").and_then(Value::as_array).ok_or_else(bad)?;
+    let source = source.as_deref().ok_or_else(bad)?;
+    if doc.get("batch_start").and_then(Value::as_u64) != Some(start)
+        || doc.get("data_revision_ref").and_then(Value::as_str) != Some(source)
+        || next.checked_sub(start).and_then(|n| n.checked_add(1)) != u64::try_from(rows.len()).ok()
+    {
+        return Err(bad());
+    }
+    for (offset, row) in rows.iter().enumerate() {
+        let index = start
+            .checked_add(u64::try_from(offset).map_err(|_| bad())?)
+            .ok_or_else(bad)?;
+        if row.get("item_index").and_then(Value::as_u64) != Some(index)
+            || row.get("data_revision_ref").and_then(Value::as_str) != Some(source)
+        {
+            return Err(bad());
+        }
+    }
+    if next > start {
+        let hash = prior
+            .as_deref()
+            .and_then(|r| r.strip_prefix("obj:"))
+            .ok_or_else(bad)?;
+        let bytes = read_verified_object_bytes_conn(db, cfg, hash.parse()?)?;
+        let previous: Value = serde_json::from_slice(&bytes)?;
+        let (_, prefix) = rows.split_last().ok_or_else(bad)?;
+        if previous
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            != Some(prefix)
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 fn validated_final_item_count(

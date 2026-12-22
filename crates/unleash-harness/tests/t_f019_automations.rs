@@ -4770,3 +4770,166 @@ fn t_f019_015_nested_batches_do_not_inflate_wrapped_outer_totals() {
         assert!(result.batches[0].is_last);
     }
 }
+
+// R3-R053 (reprise FIAB-167, REQ-AUTO-015): Nested imported rows must yield the same totals as pinned rows.
+#[test]
+fn r3_r053_nested_imported_rows_have_same_totals_as_pinned_rows() {
+    use unleash_harness::engine::automation::replay::{
+        ReplayExecutionContext, execute_mechanical_replay_with_context,
+    };
+    let body = json!({
+        "id": "orders", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+        "max_items": 3, "batch_size": 2,
+        "body": {
+            "id": "other", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 3, "batch_size": 2, "body": action_json("pair", "fixture.observe-row", "sample")
+        }
+    });
+    let bytes = serde_json::to_vec(&replay_v1_2_workflow(
+        "fixture.pair",
+        60,
+        &body,
+        "/results/orders/outputs/all_items_completed",
+    ))
+    .unwrap();
+    assert_valid_v1_2_schema(&bytes);
+    let definition = decode(&bytes).unwrap();
+    let items = [
+        json!({"row_id": "A", "cells": {"amount": "10"}}),
+        json!({"row_id": "B", "cells": {"amount": "20"}}),
+    ];
+    let pinned = json!({"rows": items});
+    for imported in [false, true] {
+        let context = ReplayExecutionContext {
+            pinned_inputs: if imported { None } else { pinned.as_object() },
+            has_automation_rows: imported,
+            automation_data_revision_ref: imported.then_some("revision-42"),
+            ..ReplayExecutionContext::default()
+        };
+        let mut port = RecordingReplayPort::default();
+        let mut model = NullModelPort;
+        let result = execute_mechanical_replay_with_context(
+            &definition,
+            &items,
+            &context,
+            &ReplayExecutionBudget::default(),
+            &mut port,
+            &mut ModelDispatchGate::forbidden(&mut model),
+            &mut EffectBarrierRegistry::default(),
+            &builtin_replay_capabilities(),
+        )
+        .unwrap();
+        assert_eq!(port.calls.len(), 4);
+        assert_eq!(
+            (
+                result.item_count,
+                result.completed_count,
+                result.batch_count
+            ),
+            (2, 2, 1)
+        );
+    }
+}
+
+#[derive(Default)]
+struct BatchHookRetryFeed {
+    writes: usize,
+    hooks: usize,
+    wrong_hook_shape: bool,
+}
+
+impl ReplayActionPort for BatchHookRetryFeed {
+    fn execute_item(
+        &mut self,
+        _: &str,
+        _: usize,
+        _: &Value,
+        _: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.writes += 1;
+        Ok(ActionInvocationOutcome {
+            target: TargetObservation::UniqueMatch {
+                target_id: "stock".into(),
+                business_identity: "item-42".into(),
+            },
+            effect: EffectStatus::Succeeded,
+            mutation_count: 1,
+        })
+    }
+
+    fn execute_batch_hook(
+        &mut self,
+        _: &str,
+        _: &unleash_harness::engine::automation::replay::BatchSummary,
+    ) -> Result<(), AutomationError> {
+        self.hooks += 1;
+        Ok(())
+    }
+
+    fn observed_outputs(&self, key: &str) -> Option<Value> {
+        if key.contains(":batch:") {
+            Some(if self.wrong_hook_shape {
+                json!("no structured report yet")
+            } else {
+                json!({"rows": 1})
+            })
+        } else {
+            None
+        }
+    }
+}
+
+// FIAB-833 (REQ-WF-009): Completed batch hook is not dispatched twice after output decode error.
+#[test]
+fn fiab_833_completed_batch_hook_is_not_sent_twice_after_output_read_error() {
+    let body = json!({
+        "id": "rows", "kind": "for_each", "items": {"source": "path", "path": "/input/rows"},
+        "max_items": 2, "batch_size": 1,
+        "body": action_json("record", "fixture.observe-row", "sample"),
+        "after_batch": action_json("publish", "fixture.record-batch", "sample")
+    });
+    let bytes = serde_json::to_vec(&replay_v1_2_workflow(
+        "fixture.resume",
+        20,
+        &body,
+        "/results/rows/outputs/all_items_completed",
+    ))
+    .unwrap();
+    assert_valid_v1_2_schema(&bytes);
+    let def = decode(&bytes).unwrap();
+    let items = [json!({"sku": "A"})];
+
+    let mut port = BatchHookRetryFeed {
+        wrong_hook_shape: true,
+        ..Default::default()
+    };
+    let mut registry = EffectBarrierRegistry::default();
+    let mut model = NullModelPort;
+    let first = execute_for_each_replay(
+        &def,
+        &items,
+        &ReplayExecutionBudget::default(),
+        &mut port,
+        &mut ModelDispatchGate::forbidden(&mut model),
+        &mut registry,
+    );
+    assert!(matches!(
+        first,
+        Err(AutomationError::ContractViolation { .. })
+    ));
+    assert_eq!((port.writes, port.hooks), (1, 1));
+
+    let serialized = serde_json::to_vec(&registry).unwrap();
+    let mut reopened: EffectBarrierRegistry = serde_json::from_slice(&serialized).unwrap();
+    port.wrong_hook_shape = false;
+    execute_for_each_replay(
+        &def,
+        &items,
+        &ReplayExecutionBudget::default(),
+        &mut port,
+        &mut ModelDispatchGate::forbidden(&mut model),
+        &mut reopened,
+    )
+    .unwrap();
+    assert_eq!((port.writes, port.hooks), (1, 1));
+}

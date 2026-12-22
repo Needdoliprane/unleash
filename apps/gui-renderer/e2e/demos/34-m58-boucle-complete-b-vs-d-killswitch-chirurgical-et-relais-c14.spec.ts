@@ -626,7 +626,7 @@ test.describe("Demo 34 (Mandat 58) — Boucle Complète B ≠ D, Kill-Switch Chi
       await expect(pageB.locator("body")).not.toContainText(DATA_WS_B);
 
       const dbB0 = probeSqliteStateDir(stateDirB);
-      expect(dbB0.user_version).toBe(37);
+      expect(dbB0.user_version).toBe(38);
       expect(dbB0.integrity_ok).toBe(true);
 
       const projBName = `Élodie 🚀 — « Audit Paie RH ${marker.slice(-4)} »`;

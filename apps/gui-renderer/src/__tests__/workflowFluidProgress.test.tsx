@@ -71,6 +71,10 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     );
 
     const bar = screen.getByTestId("workflow-run-progress-bar");
+    const visiblePercent = () =>
+      screen.getByTestId("workflow-run-flow-chart").querySelector(".ui-flow-progress-pct")
+        ?.textContent;
+    expect(visiblePercent()).toBe("0 %");
     expect(bar.getAttribute("aria-valuenow")).toBe("0");
     expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
       /Collecter pièces/i,
@@ -97,6 +101,7 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
     expect(screen.getByTestId("workflow-run-progress-bar").getAttribute("aria-valuenow")).toBe(
       "33",
     );
+    expect(visiblePercent(), "R3-14: visible percentage for one step out of three").toBe("33 %");
     expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent(
       /Valider conformité/i,
     );
@@ -126,6 +131,7 @@ describe("Fluidité visuelle d’avancement des étapes de workflow (Mandat 51)"
         screen.getByTestId("workflow-live-steps-strip").querySelectorAll("[data-step-state]"),
       ).map((el) => el.getAttribute("data-step-state")),
     ).toEqual(["succeeded", "succeeded", "succeeded"]);
+    expect(visiblePercent()).toBe("100 %");
   });
 
   it("allume nœuds actifs + arêtes en flux + suivi doux débrayable (WCAG 2.2.2) dans WorkflowGraph", () => {

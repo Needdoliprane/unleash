@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Pass 4 Atomique — Mode Local Autonome (0 K8s, 0 secret Cloud) :
- * SQLite v37 + Backup -> Validate -> CLD-077 FIFO cap (max 3 sauvegardes manuelles) ->
+ * SQLite v38 + Backup -> Validate -> CLD-077 FIFO cap (max 3 sauvegardes manuelles) ->
  * Redémarrage daemon -> Continuité CONT-012 & F5 sans perte.
  * Sortie : local-autonomous/autonomous/local-backup-restore-cld077-cont012.mp4
  */
@@ -31,7 +31,7 @@ function listManualBackupDirs(backupsDir: string): string[] {
     .sort();
 }
 
-test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-077 & CONT-012)", () => {
+test.describe("Pass 4 — Mode Local Autonome (SQLite v38, Backup/Restore, CLD-077 & CONT-012)", () => {
   test("daemon local autonome, sauvegarde UI, plafond CLD-077 FIFO (<=3), CLI validate, redémarrage CONT-012 & F5", async ({
     browser,
   }) => {
@@ -71,7 +71,7 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       await humanPause(page, 600);
       await session.captureStep(
         "01-local-autonomous-overview",
-        "Mode Local Autonome (0 K8s, SQLite v37) : projet UTF-8 actif",
+        "Mode Local Autonome (0 K8s, SQLite v38) : projet UTF-8 actif",
         { isHeroThumbnail: true },
       );
 
@@ -184,9 +184,9 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
         `CLD-077 FIFO vérifié : ${String(backupDirsAfterCap.length)}/3 sauvegardes manuelles retenues sur disque`,
       );
 
-      // 4. Redémarrage complet du daemon local (CONT-012) sur le même dataDir SQLite v37
+      // 4. Redémarrage complet du daemon local (CONT-012) sur le même dataDir SQLite v38
       const sqliteBefore = probeLocalSqliteProviders(sharedDataDir);
-      expect(sqliteBefore.user_version).toBe(37);
+      expect(sqliteBefore.user_version).toBe(38);
       expect(sqliteBefore.integrity_ok).toBe(true);
 
       session.allowConsoleError(/ERR_CONNECTION_REFUSED/);
@@ -215,7 +215,7 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       );
 
       const sqliteAfter = probeLocalSqliteProviders(sharedDataDir);
-      expect(sqliteAfter.user_version).toBe(37);
+      expect(sqliteAfter.user_version).toBe(38);
       expect(sqliteAfter.integrity_ok).toBe(true);
 
       // Vérifier aussi que la sauvegarde survivante reste lisible via CLI après redémarrage CONT-012
@@ -247,7 +247,7 @@ test.describe("Pass 4 — Mode Local Autonome (SQLite v37, Backup/Restore, CLD-0
       });
 
       await session.finalize([
-        `Mode local autonome validé : SQLite v37 intègre, CLD-077 FIFO (${String(backupDirsAfterCap.length)}/3), ValidateBackup + CLI backup show PASS et continuité CONT-012 après redémarrage.`,
+        `Mode local autonome validé : SQLite v38 intègre, CLD-077 FIFO (${String(backupDirsAfterCap.length)}/3), ValidateBackup + CLI backup show PASS et continuité CONT-012 après redémarrage.`,
       ]);
     } finally {
       if (inst2) {

@@ -143,8 +143,13 @@ describe("Rapports projetés par le daemon", () => {
     expect(within(reader).getByText(/Succès observé/)).toBeVisible();
     expect(within(reader).queryByText(/observed_success/)).not.toBeInTheDocument();
     const outcome = await screen.findByRole("region", { name: "Résultat" });
-    expect(within(outcome).getByText("Exécutions actives").parentElement).toHaveTextContent("1");
-    expect(within(outcome).getByText("Exécutions annulées").parentElement).toHaveTextContent("0");
+    expect(
+      within(outcome).getByText("Exécutions actives").nextElementSibling?.textContent,
+      "R3-13: exact count of active runs",
+    ).toBe("1");
+    expect(within(outcome).getByText("Exécutions annulées").nextElementSibling?.textContent).toBe(
+      "0",
+    );
     expect(screen.getByText(PROJECT)).not.toBeVisible();
   });
 

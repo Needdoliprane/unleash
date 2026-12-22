@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 34,
-//! 137 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
+//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 38,
+//! 138 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -241,23 +241,28 @@ fn assert_enriched_and_extended_columns(conn: &Connection) -> Result<(), rusqlit
             "colonne data_workspace_id manquante dans {tbl}"
         );
     }
+    let turn_cols = table_columns(conn, "decision_chain_turns")?;
+    assert!(
+        turn_cols.contains("cumulative_cost_micros") && turn_cols.contains("event_sequence"),
+        "FIAB-830: colonnes de règlement attendues dans decision_chain_turns"
+    );
     Ok(())
 }
 
 #[test]
 fn t_v1_schema_complete_version_and_all_137_tables_present()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 38);
 
     let directory = local_test_dir("v1-schema-complete-tables")?;
     let config = StoreConfig::new(directory.path().join("store"));
     let store = UnleashStore::open(config.clone())?;
     let identity = store.daemon_state()?;
-    assert_eq!(identity.schema_version, 37);
+    assert_eq!(identity.schema_version, 38);
 
     store.read_snapshot(|conn, _| {
         let user_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(user_version, 37);
+        assert_eq!(user_version, 38);
 
         let outbox_cols = table_columns(conn, "outbox")?;
         assert!(
@@ -285,8 +290,8 @@ fn t_v1_schema_complete_version_and_all_137_tables_present()
             .collect::<Result<_, _>>()?;
         assert_eq!(
             tables.len(),
-            137,
-            "le catalogue V1 complet doit contenir exactement 137 tables applicatives (111 + 26)"
+            138,
+            "le catalogue V1 complet doit contenir exactement 138 tables applicatives (111 + 26 + decision_chain_turns)"
         );
 
         for expected in EXPECTED_NEW_V1_TABLES {
@@ -1416,7 +1421,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             [],
         )?;
 
-        // Aucune violation de clé étrangère sur l'ensemble des 137 tables.
+        // Aucune violation de clé étrangère sur l'ensemble des 138 tables.
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")?
             .query_map([], |_| Ok(()))?

@@ -562,7 +562,7 @@ test.describe("Demo 35 (Mandat 58) — OIDC Entreprise A (groups) vs B (affectat
       );
 
       const db0 = probeSqliteDataDir(dataRoot);
-      expect(db0.user_version).toBe(37);
+      expect(db0.user_version).toBe(38);
       expect(db0.integrity_ok).toBe(true);
 
       const entACheck = await pageA.evaluate(async () => {

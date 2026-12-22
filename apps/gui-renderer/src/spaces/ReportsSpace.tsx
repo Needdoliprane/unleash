@@ -195,8 +195,9 @@ export function ReportsSpace({
   });
   const reports =
     reportsRead.state === "ready" ? reportsRead.data : (reportsRead.previousData ?? []);
-  const selectedReport =
-    reports.find((report) => report.reportId === selectedReportId) ?? reports[0] ?? null;
+  const selectedReport = selectedReportId
+    ? (reports.find((report) => report.reportId === selectedReportId) ?? null)
+    : (reports[0] ?? null);
   const reportId = selectedReport?.reportId ?? null;
 
   const snapshotReq = useMemo<GuiQueryInput | null>(
@@ -329,6 +330,11 @@ export function ReportsSpace({
       <div className={reportId || effectiveAst ? "catalog-layout" : "catalog-stack"}>
         <section className="catalog-pane" aria-label="Rapports disponibles">
           <h3>Rapports du projet</h3>
+          {selectedReportId && !selectedReport && reportsRead.state === "ready" ? (
+            <p role="status">
+              Le rapport demandé est absent de cette page. Sélectionnez un rapport.
+            </p>
+          ) : null}
           {!activeProject ? (
             demoMode ? (
               <p className="catalog-caption">Le rapport d’exemple est ouvert.</p>

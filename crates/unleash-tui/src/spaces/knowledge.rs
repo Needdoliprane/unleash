@@ -334,7 +334,22 @@ impl KnowledgeState {
     }
 
     fn project_search_knowledge(&mut self, result: &Value) {
-        if let Some(idx) = result.get("index") {
+        if result.get("coverage_status").is_some() || result.get("freshness_status").is_some() {
+            self.index_status = KnowledgeIndexStatus {
+                status: result
+                    .get("freshness_status")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("unknown"), sanitize_single_line),
+                coverage: result
+                    .get("coverage_status")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("inconnue"), sanitize_single_line),
+                indexed_items: result
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+            };
+        } else if let Some(idx) = result.get("index") {
             self.index_status = KnowledgeIndexStatus {
                 status: idx
                     .get("status")
@@ -364,7 +379,8 @@ impl KnowledgeState {
                 .enumerate()
                 .map(|(i, item)| KnowledgeItem {
                     id: item
-                        .get("resource_id")
+                        .get("entry_id")
+                        .or_else(|| item.get("resource_id"))
                         .and_then(Value::as_str)
                         .map_or_else(|| format!("res-{i}"), sanitize_single_line),
                     kind: item
@@ -376,8 +392,13 @@ impl KnowledgeState {
                         .and_then(Value::as_str)
                         .map_or_else(|| format!("Ressource #{i}"), sanitize_single_line),
                     provenance: item
-                        .get("provenance")
+                        .get("provenance_ref")
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            item.pointer("/provenance/source_ref")
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| item.get("provenance").and_then(Value::as_str))
                         .map_or_else(|| String::from("inconnue"), sanitize_single_line),
                     freshness: item
                         .get("freshness")
@@ -707,10 +728,10 @@ fn preview_lines(kn: &KnowledgeState, ascii: bool) -> Vec<Line<'static>> {
     } else {
         &kn.index_status.status
     };
-    let entries_lbl = ascii_fold_opt(ascii, "entrées");
+    let entries_lbl = ascii_fold_opt(ascii, "résultats sur cette page");
     let mut lines = vec![Line::from(format!(
         "Index : {idx_status} ({} {entries_lbl}, couverture {})",
-        kn.index_status.indexed_items,
+        kn.items.len(),
         if kn.index_status.coverage.is_empty() {
             "inconnue"
         } else {
