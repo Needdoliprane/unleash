@@ -307,7 +307,8 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(homeSummary()).not.toHaveTextContent(/Projets : 0/);
 
     // Le titre principal de mission ne doit pas être l'UUID brut
-    const missionHeading = screen.getByRole("heading", {
+    // HomeDiagnosticsContents est monté en lazy() : ListMissions/ListGoals se résolvent après le 1er rendu.
+    const missionHeading = await screen.findByRole("heading", {
       level: 2,
       name: /Livrer la V1 qualifiée|Mission active/i,
     });
