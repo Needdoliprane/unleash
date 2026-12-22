@@ -85,7 +85,7 @@ env:
 jobs:
   validate:
     name: Validate release parameters & canonical contract
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -220,7 +220,7 @@ jobs:
   source-bundle:
     name: Reproducible source & SBOM
     needs: validate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -284,7 +284,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.validate.outputs.linux_matrix) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -292,6 +292,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux system dependencies for Tauri 2 / WebKitGTK
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev
@@ -310,7 +311,7 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
           cache-dependency-path: apps/gui-renderer/pnpm-lock.yaml
 
       - name: Build embedded GUI renderer assets
@@ -322,6 +323,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
 
       - name: Rust cache
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
@@ -543,7 +545,7 @@ jobs:
   publish-release:
     name: Supply chain gates, ovpt.release.v1 bundle & GitHub Release
     needs: [validate, source-bundle, build-linux, build-macos]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -607,8 +609,10 @@ jobs:
           DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+          fi
           skopeo --version
 
           TOOLS_DIR="$RUNNER_TEMP/release-tools"
