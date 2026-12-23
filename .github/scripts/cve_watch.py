@@ -62,12 +62,12 @@ PINNED_TOOLS: dict[str, dict[str, str]] = {
         "binary_sha256": "ae133cc7bdfc6d61d1f9d000da3259423f1a232e6275e9ade45b4b4c67207b64",
     },
     "pnpm": {
-        "version": "10.34.9",
-        "url": "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-x64",
-        "sha256": "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2",
+        "version": "10.34.10",
+        "url": "https://github.com/pnpm/pnpm/releases/download/v10.34.10/pnpm-linux-x64",
+        "sha256": "fceb713618a4251feabbdf397d0ff941a098096f04e4f83df244d8745d74b62c",
         "archive": "raw",
         "member_basename": "pnpm",
-        "binary_sha256": "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2",
+        "binary_sha256": "fceb713618a4251feabbdf397d0ff941a098096f04e4f83df244d8745d74b62c",
     },
 }
 
@@ -1287,7 +1287,7 @@ def check_pinned_binaries(
 ) -> tuple[list[Finding], list[dict[str, Any]]]:
     findings: list[Finding] = []
     checks: list[dict[str, Any]] = []
-    release_cache: dict[tuple[str, str], str | None] = {}
+    release_cache: dict[tuple[str, str, int | None], str | None] = {}
     hdrs: dict[str, str] = {"Accept": "application/vnd.github+json"}
     if github_token:
         hdrs["Authorization"] = f"Bearer {github_token}"
@@ -1298,24 +1298,46 @@ def check_pinned_binaries(
         rel_file = str(entry.get("file") or "").strip()
         source_repo = str(entry.get("source_repo") or "").strip()
         tag_prefix = str(entry.get("tag_prefix") or "").strip()
+        raw_major = entry.get("major_version")
+        major_version: int | None = (
+            raw_major if isinstance(raw_major, int) and not isinstance(raw_major, bool) and raw_major >= 0 else None
+        )
         file_path = repo_root / rel_file
         in_file = False
         if file_path.is_file():
             content = file_path.read_text(errors="replace")
             in_file = (version in content) or (version.lstrip("v") in content)
 
-        cache_key = (source_repo, tag_prefix)
+        cache_key = (source_repo, tag_prefix, major_version)
         if cache_key not in release_cache:
             latest = None
-            if tag_prefix:
-                st, body, _ = http_json(f"https://api.github.com/repos/{source_repo}/releases?per_page=30", headers=hdrs)
+            if tag_prefix or major_version is not None:
+                per_page = 100 if major_version is not None else 30
+                st, body, _ = http_json(
+                    f"https://api.github.com/repos/{source_repo}/releases?per_page={per_page}",
+                    headers=hdrs,
+                )
                 if st == 200 and isinstance(body, list):
+                    best_sv: tuple[int, int, int] | None = None
                     for rel in body:
                         if not isinstance(rel, dict) or rel.get("prerelease") or rel.get("draft"):
                             continue
                         tn = str(rel.get("tag_name") or "")
-                        if tn.startswith(tag_prefix):
-                            latest = tn[len(tag_prefix):]
+                        if tag_prefix:
+                            if not tn.startswith(tag_prefix):
+                                continue
+                            candidate = tn[len(tag_prefix):]
+                        else:
+                            candidate = tn
+                        if major_version is not None:
+                            cand_sv = parse_semver(candidate)
+                            if cand_sv is None or cand_sv[0] != major_version:
+                                continue
+                            if best_sv is None or cand_sv > best_sv:
+                                best_sv = cand_sv
+                                latest = candidate
+                        else:
+                            latest = candidate
                             break
             else:
                 st, body, _ = http_json(f"https://api.github.com/repos/{source_repo}/releases/latest", headers=hdrs)
@@ -2061,36 +2083,109 @@ def remediate_and_rescan(
 # ---------------------------------------------------------------------------
 # Report, SARIF & Markdown rendering
 # ---------------------------------------------------------------------------
-def build_sarif(findings: list[Finding]) -> dict[str, Any]:
-    rules: dict[str, dict[str, Any]] = {}
-    results: list[dict[str, Any]] = []
+def build_sarif(findings: list[Finding], *, actionable_only: bool = True) -> dict[str, Any]:
+    filtered: list[tuple[Finding, str, str, str]] = []
     for f in findings:
-        level = "error" if f.severity in ("CRITICAL", "HIGH") else "warning" if f.severity == "MEDIUM" else "note"
-        if f.vuln_id not in rules:
-            rules[f.vuln_id] = {
-                "id": f.vuln_id,
-                "name": f.vuln_id,
+        cat = f.category or classify_finding(f)
+        sev = normalize_severity(f.severity)
+        fixed = (f.fixed_version or "").strip()
+        if actionable_only:
+            if sev not in ("CRITICAL", "HIGH"):
+                continue
+            if not fixed:
+                continue
+            if cat not in ("fixable_critical", "fixable_high", "manual_major", "manual_binary"):
+                continue
+        filtered.append((f, cat, sev, fixed))
+
+    sevs_by_vuln: dict[str, set[str]] = {}
+    for f, _cat, sev, _fixed in filtered:
+        sevs_by_vuln.setdefault(f.vuln_id, set()).add(sev)
+
+    rules: dict[str, dict[str, Any]] = {}
+    grouped: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+
+    for f, cat, sev, fixed in filtered:
+        rule_id = f"{f.vuln_id}-{sev.lower()}" if len(sevs_by_vuln[f.vuln_id]) > 1 else f.vuln_id
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": rule_id,
                 "shortDescription": {"text": f.title or f"{f.vuln_id} ({f.package})"},
                 "fullDescription": {"text": f"{f.vuln_id} in {f.package} ({f.ecosystem}) — {f.title}"},
                 "helpUri": f.url or "https://nvd.nist.gov/",
                 "properties": {
                     "tags": ["security", "cve-watch", f.ecosystem],
-                    "security-severity": "9.0" if f.severity == "CRITICAL" else "7.5" if f.severity == "HIGH" else "5.0" if f.severity == "MEDIUM" else "2.0",
+                    "security-severity": (
+                        "9.0" if sev == "CRITICAL"
+                        else "7.5" if sev == "HIGH"
+                        else "5.0" if sev == "MEDIUM"
+                        else "2.0"
+                    ),
                 },
             }
+        else:
+            rule = rules[rule_id]
+            tags = rule["properties"]["tags"]
+            if f.ecosystem and f.ecosystem not in tags:
+                tags.append(f.ecosystem)
+            if f.title and rule["shortDescription"]["text"] == f"{f.vuln_id} ({f.package})":
+                rule["shortDescription"]["text"] = f.title
+                rule["fullDescription"]["text"] = f"{f.vuln_id} in {f.package} ({f.ecosystem}) — {f.title}"
+            if f.url and rule["helpUri"] == "https://nvd.nist.gov/":
+                rule["helpUri"] = f.url
+
         uri = f.target if "/" in f.target or "." in f.target else ".github/cve-watch.json"
+        gkey = (rule_id, sev, f.package, f.installed_version, fixed, uri)
+        entry = grouped.get(gkey)
+        if entry is None:
+            entry = {
+                "rule_id": rule_id,
+                "sev": sev,
+                "package": f.package,
+                "installed_version": f.installed_version,
+                "fixed_version": fixed,
+                "uri": uri,
+                "categories": [],
+                "targets": set(),
+                "scanners": set(),
+            }
+            grouped[gkey] = entry
+        if cat and cat not in entry["categories"]:
+            entry["categories"].append(cat)
+        if f.target.strip():
+            entry["targets"].add(f.target.strip())
+        for sc in f.scanner.split("+"):
+            sc_clean = sc.strip()
+            if sc_clean:
+                entry["scanners"].add(sc_clean)
+
+    results: list[dict[str, Any]] = []
+    for entry in grouped.values():
+        sev = entry["sev"]
+        level = "error" if sev in ("CRITICAL", "HIGH") else "warning" if sev == "MEDIUM" else "note"
+        cat_str = ", ".join(sorted(entry["categories"]))
+        targets_sorted = sorted(entry["targets"])
+        scanners_sorted = sorted(entry["scanners"])
+        scanner_str = "+".join(scanners_sorted) if scanners_sorted else "cve-watch"
+        target_part = f", targets: {', '.join(targets_sorted)}" if targets_sorted else ""
+        fixed_str = entry["fixed_version"] or "unfixed"
         results.append(
             {
-                "ruleId": f.vuln_id,
+                "ruleId": entry["rule_id"],
                 "level": level,
                 "message": {
-                    "text": f"[{f.severity}] {f.package} {f.installed_version} -> {f.fixed_version or 'unfixed'} ({f.category}, via {f.scanner})"
+                    "text": (
+                        f"[{sev}] {entry['package']} {entry['installed_version']} -> {fixed_str} "
+                        f"({cat_str}{target_part}, via {scanner_str})"
+                    )
                 },
                 "locations": [
-                    {"physicalLocation": {"artifactLocation": {"uri": uri}}}
+                    {"physicalLocation": {"artifactLocation": {"uri": entry["uri"]}}}
                 ],
             }
         )
+
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -2321,6 +2416,10 @@ def validate_repo(repo_root: Path) -> list[str]:
                 errors.append(f"pinned_binary missing {k}: {b}")
         if b.get("file") and not (repo_root / b["file"]).is_file():
             errors.append(f"missing pinned_binary file: {b['file']}")
+        if "major_version" in b:
+            mv = b["major_version"]
+            if isinstance(mv, bool) or not isinstance(mv, int) or mv < 0:
+                errors.append(f"pinned_binary invalid major_version: {b}")
 
     ref_file = repo_root / ".github/cve-base-refresh.txt"
     if not ref_file.is_file():
@@ -2353,7 +2452,7 @@ def validate_repo(repo_root: Path) -> list[str]:
                     continue
                 if "@" not in ref or not SHA40_RE.match(ref.rsplit("@", 1)[1]):
                     errors.append(f"{wf_rel}:{lineno} action not pinned to 40-hex SHA: {ref}")
-            if wf_rel.endswith("cve-watch.yml") and re.search(r"secrets\.(CVE_BOT_TOKEN|DOCKERHUB_|DOCKER_SCOUT_)", line):
+            if wf_rel.endswith("cve-watch.yml") and re.search(r"secrets\.(CVE_BOT_TOKEN|OVPT_APP_PRIVATE_KEY|DOCKERHUB_|DOCKER_SCOUT_)", line):
                 if "github.event_name != 'pull_request'" not in line:
                     errors.append(f"{wf_rel}:{lineno} secret must be guarded against pull_request")
         if wf_rel.endswith("cve-watch.yml"):
