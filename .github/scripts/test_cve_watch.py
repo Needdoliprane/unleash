@@ -266,7 +266,17 @@ class TestParsersAndClassification(unittest.TestCase):
         self.assertEqual(hashed[0].category, "manual_major")
 
     def test_binary_finding_and_sarif_export(self) -> None:
-        f = cw.Finding(
+        f_high = cw.Finding(
+            vuln_id="BIN-DRIFT-COSIGN",
+            scanner="pinned-binaries",
+            ecosystem="binary",
+            target=".github/scripts/cve_watch.py",
+            package="cosign",
+            installed_version="2.0.0",
+            fixed_version="3.1.7",
+            severity="HIGH",
+        )
+        f_med = cw.Finding(
             vuln_id="BIN-DRIFT-TRIVY",
             scanner="pinned-binaries",
             ecosystem="binary",
@@ -276,11 +286,194 @@ class TestParsersAndClassification(unittest.TestCase):
             fixed_version="0.77.0",
             severity="MEDIUM",
         )
-        res = cw.deduplicate_findings([f])
-        self.assertEqual(res[0].category, "manual_binary")
-        sarif = cw.build_sarif(res)
-        self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+        res = cw.deduplicate_findings([f_high, f_med])
+        self.assertEqual([r.category for r in res], ["manual_binary", "manual_binary"])
+
+        sarif_default = cw.build_sarif(res)
+        self.assertEqual(sarif_default["version"], "2.1.0")
+        default_results = sarif_default["runs"][0]["results"]
+        default_rules = {r["id"]: r for r in sarif_default["runs"][0]["tool"]["driver"]["rules"]}
+        self.assertEqual(len(default_results), 1)
+        self.assertEqual(default_results[0]["ruleId"], "BIN-DRIFT-COSIGN")
+        self.assertEqual(default_results[0]["level"], "error")
+        self.assertEqual(default_rules["BIN-DRIFT-COSIGN"]["properties"]["security-severity"], "7.5")
+
+        sarif_all = cw.build_sarif(res, actionable_only=False)
+        all_results = sarif_all["runs"][0]["results"]
+        all_rules = {r["id"]: r for r in sarif_all["runs"][0]["tool"]["driver"]["rules"]}
+        self.assertEqual(len(all_results), 2)
+        self.assertEqual({r["ruleId"] for r in all_results}, {"BIN-DRIFT-COSIGN", "BIN-DRIFT-TRIVY"})
+        self.assertEqual(all_rules["BIN-DRIFT-TRIVY"]["properties"]["security-severity"], "5.0")
+
+    def test_build_sarif_filters_unfixed_and_medium_low_prevents_severity_bleed_and_deduplicates(self) -> None:
+        # 1. Unfixable CRITICAL + unfixed MEDIUM must produce an empty valid SARIF 2.1.0.
+        noise_only = cw.deduplicate_findings([
+            cw.Finding("CVE-2026-151128", "docker-scout", "os", "unleash", "perl-base", ">0", "", "CRITICAL"),
+            cw.Finding("CVE-2026-151128", "trivy-image", "os", "unleash", "perl-base", "5.40.1-6+deb13u1", "", "MEDIUM"),
+            cw.Finding("CVE-2026-140014", "trivy-fs", "rust", "Cargo.lock", "cookie", "0.16.2", "0.18.3", "MEDIUM"),
+        ])
+        empty_sarif = cw.build_sarif(noise_only)
+        self.assertEqual(empty_sarif["version"], "2.1.0")
+        self.assertEqual(empty_sarif["runs"][0]["tool"]["driver"]["rules"], [])
+        self.assertEqual(empty_sarif["runs"][0]["results"], [])
+        # When actionable_only=False, same CVE with CRITICAL + MEDIUM must still split rules (zero bleed).
+        all_noise_sarif = cw.build_sarif(noise_only, actionable_only=False)
+        noise_rules = {r["id"]: r for r in all_noise_sarif["runs"][0]["tool"]["driver"]["rules"]}
+        self.assertEqual(
+            set(noise_rules.keys()),
+            {"CVE-2026-151128-critical", "CVE-2026-151128-medium", "CVE-2026-140014"},
+        )
+        self.assertEqual(noise_rules["CVE-2026-151128-critical"]["properties"]["security-severity"], "9.0")
+        self.assertEqual(noise_rules["CVE-2026-151128-medium"]["properties"]["security-severity"], "5.0")
+        # Exhaustive counts remain intact for cve-report.json / cve-summary.md.
+        self.assertEqual(
+            cw.count_by_category(noise_only),
+            {
+                "fixable_critical": 0,
+                "fixable_high": 0,
+                "unfixable_critical": 1,
+                "unfixable_high": 0,
+                "manual_major": 0,
+                "manual_binary": 0,
+                "medium_low": 2,
+            },
+        )
+
+        # 2, 3, 4, 5. Actionable findings, zero severity bleed across CRITICAL/HIGH for same CVE,
+        # multi-image deduplication on .github/cve-watch.json, and exhaustive count preservation.
+        mixed = [
+            # Unfixed / medium noise that must stay out of SARIF but remain in count_by_category
+            cw.Finding("CVE-2026-151129", "docker-scout", "os", "img-a", "perl-base", ">0", "", "CRITICAL"),
+            cw.Finding("CVE-2026-99901", "trivy-image", "os", "img-a", "zlib", "1.3.0", "", "HIGH"),
+            cw.Finding("CVE-2026-99902", "trivy-image", "os", "img-a", "curl", "8.0.0", "8.1.0", "MEDIUM"),
+            # Fixable CRITICAL (unclassified input -> classify_finding called automatically)
+            cw.Finding("CVE-2026-20001", "trivy-image", "os", "img-a", "openssl", "3.5.0", "3.5.1", "CRITICAL"),
+            # Same CVE seen as CRITICAL and HIGH with fixed versions -> distinct -critical / -high rules
+            cw.Finding("CVE-2026-30001", "docker-scout", "os", "img-a", "libssl", "3.0.0", "3.0.2", "CRITICAL"),
+            cw.Finding("CVE-2026-30001", "trivy-image", "os", "img-b", "libssl", "3.0.0", "3.0.2", "HIGH"),
+            # Same manual_major finding across 3 distinct images -> deduplicated to 1 SARIF result
+            cw.Finding("CVE-2026-40001", "cargo-audit", "rust", "dam-scan", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH"),
+            cw.Finding("CVE-2026-40001", "cargo-audit", "rust", "dam-api", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH"),
+            cw.Finding("CVE-2026-40001", "trivy-image", "rust", "dam-worker", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH"),
+        ]
+        # Verify build_sarif classifies findings when category is empty
+        sarif = cw.build_sarif(mixed)
+        rules_by_id = {r["id"]: r for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
+        results = sarif["runs"][0]["results"]
+        results_by_rule = {r["ruleId"]: r for r in results}
+
+        self.assertEqual(len(results), 4)
+        self.assertEqual(
+            set(rules_by_id.keys()),
+            {"CVE-2026-20001", "CVE-2026-30001-critical", "CVE-2026-30001-high", "CVE-2026-40001"},
+        )
+        self.assertEqual(rules_by_id["CVE-2026-20001"]["properties"]["security-severity"], "9.0")
+        self.assertEqual(rules_by_id["CVE-2026-30001-critical"]["properties"]["security-severity"], "9.0")
+        self.assertEqual(rules_by_id["CVE-2026-30001-high"]["properties"]["security-severity"], "7.5")
+        self.assertEqual(rules_by_id["CVE-2026-40001"]["properties"]["security-severity"], "7.5")
+
+        # Deduplicated multi-image result aggregates all 3 sorted targets and scanners
+        dedup_res = results_by_rule["CVE-2026-40001"]
+        self.assertEqual(
+            dedup_res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            ".github/cve-watch.json",
+        )
+        self.assertEqual(
+            dedup_res["message"]["text"],
+            "[HIGH] libsqlite3-sys 0.30.1 -> 0.39.0 (manual_major, targets: dam-api, dam-scan, dam-worker, via cargo-audit+trivy-image)",
+        )
+
+        # Exhaustive category counts remain unchanged
+        self.assertEqual(
+            cw.count_by_category(mixed),
+            {
+                "fixable_critical": 2,
+                "fixable_high": 1,
+                "unfixable_critical": 1,
+                "unfixable_high": 1,
+                "manual_major": 3,
+                "manual_binary": 0,
+                "medium_low": 1,
+            },
+        )
+
+    def test_check_pinned_binaries_respects_major_version_constraint(self) -> None:
+        releases_payload = [
+            {"tag_name": "v13.0.0-alpha.0", "prerelease": True, "draft": False},
+            {"tag_name": "v12.30.1", "prerelease": False, "draft": False},
+            {"tag_name": "v11.29.1", "prerelease": False, "draft": False},
+            {"tag_name": "v10.34.10", "prerelease": False, "draft": False},
+            {"tag_name": "v10.34.9", "prerelease": False, "draft": False},
+        ]
+
+        def fake_http(url: str, headers=None, data=None, timeout: int = 20):
+            if "/releases/latest" in url:
+                return 200, {"tag_name": "v12.30.1"}, {}
+            return 200, releases_payload, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / ".github/scripts/cve_watch.py"
+            script.parent.mkdir(parents=True)
+            script.write_text('version = "10.34.10"\n')
+
+            with mock.patch.object(cw, "http_json", side_effect=fake_http):
+                findings_ok, checks_ok = cw.check_pinned_binaries(
+                    [{
+                        "name": "pnpm",
+                        "version": "10.34.10",
+                        "file": ".github/scripts/cve_watch.py",
+                        "source_repo": "pnpm/pnpm",
+                        "major_version": 10,
+                    }],
+                    root,
+                    None,
+                )
+            self.assertEqual(findings_ok, [])
+            self.assertEqual(checks_ok[0]["latest"], "v10.34.10")
+            self.assertEqual(checks_ok[0]["status"], "up-to-date")
+
+            script.write_text('version = "10.34.9"\n')
+            with mock.patch.object(cw, "http_json", side_effect=fake_http):
+                findings_patch, checks_patch = cw.check_pinned_binaries(
+                    [{
+                        "name": "pnpm",
+                        "version": "10.34.9",
+                        "file": ".github/scripts/cve_watch.py",
+                        "source_repo": "pnpm/pnpm",
+                        "major_version": 10,
+                    }],
+                    root,
+                    None,
+                )
+            self.assertEqual(len(findings_patch), 1)
+            self.assertEqual(findings_patch[0].fixed_version, "v10.34.10")
+            self.assertEqual(findings_patch[0].severity, "MEDIUM")
+            self.assertEqual(checks_patch[0]["status"], "outdated")
+
+            # Combination of tag_prefix + major_version=0 selects highest 0.x release matching prefix
+            script.write_text('version = "0.23.0"\n')
+            prefixed_releases = [
+                {"tag_name": "tool/v1.0.0", "prerelease": False, "draft": False},
+                {"tag_name": "tool/v0.23.0", "prerelease": False, "draft": False},
+                {"tag_name": "tool/v0.22.1", "prerelease": False, "draft": False},
+            ]
+            with mock.patch.object(cw, "http_json", return_value=(200, prefixed_releases, {})):
+                findings_pref, checks_pref = cw.check_pinned_binaries(
+                    [{
+                        "name": "cargo-audit",
+                        "version": "0.23.0",
+                        "file": ".github/scripts/cve_watch.py",
+                        "source_repo": "rustsec/rustsec",
+                        "tag_prefix": "tool/",
+                        "major_version": 0,
+                    }],
+                    root,
+                    None,
+                )
+            self.assertEqual(findings_pref, [])
+            self.assertEqual(checks_pref[0]["latest"], "v0.23.0")
+            self.assertEqual(checks_pref[0]["status"], "up-to-date")
 
 
 class TestDockerfileAndGitHelpers(unittest.TestCase):
@@ -319,21 +512,22 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.hooksPath", "/dev/null"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v1\n")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore(test): init fixture"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "-b", "sec/cve-watch"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v2\n")
-            subprocess.run(["git", "commit", "-q", "-am", "fix"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(security): apply fixture update"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "-b", "candidate"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v2\n")
-            subprocess.run(["git", "commit", "-q", "-am", "same fix"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(security): same fixture update"], cwd=repo, check=True)
             self.assertTrue(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
             (repo / "f.txt").write_text("v3\n")
-            subprocess.run(["git", "commit", "-q", "-am", "different"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(security): different fixture update"], cwd=repo, check=True)
             self.assertFalse(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
 
     def test_select_best_tag_skips_attestations(self) -> None:
@@ -421,6 +615,26 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             self.assertTrue(any("git add -A" in e for e in errs))
             self.assertTrue(any("gh CLI" in e for e in errs))
 
+            (root / ".github/workflows/cve-watch.yml").write_text(
+                good_wf + "      - env:\n          KEY: ${{ secrets.OVPT_APP_PRIVATE_KEY }}\n"
+            )
+            self.assertTrue(
+                any("secret must be guarded against pull_request" in e for e in cw.validate_repo(root))
+            )
+
+            (root / ".github/workflows/cve-watch.yml").write_text(good_wf)
+            for bad_mv in (True, -1, "10"):
+                (root / ".github/cve-watch.json").write_text(json.dumps({
+                    "target_branch": "main",
+                    "images": [{"name": "x", "dockerfile": "Dockerfile", "context": "."}],
+                    "rust": [], "node": [], "python": [],
+                    "pinned_binaries": [{
+                        "name": "pnpm", "version": "10.34.10", "file": "Dockerfile",
+                        "source_repo": "pnpm/pnpm", "major_version": bad_mv,
+                    }],
+                }))
+                self.assertTrue(any("major_version" in e for e in cw.validate_repo(root)), f"must reject {bad_mv!r}")
+
     def test_alias_deduplication_and_pinned_tools(self) -> None:
         f1 = cw.Finding("RUSTSEC-2026-0050", "cargo-audit", "rust", "Cargo.lock", "foo", "1.0.0", "1.0.1", "HIGH", aliases=["CVE-2026-5050"])
         f2 = cw.Finding("CVE-2026-5050", "trivy-fs", "rust", "Cargo.lock", "foo", "1.0.0", "1.0.1", "CRITICAL")
@@ -437,11 +651,12 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.hooksPath", "/dev/null"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             (repo / "req.txt").write_text("demo==1.0.0\n")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore(test): init fixture"], cwd=repo, check=True)
 
             cfg = {"images": [], "rust": [], "node": [], "python": [{"path": "req.txt"}], "pinned_binaries": []}
             finding = cw.Finding("CVE-2026-9999", "pip-audit", "python", "req.txt", "demo", "1.0.0", "1.0.1", "HIGH")
