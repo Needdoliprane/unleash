@@ -639,6 +639,7 @@ struct CapturedReportData {
     as_of_sequence: Sequence,
     access_policy_revision: Revision,
     missing_sources: Vec<MissingSourceEntry>,
+    source_evidence_ids_json: String,
     rendered_bytes: Vec<u8>,
 }
 
@@ -1236,12 +1237,12 @@ const EVIDENCE_SCOPE_JOIN_AND_WHERE: &str = "
     LEFT JOIN missions am ON am.mission_id = ar.mission_id
    WHERE (?1 IS NULL OR COALESCE(m.project_id, a.project_id, am.project_id) = ?1)
      AND (
-           (?2 = 'run' AND COALESCE(e.run_id, a.run_id) = ?3)
+           (?2 IN ('run', 'automation') AND COALESCE(e.run_id, a.run_id) = ?3)
         OR (?2 = 'mission' AND COALESCE(r.mission_id, ar.mission_id) = ?3)
         OR (?2 = 'goal' AND COALESCE(m.goal_id, am.goal_id) = ?3)
         OR (?2 = 'project' AND COALESCE(m.project_id, a.project_id, am.project_id) = ?3)
         OR (?2 = 'action' AND e.action_id = ?3)
-        OR (?2 NOT IN ('run', 'mission', 'goal', 'project', 'action')
+        OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action')
             AND a.subject_kind = ?2 AND a.subject_id = ?3)
      )";
 
@@ -1278,7 +1279,9 @@ fn compute_outcome_section_conn(
             "SELECT verdict FROM domain_decisions
               WHERE (?1 IS NULL OR project_id = ?1)
                 AND subject_kind = ?2 AND subject_id = ?3
-              ORDER BY created_at_ms DESC, decision_id DESC
+              ORDER BY (SELECT last_event_seq FROM command_receipts
+                         WHERE receipt_id = domain_decisions.command_receipt_id) DESC,
+                       reviewed_revision DESC, created_at_ms DESC, decision_id DESC
               LIMIT 1",
             params![proj, req.subject_kind, req.subject_id],
             |r| r.get(0),
@@ -1368,7 +1371,8 @@ fn compute_deliverables_section_conn(
         .collect();
 
     let pub_sql = format!(
-        "SELECT ip.publication_id, ip.repo_id, ip.target_ref, ip.state, ip.reconciliation_status
+        "SELECT ip.publication_id, ip.repo_id, ip.target_ref, ip.state, ip.reconciliation_status,
+                COUNT(*) OVER ()
            FROM integration_publications ip
            JOIN (
                 SELECT a.action_id AS scoped_action_id
@@ -1378,8 +1382,10 @@ fn compute_deliverables_section_conn(
           LIMIT 50"
     );
     let mut pub_stmt = conn.prepare(&pub_sql)?;
+    let mut publications_count = 0_i64;
     let publications: Vec<Value> = pub_stmt
         .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            publications_count = r.get(5)?;
             Ok(json!({
                 "publication_id": r.get::<_, String>(0)?,
                 "repo_id": r.get::<_, String>(1)?,
@@ -1405,7 +1411,7 @@ fn compute_deliverables_section_conn(
         "items": items,
         "items_count": items_total,
         "publications": publications,
-        "publications_count": publications.len(),
+        "publications_count": publications_count,
         "snapshots_count": snapshots_count,
     }))
 }
@@ -1416,8 +1422,9 @@ fn compute_discovery_section_conn(
     req: &CreateReportSnapshotRequest,
 ) -> Result<Value, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT du.use_id, du.discovery_receipt_id, du.use_kind, du.target_kind,
-                du.target_id, du.target_version, du.action_id
+        "WITH selected_uses AS (
+         SELECT du.use_id, du.discovery_receipt_id, du.use_kind, du.target_kind,
+                du.target_id, du.target_version, du.action_id, du.recorded_at_ms
            FROM discovery_uses du
            LEFT JOIN actions a ON a.action_id = du.action_id
            LEFT JOIN workflow_runs ar ON ar.run_id = a.run_id
@@ -1434,11 +1441,21 @@ fn compute_discovery_section_conn(
                   AND ((du.target_kind = ?2 AND du.target_id = ?3)
                        OR (a.subject_kind = ?2 AND a.subject_id = ?3)))
             )
-          ORDER BY du.recorded_at_ms ASC, du.use_id ASC
-          LIMIT 50",
+        )
+        SELECT use_id, discovery_receipt_id, use_kind, target_kind,
+               target_id, target_version, action_id,
+               (SELECT COUNT(*) FROM selected_uses),
+               (SELECT COUNT(DISTINCT discovery_receipt_id) FROM selected_uses)
+          FROM selected_uses
+         ORDER BY recorded_at_ms ASC, use_id ASC
+         LIMIT 50",
     )?;
+    let mut uses_count = 0_i64;
+    let mut distinct_receipts_count = 0_i64;
     let uses_rows = stmt
         .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            uses_count = r.get(7)?;
+            distinct_receipts_count = r.get(8)?;
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1450,12 +1467,10 @@ fn compute_discovery_section_conn(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut distinct_receipts = BTreeSet::new();
     let uses: Vec<Value> = uses_rows
         .into_iter()
         .map(
             |(use_id, receipt_id, use_kind, target_kind, target_id, target_ver, action_id)| {
-                distinct_receipts.insert(receipt_id.clone());
                 json!({
                     "use_id": use_id,
                     "discovery_receipt_id": receipt_id,
@@ -1470,8 +1485,8 @@ fn compute_discovery_section_conn(
         .collect();
     Ok(json!({
         "status": "complete",
-        "uses_count": uses.len(),
-        "distinct_receipts_count": distinct_receipts.len(),
+        "uses_count": uses_count,
+        "distinct_receipts_count": distinct_receipts_count,
         "uses": uses,
     }))
 }
@@ -1494,7 +1509,9 @@ fn compute_costs_section_conn(
                        br.action_id AS action_id,
                        MAX(CASE WHEN br.state = 'unknown'
                                   OR (br.state = 'settled' AND br.settled_micros IS NULL)
-                                  OR sa.action_state IN ('outcome_unknown', 'cancel_requested')
+                                  OR sa.action_state = 'cancel_requested'
+                                  OR (sa.action_state = 'outcome_unknown'
+                                      AND COALESCE(sa.disposition, '') != 'external_effect_confirmed_by_evidence')
                                 THEN 1 ELSE 0 END) AS is_unknown,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN 1 ELSE 0 END) AS has_settled,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END) AS settled_micros,
@@ -1503,7 +1520,7 @@ fn compute_costs_section_conn(
                   FROM budget_reservations br
                   JOIN budget_accounts bacc ON bacc.account_id = br.account_id
                   JOIN (
-                       SELECT a.action_id AS scoped_action_id, a.state AS action_state
+                       SELECT a.action_id AS scoped_action_id, a.state AS action_state, a.disposition
                          {ACTION_SCOPE_JOIN_AND_WHERE}
                   ) sa ON sa.scoped_action_id = br.action_id
                  GROUP BY br.action_id, bacc.currency
@@ -1711,8 +1728,10 @@ fn capture_report_snapshot_conn(
         params![proj],
         |r| r.get(0),
     )?;
-    let unk_sql =
-        format!("SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE} AND a.state = 'outcome_unknown'");
+    let unk_sql = format!(
+        "SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE} AND a.state = 'outcome_unknown'
+         AND COALESCE(a.disposition, '') != 'external_effect_confirmed_by_evidence'"
+    );
     let unknown_actions_count: i64 = conn.query_row(
         &unk_sql,
         params![proj, req.subject_kind, req.subject_id],
@@ -1757,11 +1776,36 @@ fn capture_report_snapshot_conn(
         &payload_value,
     )?;
 
+    // Fixer les pièces visibles à la capture, sans déduire leur arrivée
+    // de l’heure d’observation communiquée par le producteur.
+    let source_evidence_ids_json: String = conn.query_row(
+        "SELECT json_group_array(e.evidence_id ORDER BY e.evidence_id)
+           FROM evidence e
+           LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
+           LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
+           LEFT JOIN actions a ON a.action_id = e.action_id
+           LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
+           LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
+          WHERE (?1 IS NULL OR COALESCE(wm.project_id, a.project_id, awm.project_id) = ?1)
+            AND (
+                (?2 IN ('run', 'automation') AND COALESCE(e.run_id, a.run_id) = ?3)
+                OR (?2 = 'mission' AND COALESCE(wr.mission_id, awr.mission_id) = ?3)
+                OR (?2 = 'goal' AND COALESCE(wm.goal_id, awm.goal_id) = ?3)
+                OR (?2 = 'project' AND COALESCE(wm.project_id, a.project_id, awm.project_id) = ?3)
+                OR (?2 = 'action' AND e.action_id = ?3)
+                OR (?2 IN ('global', 'daemon'))
+                OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action', 'global', 'daemon')
+                    AND a.subject_kind = ?2 AND a.subject_id = ?3)
+            )",
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
     Ok(CapturedReportData {
         as_of_stream_id: daemon.stream_id,
         as_of_sequence,
         access_policy_revision,
         missing_sources,
+        source_evidence_ids_json,
         rendered_bytes,
     })
 }
@@ -1777,6 +1821,14 @@ fn build_report_sections_conn(
 ) -> Result<(serde_json::Map<String, Value>, bool), StoreError> {
     let (obs_count, claim_count, judgment_count) = counts;
     let (blocking_alerts, unknown_actions_count) = uncertainties;
+    // Le nombre total de lacunes est indépendant de la taille de l’extrait.
+    let missing_total: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) {EVIDENCE_SCOPE_JOIN_AND_WHERE} AND e.availability != 'available'"
+        ),
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
     let mut section_map = serde_json::Map::new();
     let mut all_sections_complete = true;
     for section in &req.sections {
@@ -1786,13 +1838,13 @@ fn build_report_sections_conn(
                 "observations_count": obs_count,
                 "claims_count": claim_count,
                 "judgments_count": judgment_count,
-                "missing_count": missing_sources.len(),
+                "missing_count": missing_total,
             }),
             "uncertainties" => json!({
                 "status": "complete",
                 "blocking_alerts_count": blocking_alerts,
                 "unknown_actions_count": unknown_actions_count,
-                "missing_sources_count": missing_sources.len(),
+                "missing_sources_count": missing_total,
             }),
             "outcome" => compute_outcome_section_conn(conn, proj, req)?,
             "deliverables" => compute_deliverables_section_conn(conn, proj, req)?,
@@ -1977,8 +2029,9 @@ fn tx_insert_report_snapshot(
             report_id, project_id, subject_kind, subject_id, schema_version,
             boundary, as_of_stream_id, as_of_sequence, access_policy_revision,
             format, sections_json, missing_sources_json, content_hash,
-            created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id
-         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            created_by_principal_id, command_receipt_id, created_at_ms, data_workspace_id,
+            source_evidence_ids_json
+         ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             report_id.to_string(),
             req.project_id.map(|id| id.to_string()),
@@ -1996,6 +2049,7 @@ fn tx_insert_report_snapshot(
             committed.receipt.receipt_id.to_string(),
             now_ms.as_i64(),
             report_workspace_id,
+            captured.source_evidence_ids_json,
         ],
     )?;
 
@@ -2525,6 +2579,31 @@ fn read_report_detail_conn(
 ) -> Result<ReportSnapshotDetail, StoreError> {
     let report = read_report_record_conn(conn, report_id)?;
     let mut missing_sources = report.missing_sources.clone();
+    let mut query = conn.prepare(
+        "SELECT source.value, COALESCE(e.availability, 'missing')
+         FROM report_snapshots s, json_each(s.source_evidence_ids_json) source
+         LEFT JOIN evidence e ON e.evidence_id = source.value
+         WHERE s.report_id = ?1 AND COALESCE(e.availability, 'missing') != 'available'
+         ORDER BY source.value",
+    )?;
+    let unavailable = query.query_map([report_id.to_string()], |row| {
+        Ok(MissingSourceEntry {
+            kind: "evidence".to_owned(),
+            reference: row.get(0)?,
+            reason: row.get(1)?,
+        })
+    })?;
+    let recorded: BTreeSet<_> = report
+        .missing_sources
+        .iter()
+        .map(|entry| entry.reference.as_str())
+        .collect();
+    for row in unavailable {
+        let entry = row?;
+        if !recorded.contains(entry.reference.as_str()) {
+            missing_sources.push(entry);
+        }
+    }
     let (content_available, content_utf8) =
         if let Ok(bytes) = read_verified_object_bytes_conn(conn, config, report.content_hash) {
             (true, Some(String::from_utf8_lossy(&bytes).into_owned()))
@@ -2598,6 +2677,36 @@ fn list_reports_conn(
     })
 }
 
+// Relire les blocs de données émis par render_report_payload_bytes.
+fn comparison_document(detail: &ReportSnapshotDetail) -> Option<Value> {
+    let source = detail.content_utf8.as_deref()?;
+    if detail.report.format == ReportFormat::Json {
+        return serde_json::from_str(source).ok();
+    }
+    let html = detail.report.format == ReportFormat::Html;
+    let decode_html = |s: &str| {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    };
+    let mut sections = serde_json::Map::new();
+    for name in &detail.report.sections {
+        let data = if html {
+            let prefix = format!("<h2>{}</h2><pre>", escape_html(name));
+            let (_, rest) = source.split_once(&prefix)?;
+            decode_html(rest.split_once("</pre>")?.0)
+        } else {
+            let prefix = format!("\n## {name}\n\n```json\n");
+            let (_, rest) = source.split_once(&prefix)?;
+            rest.split_once("\n```\n")?.0.to_owned()
+        };
+        sections.insert(name.clone(), serde_json::from_str(&data).ok()?);
+    }
+    Some(json!({ "sections": sections }))
+}
+
 fn compare_reports_conn(
     conn: &Connection,
     config: &StoreConfig,
@@ -2607,14 +2716,8 @@ fn compare_reports_conn(
     let left = read_report_detail_conn(conn, config, left_id)?;
     let right = read_report_detail_conn(conn, config, right_id)?;
 
-    let left_json = left
-        .content_utf8
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let right_json = right
-        .content_utf8
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let left_json = comparison_document(&left);
+    let right_json = comparison_document(&right);
 
     let mut all_sections = BTreeSet::new();
     for s in &left.report.sections {
@@ -2637,6 +2740,8 @@ fn compare_reports_conn(
         let l_digest = l_val.map(canonical_sha256).transpose()?;
         let r_digest = r_val.map(canonical_sha256).transpose()?;
         let status = match (l_digest, r_digest) {
+            (None, _) if left.report.sections.contains(&sec) => "unavailable",
+            (_, None) if right.report.sections.contains(&sec) => "unavailable",
             (Some(a), Some(b)) if a == b => "unchanged",
             (Some(_), Some(_)) => "modified",
             (None, Some(_)) => "added",

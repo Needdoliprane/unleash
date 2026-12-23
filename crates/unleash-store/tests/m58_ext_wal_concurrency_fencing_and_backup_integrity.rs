@@ -22,7 +22,7 @@ use unleash_testkit::local_test_dir;
 #[test]
 fn m58_01_schema_version_is_v35_and_fresh_store_passes_integrity_check() {
     const {
-        assert!(CURRENT_SCHEMA_VERSION == 38);
+        assert!(CURRENT_SCHEMA_VERSION == 39);
     }
     let dir = local_test_dir("m58-store-fresh").expect("dir");
     let cfg = StoreConfig::new(dir.path().join("store"));
@@ -33,7 +33,7 @@ fn m58_01_schema_version_is_v35_and_fresh_store_passes_integrity_check() {
     let uv: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("user_version");
-    assert_eq!(uv, 38);
+    assert_eq!(uv, 39);
     let integrity: String = conn
         .pragma_query_value(None, "integrity_check", |row| row.get(0))
         .expect("integrity_check");
@@ -76,7 +76,7 @@ fn m58_03_adr23_refuses_legacy_v1_through_v34_without_mutating_file() {
 
 #[test]
 fn m58_04_adr23_refuses_future_schema_v36_and_v999_without_mutating_file() {
-    for future_v in [39_i64, 999_i64] {
+    for future_v in [40_i64, 999_i64] {
         let dir = local_test_dir(&format!("m58-adr23-future-{future_v}")).expect("dir");
         let cfg = StoreConfig::new(dir.path().join("store"));
         let store = UnleashStore::open(cfg.clone()).expect("open");

@@ -314,12 +314,19 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // En cas d'OutcomeUnknown, le nom saisi est préservé !
     const projectInput = screen.getByLabelText(/Nom du projet/i);
+    const goalInput = screen.getByLabelText(/Titre de l’objectif/i);
+    await user.type(goalInput, "Terminer le rapport");
+    expect(goalInput).toHaveValue("Terminer le rapport");
     await user.type(projectInput, "Nouveau Projet");
     await user.click(screen.getByRole("button", { name: /Créer le projet/i }));
     await waitFor(() => {
       expect(screen.getByTestId("overview-command-feedback")).toHaveTextContent(/OutcomeUnknown/i);
     });
     expect(projectInput).toHaveValue("Nouveau Projet");
+    expect(
+      (goalInput as HTMLInputElement).value,
+      "FIAB-1181: le second formulaire reste intact en erreur",
+    ).toBe("Terminer le rapport");
 
     // Après succès confirmé, le champ est réinitialisé et le payload est exact
     projectOutcomeFail = false;

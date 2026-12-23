@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button, Dialog, Modal, ModalOverlay } from "react-aria-components";
 import {
   ArrowRight,
@@ -80,8 +80,26 @@ export function CommandPalette({
     [paletteQuery],
   );
 
-  const clampedIndex =
-    visibleDestinations.length > 0 ? Math.min(selectedIndex, visibleDestinations.length - 1) : 0;
+  const [quickMatches, setQuickMatches] = useState<HTMLButtonElement[]>([]);
+  const groupStart = visibleDestinations.length;
+  const quickStart = groupStart + filteredPaletteGroups.length;
+  const resultCount = quickStart + quickMatches.length;
+  const clampedIndex = resultCount > 0 ? Math.min(selectedIndex, resultCount - 1) : 0;
+
+  useEffect(() => {
+    const current = quickMatches[clampedIndex - quickStart];
+    if (!current) return;
+    current.classList.add("ui-palette-dest-active");
+    return () => {
+      current.classList.remove("ui-palette-dest-active");
+    };
+  }, [quickMatches, clampedIndex, quickStart]);
+
+  function openGroup(group: (typeof filteredPaletteGroups)[number]) {
+    selectSpace(group.spaceId);
+    if (!readOnly && group.id === "PAR-OVERVIEW-01") onCreate();
+    closePalette();
+  }
 
   return (
     <ModalOverlay
@@ -121,26 +139,47 @@ export function CommandPalette({
                 value={paletteQuery}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing) return;
-                  if (event.key === "ArrowDown" && visibleDestinations.length > 0) {
+                  if (resultCount === 0) return;
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
-                    setSelectedIndex((prev) => (prev + 1) % visibleDestinations.length);
-                  } else if (event.key === "ArrowUp" && visibleDestinations.length > 0) {
-                    event.preventDefault();
-                    setSelectedIndex(
-                      (prev) =>
-                        (prev - 1 + visibleDestinations.length) % visibleDestinations.length,
-                    );
+                    const delta = event.key === "ArrowDown" ? 1 : -1;
+                    setSelectedIndex((clampedIndex + delta + resultCount) % resultCount);
                   } else if (event.key === "Enter") {
-                    const target = visibleDestinations[clampedIndex] ?? visibleDestinations[0];
-                    if (target) {
-                      event.preventDefault();
-                      selectSpace(target);
+                    event.preventDefault();
+                    if (event.repeat) return;
+                    const destination = visibleDestinations[clampedIndex];
+                    const group = filteredPaletteGroups[clampedIndex - groupStart];
+                    const quick = quickMatches[clampedIndex - quickStart];
+                    if (destination) {
+                      selectSpace(destination);
                       closePalette();
+                    } else if (group) {
+                      openGroup(group);
+                    } else if (quick?.isConnected && !quick.disabled) {
+                      quick.click();
                     }
                   }
                 }}
                 onChange={(e) => {
-                  setPaletteQuery(e.currentTarget.value);
+                  const field = e.currentTarget;
+                  const normalize = (value: string) =>
+                    value
+                      .normalize("NFD")
+                      .replace(/\p{Diacritic}/gu, "")
+                      .trim()
+                      .toLowerCase();
+                  const query = normalize(field.value);
+                  const actions = field
+                    .closest(".palette-dialog")
+                    ?.querySelectorAll<HTMLButtonElement>(".quick-actions button:not(:disabled)");
+                  setQuickMatches(
+                    query
+                      ? Array.from(actions ?? []).filter((button) =>
+                          normalize(button.textContent).includes(query),
+                        )
+                      : [],
+                  );
+                  setPaletteQuery(field.value);
                   setSelectedIndex(0);
                 }}
               />
@@ -154,7 +193,7 @@ export function CommandPalette({
               <h2 className="sr-only">Palette de commandes et espaces</h2>
               <div className="palette-section">
                 <h3 className="ui-palette-section-title">Actions rapides</h3>
-                <div className="space-shortcuts">
+                <div className="space-shortcuts quick-actions">
                   {!readOnly ? (
                     <Button
                       className="control-button ui-palette-dest"
@@ -251,14 +290,14 @@ export function CommandPalette({
                 {filteredPaletteGroups.length > 0 && (
                   <h3 className="ui-palette-section-title">Actions et commandes disponibles</h3>
                 )}
-                {!filteredPaletteGroups.length && !visibleDestinations.length && (
+                {resultCount === 0 && (
                   <p role="status" className="ui-palette-empty">
                     Aucune commande correspondante.
                   </p>
                 )}
                 {filteredPaletteGroups.length > 0 ? (
                   <ul className="space-list">
-                    {filteredPaletteGroups.map((group) => (
+                    {filteredPaletteGroups.map((group, index) => (
                       <li key={group.id} className="space-list-row ui-palette-command-row">
                         <div className="ui-palette-command-info">
                           <strong>{group.title}</strong>
@@ -274,13 +313,13 @@ export function CommandPalette({
                           />
                         </div>
                         <Button
-                          className="control-button"
+                          className={
+                            index + groupStart === clampedIndex
+                              ? "control-button ui-palette-dest-active"
+                              : "control-button"
+                          }
                           onPress={() => {
-                            selectSpace(group.spaceId);
-                            if (!readOnly && group.id === "PAR-OVERVIEW-01") {
-                              onCreate();
-                            }
-                            closePalette();
+                            openGroup(group);
                           }}
                         >
                           <span>Aller à {getSpaceDefinition(group.spaceId).label}</span>

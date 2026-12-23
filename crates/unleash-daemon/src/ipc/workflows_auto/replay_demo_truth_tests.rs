@@ -930,9 +930,11 @@ fn t_f005_m16_deadline_reaches_live_subscriber_without_another_commit() {
                 run,
                 worker,
                 &lease,
-                GuardTruth::True,
-                None,
-                Vec::new(),
+                CompleteMechanicalReplayOptions {
+                    done: GuardTruth::True,
+                    visited_loops: Some(Vec::new()),
+                    ..Default::default()
+                },
             ));
         } else {
             rt.block_on(execute_replay_body(runtime, state, lease));

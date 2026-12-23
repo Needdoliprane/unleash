@@ -47,6 +47,7 @@ export function OverviewProjectControls({
   const showGoalForm = goalOpened || !projectsDir.isGlobal;
   const createProjectInputRef = useRef<HTMLInputElement | null>(null);
   const [projectName, setProjectName] = useState("");
+  const creationEdits = useRef({ project: 0, goal: 0 });
   const [goalTitle, setGoalTitle] = useState("");
   const [showInlineRevise, setShowInlineRevise] = useState(false);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
@@ -54,19 +55,19 @@ export function OverviewProjectControls({
   const [editProjectDesc, setEditProjectDesc] = useState("");
   const [editProjectWeight, setEditProjectWeight] = useState(1);
   const [dirtyProjectFields, setDirtyProjectFields] = useState<{
-    name: boolean;
-    description: boolean;
-    weight: boolean;
+    name: false | symbol;
+    description: false | symbol;
+    weight: false | symbol;
   }>({ name: false, description: false, weight: false });
   const [editGoalDefRef, setEditGoalDefRef] = useState("");
   const [editGoalPolicy, setEditGoalPolicy] = useState<"mechanical" | "human" | "owner_agent">(
     "human",
   );
   const [dirtyGoalFields, setDirtyGoalFields] = useState<{
-    definitionRef: boolean;
-    completionPolicy: boolean;
+    definitionRef: false | symbol;
+    completionPolicy: false | symbol;
   }>({ definitionRef: false, completionPolicy: false });
-  const [editGoalReason, setEditGoalReason] = useState("Révision depuis Vue d'ensemble");
+  const [reasons, setReasons] = useState<Record<string, string>>({});
   const [conflictTarget, setConflictTarget] = useState<"project" | "goal" | null>(null);
   const [remoteProjectNotice, setRemoteProjectNotice] = useState<string | null>(null);
   const [remoteGoalNotice, setRemoteGoalNotice] = useState<string | null>(null);
@@ -130,16 +131,32 @@ export function OverviewProjectControls({
     catalogRef.current?.scrollIntoView({ block: "start" });
   }, [requestedKind, target?.nonce, target?.id, target?.filter]);
 
+  const editGoalReason = selectedGoal
+    ? (reasons[selectedGoal.goalId] ?? "Révision depuis Vue d'ensemble")
+    : "";
+
   const cmd = useSpaceCommand(
     transport,
     (operation) => {
       if (operation === "ReviseProject") {
         setConflictTarget(null);
-        setDirtyProjectFields({ name: false, description: false, weight: false });
+        setDirtyProjectFields((current) => ({
+          name: current.name === dirtyProjectFields.name ? false : current.name,
+          description:
+            current.description === dirtyProjectFields.description ? false : current.description,
+          weight: current.weight === dirtyProjectFields.weight ? false : current.weight,
+        }));
         setRemoteProjectNotice(null);
       } else if (operation === "ReviseGoal") {
         setConflictTarget(null);
-        setDirtyGoalFields({ definitionRef: false, completionPolicy: false });
+        setDirtyGoalFields((current) => ({
+          definitionRef:
+            current.definitionRef === dirtyGoalFields.definitionRef ? false : current.definitionRef,
+          completionPolicy:
+            current.completionPolicy === dirtyGoalFields.completionPolicy
+              ? false
+              : current.completionPolicy,
+        }));
         setRemoteGoalNotice(null);
       }
       refresh();
@@ -147,10 +164,10 @@ export function OverviewProjectControls({
     },
     (operation, details) => {
       if (operation === "ReviseProject" && details.code === "RevisionConflict") {
-        setConflictTarget("project");
+        if (syncedProjectRef.current?.id === selectedProject?.id) setConflictTarget("project");
         refresh();
       } else if (operation === "ReviseGoal" && details.code === "RevisionConflict") {
-        setConflictTarget("goal");
+        if (syncedGoalRef.current?.goalId === selectedGoal?.goalId) setConflictTarget("goal");
         refresh();
       }
     },
@@ -327,13 +344,14 @@ export function OverviewProjectControls({
       return;
     }
     const projectId = newUuid();
+    const version = creationEdits.current.project;
     const ok = await cmd.submit("CreateProject", {
       projectId,
       aggregateId: projectId,
       expectedRevision: 0,
       payload: { name: trimmed, weight: 1 },
     });
-    if (ok) {
+    if (ok && version === creationEdits.current.project) {
       setProjectName("");
     }
   };
@@ -344,6 +362,7 @@ export function OverviewProjectControls({
     if (!trimmed || !targetProject) {
       return;
     }
+    const version = creationEdits.current.goal;
     const ok = await cmd.submit("CreateGoal", {
       projectId: targetProject,
       aggregateId: newUuid(),
@@ -354,7 +373,7 @@ export function OverviewProjectControls({
         definition_ref: `goal:${trimmed}`,
       },
     });
-    if (ok) {
+    if (ok && version === creationEdits.current.goal) {
       setGoalTitle("");
     }
   };
@@ -473,6 +492,7 @@ export function OverviewProjectControls({
                 value={projectName}
                 placeholder="Ex : Atlas"
                 onChange={(e) => {
+                  creationEdits.current.project++;
                   setProjectName(e.currentTarget.value);
                 }}
               />
@@ -516,6 +536,7 @@ export function OverviewProjectControls({
                 value={goalTitle}
                 placeholder="Ex : Livrer lot M5"
                 onChange={(e) => {
+                  creationEdits.current.goal++;
                   setGoalTitle(e.currentTarget.value);
                 }}
               />
@@ -572,7 +593,7 @@ export function OverviewProjectControls({
                     className="control-input"
                     value={editProjectName}
                     onChange={(e) => {
-                      setDirtyProjectFields((prev) => ({ ...prev, name: true }));
+                      setDirtyProjectFields((prev) => ({ ...prev, name: Symbol() }));
                       setEditProjectName(e.currentTarget.value);
                     }}
                   />
@@ -583,7 +604,7 @@ export function OverviewProjectControls({
                     className="control-input"
                     value={editProjectDesc}
                     onChange={(e) => {
-                      setDirtyProjectFields((prev) => ({ ...prev, description: true }));
+                      setDirtyProjectFields((prev) => ({ ...prev, description: Symbol() }));
                       setEditProjectDesc(e.currentTarget.value);
                     }}
                   />
@@ -597,7 +618,7 @@ export function OverviewProjectControls({
                     className="control-input mono"
                     value={editProjectWeight}
                     onChange={(e) => {
-                      setDirtyProjectFields((prev) => ({ ...prev, weight: true }));
+                      setDirtyProjectFields((prev) => ({ ...prev, weight: Symbol() }));
                       setEditProjectWeight(
                         Math.max(1, Math.min(10, Number(e.currentTarget.value) || 1)),
                       );
@@ -701,7 +722,7 @@ export function OverviewProjectControls({
                         className="control-input mono"
                         value={editGoalDefRef}
                         onChange={(e) => {
-                          setDirtyGoalFields((prev) => ({ ...prev, definitionRef: true }));
+                          setDirtyGoalFields((prev) => ({ ...prev, definitionRef: Symbol() }));
                           setEditGoalDefRef(e.currentTarget.value);
                         }}
                       />
@@ -715,7 +736,7 @@ export function OverviewProjectControls({
                       onChange={(e) => {
                         const val = e.currentTarget.value;
                         if (val === "mechanical" || val === "human" || val === "owner_agent") {
-                          setDirtyGoalFields((prev) => ({ ...prev, completionPolicy: true }));
+                          setDirtyGoalFields((prev) => ({ ...prev, completionPolicy: Symbol() }));
                           setEditGoalPolicy(val);
                         }
                       }}
@@ -731,7 +752,8 @@ export function OverviewProjectControls({
                       className="control-input"
                       value={editGoalReason}
                       onChange={(e) => {
-                        setEditGoalReason(e.currentTarget.value);
+                        const value = e.currentTarget.value;
+                        setReasons((prev) => ({ ...prev, [selectedGoal.goalId]: value }));
                       }}
                     />
                   </label>

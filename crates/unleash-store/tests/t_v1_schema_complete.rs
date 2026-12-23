@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 38,
+//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 39,
 //! 138 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
 
 use std::collections::BTreeSet;
@@ -252,17 +252,17 @@ fn assert_enriched_and_extended_columns(conn: &Connection) -> Result<(), rusqlit
 #[test]
 fn t_v1_schema_complete_version_and_all_137_tables_present()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 38);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
 
     let directory = local_test_dir("v1-schema-complete-tables")?;
     let config = StoreConfig::new(directory.path().join("store"));
     let store = UnleashStore::open(config.clone())?;
     let identity = store.daemon_state()?;
-    assert_eq!(identity.schema_version, 38);
+    assert_eq!(identity.schema_version, 39);
 
     store.read_snapshot(|conn, _| {
         let user_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(user_version, 38);
+        assert_eq!(user_version, 39);
 
         let outbox_cols = table_columns(conn, "outbox")?;
         assert!(

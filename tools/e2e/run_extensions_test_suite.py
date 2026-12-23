@@ -30,12 +30,8 @@ TEST_RESULT_RE = re.compile(
     r"(?P<measured>\d+)\s+measured;\s+"
     r"(?P<filtered>\d+)\s+filtered out"
 )
-VITEST_TESTS_RE = re.compile(
-    r"Tests\s+(?:(?P<failed>\d+)\s+failed\s*\|\s*)?(?P<passed>\d+)\s+passed"
-    r"(?:\s*\|\s*(?P<skipped>\d+)\s+skipped)?"
-)
+VITEST_TESTS_RE = re.compile(r"(?m)^[ \t]*Tests[ \t]+(?P<summary>[^\n]+)")
 PYTHON_UNITTEST_RE = re.compile(r"Ran\s+(?P<ran>\d+)\s+tests?\s+in\s+")
-PYTHON_FAIL_RE = re.compile(r"failures=(?P<failures>\d+)|errors=(?P<errors>\d+)")
 
 
 @dataclass(frozen=True)
@@ -547,7 +543,8 @@ def parse_cargo_test_totals(output: str) -> tuple[int, int, int]:
     passed = 0
     failed = 0
     ignored = 0
-    for match in TEST_RESULT_RE.finditer(output):
+    plain = re.sub(r"\x1b(?:\[[0-9;]*m|\(B)", "", output)
+    for match in TEST_RESULT_RE.finditer(plain):
         passed += int(match.group("passed"))
         failed += int(match.group("failed"))
         ignored += int(match.group("ignored"))
@@ -608,20 +605,26 @@ def parse_vitest_totals(output: str) -> tuple[int, int, int]:
     if not matches:
         return 0, 0, 0
     last = matches[-1]
-    passed = int(last.group("passed") or 0)
-    failed = int(last.group("failed") or 0)
-    skipped = int(last.group("skipped") or 0)
-    return passed, failed, skipped
+    counts = {
+        label: int(number)
+        for number, label in re.findall(r"(\d+)\s+(passed|failed|skipped|todo)\b", last.group("summary"))
+    }
+    return counts.get("passed", 0), counts.get("failed", 0), counts.get("skipped", 0) + counts.get("todo", 0)
 
 
 def parse_python_unittest_totals(output: str) -> tuple[int, int, int]:
     """Extrait `(passed, failed, ignored)` depuis la sortie `python -m unittest`."""
     ran = sum(int(m.group("ran")) for m in PYTHON_UNITTEST_RE.finditer(output))
-    failed = 0
-    for m in PYTHON_FAIL_RE.finditer(output):
-        failed += int(m.group("failures") or 0) + int(m.group("errors") or 0)
-    passed = max(0, ran - failed)
-    return passed, failed, 0
+    failed = ignored = 0
+    for line in output.splitlines():
+        if not line.startswith(("OK (", "FAILED (", "NO TESTS RAN (")):
+            continue
+        for kind, count in re.findall(r"(expected failures|unexpected successes|skipped|failures|errors)=(\d+)", line):
+            if kind in {"skipped", "expected failures"}:
+                ignored += int(count)
+            else:
+                failed += int(count)
+    return max(0, ran - failed - ignored), failed, ignored
 
 
 def run_extension_suite(
@@ -736,12 +739,14 @@ def run_extension_suite(
     )
     elapsed = round(time.monotonic() - t0, 2)
     combined = f"{proc.stdout}\n{proc.stderr}"
+    empty_primary = False
     if suite.runner == "cargo":
         passed, failed, ignored = parse_cargo_test_totals(combined)
     elif suite.runner == "vitest":
         passed, failed, ignored = parse_vitest_totals(combined)
     else:
         passed, failed, ignored = parse_python_unittest_totals(combined)
+        empty_primary = passed + failed == 0
         extra_cmds: list[list[str]] = []
         if proc.returncode == 0 and suite.slug == "ext-packaging-k8s-supplychain":
             extra_cmds = [
@@ -762,7 +767,9 @@ def run_extension_suite(
                 combined += f"\n[EXTRA FAIL {' '.join(extra)}]\n{ep.stdout}\n{ep.stderr}"
         elapsed = round(time.monotonic() - t0, 2)
 
-    ok = proc.returncode == 0 and failed == 0 and passed > 0
+    ok = proc.returncode == 0 and failed == 0 and passed > 0 and not empty_primary
+    if empty_primary:
+        combined += "\nNo Python tests executed before supplementary checks."
     if not ok:
         tail = "\n".join(combined.splitlines()[-40:])
         print(f"[FAIL] {suite.slug} (rc={proc.returncode}, passed={passed}, failed={failed}):\n{tail}", file=sys.stderr)
@@ -796,8 +803,10 @@ def render_markdown_report(results: list[SuiteRunResult], *, git_sha: str, gener
         f"- **Date de génération** : `{generated_at}`",
         f"- **Commit Git** : `{git_sha}`",
         f"- **Verdict global** : **`{overall}`** (`{pass_suites}/{len(results)}` extensions vertes)",
-        f"- **Totaux réels exécutés** : **`{total_passed}` PASS** · `{total_failed}` FAIL · `{total_ignored}` ignorés (`#[ignore]` live payants) · `{total_duration:.2f} s`",
-        "- **Rejeu en 1 commande** : `make test-extensions` (ou `python3 -B tools/e2e/run_extensions_test_suite.py`)",
+        f"- **Totaux réels exécutés** : **`{total_passed}` PASS** · `{total_failed}` FAIL · `{total_ignored}` ignorés ou échecs attendus · `{total_duration:.2f} s`",
+        "- **Rejeu en 1 commande** : `make test-extensions ONLY="
+        + ",".join(result.slug for result in results)
+        + "`",
         "",
         "| # | Extension | Catégorie | Tests PASS | Échecs | Ignorés | Durée | Statut |",
         "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |",

@@ -199,7 +199,15 @@ fn read_evidence_slice_content(
     let max_len = usize::try_from(max_bytes).unwrap_or(DEFAULT_EVIDENCE_MAX_BYTES as usize);
     let end = start.saturating_add(max_len).min(bytes.len());
     let slice = bytes.get(start..end).unwrap_or(&[]);
-    let text = String::from_utf8_lossy(slice).into_owned();
+    let text = if media_fallback
+        .split(';')
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/octet-stream"))
+    {
+        unleash_protocol::encode_base64_standard(slice)
+    } else {
+        String::from_utf8_lossy(slice).into_owned()
+    };
     let more = end < bytes.len();
     Ok((total, media_fallback.to_owned(), Some(text), more))
 }

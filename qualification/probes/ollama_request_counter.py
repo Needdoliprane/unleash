@@ -2,7 +2,6 @@
 """Private loopback HTTP relay counter, with distinct TCP and HTTP observations."""
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import re
 import socket
 import threading
 import time
@@ -11,10 +10,17 @@ from urllib.parse import urlsplit
 
 GENERATION_PATHS = frozenset(('/api/chat', '/api/generate', '/v1/chat/completions',
                               '/v1/completions', '/v1/responses'))
-_SAFE_CONTENT_TYPE_RE = re.compile(
-    r'^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+'
-    r'(?:\s*;\s*[A-Za-z0-9._-]+=(?:[A-Za-z0-9._+-]+|"[^"\r\n\\]*"))*$'
-)
+_ALLOWED_CONTENT_TYPES = {
+    'application/json': 'application/json',
+    'application/json; charset=utf-8': 'application/json; charset=utf-8',
+    'application/x-ndjson': 'application/x-ndjson',
+    'application/x-ndjson; charset=utf-8': 'application/x-ndjson; charset=utf-8',
+    'text/event-stream': 'text/event-stream',
+    'text/event-stream; charset=utf-8': 'text/event-stream; charset=utf-8',
+    'text/plain': 'text/plain',
+    'text/plain; charset=utf-8': 'text/plain; charset=utf-8',
+    'application/octet-stream': 'application/octet-stream',
+}
 
 
 def sanitize_content_type(raw_value):
@@ -22,10 +28,11 @@ def sanitize_content_type(raw_value):
         return 'application/json'
     if '\r' in raw_value or '\n' in raw_value:
         return 'application/json'
-    cleaned = raw_value.strip()
-    if not cleaned or len(cleaned) > 256 or not _SAFE_CONTENT_TYPE_RE.fullmatch(cleaned):
-        return 'application/json'
-    return cleaned
+    cleaned = raw_value.strip().lower()
+    if cleaned in _ALLOWED_CONTENT_TYPES:
+        return _ALLOWED_CONTENT_TYPES[cleaned]
+    media_type = cleaned.split(';', 1)[0].strip()
+    return _ALLOWED_CONTENT_TYPES.get(media_type, 'application/json')
 
 
 class RequestCounter:

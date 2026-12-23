@@ -89,7 +89,11 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
       }
       currentRow.push(currentField);
       currentField = "";
-      if (currentRow.some((cell) => cell.length > 0) || currentRow.length > 1) {
+      if (
+        afterClosingQuote ||
+        currentRow.some((cell) => cell.length > 0) ||
+        currentRow.length > 1
+      ) {
         records.push(currentRow);
       }
       currentRow = [];
@@ -102,9 +106,9 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
   if (inQuotes) {
     throw new Error("Guillemets CSV non refermés (syntaxe RFC 4180 invalide).");
   }
-  if (currentField.length > 0 || currentRow.length > 0) {
+  if (afterClosingQuote || currentField.length > 0 || currentRow.length > 0) {
     currentRow.push(currentField);
-    if (currentRow.some((cell) => cell.length > 0) || currentRow.length > 1) {
+    if (afterClosingQuote || currentRow.some((cell) => cell.length > 0) || currentRow.length > 1) {
       records.push(currentRow);
     }
   }
@@ -149,7 +153,9 @@ export function serializeCsvTable(table: ParsedCsvTable, separator: "," | ";" = 
   const lines = [
     table.headers.map((h) => escapeCsvCell(h, separator)).join(separator),
     ...table.rows.map((row) =>
-      table.headers.map((_, idx) => escapeCsvCell(row[idx] ?? "", separator)).join(separator),
+      table.headers.length === 1 && (row[0] ?? "") === ""
+        ? '""'
+        : table.headers.map((_, idx) => escapeCsvCell(row[idx] ?? "", separator)).join(separator),
     ),
   ];
   return `${lines.join("\n")}\n`;
@@ -210,7 +216,7 @@ export function parseCsvSchemaJson(raw: string): CsvSchemaSpec | null {
   }
   return {
     columns,
-    row_id_column: typeof rec.row_id_column === "string" ? rec.row_id_column : null,
+    row_id_column: typeof rec.row_id_column === "string" ? rec.row_id_column.trim() || null : null,
     max_rows: schemaMaxRows,
   };
 }
@@ -238,39 +244,21 @@ function inferColumnTypeFromName(header: string): CsvColumnType {
 function validateCellByType(value: string, columnType: CsvColumnType): string | null {
   const trimmed = value.trim();
   switch (columnType) {
-    case "positive_quantity": {
-      if (!/^-?\d+$/.test(trimmed)) {
-        return `Quantité entière attendue (« ${value} » invalide).`;
-      }
-      const parsed = BigInt(trimmed);
-      if (parsed > 9223372036854775807n) {
-        return "Quantité hors de la plage des entiers signés de 64 bits.";
-      }
-      if (parsed <= 0n) {
-        return `Quantité <= 0 interdite (« ${trimmed} ») : entier strictement positif (> 0) requis.`;
-      }
-      return null;
-    }
-    case "non_negative_integer": {
-      if (!/^-?\d+$/.test(trimmed)) {
-        return `Entier attendu (« ${value} » invalide).`;
-      }
-      const parsed = BigInt(trimmed);
-      if (parsed > 9223372036854775807n) {
-        return "Entier hors de la plage des entiers signés de 64 bits.";
-      }
-      if (parsed < 0n) {
-        return `Entier négatif interdit (« ${trimmed} ») : valeur >= 0 requise.`;
-      }
-      return null;
-    }
+    case "positive_quantity":
+    case "non_negative_integer":
     case "integer_minor_units": {
-      if (!/^-?\d+$/.test(trimmed)) {
-        return `Montant entier en unités mineures attendu (« ${value} » invalide).`;
+      if (!/^[+-]?\d+$/.test(trimmed)) {
+        return "Entier décimal attendu.";
       }
-      const amount = BigInt(trimmed);
-      if (amount < -9223372036854775808n || amount > 9223372036854775807n) {
-        return "Montant hors de la plage des entiers signés de 64 bits.";
+      const parsed = BigInt(trimmed);
+      if (parsed < -9223372036854775808n || parsed > 9223372036854775807n) {
+        return "Entier hors de la plage signée de 64 bits.";
+      }
+      if (columnType === "positive_quantity" && parsed <= 0n) {
+        return "Quantité <= 0 interdite, entier strictement positif requis.";
+      }
+      if (columnType === "non_negative_integer" && parsed < 0n) {
+        return "Entier négatif interdit.";
       }
       return null;
     }

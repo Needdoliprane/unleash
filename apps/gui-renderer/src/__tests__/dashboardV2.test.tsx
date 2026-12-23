@@ -56,13 +56,22 @@ describe("REQ-UI-001 — contexte explicite et navigation V2", () => {
   it("offre des sélecteurs distincts pour le projet et son espace sans changer la destination", async () => {
     const onSelect = vi.fn();
     const user = userEvent.setup();
-    render(<TopBar {...props} onSelect={onSelect} />);
+    // FIAB-1619: deux espaces homonymes doivent transmettre chacun son objet complet.
+    const other = { ...workspace, id: "ws-2", worktreeId: "tree-2", rootPath: "/archive/source" };
+    render(<TopBar {...props} workspaces={[workspace, other]} onSelect={onSelect} />);
     expect(screen.getByRole("combobox", { name: "Projet actif" })).toHaveValue("Alpha");
     const spaces = screen.getByRole("combobox", { name: "Espace de travail" });
     await user.click(spaces);
     await user.keyboard("{ArrowDown}");
-    await user.click(await screen.findByRole("option", { name: /source/ }));
+    await user.click(await screen.findByText("/work/source"));
     expect(onSelect).toHaveBeenLastCalledWith(alpha, workspace);
+    await user.click(spaces);
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByText("/archive/source"));
+    expect(
+      onSelect.mock.calls.at(-1),
+      "FIAB-1619 / T10-09: passage au second dossier homonyme",
+    ).toEqual([alpha, other]);
     expect(props.onCreate).not.toHaveBeenCalled();
   });
 
@@ -183,6 +192,13 @@ describe("REQ-UI-001 — contexte explicite et navigation V2", () => {
       </ProjectContext.Provider>,
     );
     const cards = await screen.findByTestId("overview-daemon-counters");
+    // FIAB-1620: le graphique d'activité doit afficher la somme (14) et non le nombre de catégories (4).
+    const activity = screen.getByTestId("overview-activity-chart");
+    const total = activity.querySelector(".ui-chart-metric-value");
+    expect(total?.textContent, "FIAB-1620 / T10-10: somme des quatre compteurs d’activité").toBe(
+      "14",
+    );
+    expect(within(activity).getByText("éléments suivis")).toBeVisible();
     const cases = [
       ["Voir projets · 2", "project"],
       ["Voir objectifs actifs · 3", "goal"],

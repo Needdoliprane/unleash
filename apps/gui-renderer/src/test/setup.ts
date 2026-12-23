@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach } from "vitest";
+
+// Les espaces et diagnostics sont montés via React.lazy() : sous charge CI
+// parallèle, la première importation dynamique peut dépasser 1000 ms.
+configure({ asyncUtilTimeout: 5_000 });
 
 afterEach(() => {
   cleanup();

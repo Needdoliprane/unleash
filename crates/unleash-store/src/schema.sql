@@ -1969,6 +1969,7 @@ CREATE TABLE report_snapshots (
     format TEXT NOT NULL CHECK (format IN ('json', 'markdown', 'html')),
     sections_json TEXT NOT NULL CHECK (json_valid(sections_json)),
     missing_sources_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(missing_sources_json)),
+    source_evidence_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_evidence_ids_json)),
     content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
     created_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
     command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,

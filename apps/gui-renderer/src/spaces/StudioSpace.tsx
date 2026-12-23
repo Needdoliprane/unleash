@@ -84,11 +84,21 @@ function buildCanonicalRoleDocument(
   level: string,
   skillId: string,
   projectId: string | null,
+  selected?: RegistryEntry,
 ): string {
   const scope = projectId
     ? { kind: "project", owner_id: projectId }
     : { kind: "global", owner_id: "global" };
-  const entrySkill = { id: skillId || "skill.default", version: 1, scope };
+  const entrySkill = {
+    id: skillId || "skill.default",
+    version: selected?.version ?? 1,
+    scope: selected
+      ? {
+          kind: selected.scopeKind,
+          owner_id: selected.scopeKind === "global" ? null : selected.namespace,
+        }
+      : scope,
+  };
   return JSON.stringify({
     schema_version: "unleash.role.v1",
     role_id: roleId,
@@ -420,6 +430,7 @@ export function StudioSpace({
                         roleLevel,
                         roleSkill,
                         activeProject,
+                        matchedSkill,
                       ),
                     },
                   });

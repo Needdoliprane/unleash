@@ -2934,10 +2934,14 @@ fn count_active_runs_and_terminals_conn(
         "SELECT m.project_id, t.mission_id
          FROM terminal_sessions t
          JOIN missions m ON m.mission_id = t.mission_id
-         WHERE t.state IN ('preparing', 'ready', 'busy', 'detached', 'stopping')",
+         WHERE t.state IN ('preparing', 'ready', 'busy', 'detached', 'stopping')
+           AND (?1 IS NULL OR t.mission_id = (
+               SELECT r.mission_id FROM workflow_runs r WHERE r.run_id = ?1
+           ))",
     )?;
-    let term_rows =
-        term_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let term_rows = term_stmt.query_map([run_str], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
     for item in term_rows {
         let (p_s, m_s) = item?;
         let pid = p_s.parse::<ProjectId>()?;
@@ -2965,7 +2969,8 @@ fn count_unknown_outcome_actions_conn(
          FROM actions a
          LEFT JOIN workflow_runs r ON r.run_id = a.run_id
          LEFT JOIN missions m ON m.mission_id = r.mission_id
-         WHERE a.state = 'outcome_unknown'",
+         WHERE a.state = 'outcome_unknown'
+           AND COALESCE(a.disposition, '') != 'external_effect_confirmed_by_evidence'",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -3001,6 +3006,14 @@ fn read_recent_activity_events_conn(
     limit: usize,
 ) -> Result<Vec<EventEnvelope>, StoreError> {
     let mut recent_events = Vec::new();
+    let mut mission_runs = HashSet::new();
+    if let Some(mid) = mission_str {
+        let mut query = conn.prepare("SELECT run_id FROM workflow_runs WHERE mission_id=?1")?;
+        let rows = query.query_map([mid], |row| row.get::<_, String>(0))?;
+        for rid in rows {
+            let _ = mission_runs.insert(rid?);
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT event_id, stream_id, sequence, event_type, schema_version, occurred_at_ms,
                 recorded_at_ms, project_id, aggregate_id, aggregate_revision, actor_ref,
@@ -3018,7 +3031,12 @@ fn read_recent_activity_events_conn(
         }
         if let Some(mid_s) = mission_str {
             let matches_mission = ev.aggregate_id.to_string() == mid_s
-                || ev.payload.get("mission_id").and_then(Value::as_str) == Some(mid_s);
+                || ev.payload.get("mission_id").and_then(Value::as_str) == Some(mid_s)
+                || ev
+                    .payload
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|rid| mission_runs.contains(rid));
             if !matches_mission {
                 continue;
             }

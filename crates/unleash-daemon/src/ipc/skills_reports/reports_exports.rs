@@ -917,7 +917,7 @@ fn collect_report_evidence_refs_conn(
     conn: &Connection,
     report: &ReportSnapshotRecord,
 ) -> Result<(Vec<Value>, bool), StoreError> {
-    let cutoff_ms = report.created_at_ms.as_i64();
+    let captured_report_id = report.report_id.to_string();
     let proj_str = report.project_id.map(|p| p.to_string());
     let mut stmt = conn.prepare(
         "SELECT e.evidence_id, e.kind, e.object_hash, e.snapshot_ref, e.availability, e.observed_at_ms
@@ -927,7 +927,11 @@ fn collect_report_evidence_refs_conn(
            LEFT JOIN actions a ON a.action_id = e.action_id
            LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
            LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
-          WHERE e.observed_at_ms <= ?1
+          WHERE e.evidence_id IN (
+                SELECT value FROM json_each(
+                    (SELECT source_evidence_ids_json FROM report_snapshots WHERE report_id = ?1)
+                )
+            )
             AND (?4 IS NULL OR COALESCE(wm.project_id, a.project_id, awm.project_id) = ?4)
             AND (
                 (?2 IN ('run', 'automation') AND COALESCE(e.run_id, a.run_id) = ?3)
@@ -945,7 +949,7 @@ fn collect_report_evidence_refs_conn(
     let mut rows = stmt
         .query_map(
             params![
-                cutoff_ms,
+                captured_report_id,
                 report.subject_kind.as_str(),
                 report.subject_id.as_str(),
                 proj_str
@@ -1881,13 +1885,13 @@ pub(super) fn evaluate_report_completeness(
             requested_sections
                 .iter()
                 .all(|s| is_supported_report_section(s))
-                && !content_utf8.is_some_and(|txt| txt.contains("- Statut : `partial`"))
+                && content_utf8.is_some_and(|txt| !txt.contains("- Statut : `partial`"))
         }
         StoreReportFormat::Html => {
             requested_sections
                 .iter()
                 .all(|s| is_supported_report_section(s))
-                && !content_utf8.is_some_and(|txt| txt.contains("<p>status=partial</p>"))
+                && content_utf8.is_some_and(|txt| !txt.contains("<p>status=partial</p>"))
         }
     }
 }

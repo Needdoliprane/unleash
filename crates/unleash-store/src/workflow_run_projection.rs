@@ -289,7 +289,13 @@ fn load_step_projection(
     let mut statement = conn.prepare(
         "SELECT step_id,definition_node_id,iteration_id,iteration_vector,step_attempt,state,revision
          FROM step_instances WHERE run_id=?1
-         ORDER BY definition_node_id,iteration_vector,step_attempt,step_id LIMIT ?2",
+         ORDER BY definition_node_id,
+           COALESCE((
+             SELECT group_concat(printf('%010lld',j.value), '' ORDER BY j.key)
+             FROM json_each(CASE WHEN json_valid(step_instances.iteration_vector)
+                 THEN step_instances.iteration_vector ELSE '[]' END) j
+           ), ''),
+           step_attempt,step_id LIMIT ?2",
     )?;
     let mut rows = statement.query(params![
         run.to_string(),
