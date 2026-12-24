@@ -275,12 +275,16 @@
     white-space: nowrap;
   }
   .shell-icon-button {
-    width: 30px;
-    height: 38px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
   }
   .shell-context,
   .shell-tools {
     gap: 2px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .connection-popover summary {
     display: grid;
@@ -530,6 +534,25 @@
   clip-path: none;
   overflow: visible;
   font-size: 1rem;
+}
+@media (max-width: 480px) {
+  .app-shell[data-compact-nav="true"] .project-topbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 6px;
+  }
+  .app-shell[data-compact-nav="true"] .project-topbar .shell-tools {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    max-inline-size: 100%;
+  }
+  .app-shell[data-compact-nav="true"]
+    .project-topbar
+    .badge[data-testid="data-workspace-scope-badge"] {
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] > .project-topbar {
   position: relative;

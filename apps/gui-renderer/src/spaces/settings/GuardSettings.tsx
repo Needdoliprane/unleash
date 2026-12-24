@@ -177,7 +177,8 @@ function decodePolicySummary(value: unknown): PolicySummaryView {
 }
 
 export function GuardSettings({ transport }: { transport: TransportAdapter }) {
-  const { dataWorkspaceScope } = useRuntimeContext();
+  const { dataWorkspaceScope, remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const activeWorkspaceLabel = dataWorkspaceScope
     ? formatReadableWorkspaceLabel(dataWorkspaceScope.label, dataWorkspaceScope.slug)
     : null;
@@ -191,6 +192,17 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
     mode: "strict" | "standard";
   } | null>(null);
   const [subjectId, setSubjectId] = useState("");
+  const [subjectKind, setSubjectKind] = useState<
+    | "agent"
+    | "actor"
+    | "provider_account"
+    | "connector_account"
+    | "skill"
+    | "automation"
+    | "client"
+    | "workflow"
+  >("agent");
+  const [suspendReason, setSuspendReason] = useState("Suspension préventive");
   const [examinedApprovalId, setExaminedApprovalId] = useState<string | null>(null);
   const [inspectGuardOpen, setInspectGuardOpen] = useState(false);
   const lastSubmittedApprovalIdRef = useRef<string | null>(null);
@@ -329,12 +341,17 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
     () => approvals.find((a) => a.actionId === examinedApprovalId) ?? null,
     [approvals, examinedApprovalId],
   );
+  const submittingCmd = cmd.state.kind === "submitting";
   const canSubmitPolicy =
+    !readOnlySession &&
+    !submittingCmd &&
     policyRead.state === "ready" &&
     (policyScopeKind === "global"
       ? Boolean(authorityGeneration && isValidUuid(authorityGeneration))
       : Boolean(activeProject && isValidUuid(activeProject)));
   const canSubmitGuardConfig = Boolean(
+    !readOnlySession &&
+    !submittingCmd &&
     policyRead.state === "ready" &&
     authorityGeneration &&
     isValidUuid(authorityGeneration) &&
@@ -518,7 +535,8 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
             <div className="space-actions space-mt-2">
               <Button
                 className="control-button control-button-primary"
-                isDisabled={!approvalReason.trim()}
+                isDisabled={readOnlySession || submittingCmd || !approvalReason.trim()}
+                isPending={submittingCmd}
                 onPress={() => {
                   lastSubmittedApprovalIdRef.current = examinedApproval.actionId;
                   void cmd.submit("ResolveActionApproval", {
@@ -539,7 +557,8 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!approvalReason.trim()}
+                isDisabled={readOnlySession || submittingCmd || !approvalReason.trim()}
+                isPending={submittingCmd}
                 onPress={() => {
                   lastSubmittedApprovalIdRef.current = examinedApproval.actionId;
                   void cmd.submit("ResolveActionApproval", {
@@ -998,43 +1017,88 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
       />
 
       <details className="space-subcard local-disclosure space-mt-3">
-        <summary>Suspension d’un sujet ou d’une action</summary>
-        <SmartField
-          label="Sujet ou action"
-          value={subjectId}
-          options={approvals.map((item) => ({
-            value: item.actionId,
-            label: item.reason,
-            description: formatEnumLabel(item.classification),
-            keywords: [item.actionId],
-          }))}
-          emptyMessage="Aucune action en attente."
-          placeholder="Rechercher une action en attente"
-          onValueChange={setSubjectId}
-        />
-        <details className="local-disclosure">
-          <summary>Saisir une référence de sujet</summary>
+        <summary>Suspension d’un sujet</summary>
+        <div className="space-form-grid">
           <label className="space-field">
-            <span>Identifiant du sujet</span>
+            <span>Type de sujet</span>
+            <select
+              aria-label="Type de sujet à suspendre"
+              className="control-input"
+              value={subjectKind}
+              disabled={readOnlySession || submittingCmd}
+              onChange={(event) => {
+                const v = event.currentTarget.value;
+                if (
+                  v === "agent" ||
+                  v === "actor" ||
+                  v === "provider_account" ||
+                  v === "connector_account" ||
+                  v === "skill" ||
+                  v === "automation" ||
+                  v === "client" ||
+                  v === "workflow"
+                ) {
+                  setSubjectKind(v);
+                }
+              }}
+            >
+              <option value="agent">Agent</option>
+              <option value="actor">Acteur</option>
+              <option value="provider_account">Compte fournisseur IA</option>
+              <option value="connector_account">Compte connecteur</option>
+              <option value="skill">Compétence</option>
+              <option value="automation">Automatisation</option>
+              <option value="client">Client</option>
+              <option value="workflow">Workflow</option>
+            </select>
+          </label>
+          <label className="space-field">
+            <span>Identifiant UUID du sujet</span>
             <input
+              aria-label="Identifiant du sujet"
               className="control-input mono"
               value={subjectId}
+              disabled={readOnlySession || submittingCmd}
+              placeholder="00000000-0000-4000-8000-000000000000"
               onChange={(event) => {
                 setSubjectId(event.currentTarget.value);
               }}
             />
           </label>
-        </details>
+          <label className="space-field">
+            <span>Motif de suspension</span>
+            <input
+              aria-label="Motif de suspension"
+              className="control-input"
+              value={suspendReason}
+              disabled={readOnlySession || submittingCmd}
+              onChange={(event) => {
+                setSuspendReason(event.currentTarget.value);
+              }}
+            />
+          </label>
+        </div>
         <Button
           className="control-button space-mt-2"
-          isDisabled={!isValidUuid(subjectId)}
+          isPending={submittingCmd}
+          isDisabled={
+            readOnlySession || submittingCmd || !isValidUuid(subjectId) || !suspendReason.trim()
+          }
           onPress={() => {
-            if (!isValidUuid(subjectId)) return;
+            if (readOnlySession || submittingCmd || !isValidUuid(subjectId)) return;
+            // AUD-P5-UNLEASH-009 : transmettre `subject_kind` obligatoire + `expectedRevision: 0`
+            // pour une nouvelle suspension (au lieu de 1 codé en dur sans subject_kind).
             void cmd.submit("SuspendSubject", {
               projectId: null,
               aggregateId: subjectId.trim(),
-              expectedRevision: 1,
-              payload: { reason: "Suspension préventive" },
+              expectedRevision: 0,
+              payload: {
+                subject_kind: subjectKind,
+                subject_id: subjectId.trim(),
+                scope_kind: "global",
+                scope_id: "global",
+                reason: suspendReason.trim(),
+              },
             });
           }}
         >

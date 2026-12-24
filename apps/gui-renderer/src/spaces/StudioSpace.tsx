@@ -3,6 +3,7 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -129,6 +130,8 @@ export function StudioSpace({
   transport: TransportAdapter;
   projectId?: string | null;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [search, setSearch] = useState("");
@@ -263,9 +266,9 @@ export function StudioSpace({
                         <div className="space-actions">
                           <Button
                             className="control-button"
-                            isDisabled={busy}
+                            isDisabled={readOnlySession || busy}
                             onPress={() => {
-                              if (!entry.aggregateId) return;
+                              if (readOnlySession || !entry.aggregateId) return;
                               setSelectedVersion(entry.aggregateId);
                               void command.submit("DeprecateSkillVersion", {
                                 projectId: activeProject,
@@ -279,9 +282,9 @@ export function StudioSpace({
                           </Button>
                           <Button
                             className="control-button"
-                            isDisabled={busy}
+                            isDisabled={readOnlySession || busy}
                             onPress={() => {
-                              if (!entry.aggregateId) return;
+                              if (readOnlySession || !entry.aggregateId) return;
                               setSelectedVersion(entry.aggregateId);
                               void command.submit("RevokeSkillVersion", {
                                 projectId: activeProject,
@@ -409,8 +412,9 @@ export function StudioSpace({
             <div className="space-actions">
               <Button
                 className="control-button"
-                isDisabled={busy || !roleName.trim()}
+                isDisabled={readOnlySession || busy || !roleName.trim()}
                 onPress={() => {
+                  if (readOnlySession) return;
                   const trimmedRole = roleName.trim();
                   const matchedSkill = skills.find(
                     (entry) =>

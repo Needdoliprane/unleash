@@ -6,6 +6,7 @@ import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
 import { decodeWorkspaceDiffOutcome } from "../ipc/connectedProjections";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -149,6 +150,8 @@ export function WorkspacesSpace({
   daemonReady?: boolean;
   createRequest?: number;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const context = useContext(ProjectContext);
@@ -303,24 +306,35 @@ export function WorkspacesSpace({
         : demoDiff;
   const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
 
+  // AUD-P5-UNLEASH-020 : séparer le rafraîchissement manuel (`Actualiser les espaces`) de
+  // la confirmation post-commande (`onCommandSuccess`), afin qu'un clic sur « Actualiser »
+  // pendant un `RetireWorktree` qui échoue n'ajoute jamais de faux positif dans `retiredIds`.
   const refresh = useCallback(() => {
-    const retired = retiringIdRef.current;
-    if (retired) {
-      retiringIdRef.current = null;
-      setRetiringId(null);
-      setRetiredIds((prev) => {
-        const next = new Set(prev);
-        next.add(retired);
-        return next;
-      });
-      setSelected(null);
-      if (contextWorktreeId === retired) {
-        context?.setWorkspace?.(null);
-      }
-    }
     setAttempt((number) => number + 1);
-  }, [context, contextWorktreeId]);
-  const command = useSpaceCommand(transport, refresh);
+  }, []);
+  const handleCommandSuccess = useCallback(
+    (operation: string) => {
+      if (operation === "RetireWorktree") {
+        const retired = retiringIdRef.current;
+        if (retired) {
+          retiringIdRef.current = null;
+          setRetiringId(null);
+          setRetiredIds((prev) => {
+            const next = new Set(prev);
+            next.add(retired);
+            return next;
+          });
+          setSelected(null);
+          if (contextWorktreeId === retired) {
+            context?.setWorkspace?.(null);
+          }
+        }
+      }
+      setAttempt((number) => number + 1);
+    },
+    [context, contextWorktreeId],
+  );
+  const command = useSpaceCommand(transport, handleCommandSuccess);
   const aggregateId =
     prepared && activeRepoId === prepared.repo && preferredWorktree?.path === prepared.source
       ? prepared.id
@@ -552,13 +566,14 @@ export function WorkspacesSpace({
                   <Button
                     className="control-button"
                     isDisabled={
+                      readOnlySession ||
                       !managed ||
                       managed.revision === null ||
                       managed.state === "retired" ||
                       command.state.kind === "submitting"
                     }
                     onPress={() => {
-                      if (managed?.revision === null || !managed) return;
+                      if (readOnlySession || managed?.revision === null || !managed) return;
                       retiringIdRef.current = selectedId;
                       setRetiringId(selectedId);
                       void command

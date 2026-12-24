@@ -196,29 +196,44 @@ export function OverviewSpace({
   const [observedQualifiedRefs, setObservedQualifiedRefs] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const hasDirectlyQualifiedModel =
+    profilesData !== null &&
+    profilesData.some(
+      (profile) => profile.qualification === "qualified" || profile.qualification === "ready",
+    );
   const pendingProbeSignature = useMemo(
     () =>
-      scopedProfiles
+      scopedProfiles && !hasDirectlyQualifiedModel
         ? scopedProfiles
             .filter(
               ({ profile }) =>
                 profile.qualification !== "qualified" && profile.qualification !== "ready",
             )
+            .slice(0, 3)
             .map(
               ({ profile, scope }) =>
                 `${scope ?? "user"}:${profile.id}:${String(profile.version)}:${profile.reference}`,
             )
             .join("|")
         : "",
-    [scopedProfiles],
+    [hasDirectlyQualifiedModel, scopedProfiles],
   );
   useEffect(() => {
-    if (!isLoaded || !scopedProfiles || pendingProbeSignature.length === 0) {
+    if (
+      !isLoaded ||
+      !scopedProfiles ||
+      hasDirectlyQualifiedModel ||
+      pendingProbeSignature.length === 0
+    ) {
       return;
     }
-    const pendingEntries = scopedProfiles.filter(
-      ({ profile }) => profile.qualification !== "qualified" && profile.qualification !== "ready",
-    );
+    // AUD-P5-UNLEASH-023 : borner la vérification aux 3 premiers profils non qualifiés
+    // et ne déclencher aucun appel GetProviderProfile dès qu'un profil qualifié est déjà connu.
+    const pendingEntries = scopedProfiles
+      .filter(
+        ({ profile }) => profile.qualification !== "qualified" && profile.qualification !== "ready",
+      )
+      .slice(0, 3);
     let cancelled = false;
     void Promise.allSettled(
       pendingEntries.map(async ({ profile, scope }) => {
@@ -241,7 +256,14 @@ export function OverviewSpace({
     return () => {
       cancelled = true;
     };
-  }, [effectiveAttempt, isLoaded, pendingProbeSignature, scopedProfiles, transport]);
+  }, [
+    effectiveAttempt,
+    hasDirectlyQualifiedModel,
+    isLoaded,
+    pendingProbeSignature,
+    scopedProfiles,
+    transport,
+  ]);
   const effectiveObservedRefs =
     !isLoaded || !scopedProfiles || pendingProbeSignature.length === 0
       ? EMPTY_QUALIFIED_REFS

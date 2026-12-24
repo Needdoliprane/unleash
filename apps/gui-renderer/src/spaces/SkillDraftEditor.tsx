@@ -78,11 +78,10 @@ export function SkillDraftEditor({
     onChange();
   });
   const busy = command.state.kind === "submitting";
+  // AUD-P5-UNLEASH-018 : charger les reçus de découverte y compris en portée globale (`projectId === null`).
   const discoveryReq = useMemo<GuiQueryInput | null>(
     () =>
-      projectId && revision > 0
-        ? { project_id: projectId, payload: { kinds: ["discovery_receipt"] } }
-        : null,
+      revision > 0 ? { project_id: projectId, payload: { kinds: ["discovery_receipt"] } } : null,
     [projectId, revision],
   );
   const discoveries = useIpcRead(transport, "SearchKnowledge", discoveryReq, decodeDiscoveries);
@@ -161,22 +160,22 @@ export function SkillDraftEditor({
               Enregistrez vos modifications avant de vérifier ou de publier.
             </p>
           ) : null}
-          {projectId ? (
-            <SmartField
-              label="Reçu de découverte"
-              options={choices}
-              placeholder="Choisir le reçu lié à cette compétence"
-              clearable
-              value={selectedDiscovery?.value ?? ""}
-              onValueChange={setDiscoveryId}
-              loading={discoveries.state === "loading"}
-              emptyMessage={
-                discoveries.state === "error"
-                  ? "Impossible de charger les reçus de découverte."
-                  : "Aucun reçu de découverte dans le projet."
-              }
-            />
-          ) : null}
+          <SmartField
+            label="Reçu de découverte"
+            options={choices}
+            placeholder="Choisir le reçu lié à cette compétence"
+            clearable
+            value={selectedDiscovery?.value ?? ""}
+            onValueChange={setDiscoveryId}
+            loading={discoveries.state === "loading"}
+            emptyMessage={
+              discoveries.state === "error"
+                ? "Impossible de charger les reçus de découverte."
+                : projectId
+                  ? "Aucun reçu de découverte dans le projet."
+                  : "Aucun reçu de découverte global disponible."
+            }
+          />
           <p className="catalog-caption">
             La publication nécessite une vérification réussie et un reçu de découverte.
           </p>

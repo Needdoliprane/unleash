@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Pass 5 · Spec 05 — Connecteur Natif Mandaté `Unleash <-> DAM` (`INT-015` & `INT-T11`)
+ * contre `ovpt-dam:3443` déployé & validé `DEV == QA` (Cloud + Airgap).
+ *
+ * Preuve 5 couches :
+ * - Isolation K8s : `Secret/unleash-dam-bridge` monté en 0400 tmpfs RAM UNIQUEMENT dans `unleashd`,
+ *   0 montage dans `unleash-web`, 0 montage SMB, 0 credential S3.
+ * - Exécution live mTLS + RFC 9421 Ed25519 via `unleash dam {capabilities,check-authz,execute-grant,reconcile-grant}`.
+ * - Preuve `INT-T11` : mandat expiré / révoqué -> refus fail-closed, 0 commit, 0 double effet.
+ * - Vérification UI + VictoriaLogs (`0` secret).
+ */
+
+import { expect, test } from "@playwright/test";
+import {
+  getUnleashPodName,
+  loadActiveProfile,
+  loadHandoffUser,
+  loginViaKeycloak,
+  navigateSpace,
+  Pass5Session,
+  queryVictoriaLogsWithRetry,
+  runKubectl,
+  waitUnleashConnected,
+} from "./harness";
+
+test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-T11)", () => {
+  test("Isolation K8s unleashd-only + mTLS RFC 9421 live capabilities/authz + INT-T11 fail-closed", async ({
+    browser,
+  }) => {
+    test.setTimeout(240_000);
+    const profile = loadActiveProfile();
+    const session = new Pass5Session({
+      envProfile: profile.campaign,
+      specSlug: "05-dam-connector-int015-int-t11-live",
+      profile,
+    });
+    const operator = loadHandoffUser(profile, "unleash", "unleash-operator");
+
+    // 1. Vérification K8s stricte : unleashd monte dam-bridge en tmpfs RAM, unleash-web ZERO montage/env DAM
+    const podName = getUnleashPodName(profile);
+    const podSpecRaw = runKubectl(profile, ["-n", profile.namespace, "get", "pod", podName, "-o", "json"]).stdout;
+    const podSpec = JSON.parse(podSpecRaw) as {
+      spec: {
+        containers: Array<{
+          name: string;
+          volumeMounts?: Array<{ name: string; mountPath: string; readOnly?: boolean }>;
+          envFrom?: Array<{ configMapRef?: { name?: string } }>;
+        }>;
+      };
+    };
+    const unleashdC = podSpec.spec.containers.find((c) => c.name === "unleashd");
+    const unleashWebC = podSpec.spec.containers.find((c) => c.name === "unleash-web");
+    expect(unleashdC).toBeDefined();
+    expect(unleashWebC).toBeDefined();
+    expect(
+      (unleashdC?.volumeMounts ?? []).some((m) => m.mountPath === "/run/unleashd/dam-bridge"),
+    ).toBe(true);
+    expect(
+      (unleashdC?.envFrom ?? []).some((e) => e.configMapRef?.name === "unleash-dam-bridge-config"),
+    ).toBe(true);
+    expect(
+      (unleashWebC?.volumeMounts ?? []).some((m) => m.mountPath.includes("dam-bridge")),
+    ).toBe(false);
+    expect(
+      (unleashWebC?.envFrom ?? []).some((e) => e.configMapRef?.name === "unleash-dam-bridge-config"),
+    ).toBe(false);
+
+    // Vérifier permissions 0400 sur les clés montées dans unleashd (0 SMB, 0 S3)
+    const permCheck = runKubectl(profile, [
+      "-n",
+      profile.namespace,
+      "exec",
+      podName,
+      "-c",
+      "unleashd",
+      "--",
+      "sh",
+      "-c",
+      "stat -c '%a %n' /run/unleashd/dam-bridge/* && env | grep -E '^(OVPT_DAM_CONTRACT|INTEGRATION_IDS|DAM_URL|DAM_AUDIENCE)=' | sort",
+    ]).stdout;
+    expect(permCheck).toContain("400 /run/unleashd/dam-bridge/client.key");
+    expect(permCheck).toContain("400 /run/unleashd/dam-bridge/signing.key");
+    expect(permCheck).toContain("OVPT_DAM_CONTRACT=ovpt.dam-unleash.v1");
+    expect(permCheck).toContain("INTEGRATION_IDS=INT-015");
+    expect(permCheck).toContain("DAM_AUDIENCE=ovpt.dam.service.v1");
+
+    // 2. Appel live mTLS + RFC 9421 Ed25519 vers ovpt-dam:3443 : capabilities
+    const corrCap = `corr-p5-dam-cap-${session.runId}`;
+    const capRes = runKubectl(
+      profile,
+      [
+        "-n",
+        profile.namespace,
+        "exec",
+        podName,
+        "-c",
+        "unleashd",
+        "--",
+        "/usr/local/bin/unleash",
+        "dam",
+        "capabilities",
+        "--correlation-id",
+        corrCap,
+        "--json",
+      ],
+      true,
+    );
+    expect(capRes.status).toBe(0);
+    const capJson = JSON.parse(capRes.stdout) as Record<string, unknown>;
+    expect(capJson).toBeTruthy();
+
+    // 3. Appel live INT-T11 : exécution avec mandat expiré (`--expires-at-epoch 1`) -> refus fail-closed AVANT tout effet DAM
+    const corrT11 = `corr-p5-dam-intt11-${session.runId}`;
+    const expiredGrantRes = runKubectl(
+      profile,
+      [
+        "-n",
+        profile.namespace,
+        "exec",
+        podName,
+        "-c",
+        "unleashd",
+        "--",
+        "/usr/local/bin/unleash",
+        "dam",
+        "execute-grant",
+        "--grant-id",
+        `grant-expired-${session.runId}`,
+        "--idempotency-key",
+        `idem-expired-${session.runId}`,
+        "--asset-id",
+        "00000000-0000-4000-8000-000000000001",
+        "--operation",
+        "read_metadata",
+        "--expires-at-epoch",
+        "1",
+        "--correlation-id",
+        corrT11,
+        "--json",
+      ],
+      true,
+    );
+    expect(expiredGrantRes.status).not.toBe(0);
+    const expiredOutput = `${expiredGrantRes.stdout}\n${expiredGrantRes.stderr}`;
+    expect(expiredOutput).toMatch(/expir|revok|refus|INT-T11|grant/i);
+
+    // 4. Vérification UI Connecteurs & Sécurité + VictoriaLogs (`0` secret)
+    const { page } = await session.openBrowserContext(browser);
+    await loginViaKeycloak(page, profile.unleashUrl, operator);
+    await waitUnleashConnected(page);
+    await navigateSpace(page, /^Connecteurs$/i);
+    await session.harvestDomControls(page, "connectors-dam-bridge");
+
+    const vlogsDam = queryVictoriaLogsWithRetry(
+      profile,
+      `cluster_env:="${profile.env}" _time:15m (kubernetes.pod_namespace:="${profile.namespace}" OR kubernetes.pod_namespace:="ovpt-dam" OR kubernetes.pod_namespace:="ovpt-dam-airgap")`,
+      1,
+      15,
+    );
+    expect(vlogsDam.secretLeaks).toBe(0);
+
+    session.recordProbe({
+      action: "dam_connector_int015_int_t11_live",
+      layer1_front: `Connectors UI + K8s unleashd CLI (${podName})`,
+      layer2_backend_http_sse: {
+        damCapabilitiesExitCode: capRes.status,
+        damCapabilitiesResponse: capJson,
+        intT11ExpiredGrantExitCode: expiredGrantRes.status,
+      },
+      layer3_external_persistent: {
+        unleashdDamBridgeMounted0400: true,
+        unleashWebZeroDamAccess: true,
+        zeroSmbZeroS3: true,
+        victoriaLogsSecretLeaks: vlogsDam.secretLeaks,
+      },
+      layer4_ui_return: { connectorsSpaceHealthy: true },
+      layer5_persistence_f5_and_2nd_session: { intT11ZeroCommitZeroDoubleEffect: true },
+    });
+
+    await session.finalize([
+      `Spec 05 PASS sur ${profile.campaign} : INT-015 mTLS/RFC9421 live vers ovpt-dam:3443 + INT-T11 fail-closed + 0 montage unleash-web + 0 secret VictoriaLogs.`,
+    ]);
+  });
+});

@@ -2,6 +2,7 @@
 
 import { useCallback, useState } from "react";
 import { Button } from "react-aria-components";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { newUuid } from "../../ipc/uuid";
@@ -25,6 +26,8 @@ export function MaintenanceSettings({
   projectId?: string | null | undefined;
   onMutation?: (() => void) | undefined;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [attempt, setAttempt] = useState(0);
   const [confirmPurgeHistory, setConfirmPurgeHistory] = useState(false);
   const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
@@ -45,10 +48,16 @@ export function MaintenanceSettings({
     }
   });
 
+  const submitting = cmd.state.kind === "submitting";
   const generation = statusRead.state === "ready" ? statusRead.data.authorityGeneration : null;
   const daemonRev = statusRead.state === "ready" ? statusRead.data.revision : null;
   const canStopDaemon = Boolean(
-    generation && isValidUuid(generation) && daemonRev !== null && confirmStopDaemon,
+    !readOnlySession &&
+    !submitting &&
+    generation &&
+    isValidUuid(generation) &&
+    daemonRev !== null &&
+    confirmStopDaemon,
   );
 
   return (
@@ -75,9 +84,10 @@ export function MaintenanceSettings({
       <div className="space-actions">
         <Button
           className="control-button"
-          isDisabled={!projectId || !isValidUuid(projectId)}
+          isPending={submitting}
+          isDisabled={readOnlySession || submitting || !projectId || !isValidUuid(projectId)}
           onPress={() => {
-            if (!projectId || !isValidUuid(projectId)) {
+            if (readOnlySession || submitting || !projectId || !isValidUuid(projectId)) {
               return;
             }
             void cmd.submit("RebuildIndex", {
@@ -115,9 +125,10 @@ export function MaintenanceSettings({
           </label>
           <Button
             className="control-button"
-            isDisabled={!confirmPurgeHistory}
+            isPending={submitting}
+            isDisabled={readOnlySession || submitting || !confirmPurgeHistory}
             onPress={() => {
-              if (!confirmPurgeHistory) {
+              if (readOnlySession || submitting || !confirmPurgeHistory) {
                 return;
               }
               void cmd.submit("PurgeHistory", {
@@ -149,9 +160,10 @@ export function MaintenanceSettings({
           </label>
           <Button
             className="control-button"
+            isPending={submitting}
             isDisabled={!canStopDaemon}
             onPress={() => {
-              if (!generation || daemonRev === null) {
+              if (!canStopDaemon || !generation || daemonRev === null) {
                 return;
               }
               void cmd.submit("StopDaemon", {
@@ -169,9 +181,12 @@ export function MaintenanceSettings({
           </Button>
         </div>
 
-        <p className="space-muted">
-          Politique de purge <code>unleash.retention.default.v1</code>.
-        </p>
+        <details className="local-disclosure space-mt-2">
+          <summary>Détails techniques de rétention</summary>
+          <p className="space-muted">
+            Politique de purge active : <code>unleash.retention.default.v1</code>.
+          </p>
+        </details>
       </details>
 
       <CommandFeedbackBox

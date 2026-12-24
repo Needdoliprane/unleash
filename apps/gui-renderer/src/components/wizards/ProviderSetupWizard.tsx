@@ -190,6 +190,9 @@ export function ProviderSetupWizard({
   const [saving, setSaving] = useState(false);
 
   const profileIdRef = useRef<string>(newUuid());
+  const probingLockRef = useRef(false);
+  const savingLockRef = useRef(false);
+  const savedFinalRef = useRef(false);
   const committedStateRef = useRef<{
     version: number;
     signature: string;
@@ -213,9 +216,17 @@ export function ProviderSetupWizard({
         ? "self_hosted"
         : "cloud";
 
+  const openrouterFreeEnforced =
+    runtime.openrouterFreeOnly === true && preset.providerKind === "openrouter";
+  const isFreeOpenRouterId = (id: string): boolean => {
+    const trimmed = id.trim();
+    return trimmed.endsWith(":free") || trimmed.toLowerCase() === "openrouter/free";
+  };
+
   const comboboxOptions = useMemo<ModelComboboxOption[]>(() => {
     const options: ModelComboboxOption[] = [];
     for (const live of detectedModels) {
+      if (openrouterFreeEnforced && !isFreeOpenRouterId(live.name)) continue;
       options.push({
         id: live.name,
         label: live.name,
@@ -228,6 +239,7 @@ export function ProviderSetupWizard({
       });
     }
     for (const curated of preset.models) {
+      if (openrouterFreeEnforced && !isFreeOpenRouterId(curated.id)) continue;
       if (!options.some((opt) => opt.id === curated.id)) {
         options.push({
           id: curated.id,
@@ -254,7 +266,7 @@ export function ProviderSetupWizard({
       }
     }
     return options;
-  }, [detectedModels, existingProfiles, preset, sovereigntyTier]);
+  }, [detectedModels, existingProfiles, openrouterFreeEnforced, preset, sovereigntyTier]);
 
   if (!isOpen) return null;
 
@@ -482,9 +494,10 @@ export function ProviderSetupWizard({
   }
 
   async function handleTestAndDetect() {
-    if (probeFeedback.kind === "probing") return;
+    if (probingLockRef.current || probeFeedback.kind === "probing") return;
+    probingLockRef.current = true;
     setSaveError(null);
-    setProbeFeedback({ kind: "probing", stage: "Enregistrement du profil de test…" });
+    setProbeFeedback({ kind: "probing", stage: "Préparation de la sonde fournisseur…" });
     try {
       const seedModel = selectedModel.trim() || preset.models[0]?.id || "default";
       const persisted = await persistProfileRevision(seedModel);
@@ -654,11 +667,14 @@ export function ProviderSetupWizard({
       });
     } catch (error) {
       setProbeFeedback({ kind: "error", message: extractErrorDetails(error).message });
+    } finally {
+      probingLockRef.current = false;
     }
   }
 
   async function handleSaveFinal() {
-    if (saving) return;
+    if (savingLockRef.current || saving) return;
+    savingLockRef.current = true;
     setSaving(true);
     setSaveError(null);
     try {
@@ -667,13 +683,41 @@ export function ProviderSetupWizard({
         setSaveError(persisted.error);
         return;
       }
+      savedFinalRef.current = true;
       onSaved();
       onClose();
     } catch (error) {
       setSaveError(extractErrorDetails(error).message);
     } finally {
+      savingLockRef.current = false;
       setSaving(false);
     }
+  }
+
+  function handleDismiss() {
+    // AUD-P5-UNLEASH-017 : si un profil provisoire a été créé pendant « Tester & détecter »
+    // mais que l'utilisateur annule avant « Enregistrer », révoquer le profil temporaire
+    // pour éviter tout profil fantôme orphelin en SQLite.
+    if (committedStateRef.current.version > 0 && !savedFinalRef.current) {
+      const tempId = profileIdRef.current;
+      committedStateRef.current = { version: 0, signature: "" };
+      void transport
+        .submitCommand("RevokeSubject", {
+          project_id: scope,
+          aggregate_id: tempId,
+          command_id: newUuid(),
+          expected_revision: 0,
+          payload: {
+            subject_kind: "provider_profile",
+            subject_id: tempId,
+            scope_kind: scope ? "project" : "global",
+            scope_id: scope ?? "global",
+            reason: "Nettoyage automatique après annulation de l’assistant fournisseur",
+          },
+        })
+        .catch(() => {});
+    }
+    onClose();
   }
 
   return (
@@ -682,7 +726,7 @@ export function ProviderSetupWizard({
       isOpen={isOpen}
       isDismissable
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) handleDismiss();
       }}
     >
       <Modal className="ui-modal-shell ui-modal-lg">
@@ -704,7 +748,7 @@ export function ProviderSetupWizard({
             <Button
               className="shell-icon-button ui-modal-close"
               aria-label="Fermer l’assistant fournisseur"
-              onPress={onClose}
+              onPress={handleDismiss}
             >
               <X size={16} strokeWidth={1.85} aria-hidden="true" />
             </Button>
@@ -932,8 +976,8 @@ export function ProviderSetupWizard({
                     <div>
                       <strong>Tester et détecter les modèles avant d’enregistrer</strong>
                       <p className="space-subtitle">
-                        Interroge en lecture seule la liste des modèles exposés par ce serveur pour
-                        remplir automatiquement le sélecteur.
+                        Crée un brouillon de sonde temporaire (nettoyé automatiquement si vous
+                        annulez) pour interroger la liste des modèles exposés par ce serveur.
                       </p>
                     </div>
                     <Button
@@ -1161,7 +1205,7 @@ export function ProviderSetupWizard({
                 <span>Retour</span>
               </Button>
             ) : (
-              <Button className="control-button" onPress={onClose}>
+              <Button className="control-button" onPress={handleDismiss}>
                 Annuler
               </Button>
             )}

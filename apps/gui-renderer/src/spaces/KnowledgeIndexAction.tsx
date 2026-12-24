@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Button } from "react-aria-components";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { TransportAdapter } from "../ipc/types";
 import { CommandFeedbackBox, useSpaceCommand } from "./shared";
 
@@ -17,6 +18,8 @@ export function KnowledgeIndexAction({
   disabled: boolean;
   onChange: () => void;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const command = useSpaceCommand(transport, onChange);
   const busy = command.state.kind === "submitting";
   const blocked =
@@ -27,8 +30,9 @@ export function KnowledgeIndexAction({
     <div className="knowledge-index-action">
       <Button
         className="control-button control-button-primary"
-        isDisabled={disabled || busy || blocked}
+        isDisabled={readOnlySession || disabled || busy || blocked}
         onPress={() => {
+          if (readOnlySession) return;
           void command.submit("RebuildIndex", {
             projectId,
             payload: {

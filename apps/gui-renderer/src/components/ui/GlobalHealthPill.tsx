@@ -79,8 +79,11 @@ export function GlobalHealthPill({
   const runtime = useRuntimeContext();
   const [open, setOpen] = useState(false);
 
-  const req = enabled && open ? EMPTY_REQ : null;
-  const profilesReq = enabled && open ? PROFILES_REQ : null;
+  // AUD-P5-UNLEASH-012 : exécuter les sondes de santé dès que `enabled` est vrai
+  // (jamais uniquement quand le popover est ouvert), afin que la pastille reflète
+  // immédiatement une panne de garde ou des validations en attente.
+  const req = enabled ? EMPTY_REQ : null;
+  const profilesReq = enabled ? PROFILES_REQ : null;
 
   const healthRead = useIpcRead(transport, "GetHealth", req, decodeHealth, refreshSignal);
   const guardRead = useIpcRead(transport, "ReadGuardHealth", req, decodeGuard, refreshSignal);
@@ -121,14 +124,17 @@ export function GlobalHealthPill({
 
     const pendingApprovals = approvalsRead.state === "ready" ? approvalsRead.data : 0;
     const guardData = guardRead.state === "ready" ? guardRead.data : null;
-    const guardTone: HealthTone =
-      pendingApprovals > 0
+    const guardProbeFailed = guardRead.state === "error";
+    const guardTone: HealthTone = guardProbeFailed
+      ? "error"
+      : pendingApprovals > 0
         ? "warn"
         : guardData && guardData.guardMode !== "broker_only" && guardData.healthStatus !== "healthy"
           ? "error"
           : "ok";
-    const guardLabel =
-      pendingApprovals > 0
+    const guardLabel = guardProbeFailed
+      ? "Santé de la garde indisponible"
+      : pendingApprovals > 0
         ? `${String(pendingApprovals)} ${pendingApprovals > 1 ? "validations en attente" : "validation en attente"}`
         : guardData && guardData.guardMode !== "broker_only"
           ? guardData.healthStatus === "healthy"
@@ -252,9 +258,16 @@ export function GlobalHealthPill({
               </div>
               <Button
                 className="ui-health-jump"
+                isDisabled={
+                  runtime.remoteSession?.read_only === true && summary.totalProfiles === 0
+                }
                 onPress={() => {
                   setOpen(false);
-                  runtime.openProviderWizard();
+                  if (summary.totalProfiles > 0 || runtime.remoteSession?.read_only === true) {
+                    (runtime.openProviderSettings ?? runtime.openProviderWizard)();
+                  } else {
+                    runtime.openProviderWizard();
+                  }
                 }}
               >
                 <span>{summary.totalProfiles > 0 ? "Gérer" : "Ajouter"}</span>

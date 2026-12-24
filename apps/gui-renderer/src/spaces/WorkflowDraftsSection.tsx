@@ -257,6 +257,7 @@ export function WorkflowDraftsSection({
   } | null>(null);
   const handledIntent = useRef<string | null>(null);
   const [stage, setStage] = useState<DraftStage>("goal");
+  const runControlLockRef = useRef(false);
   const [draftId, setDraftId] = useState(() => newUuid());
   const latestDraftIdRef = useRef(draftId);
   latestDraftIdRef.current = draftId;
@@ -553,9 +554,10 @@ export function WorkflowDraftsSection({
 
   const sendRunControlWithRetry = useCallback(
     async (op: "PauseRun" | "ResumeRun" | "CancelRun", targetRun: RunSummaryRow) => {
-      if (!activeProject || runControlBusy) {
+      if (!activeProject || runControlLockRef.current) {
         return;
       }
+      runControlLockRef.current = true;
       setRunControlBusy(true);
       try {
         await executeRunControlWithRetry(transport, {
@@ -576,10 +578,11 @@ export function WorkflowDraftsSection({
           },
         });
       } finally {
+        runControlLockRef.current = false;
         setRunControlBusy(false);
       }
     },
-    [onMutation, activeProject, refresh, runControlBusy, transport],
+    [onMutation, activeProject, refresh, transport],
   );
 
   const validationFailed = validationReport !== null && validationReport.status !== "valid";

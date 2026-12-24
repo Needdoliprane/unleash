@@ -83,6 +83,10 @@ pub struct DataWorkspaceScopeStatus {
 }
 
 /// Capacités locales exposées au renderer dans `/api/v1/auth/status`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Contrat JSON exact de WebCapabilities aligné avec apps/gui-renderer/src/ipc/webBridge.ts"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebCapabilities {
@@ -95,6 +99,9 @@ pub struct WebCapabilities {
     /// ou endpoint confiné Airgap `UNLEASH_C14_RELAY_URL` / `UNLEASH_GUARD_URL` / `return_url` / `public_origin`).
     #[serde(default)]
     pub local_only_enforced: bool,
+    /// `true` lorsque `OPENROUTER_FREE_ONLY=true` interdit tout modèle `OpenRouter` non `:free` (`AUD-P5-UNLEASH-003`).
+    #[serde(default)]
+    pub openrouter_free_only: bool,
 }
 
 /// Réponse JSON canonique de `GET /api/v1/auth/status` et `POST /api/v1/auth/login`.

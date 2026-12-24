@@ -153,6 +153,12 @@ impl FrozenProbeRequest {
         {
             return Err(TransportError::InvalidRequest);
         }
+        crate::transport::enforce_openrouter_free_only(
+            &url,
+            provider,
+            model,
+            crate::transport::is_openrouter_free_only_env(),
+        )?;
         let body_digest = Sha256Digest::from_bytes(&body);
         let request = RemoteProbeRequestBinding {
             dialect,

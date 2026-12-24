@@ -32,10 +32,21 @@ use crate::types::{
 pub mod google_drive;
 pub mod notion;
 pub mod onedrive;
+pub mod ovpt_dam;
 
 pub use google_drive::GoogleDriveConnector;
 pub use notion::NotionConnector;
 pub use onedrive::OneDriveConnector;
+pub use ovpt_dam::{
+    DamActorContext, DamAuditEntry, DamAuditEventKind, DamAuthzCheckResponse, DamAuthzDecision,
+    DamAuthzTuple, DamCapabilitiesResponse, DamExecutionRecord, DamExecutionRecordState,
+    DamGrantExecuteInput, DamGrantExecutionLedger, DamGrantExecutionOutcome, DamGrantOperation,
+    DamGrantProposal, DamMandatedGrant, DamServiceLimits, DamWorkspaceCapabilitiesResponse,
+    OVPT_DAM_AUDIENCE, OVPT_DAM_CONTRACT, OVPT_DAM_DEFAULT_SIGNATURE_TTL_SECS,
+    OVPT_DAM_FORBIDDEN_AUDIENCE_AIFM, OVPT_DAM_INTEGRATION_ID, OVPT_DAM_MAX_AUTHZ_TUPLES,
+    OVPT_DAM_MAX_CLOCK_SKEW_SECS, OVPT_DAM_MAX_RESPONSE_BYTES, OVPT_DAM_MAX_SIGNATURE_WINDOW_SECS,
+    OvptDamConfig, OvptDamConnector, OvptDamEndpointPolicy, verify_no_storage_credentials,
+};
 
 /// Version courante de l'extracteur/normaliseur F013.
 pub(crate) const EXTRACTION_VERSION: &str = "unleash.connector.v1";

@@ -1789,6 +1789,66 @@ impl SessionStore {
             .any(|entry| entry.session_id == session_id && !self.is_expired(entry, now))
     }
 
+    /// Vérifie sans prolonger l'horloge d'inactivité si `session_id` est encore active localement
+    /// ET non révoquée / non expirée dans le registre partagé HA (`AUD-P5-UNLEASH-005`).
+    #[must_use]
+    pub fn is_session_id_active_checked(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let now_unix = self.now_unix();
+        if self.is_locally_revoked(session_id, now_unix) {
+            return false;
+        }
+        let local_match = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .values()
+                .find(|entry| entry.session_id == session_id)
+                .map(|entry| (self.is_expired(entry, now), entry.signed_expiry))
+        };
+        let Some((local_expired, signed_expiry)) = local_match else {
+            return false;
+        };
+        if let Some(exp) = signed_expiry
+            && exp <= now_unix
+        {
+            return false;
+        }
+        if let Some(ref registry) = self.shared_registry {
+            let idle_secs = self.idle_timeout_secs();
+            let mut revoked_or_expired = false;
+            let mut active_in_shared = false;
+            let res = registry.transact(&mut |state| {
+                if state.revocations.contains_key(session_id) {
+                    revoked_or_expired = true;
+                    return false;
+                }
+                if let Some(rec) = state.last_activity.get(session_id) {
+                    if rec.expires_at_unix <= now_unix
+                        || now_unix.saturating_sub(rec.last_activity_unix) >= idle_secs
+                    {
+                        revoked_or_expired = true;
+                    } else {
+                        active_in_shared = true;
+                    }
+                }
+                false
+            });
+            if res.is_err() || revoked_or_expired {
+                return false;
+            }
+            if active_in_shared {
+                return true;
+            }
+        }
+        !local_expired
+    }
+
     /// Collecte les entrées expirées en arbitrant l'inactivité contre le registre partagé lorsqu'il
     /// est actif (`ASTRA-143`), sans jamais révoquer globalement une session encore active sur un
     /// autre réplica. Retourne le nombre d'entrées retirées du cache local.
@@ -2501,5 +2561,23 @@ mod tests {
         let out_local = local_store.revoke_with_propagation(&s_local.cookie_token);
         assert!(out_local.session.is_some());
         assert_eq!(out_local.propagation, RevocationPropagation::LocalOnly);
+    }
+
+    #[test]
+    fn aud_p5_unleash_005_is_session_id_active_checked_detects_expiry_and_peer_revocation() {
+        let local_store = SessionStore::new(Duration::from_millis(20), Duration::from_secs(30));
+        let created = local_store
+            .create_or_rotate(None, String::from("password:sse-ttl"), None)
+            .unwrap()
+            .created;
+        assert!(
+            local_store.is_session_id_active_checked(&created.snapshot.session_id),
+            "fresh session must be active for SSE sweep"
+        );
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            !local_store.is_session_id_active_checked(&created.snapshot.session_id),
+            "AUD-P5-UNLEASH-005: expired session must report inactive so SSE sweep closes it"
+        );
     }
 }

@@ -8,6 +8,7 @@ import { SmartField } from "../components/SmartField";
 import { decodeInvocations, decodeMissionRows, missionTitle } from "../components/hierarchyData";
 import { buildAgentTree, M0_MISSION_SUMMARY } from "../data/m0Fixtures";
 import { decodeAgentTreeNodes } from "../ipc/connectedProjections";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { AgentNode, GuiQueryInput, PoolStatus, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { AgentCreationForm } from "./AgentCreationForm";
@@ -59,6 +60,8 @@ export function AgentsSpace({
   onOpenTerminal?: (terminalId: string) => void;
   onOpenRun?: (runId: string) => void;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const headingId = useId();
   const creationPanel = useRef<HTMLElement>(null);
   const [attempt, setAttempt] = useState(0);
@@ -217,8 +220,10 @@ export function AgentsSpace({
           </h2>
           <Button
             className="control-button control-button-primary"
+            isDisabled={readOnlySession}
             aria-expanded={creationOpened}
             onPress={() => {
+              if (readOnlySession) return;
               setLocalCreation({
                 opened: !creationOpened,
                 mode: creationMode,
@@ -433,9 +438,9 @@ export function AgentsSpace({
                   <Button
                     key={operation}
                     className="control-button"
-                    isDisabled={!projectId || !mission || commandLocked}
+                    isDisabled={readOnlySession || !projectId || !mission || commandLocked}
                     onPress={() => {
-                      if (!projectId || !mission || commandLocked) return;
+                      if (readOnlySession || !projectId || !mission || commandLocked) return;
                       void command.submit(operation, {
                         projectId,
                         aggregateId: mission.id,
@@ -454,9 +459,17 @@ export function AgentsSpace({
                 ))}
                 <Button
                   className="control-button"
-                  isDisabled={!projectId || invocation?.revision == null || commandLocked}
+                  isDisabled={
+                    readOnlySession || !projectId || invocation?.revision == null || commandLocked
+                  }
                   onPress={() => {
-                    if (!projectId || invocation?.revision == null || commandLocked) return;
+                    if (
+                      readOnlySession ||
+                      !projectId ||
+                      invocation?.revision == null ||
+                      commandLocked
+                    )
+                      return;
                     void command.submit("RequestInterruption", {
                       projectId,
                       aggregateId: invocation.id,

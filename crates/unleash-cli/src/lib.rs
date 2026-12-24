@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 pub mod configuration;
 pub mod conversation;
+pub mod dam;
 pub mod dev_seed;
 pub mod persistent_ui;
 pub mod provider;
@@ -147,6 +148,10 @@ pub enum CliError {
     /// Erreur de l'hôte Web distant opt-in (`unleash web serve`, `ADR-27`).
     #[error("Erreur hôte Web : {0}")]
     Web(#[from] unleash_web::WebError),
+
+    /// Erreur du connecteur natif mandaté (`unleash dam`, `INT-015` / `INT-T11`).
+    #[error("Erreur connecteur DAM : {0}")]
+    Connector(#[from] unleash_connectors::ConnectorError),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
@@ -276,6 +281,12 @@ pub enum Commands {
         /// Action hôte Web (`serve`).
         #[command(subcommand)]
         action: web::WebCommand,
+    },
+    /// Connecteur natif mandaté `Unleash <-> OVPT DAM` (`INT-015` / `INT-T11`).
+    Dam {
+        /// Action sur le service bridge DAM (`:3443`).
+        #[command(subcommand)]
+        action: dam::DamCommand,
     },
     /// Point d'entrée OCI interne : bascule vers `worker persistent-ui` si `UNLEASH_MODE=persistent_confined_ui`.
     #[command(hide = true)]
@@ -480,6 +491,9 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Web { action } => {
             return web::run_web_command(action, cli.socket.as_deref(), timeout).await;
         }
+        Commands::Dam { action } => {
+            return dam::run_dam_command(action).await;
+        }
         Commands::AutoEntrypoint => {
             if persistent_ui::is_persistent_confined_ui_env_enabled() {
                 return Box::pin(persistent_ui::run_persistent_ui(
@@ -646,6 +660,7 @@ async fn dispatch_connected_command(
         | Commands::Update { .. }
         | Commands::Worker { .. }
         | Commands::Web { .. }
+        | Commands::Dam { .. }
         | Commands::AutoEntrypoint => Err(CliError::InvalidArgument(String::from(
             "sous-commande hors ligne inattendue",
         ))),
@@ -1304,6 +1319,63 @@ mod tests {
                 ascii: true,
                 mouse: true,
                 linear: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_dam_connector_commands() {
+        let dam_caps = Cli::try_parse_from([
+            "unleash",
+            "--json",
+            "dam",
+            "capabilities",
+            "--bridge-dir",
+            "/run/unleashd/dam-bridge",
+        ])
+        .expect("parse dam capabilities");
+        assert!(matches!(
+            dam_caps.command,
+            Commands::Dam {
+                action: dam::DamCommand::Capabilities(_),
+            }
+        ));
+
+        let dam_exec = Cli::try_parse_from([
+            "unleash",
+            "--json",
+            "dam",
+            "execute-grant",
+            "--ledger-file",
+            "/tmp/dam-ledger.json",
+            "--workspace-id",
+            "00000000-0000-4000-8000-000000000010",
+            "--grant-id",
+            "00000000-0000-4000-8000-000000000011",
+            "--run-id",
+            "run-cli-test-1",
+            "--tenant-id",
+            "00000000-0000-4000-8000-000000000013",
+            "--actor-iss",
+            "https://sso.dev.k8s.home.arpa/realms/unleash",
+            "--actor-sub",
+            "unleash-operator",
+            "--asset-id",
+            "00000000-0000-4000-8000-000000000012",
+            "--version-id",
+            "00000000-0000-4000-8000-000000000014",
+            "--operation",
+            "propose-metadata",
+            "--parameters-hash",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "--idempotency-key",
+            "idem-cli-test-1",
+        ])
+        .expect("parse dam execute-grant");
+        assert!(matches!(
+            dam_exec.command,
+            Commands::Dam {
+                action: dam::DamCommand::ExecuteGrant(_),
             }
         ));
     }

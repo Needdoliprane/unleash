@@ -217,6 +217,12 @@ impl FrozenRemoteConversationRequest {
         {
             return Err(TransportError::InvalidRequest);
         }
+        crate::transport::enforce_openrouter_free_only(
+            &endpoint,
+            provider,
+            model,
+            crate::transport::is_openrouter_free_only_env(),
+        )?;
         let body = match dialect {
             ConversationDialect::OpenaiResponses => {
                 json!({"model":model,"input":history.messages,"stream":true,"store":false,"max_output_tokens":limits.output_tokens})

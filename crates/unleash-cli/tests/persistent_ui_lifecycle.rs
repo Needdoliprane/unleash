@@ -123,6 +123,10 @@ fn base_persistent_ui_cmd(
         .env("TMPDIR", std::env::temp_dir())
         .env("UNLEASH_MODE", "persistent_confined_ui")
         .env("UNLEASH_WEB_BASE_PATH", base_path)
+        .env(
+            "UNLEASH_WEB_PUBLIC_ORIGIN",
+            "https://ai-guard.qa.k8s.home.arpa",
+        )
         .env("UNLEASH_WEB_LISTEN_HOST", "127.0.0.1")
         .env("UNLEASH_WEB_PORT", port.to_string())
         .env("UNLEASH_STATE_DIR", &state_dir)
@@ -290,6 +294,32 @@ async fn t_m42_persistent_ui_zero_secret_guard_required_and_start_pause_resume_l
         .and_then(Value::as_str)
         .expect("csrf1")
         .to_owned();
+
+    // AUD-P5-UNLEASH-008 : toute origine HTTPS tierce arbitraire doit être rejetée 403.
+    let evil_origin_resp = signed_client_req(
+        http.post(format!(
+            "http://127.0.0.1:{port1}{base_path}/api/v1/query/ReadPolicySummary"
+        ))
+        .header("Origin", "https://evil-cross-site.example")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Unleash-CSRF", &csrf1)
+        .header("Content-Type", "application/json")
+        .body(json!({ "project_id": null, "payload": {} }).to_string()),
+        &hmac_key,
+        tenant_id,
+        "alice-ent-a",
+        "Alice Martin",
+        workspace_id,
+        1,
+    )
+    .send()
+    .await
+    .expect("evil origin check");
+    assert_eq!(
+        evil_origin_resp.status().as_u16(),
+        403,
+        "AUD-P5-UNLEASH-008: arbitrary Origin https://evil-cross-site.example MUST return 403"
+    );
 
     // Vérifie que GuardPort est bien configuré en `guard_required` + `approval_v1`.
     let policy_val = recv_json(

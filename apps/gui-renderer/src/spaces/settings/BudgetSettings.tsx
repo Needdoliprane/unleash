@@ -7,6 +7,7 @@ import { CapacityGaugeChart } from "../../components/charts/CapacityGaugeChart";
 import { ModelCostComparisonChart } from "../../components/charts/ModelCostComparisonChart";
 import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
 import { profilePage } from "../../ipc/providerProfileViews";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { usdToMicros } from "../../ipc/usdAmount";
@@ -28,6 +29,8 @@ export function BudgetSettings({
   transport: TransportAdapter;
   projectId?: string | null;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [attempt, setAttempt] = useState(0);
   const [poolText, setPoolText] = useState<string | null>(null);
   const [budgetText, setBudgetText] = useState("");
@@ -133,10 +136,21 @@ export function BudgetSettings({
                   </label>
                   <Button
                     className="control-button control-button-primary"
-                    isDisabled={!authorityReady || !canSaveLimit}
+                    isDisabled={
+                      readOnlySession ||
+                      command.state.kind === "submitting" ||
+                      !authorityReady ||
+                      !canSaveLimit
+                    }
                     isPending={command.state.kind === "submitting"}
                     onPress={() => {
-                      if (!authorityReady || !canSaveLimit) return;
+                      if (
+                        readOnlySession ||
+                        command.state.kind === "submitting" ||
+                        !authorityReady ||
+                        !canSaveLimit
+                      )
+                        return;
                       void command.submit("SetSettings", {
                         aggregateId: generation,
                         expectedRevision: loaded.revision,
@@ -212,10 +226,23 @@ export function BudgetSettings({
               </label>
               <Button
                 className="control-button control-button-primary"
-                isDisabled={!authorityReady || !settings || budgetMicros === null}
+                isDisabled={
+                  readOnlySession ||
+                  command.state.kind === "submitting" ||
+                  !authorityReady ||
+                  !settings ||
+                  budgetMicros === null
+                }
                 isPending={command.state.kind === "submitting"}
                 onPress={() => {
-                  if (!authorityReady || !settings || budgetMicros === null) return;
+                  if (
+                    readOnlySession ||
+                    command.state.kind === "submitting" ||
+                    !authorityReady ||
+                    !settings ||
+                    budgetMicros === null
+                  )
+                    return;
                   void command.submit("SetSettings", {
                     aggregateId: generation,
                     expectedRevision: settings.revision,

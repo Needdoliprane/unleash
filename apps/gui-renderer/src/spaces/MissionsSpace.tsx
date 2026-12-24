@@ -6,6 +6,7 @@ import { Button } from "react-aria-components";
 import { HierarchyPanel } from "../components/HierarchyPanel";
 import { SmartField } from "../components/SmartField";
 import { decodeMissionRows, missionTitle } from "../components/hierarchyData";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { AgentNode, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { MissionExchanges } from "./MissionExchanges";
@@ -177,7 +178,10 @@ export function MissionsSpace({
   const confirmedRevision = Boolean(
     mission && confirmed?.id === mission.id && confirmed.revision === mission.revision,
   );
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const canDecide = Boolean(
+    !readOnlySession &&
     daemonReady &&
     projectId &&
     mission &&

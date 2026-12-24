@@ -5,6 +5,7 @@ import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-compone
 import { Check, ChevronRight, Clock, Copy, FileCode2, X } from "lucide-react";
 import { HumanTime } from "./HumanTime";
 import { looksLikeMachineId } from "./humanIdentity";
+import { useToast } from "./ToastProvider";
 
 export type StructuredBadge = {
   readonly label: string;
@@ -279,6 +280,7 @@ export function StructuredDataView({
         ? JSON.stringify(data, null, 2)
         : null;
 
+  const { notify } = useToast();
   const copyRaw = useCallback(() => {
     const textToCopy =
       rawText ??
@@ -287,21 +289,31 @@ export function StructuredDataView({
         .map((f) => `${f.label}: ${String(f.value)}`)
         .join("\n");
     if (!textToCopy) return;
+    const notifyFailure = () => {
+      notify({
+        title: "Copie indisponible",
+        description: "Le presse-papiers requiert une connexion sécurisée (HTTPS ou localhost).",
+        tone: "attention",
+      });
+    };
     try {
-      void navigator.clipboard.writeText(textToCopy).then(
-        () => {
-          setCopied(true);
-          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-          timerRef.current = window.setTimeout(() => {
-            setCopied(false);
-          }, 1600);
-        },
-        () => {},
-      );
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard?.writeText) {
+        notifyFailure();
+        return;
+      }
+      void clipboard.writeText(textToCopy).then(() => {
+        setCopied(true);
+        notify({ title: "Détails copiés", tone: "success", durationMs: 2200 });
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          setCopied(false);
+        }, 1600);
+      }, notifyFailure);
     } catch {
-      // Clipboard unavailable in restricted context
+      notifyFailure();
     }
-  }, [rawText, resolvedFields]);
+  }, [notify, rawText, resolvedFields]);
 
   return (
     <div className={compact ? "ui-struct-card ui-struct-card-compact" : "ui-struct-card"}>

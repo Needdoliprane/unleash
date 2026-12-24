@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Button, Dialog, Modal, ModalOverlay } from "react-aria-components";
 import {
   ArrowRight,
@@ -80,20 +80,104 @@ export function CommandPalette({
     [paletteQuery],
   );
 
-  const [quickMatches, setQuickMatches] = useState<HTMLButtonElement[]>([]);
-  const groupStart = visibleDestinations.length;
-  const quickStart = groupStart + filteredPaletteGroups.length;
-  const resultCount = quickStart + quickMatches.length;
-  const clampedIndex = resultCount > 0 ? Math.min(selectedIndex, resultCount - 1) : 0;
+  const quickActions = useMemo(() => {
+    const items: Array<{
+      id: string;
+      label: string;
+      testId?: string;
+      icon: "cpu" | "plus" | "sparkles" | "diff" | "shield";
+      run: () => void;
+    }> = [];
+    if (!readOnly) {
+      items.push({
+        id: "switch-model",
+        label: "Changer de modèle…",
+        testId: "command-palette-model-switch",
+        icon: "cpu",
+        run: () => {
+          if (onSwitchModel) {
+            onSwitchModel();
+          } else {
+            selectSpace("chat");
+          }
+          closePalette();
+        },
+      });
+    }
+    if (!readOnly && onAddProvider) {
+      items.push({
+        id: "add-provider",
+        label: "Ajouter un fournisseur IA",
+        icon: "plus",
+        run: () => {
+          onAddProvider();
+          closePalette();
+        },
+      });
+    }
+    if (!readOnly && onCreateWorkflow) {
+      items.push({
+        id: "create-workflow",
+        label: "Nouveau workflow guidé",
+        icon: "sparkles",
+        run: () => {
+          onCreateWorkflow();
+          closePalette();
+        },
+      });
+    }
+    if (onOpenDiffTerminal) {
+      items.push({
+        id: "open-diff-terminal",
+        label: "Ouvrir Diff & Terminal",
+        icon: "diff",
+        run: () => {
+          onOpenDiffTerminal();
+          closePalette();
+        },
+      });
+    }
+    if (onOpenSecurityGuard) {
+      items.push({
+        id: "open-security-guard",
+        label: "Sécurité & approbations",
+        icon: "shield",
+        run: () => {
+          onOpenSecurityGuard();
+          closePalette();
+        },
+      });
+    }
+    return items;
+  }, [
+    closePalette,
+    onAddProvider,
+    onCreateWorkflow,
+    onOpenDiffTerminal,
+    onOpenSecurityGuard,
+    onSwitchModel,
+    readOnly,
+    selectSpace,
+  ]);
 
-  useEffect(() => {
-    const current = quickMatches[clampedIndex - quickStart];
-    if (!current) return;
-    current.classList.add("ui-palette-dest-active");
-    return () => {
-      current.classList.remove("ui-palette-dest-active");
-    };
-  }, [quickMatches, clampedIndex, quickStart]);
+  // AUD-P5-UNLEASH-026 : les actions rapides sont déclaratives et incluses en tête de navigation
+  // clavier même lorsque la recherche est vide (plus aucune mutation DOM impérative).
+  const visibleQuickActions = useMemo(() => {
+    const normalize = (value: string) =>
+      value
+        .normalize("NFD")
+        .replace(/\p{Diacritic}/gu, "")
+        .trim()
+        .toLowerCase();
+    const query = normalize(paletteQuery);
+    if (!query) return quickActions;
+    return quickActions.filter((action) => normalize(action.label).includes(query));
+  }, [paletteQuery, quickActions]);
+
+  const destStart = visibleQuickActions.length;
+  const groupStart = destStart + visibleDestinations.length;
+  const resultCount = groupStart + filteredPaletteGroups.length;
+  const clampedIndex = resultCount > 0 ? Math.min(selectedIndex, resultCount - 1) : 0;
 
   function openGroup(group: (typeof filteredPaletteGroups)[number]) {
     selectSpace(group.spaceId);
@@ -147,39 +231,21 @@ export function CommandPalette({
                   } else if (event.key === "Enter") {
                     event.preventDefault();
                     if (event.repeat) return;
-                    const destination = visibleDestinations[clampedIndex];
+                    const quickAction = visibleQuickActions[clampedIndex];
+                    const destination = visibleDestinations[clampedIndex - destStart];
                     const group = filteredPaletteGroups[clampedIndex - groupStart];
-                    const quick = quickMatches[clampedIndex - quickStart];
-                    if (destination) {
+                    if (quickAction) {
+                      quickAction.run();
+                    } else if (destination) {
                       selectSpace(destination);
                       closePalette();
                     } else if (group) {
                       openGroup(group);
-                    } else if (quick?.isConnected && !quick.disabled) {
-                      quick.click();
                     }
                   }
                 }}
                 onChange={(e) => {
-                  const field = e.currentTarget;
-                  const normalize = (value: string) =>
-                    value
-                      .normalize("NFD")
-                      .replace(/\p{Diacritic}/gu, "")
-                      .trim()
-                      .toLowerCase();
-                  const query = normalize(field.value);
-                  const actions = field
-                    .closest(".palette-dialog")
-                    ?.querySelectorAll<HTMLButtonElement>(".quick-actions button:not(:disabled)");
-                  setQuickMatches(
-                    query
-                      ? Array.from(actions ?? []).filter((button) =>
-                          normalize(button.textContent).includes(query),
-                        )
-                      : [],
-                  );
-                  setPaletteQuery(field.value);
+                  setPaletteQuery(e.currentTarget.value);
                   setSelectedIndex(0);
                 }}
               />
@@ -191,76 +257,38 @@ export function CommandPalette({
 
             <div className="ui-palette-body">
               <h2 className="sr-only">Palette de commandes et espaces</h2>
-              <div className="palette-section">
-                <h3 className="ui-palette-section-title">Actions rapides</h3>
-                <div className="space-shortcuts quick-actions">
-                  {!readOnly ? (
-                    <Button
-                      className="control-button ui-palette-dest"
-                      data-testid="command-palette-model-switch"
-                      onPress={() => {
-                        if (onSwitchModel) {
-                          onSwitchModel();
-                        } else {
-                          selectSpace("chat");
+              {visibleQuickActions.length > 0 ? (
+                <div className="palette-section">
+                  <h3 className="ui-palette-section-title">Actions rapides</h3>
+                  <div className="space-shortcuts quick-actions">
+                    {visibleQuickActions.map((action, idx) => (
+                      <Button
+                        key={action.id}
+                        className={
+                          idx === clampedIndex
+                            ? "control-button ui-palette-dest ui-palette-dest-active"
+                            : "control-button ui-palette-dest"
                         }
-                        closePalette();
-                      }}
-                    >
-                      <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
-                      <span>Changer de modèle…</span>
-                    </Button>
-                  ) : null}
-                  {!readOnly && onAddProvider ? (
-                    <Button
-                      className="control-button ui-palette-dest"
-                      onPress={() => {
-                        onAddProvider();
-                        closePalette();
-                      }}
-                    >
-                      <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
-                      <span>Ajouter un fournisseur IA</span>
-                    </Button>
-                  ) : null}
-                  {!readOnly && onCreateWorkflow ? (
-                    <Button
-                      className="control-button ui-palette-dest"
-                      onPress={() => {
-                        onCreateWorkflow();
-                        closePalette();
-                      }}
-                    >
-                      <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
-                      <span>Nouveau workflow guidé</span>
-                    </Button>
-                  ) : null}
-                  {onOpenDiffTerminal ? (
-                    <Button
-                      className="control-button ui-palette-dest"
-                      onPress={() => {
-                        onOpenDiffTerminal();
-                        closePalette();
-                      }}
-                    >
-                      <GitCompare size={15} strokeWidth={1.85} aria-hidden="true" />
-                      <span>Ouvrir Diff &amp; Terminal</span>
-                    </Button>
-                  ) : null}
-                  {onOpenSecurityGuard ? (
-                    <Button
-                      className="control-button ui-palette-dest"
-                      onPress={() => {
-                        onOpenSecurityGuard();
-                        closePalette();
-                      }}
-                    >
-                      <ShieldCheck size={15} strokeWidth={1.85} aria-hidden="true" />
-                      <span>Sécurité &amp; approbations</span>
-                    </Button>
-                  ) : null}
+                        {...(action.testId ? { "data-testid": action.testId } : {})}
+                        onPress={action.run}
+                      >
+                        {action.icon === "cpu" ? (
+                          <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
+                        ) : action.icon === "plus" ? (
+                          <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
+                        ) : action.icon === "sparkles" ? (
+                          <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
+                        ) : action.icon === "diff" ? (
+                          <GitCompare size={15} strokeWidth={1.85} aria-hidden="true" />
+                        ) : (
+                          <ShieldCheck size={15} strokeWidth={1.85} aria-hidden="true" />
+                        )}
+                        <span>{action.label}</span>
+                      </Button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              ) : null}
               <div className="palette-section">
                 {visibleDestinations.length > 0 && (
                   <h3 className="ui-palette-section-title">Destinations</h3>
@@ -270,7 +298,7 @@ export function CommandPalette({
                     <Button
                       key={id}
                       className={
-                        idx === clampedIndex
+                        idx + destStart === clampedIndex
                           ? "control-button ui-palette-dest ui-palette-dest-active"
                           : "control-button ui-palette-dest"
                       }

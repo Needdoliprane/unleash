@@ -6,6 +6,7 @@ import { SmartField } from "../components/SmartField";
 import { TerminalPanel } from "../components/TerminalPanel";
 import { M0_TERMINAL_INITIAL } from "../data/m0Fixtures";
 import { buildSendTerminalInputCommand } from "../ipc/terminalInput";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TerminalProjection, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import {
@@ -53,6 +54,8 @@ export function TerminalsSpace({
   selectedTerminalId?: string | null;
   selectionRequest?: number;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [manualSelection, setManualSelection] = useState<{
@@ -267,19 +270,27 @@ export function TerminalsSpace({
     selectedProcess?.terminalId &&
     isValidUuid(selectedProcess.processRunUuid),
   );
+  const submitting = cmd.state.kind === "submitting";
   const isProcessActive = selectedProcess ? isActiveProcessState(selectedProcess.state) : false;
   const canAcquireControl =
-    hasTerminalTarget && (isProcessActive || selectedProcess?.state === "suspect");
+    !readOnlySession &&
+    !submitting &&
+    hasTerminalTarget &&
+    (isProcessActive || selectedProcess?.state === "suspect");
   const actionRevision = selectedProcess?.actionRevision ?? null;
   const hasControlLease = Boolean(selectedProcess?.leaseId);
-  const canUseLease = hasTerminalTarget && isProcessActive && hasControlLease;
+  const canUseLease = !readOnlySession && hasTerminalTarget && isProcessActive && hasControlLease;
   const canReconcileProcess = Boolean(
+    !readOnlySession &&
+    !submitting &&
     hasTerminalTarget &&
     selectedRecoveryItem &&
     selectedRecoveryItem.lastDispatchId &&
     isValidUuid(selectedRecoveryItem.lastDispatchId),
   );
   const canResolveOutcome = Boolean(
+    !readOnlySession &&
+    !submitting &&
     selectedRecoveryItem &&
     humanDisposition !== "" &&
     humanOutcomeReason.trim().length > 0 &&
@@ -374,6 +385,7 @@ export function TerminalsSpace({
             <div className="space-actions space-mt-2">
               <Button
                 className="control-button control-button-primary"
+                isPending={submitting}
                 isDisabled={!canAcquireControl}
                 onPress={() => {
                   if (!activeProject || !selectedProcess.terminalId) {
@@ -396,7 +408,8 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!canUseLease}
+                isPending={submitting}
+                isDisabled={!canUseLease || submitting}
                 onPress={() => {
                   if (
                     !canUseLease ||
@@ -423,7 +436,14 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!hasTerminalTarget || !isProcessActive || actionRevision === null}
+                isPending={submitting}
+                isDisabled={
+                  readOnlySession ||
+                  submitting ||
+                  !hasTerminalTarget ||
+                  !isProcessActive ||
+                  actionRevision === null
+                }
                 onPress={() => {
                   if (
                     !isProcessActive ||
@@ -483,9 +503,11 @@ export function TerminalsSpace({
                 </label>
                 <Button
                   className="control-button"
-                  isDisabled={!canUseLease}
+                  isPending={submitting}
+                  isDisabled={!canUseLease || submitting}
                   onPress={() => {
                     if (
+                      submitting ||
                       !canUseLease ||
                       !activeProject ||
                       !selectedProcess.terminalId ||
@@ -751,7 +773,14 @@ export function TerminalsSpace({
           <div className="space-actions space-mt-2">
             <Button
               className="control-button control-button-primary"
-              isDisabled={!selectedRecoveryItem || !reconcileOutcome || !reconcileReason.trim()}
+              isPending={submitting}
+              isDisabled={
+                readOnlySession ||
+                submitting ||
+                !selectedRecoveryItem ||
+                !reconcileOutcome ||
+                !reconcileReason.trim()
+              }
               onPress={() => {
                 if (!selectedRecoveryItem || !reconcileOutcome || !reconcileReason.trim()) {
                   return;
@@ -772,6 +801,7 @@ export function TerminalsSpace({
             </Button>
             <Button
               className="control-button"
+              isPending={submitting}
               isDisabled={!canReconcileProcess}
               onPress={() => {
                 if (
@@ -843,6 +873,7 @@ export function TerminalsSpace({
             </label>
             <Button
               className="control-button"
+              isPending={submitting}
               isDisabled={!canResolveOutcome}
               onPress={() => {
                 if (!selectedRecoveryItem || humanDisposition === "") {

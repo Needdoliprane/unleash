@@ -19,8 +19,10 @@ export type RuntimeContextValue = {
   readonly hasNativeSecretChannel: boolean;
   readonly hasAifmConfigured: boolean;
   readonly localOnlyEnforced: boolean;
+  readonly openrouterFreeOnly?: boolean;
   readonly sseConnected: boolean;
   readonly openProviderWizard: () => void;
+  readonly openProviderSettings?: () => void;
   readonly openWorkflowWizard: () => void;
   readonly openQuickModelSwitch: () => void;
   readonly openSecurityGuard: () => void;
@@ -38,8 +40,10 @@ const DEFAULT_RUNTIME_CONTEXT: RuntimeContextValue = {
   hasNativeSecretChannel: true,
   hasAifmConfigured: false,
   localOnlyEnforced: false,
+  openrouterFreeOnly: false,
   sseConnected: true,
   openProviderWizard: () => {},
+  openProviderSettings: () => {},
   openWorkflowWizard: () => {},
   openQuickModelSwitch: () => {},
   openSecurityGuard: () => {},

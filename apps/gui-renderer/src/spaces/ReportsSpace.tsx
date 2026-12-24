@@ -7,6 +7,7 @@ import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
 import { reportSnapshotToMarkdownAst } from "../ipc/connectedProjections";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -157,6 +158,8 @@ export function ReportsSpace({
   daemonReady?: boolean;
 }) {
   const headingId = useId();
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [attempt, setAttempt] = useState(0);
   const target = useContext(NavigationTargetContext);
   const [selection, setSelection] = useState<{ id: string | null; nonce: number | null }>({
@@ -283,7 +286,7 @@ export function ReportsSpace({
           : null;
   const busy = cmd.state.kind === "submitting";
   const actionsEnabled = Boolean(
-    activeProject && selectedReport && reportsRead.state === "ready" && !busy,
+    !readOnlySession && activeProject && selectedReport && reportsRead.state === "ready" && !busy,
   );
   const canRequestRepair =
     actionsEnabled &&
@@ -303,9 +306,9 @@ export function ReportsSpace({
             </Button>
             <Button
               className="control-button control-button-primary"
-              isDisabled={!activeProject || busy}
+              isDisabled={readOnlySession || !activeProject || busy}
               onPress={() => {
-                if (activeProject)
+                if (!readOnlySession && activeProject)
                   void cmd.submit("CreateReportSnapshot", {
                     projectId: activeProject,
                     payload: { scope: "project" },

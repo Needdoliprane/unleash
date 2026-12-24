@@ -1144,8 +1144,55 @@ async fn build_action_broker_from_parts(
     .with_initial_guard_capabilities(negotiated_caps))
 }
 
+#[derive(Debug, Clone)]
+struct GuardHealthProbeOutcome {
+    health_status: StoreGuardHealthStatus,
+    negotiated_version: Option<String>,
+    capabilities: Vec<String>,
+    last_health_check_ms: Option<TimestampMs>,
+}
+
+type InFlightGuardHealthMap = std::collections::HashMap<
+    String,
+    tokio::sync::watch::Receiver<Option<GuardHealthProbeOutcome>>,
+>;
+
+fn in_flight_guard_health() -> &'static std::sync::Mutex<InFlightGuardHealthMap> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<InFlightGuardHealthMap>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct InFlightGuardSlotCleanup {
+    key: String,
+    tx: Option<tokio::sync::watch::Sender<Option<GuardHealthProbeOutcome>>>,
+}
+
+impl InFlightGuardSlotCleanup {
+    fn complete(mut self, outcome: GuardHealthProbeOutcome) {
+        if let Ok(mut map) = in_flight_guard_health().lock() {
+            map.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for InFlightGuardSlotCleanup {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut map) = in_flight_guard_health().lock() {
+                map.remove(&self.key);
+            }
+            let _ = tx.send(None);
+        }
+    }
+}
+
 /// Probes live AI-Guard health and capability negotiation for `ReadGuardHealth` and `ReadPolicySummary`
 /// when `guard.guard_mode != BrokerOnly`, never exposing endpoints or secrets and never fabricating health.
+/// Concurrent callers for the same endpoint coalesce via single-flight deduplication (`AUD-P5-UNLEASH-014`).
 pub(crate) async fn inspect_live_guard_health(
     state: &DaemonRuntimeState,
     guard: &mut GuardConfigRecord,
@@ -1161,6 +1208,62 @@ pub(crate) async fn inspect_live_guard_health(
         return;
     }
 
+    let key = format!(
+        "{:?}|{}|{}|{}",
+        guard.guard_mode,
+        guard.guard_mapping_profile,
+        guard.endpoint.as_deref().unwrap_or(""),
+        guard.evaluate_timeout_ms
+    );
+
+    let maybe_existing_rx = {
+        let mut map = in_flight_guard_health()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rx) = map.get(&key) {
+            Some((rx.clone(), None))
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            map.insert(key.clone(), rx);
+            Some((
+                tx.subscribe(),
+                Some(InFlightGuardSlotCleanup { key, tx: Some(tx) }),
+            ))
+        }
+    };
+
+    let Some((mut rx, maybe_leader)) = maybe_existing_rx else {
+        return;
+    };
+
+    let Some(leader) = maybe_leader else {
+        if rx.wait_for(Option::is_some).await.is_ok()
+            && let Some(outcome) = rx.borrow().clone()
+        {
+            guard.health_status = outcome.health_status;
+            guard.negotiated_version = outcome.negotiated_version;
+            guard.capabilities = outcome.capabilities;
+            guard.last_health_check_ms = outcome.last_health_check_ms;
+            return;
+        }
+        // Leader dropped before publishing: fall back to a bounded direct probe.
+        inspect_live_guard_health_uncached(state, guard).await;
+        return;
+    };
+
+    inspect_live_guard_health_uncached(state, guard).await;
+    leader.complete(GuardHealthProbeOutcome {
+        health_status: guard.health_status,
+        negotiated_version: guard.negotiated_version.clone(),
+        capabilities: guard.capabilities.clone(),
+        last_health_check_ms: guard.last_health_check_ms,
+    });
+}
+
+async fn inspect_live_guard_health_uncached(
+    state: &DaemonRuntimeState,
+    guard: &mut GuardConfigRecord,
+) {
     let Ok(mapping_profile) = parse_mapping_profile(&guard.guard_mapping_profile) else {
         guard.health_status = StoreGuardHealthStatus::Unavailable;
         guard.negotiated_version = None;
@@ -1186,8 +1289,9 @@ pub(crate) async fn inspect_live_guard_health(
         return;
     };
 
+    // Cap read-only health probes to 5s to avoid pinning daemon workers on DoS / hung Guard (`AUD-P5-UNLEASH-014`).
     let probe_timeout =
-        Duration::from_millis(u64::from(guard.evaluate_timeout_ms).clamp(100, 60_000));
+        Duration::from_millis(u64::from(guard.evaluate_timeout_ms).clamp(100, 5_000));
     let Ok(Ok(health_report)) = tokio::time::timeout(probe_timeout, port.check_health()).await
     else {
         guard.health_status = StoreGuardHealthStatus::Unavailable;

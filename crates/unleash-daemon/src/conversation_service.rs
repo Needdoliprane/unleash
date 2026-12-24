@@ -508,6 +508,33 @@ async fn prepare_local_request(
     .map_err(|_| invalid("conversation_local_request_invalid"))
 }
 
+fn enforce_remote_env_policies(
+    payload: &unleash_protocol::SetProviderProfilePayload,
+    endpoint: &str,
+    provider: &str,
+) -> Result<(), StoreError> {
+    if unleash_model_router::transport::is_airgap_local_only_env()
+        && payload.effective_placement_class() == unleash_protocol::PlacementClass::ExternalCloud
+    {
+        return Err(invalid("airgap_external_cloud_forbidden"));
+    }
+    if unleash_model_router::transport::is_openrouter_free_only_env() {
+        let provider_label = if payload.provider_kind() == ProviderKind::Openrouter {
+            "openrouter"
+        } else {
+            provider
+        };
+        unleash_model_router::transport::enforce_openrouter_free_only_str(
+            endpoint,
+            provider_label,
+            payload.model(),
+            true,
+        )
+        .map_err(|_| invalid("openrouter_free_only_model_required"))?;
+    }
+    Ok(())
+}
+
 fn prepare_remote_request(
     payload: &unleash_protocol::SetProviderProfilePayload,
     profile: ProfileRef,
@@ -561,6 +588,7 @@ fn prepare_remote_request(
         ),
     }
     .ok_or_else(|| invalid("conversation_remote_request_invalid"))?;
+    enforce_remote_env_policies(payload, &endpoint, provider)?;
     let mut request = FrozenRemoteConversationRequest::new(
         &endpoint,
         provider,

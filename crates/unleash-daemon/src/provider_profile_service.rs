@@ -195,6 +195,33 @@ fn secret_binding(
     }))
 }
 
+fn enforce_profile_env_policies(payload: &SetProviderProfilePayload) -> Result<(), StoreError> {
+    if unleash_model_router::transport::is_airgap_local_only_env()
+        && payload.effective_placement_class() == PlacementClass::ExternalCloud
+    {
+        return Err(StoreError::Unauthorized(
+            "Mode Airgap / local_only actif : fournisseur Cloud externe interdit (AUD-P5-UNLEASH-001)"
+                .to_owned(),
+        ));
+    }
+    if unleash_model_router::transport::is_openrouter_free_only_env() {
+        let provider_label =
+            if payload.provider_kind() == unleash_protocol::ProviderKind::Openrouter {
+                "openrouter"
+            } else {
+                "other"
+            };
+        unleash_model_router::transport::enforce_openrouter_free_only_str(
+            payload.endpoint(),
+            provider_label,
+            payload.model(),
+            true,
+        )
+        .map_err(|_| invalid())?;
+    }
+    Ok(())
+}
+
 fn configuration(
     store: &UnleashStore,
     command: &CommandEnvelope,
@@ -203,6 +230,7 @@ fn configuration(
         serde_json::from_value(serde_json::Value::Object(command.payload.clone()))
             .map_err(|_| invalid())?;
     let payload = raw.with_normalized_endpoint().map_err(|_| invalid())?;
+    enforce_profile_env_policies(&payload)?;
     let catalog_binding = match payload.pricing() {
         ProviderPricing::Catalog {
             catalog_id,

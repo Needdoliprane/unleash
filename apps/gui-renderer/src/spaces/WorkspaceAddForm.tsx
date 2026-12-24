@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import type { WorkspaceChoice } from "../ipc/projectContext";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { fileLabel } from "./catalogPresentation";
@@ -28,6 +29,8 @@ export function WorkspaceAddForm({
   onSelected: (workspace: WorkspaceChoice) => void;
   onClose: () => void;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [path, setPath] = useState("");
   const [access, setAccess] = useState("read_write");
   const [attempt, setAttempt] = useState(0);
@@ -190,6 +193,7 @@ export function WorkspaceAddForm({
               <Button
                 className="control-button control-button-primary"
                 isDisabled={
+                  readOnlySession ||
                   busy ||
                   blocked ||
                   completed ||
@@ -198,6 +202,7 @@ export function WorkspaceAddForm({
                   project.project_id !== projectId
                 }
                 onPress={() => {
+                  if (readOnlySession) return;
                   void register();
                 }}
               >

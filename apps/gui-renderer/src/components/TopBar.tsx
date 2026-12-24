@@ -86,6 +86,8 @@ type Props = {
   liveStatus: string;
   healthPill?: ReactNode;
   remoteSession?: WebAuthStatus | null;
+  activeDataWorkspace?: string | null;
+  onSelectDataWorkspace?: (slug: string) => void;
   onLogout?: () => void;
   loggingOut?: boolean;
 };
@@ -292,17 +294,49 @@ export function TopBar(props: Props) {
       <div className="shell-tools">
         {remoteSession?.data_workspace_scope &&
         remoteSession.auth_mode !== "persistent_confined_ui" ? (
-          <span
-            className="badge"
-            data-testid="data-workspace-scope-badge"
-            title={formatWorkspaceScopeTooltip(remoteSession.data_workspace_scope)}
-          >
-            <Lock size={12} strokeWidth={2} aria-hidden="true" /> Workspace :{" "}
-            {formatReadableWorkspaceLabel(
-              remoteSession.data_workspace_scope.label,
-              remoteSession.data_workspace_scope.slug,
-            )}
-          </span>
+          remoteSession.data_workspace_scope.authorized_workspaces.length > 1 &&
+          props.onSelectDataWorkspace ? (
+            <label
+              className="badge"
+              data-testid="data-workspace-scope-badge"
+              title={formatWorkspaceScopeTooltip(remoteSession.data_workspace_scope)}
+            >
+              <Lock size={12} strokeWidth={2} aria-hidden="true" />
+              <span>Workspace :</span>
+              <select
+                aria-label="Workspace actif"
+                data-testid="data-workspace-scope-select"
+                className="control-input"
+                value={props.activeDataWorkspace ?? remoteSession.data_workspace_scope.slug}
+                onChange={(event) => {
+                  props.onSelectDataWorkspace?.(event.currentTarget.value);
+                }}
+              >
+                {remoteSession.data_workspace_scope.authorized_workspaces.map((slug) => (
+                  <option key={slug} value={slug}>
+                    {formatReadableWorkspaceLabel(
+                      slug === remoteSession.data_workspace_scope?.slug
+                        ? remoteSession.data_workspace_scope.label
+                        : slug,
+                      slug,
+                    )}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span
+              className="badge"
+              data-testid="data-workspace-scope-badge"
+              title={formatWorkspaceScopeTooltip(remoteSession.data_workspace_scope)}
+            >
+              <Lock size={12} strokeWidth={2} aria-hidden="true" /> Workspace :{" "}
+              {formatReadableWorkspaceLabel(
+                remoteSession.data_workspace_scope.label,
+                remoteSession.data_workspace_scope.slug,
+              )}
+            </span>
+          )
         ) : null}
         {props.healthPill ?? null}
         <button

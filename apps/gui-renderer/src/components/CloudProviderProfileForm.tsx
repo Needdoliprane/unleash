@@ -104,7 +104,12 @@ const PROVIDERS: readonly RemoteProviderPreset[] = [
     defaultPlacement: "external_cloud",
     supportsSelfHosted: false,
     defaultMaxInflight: 4,
-    suggestedModels: ["google/gemini-2.5-pro", "anthropic/claude-sonnet-5", "openai/gpt-6-luna"],
+    suggestedModels: [
+      "openrouter/free",
+      "meta-llama/llama-3.3-70b-instruct:free",
+      "google/gemma-3-27b-it:free",
+      "qwen/qwen3-coder:free",
+    ],
   },
   {
     kind: "vllm",
@@ -448,6 +453,26 @@ export function CloudProviderProfileForm({
       return;
     }
 
+    // AUD-P5-UNLEASH-001 : refus fail-closed côté client en mode Airgap / local_only.
+    if (runtime.localOnlyEnforced && placementClass === "external_cloud") {
+      setSubmission({
+        state: "editing",
+        error:
+          "Mode Airgap / local_only actif : l’enregistrement d’un fournisseur Cloud externe est interdit.",
+      });
+      return;
+    }
+
+    // AUD-P5-UNLEASH-003 : refus fail-closed OpenRouter payant sous OPENROUTER_FREE_ONLY=true.
+    if (openrouterFreeEnforced && model.trim().length > 0 && !isFreeOpenRouterModel(model)) {
+      setSubmission({
+        state: "editing",
+        error:
+          "Politique OPENROUTER_FREE_ONLY active : seuls les modèles OpenRouter `:free` (ou `openrouter/free`) sont autorisés.",
+      });
+      return;
+    }
+
     const useNoneLocalPricing =
       pricingMode === "none_local" && placementClass === "self_hosted_private";
     const inputMicros = useNoneLocalPricing ? null : usdToMicros(inputPrice);
@@ -540,15 +565,35 @@ export function CloudProviderProfileForm({
   }
 
   const runtime = useRuntimeContext();
-  const visibleProviders = runtime.hasAifmConfigured
-    ? PROVIDERS
-    : PROVIDERS.filter((item) => item.kind !== "aifm_relay");
+  const visibleProviders = PROVIDERS.filter((item) => {
+    if (!runtime.hasAifmConfigured && item.kind === "aifm_relay") {
+      return false;
+    }
+    if (runtime.localOnlyEnforced && item.defaultPlacement === "external_cloud") {
+      return false;
+    }
+    return true;
+  });
 
+  const isFreeOpenRouterModel = (id: string): boolean => {
+    const trimmed = id.trim();
+    return trimmed.endsWith(":free") || trimmed.toLowerCase() === "openrouter/free";
+  };
+  const openrouterFreeEnforced =
+    runtime.openrouterFreeOnly === true && provider.kind === "openrouter";
+
+  const baseSuggestedModels = openrouterFreeEnforced
+    ? provider.suggestedModels.filter(isFreeOpenRouterModel)
+    : provider.suggestedModels;
   const mergedModelOptions = [
     ...new Set([
-      ...provider.suggestedModels,
+      ...baseSuggestedModels,
       ...suggestedModels
-        .filter((item) => item.provider === provider.kind)
+        .filter(
+          (item) =>
+            item.provider === provider.kind &&
+            (!openrouterFreeEnforced || isFreeOpenRouterModel(item.model)),
+        )
         .map((item) => item.model),
     ]),
   ].map((name) => ({ value: name, label: name }));

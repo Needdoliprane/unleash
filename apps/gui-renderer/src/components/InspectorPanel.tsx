@@ -35,7 +35,9 @@ export function InspectorPanel({ selectedAgent, selectedEvent }: InspectorPanelP
             <li>
               Statut :{" "}
               {selectedAgent.blockedReason ? (
-                <span className="badge badge-danger">Blocage : {selectedAgent.blockedReason}</span>
+                <span className="badge badge-danger">
+                  Blocage : {formatEnumLabel(selectedAgent.blockedReason)}
+                </span>
               ) : (
                 "Opérationnel"
               )}
@@ -59,12 +61,12 @@ export function InspectorPanel({ selectedAgent, selectedEvent }: InspectorPanelP
         <div className="inspector-block" data-testid="inspector-event">
           <h3 className="inspector-heading">Événement sélectionné</h3>
           <ul className="inspector-list">
-            <li>Type : {selectedEvent.envelope.event_type}</li>
+            <li>Type : {formatEnumLabel(selectedEvent.envelope.event_type)}</li>
             <li>Séquence : {selectedEvent.envelope.sequence}</li>
             <li>
               Horodatage : <HumanTime value={selectedEvent.envelope.occurred_at} />
             </li>
-            <li>Sensibilité : {selectedEvent.envelope.sensitivity}</li>
+            <li>Sensibilité : {formatEnumLabel(selectedEvent.envelope.sensitivity)}</li>
             <li>Détail : {selectedEvent.summary}</li>
           </ul>
           <TechnicalDetails

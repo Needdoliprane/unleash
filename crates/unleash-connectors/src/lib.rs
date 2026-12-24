@@ -39,9 +39,17 @@ pub use policy::{
     evaluate_external_tool_claim, redact_url, validate_remote_id, validate_write_request,
 };
 pub use providers::{
-    BoxFuture, ConnectorConfig, DocumentConnector, GoogleDriveConnector, McpAccountProbeConfig,
-    NotionConnector, OidcIdentityProbeInput, OneDriveConnector, SystemConnectorClock,
-    verify_mcp_account_probe,
+    BoxFuture, ConnectorConfig, DamActorContext, DamAuditEntry, DamAuditEventKind,
+    DamAuthzCheckResponse, DamAuthzDecision, DamAuthzTuple, DamCapabilitiesResponse,
+    DamExecutionRecord, DamExecutionRecordState, DamGrantExecuteInput, DamGrantExecutionLedger,
+    DamGrantExecutionOutcome, DamGrantOperation, DamGrantProposal, DamMandatedGrant,
+    DamServiceLimits, DamWorkspaceCapabilitiesResponse, DocumentConnector, GoogleDriveConnector,
+    McpAccountProbeConfig, NotionConnector, OVPT_DAM_AUDIENCE, OVPT_DAM_CONTRACT,
+    OVPT_DAM_DEFAULT_SIGNATURE_TTL_SECS, OVPT_DAM_FORBIDDEN_AUDIENCE_AIFM, OVPT_DAM_INTEGRATION_ID,
+    OVPT_DAM_MAX_AUTHZ_TUPLES, OVPT_DAM_MAX_CLOCK_SKEW_SECS, OVPT_DAM_MAX_RESPONSE_BYTES,
+    OVPT_DAM_MAX_SIGNATURE_WINDOW_SECS, OidcIdentityProbeInput, OneDriveConnector, OvptDamConfig,
+    OvptDamConnector, OvptDamEndpointPolicy, SystemConnectorClock, verify_mcp_account_probe,
+    verify_no_storage_credentials,
 };
 pub use types::{
     CaptureConsistency, ClientProfile, ConnectorCapability, ConnectorError, ConnectorGrant,
