@@ -306,6 +306,7 @@ export function AgentTreePanel({
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
+                      if (event.target !== event.currentTarget) return;
                       event.preventDefault();
                       onSelectAgent(agent);
                     } else if (event.key === "ArrowRight" && agent.hasChildren && isCollapsed) {
