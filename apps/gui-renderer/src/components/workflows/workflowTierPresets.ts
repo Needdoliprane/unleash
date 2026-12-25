@@ -9,6 +9,7 @@ import {
   readString,
 } from "../../spaces/shared";
 import {
+  canAddWorkflowBranch,
   estimateStaticStepActivations,
   moveWorkflowNode,
   remapWorkflowReferences,
@@ -595,7 +596,9 @@ export function flattenWorkflowSteps(doc: WorkflowDocument | null): FlatWorkflow
         maxAttempts,
         retryPolicy,
         summary,
-        canDuplicate: path !== "/body",
+        canDuplicate:
+          path !== "/body" &&
+          (!/\/branches\/\d+$/u.test(path) || canAddWorkflowBranch(siblingCount)),
         canMoveUp: canMoveSibling(path, siblingIndex, siblingCount, -1),
         canMoveDown: canMoveSibling(path, siblingIndex, siblingCount, 1),
       });
@@ -842,6 +845,7 @@ export function duplicateWorkflowStepAtPath(
   let updatedDoc: WorkflowDocument;
   let insertedPath: string;
   if (Array.isArray(parent)) {
+    if (parentKeys.at(-1) === "branches" && !canAddWorkflowBranch(parent.length)) return null;
     const parentItems: readonly unknown[] = parent;
     const idx = Number(lastKey);
     if (!Number.isSafeInteger(idx) || idx < 0 || idx >= parentItems.length) return null;

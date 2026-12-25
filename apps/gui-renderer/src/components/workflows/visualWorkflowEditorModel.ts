@@ -310,12 +310,20 @@ export function moveWorkflowNode(
   return replaceAt(document, keys.slice(0, -1), updated) as WorkflowDocument;
 }
 
+export function canAddWorkflowBranch(count: number): boolean {
+  return count < 50;
+}
+
 export function removeWorkflowNode(document: WorkflowDocument, path: string): WorkflowDocument {
   const keys = parts(path);
   const parent = at(document, keys.slice(0, -1));
   // Required children and the final child remain editable in place. The daemon validates semantics.
   if (!Array.isArray(parent) || parent.length < 2) return document;
-  if (keys.at(-2) === "branches" && parent.length < 3) return document;
+  if (keys.at(-2) === "branches") {
+    const group = asOptionalRecord(at(document, keys.slice(0, -2)));
+    const threshold = group?.join === "quorum" ? readNumber(group, "required_successes", 1) : 1;
+    if (parent.length <= Math.max(2, threshold)) return document;
+  }
   return replaceAt(
     document,
     keys.slice(0, -1),

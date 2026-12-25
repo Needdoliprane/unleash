@@ -9,6 +9,7 @@ import { WorkflowGraph } from "./WorkflowGraph";
 import { buildWorkflowGraph, parseWorkflowSource, workflowLabel } from "./workflowGraphModel";
 import {
   appendWorkflowNode,
+  canAddWorkflowBranch,
   editWorkflowNode,
   isWorkflowDraftPlaceholder,
   moveWorkflowNode,
@@ -644,6 +645,7 @@ export function VisualWorkflowEditor({
             ) : null}
             {node.kind === "parallel" && Array.isArray(node.branches) ? (
               <Button
+                isDisabled={disabled || !canAddWorkflowBranch(node.branches.length)}
                 className="control-button"
                 onPress={() => {
                   edit({
