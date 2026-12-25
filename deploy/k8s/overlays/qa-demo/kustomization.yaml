@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# Overlay Kustomize additif QA Démo Publique — Stack 1 Cloud (`unleash.cloud.demo.ovpt.ai`, Mandat 173).
+# Hérite intégralement de `../qa` : préserve 100 % le digest immuable `@sha256:`, PSS `restricted`,
+# l'IngressRoute LAN `unleash.qa.k8s.home.arpa` sur `entryPoints: [websecure]` uniquement,
+# et ne modifie ni `ConfigMap/ovtp-identity-config` ni `Secret/ovtp-identity-oidc-secret`.
+# Ajoute `Certificate/unleash-web-demo-tls` (`homelab-ca`, SAN exact) + `IngressRoute/unleash-web-demo`
+# sur `entryPoints: [websecure, demo-websecure]`, et bascule OIDC + CA vers `ovtp-demo-identity-config`
+# / `ovtp-demo-identity-oidc-secret` (`https://sso.demo.ovpt.ai/realms/unleash`).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - ../qa
+  - certificate-demo.yaml
+  - traefik-routing-demo.yaml
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: unleash-web-config
+    behavior: replace
+    files:
+      - unleash-web.toml
+
+patches:
+  - path: patches-qa-demo.yaml

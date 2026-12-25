@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: unleash-web-demo-headers
+  namespace: unleash-airgap
+  labels:
+    app.kubernetes.io/part-of: ovpt-unleash
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/environment: qa-airgap
+    ovtp.io/stack: airgap
+    ovtp.io/demo-public: "true"
+spec:
+  headers:
+    # Copie de `unleash-web-headers` + suppression de `Clear-Site-Data` sur la route démo publique :
+    # empêche `POST /api/v1/auth/logout` de purger le cookie `ovpt_demo_session` (`Domain=.demo.ovpt.ai`)
+    # posé par Caddy `demo-gate` (W3C Clear-Site-Data §4.2.4), tout en conservant la révocation serveur
+    # et `Set-Cookie: __Host-unleash_session=; Max-Age=0`.
+    customRequestHeaders:
+      Forwarded: ""
+      X-Forwarded-User: ""
+      X-Forwarded-Groups: ""
+      X-Forwarded-Email: ""
+    customResponseHeaders:
+      X-Powered-By: ""
+      Clear-Site-Data: ""
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: unleash-web-demo
+  namespace: unleash-airgap
+  labels:
+    app.kubernetes.io/part-of: ovpt-unleash
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/environment: qa-airgap
+    ovtp.io/stack: airgap
+    ovtp.io/demo-public: "true"
+spec:
+  entryPoints:
+    - websecure
+    - demo-websecure
+  routes:
+    - match: Host(`unleash.airgap.demo.ovpt.ai`)
+      kind: Rule
+      middlewares:
+        - name: unleash-web-demo-headers
+      services:
+        - name: unleash-web
+          port: 7432
+          serversTransport: unleash-web-sse
+          responseForwarding:
+            flushInterval: 1ms
+  tls:
+    secretName: unleash-web-demo-tls
