@@ -126,7 +126,11 @@ function ReportList({
                   {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
                 </span>
               </span>
-              <ReportStatus status={item.status} />
+              <ReportStatus
+                status={
+                  selectedReport?.reportId === item.reportId ? selectedReport.status : item.status
+                }
+              />
             </Button>
           </li>
         ))}
@@ -222,10 +226,10 @@ export function ReportsSpace({
     for (const report of resultPage?.items ?? []) byId.set(report.reportId, report);
     return [...byId.values()];
   }, [page, resultPage]);
-  const selectedReport = selectedReportId
+  const listedReport = selectedReportId
     ? (reports.find((report) => report.reportId === selectedReportId) ?? null)
     : (reports[0] ?? null);
-  const reportId = selectedReport?.reportId ?? null;
+  const reportId = listedReport?.reportId ?? null;
 
   const snapshotReq = useMemo<GuiQueryInput | null>(
     () =>
@@ -241,12 +245,14 @@ export function ReportsSpace({
     decodeReportSnapshot,
     attempt,
   );
+  const snapshot =
+    snapshotRead.state === "ready" && snapshotRead.data.id === reportId ? snapshotRead.data : null;
+  const selectedReport =
+    listedReport && snapshot?.status ? { ...listedReport, status: snapshot.status } : listedReport;
   const automationsReq = useMemo<GuiQueryInput | null>(
     () =>
-      daemonReady && activeProject && selectedReport
-        ? { project_id: activeProject, payload: {} }
-        : null,
-    [activeProject, daemonReady, selectedReport],
+      daemonReady && activeProject && reportId ? { project_id: activeProject, payload: {} } : null,
+    [activeProject, daemonReady, reportId],
   );
   const automationsRead = useIpcRead(
     transport,
@@ -286,7 +292,6 @@ export function ReportsSpace({
       ? readOptionalString(repairVersionRead.data, "automation_version_id")
       : null;
   const noPublishedAutomation = automationsRead.state === "ready" && repairTargets.length === 0;
-  const snapshot = snapshotRead.state === "ready" ? snapshotRead.data : null;
   const outcome = snapshot?.sections.find((section) => section.key === "outcome");
   const supportingSections =
     snapshot?.sections.filter((section) => section.key !== "outcome") ?? [];
