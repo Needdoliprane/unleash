@@ -64,7 +64,11 @@ test.describe("Pass 5 · 04 — 12 Espaces, 100 % Contrôles & Remédiations AUD
 
     // AUD-P5-UNLEASH-029 : vérifier dans Connecteurs que le tiroir parité n'expose que PAR-SETTINGS-02
     await navigateSpace(page, /^Connecteurs$/i);
-    await expect(page.getByText(/PAR-SETTINGS-02/i).first()).toBeVisible();
+    const paritySummary = page.locator("details.space-parity-drawer > summary").first();
+    await expect(paritySummary).toBeVisible();
+    await paritySummary.click();
+    await expect(page.getByText("PAR-SETTINGS-02").first()).toBeVisible();
+    await expect(page.getByText("PAR-SETTINGS-01")).toHaveCount(0);
 
     // AUD-P5-UNLEASH-009 : Paramètres > Sécurité & Garde > Suspension d'un sujet (subject_kind + expectedRevision=0)
     await navigateSpace(page, /^Paramètres$/i);

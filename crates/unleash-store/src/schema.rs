@@ -8,9 +8,11 @@ use crate::{CutpointObserver, StoreCutpoint, StoreError};
 /// Version du schéma `SQLite` livré par ce binaire.
 pub const CURRENT_SCHEMA_VERSION: i64 = 39;
 
+const V37_SCHEMA_VERSION: i64 = 37;
 const V38_SCHEMA_VERSION: i64 = 38;
 const APPLICATION_ID: i64 = 0x554e_4c53;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+const V38_DECISION_CHAIN_TURNS_SQL: &str = "CREATE TABLE decision_chain_turns (\n    decision_chain_id TEXT NOT NULL REFERENCES decision_chains(decision_chain_id),\n    invocation_id TEXT NOT NULL,\n    event_sequence INTEGER NOT NULL REFERENCES events(sequence),\n    cumulative_cost_micros TEXT NOT NULL,\n    PRIMARY KEY (decision_chain_id, invocation_id),\n    UNIQUE (decision_chain_id, event_sequence)\n) STRICT;\n\n";
 const V39_SOURCE_EVIDENCE_COLUMN_LINE: &str = "    source_evidence_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_evidence_ids_json)),\n";
 const REPORT_SNAPSHOTS_CREATE_START: &str = "CREATE TABLE report_snapshots (";
 const REPORT_TRIGGERS_START: &str = "CREATE TRIGGER trg_report_snapshots_no_update";
@@ -20,6 +22,7 @@ const ADMISSION_CLOCK_COMMENT: &str = "-- Horloges de la preuve";
 pub(crate) enum SchemaState {
     Empty,
     Current,
+    NeedsUpgradeFromV37,
     NeedsUpgradeFromV38,
 }
 
@@ -27,10 +30,40 @@ pub(crate) fn inspect(conn: &Connection) -> Result<SchemaState, StoreError> {
     inspect_with_policy(conn, true)
 }
 
-fn inspect_with_policy(
-    conn: &Connection,
-    allow_v38_upgrade: bool,
-) -> Result<SchemaState, StoreError> {
+fn verify_upgradeable_version(
+    tx: &Transaction<'_>,
+    application_id: i64,
+    expected_version: i64,
+    expected_sql: &str,
+) -> Result<(), StoreError> {
+    if application_id != APPLICATION_ID {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "identifiant de format absent ou différent",
+        ));
+    }
+    verify_catalogue_against(tx, expected_sql)?;
+    let persisted_version: Option<i64> = tx
+        .query_row(
+            "SELECT schema_version FROM daemon_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if persisted_version != Some(expected_version) {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "version du registre d’autorité absente ou différente",
+        ));
+    }
+    let integrity: String = tx.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(StoreError::StorageCorrupt(format!(
+            "PRAGMA quick_check a retourné : {integrity}"
+        )));
+    }
+    Ok(())
+}
+
+fn inspect_with_policy(conn: &Connection, allow_upgrade: bool) -> Result<SchemaState, StoreError> {
     let tx = conn.unchecked_transaction()?;
     let version = schema_version(&tx)?;
     let application_id = application_id(&tx)?;
@@ -38,31 +71,13 @@ fn inspect_with_policy(
         tx.commit()?;
         return Ok(SchemaState::Empty);
     }
-    if allow_v38_upgrade && version == V38_SCHEMA_VERSION {
-        if application_id != APPLICATION_ID {
-            return Err(StoreError::SqliteSchemaMismatch(
-                "identifiant de format absent ou différent",
-            ));
-        }
-        verify_catalogue_against(&tx, &schema_sql_v38()?)?;
-        let persisted_version: Option<i64> = tx
-            .query_row(
-                "SELECT schema_version FROM daemon_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if persisted_version != Some(V38_SCHEMA_VERSION) {
-            return Err(StoreError::SqliteSchemaMismatch(
-                "version du registre d’autorité absente ou différente",
-            ));
-        }
-        let integrity: String = tx.pragma_query_value(None, "quick_check", |row| row.get(0))?;
-        if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(StoreError::StorageCorrupt(format!(
-                "PRAGMA quick_check a retourné : {integrity}"
-            )));
-        }
+    if allow_upgrade && version == V37_SCHEMA_VERSION {
+        verify_upgradeable_version(&tx, application_id, V37_SCHEMA_VERSION, &schema_sql_v37()?)?;
+        tx.commit()?;
+        return Ok(SchemaState::NeedsUpgradeFromV37);
+    }
+    if allow_upgrade && version == V38_SCHEMA_VERSION {
+        verify_upgradeable_version(&tx, application_id, V38_SCHEMA_VERSION, &schema_sql_v38()?)?;
         tx.commit()?;
         return Ok(SchemaState::NeedsUpgradeFromV38);
     }
@@ -103,8 +118,27 @@ pub(crate) fn require_current(conn: &Connection) -> Result<i64, StoreError> {
     match inspect_with_policy(conn, false)? {
         SchemaState::Empty => Err(unsupported_version(0)),
         SchemaState::Current => Ok(CURRENT_SCHEMA_VERSION),
+        SchemaState::NeedsUpgradeFromV37 => Err(unsupported_version(V37_SCHEMA_VERSION)),
         SchemaState::NeedsUpgradeFromV38 => Err(unsupported_version(V38_SCHEMA_VERSION)),
     }
+}
+
+/// Migre de manière atomique et rétrocompatible un catalogue v37 authentique (`F_m169`) vers v39
+/// (`M213` table `decision_chain_turns` v37→v38 puis `FIAB-1602` v38→v39 dans la même transaction).
+pub(crate) fn upgrade_v37_to_v39(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if schema_version(tx)? != V37_SCHEMA_VERSION || application_id(tx)? != APPLICATION_ID {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "la base v37 a changé après le précontrôle",
+        ));
+    }
+    verify_catalogue_against(tx, &schema_sql_v37()?)?;
+    tx.execute_batch(V38_DECISION_CHAIN_TURNS_SQL)?;
+    tx.execute(
+        "UPDATE daemon_state SET schema_version = ?1 WHERE singleton = 1",
+        [V38_SCHEMA_VERSION],
+    )?;
+    tx.pragma_update(None, "user_version", V38_SCHEMA_VERSION)?;
+    upgrade_v38_to_v39(tx)
 }
 
 /// Migre de manière atomique et rétrocompatible un catalogue v38 authentique vers v39
@@ -217,6 +251,16 @@ pub(crate) const fn unsupported_version(found: i64) -> StoreError {
         found,
         supported_max: CURRENT_SCHEMA_VERSION,
     }
+}
+
+fn schema_sql_v37() -> Result<String, StoreError> {
+    let v38 = schema_sql_v38()?;
+    if !v38.contains(V38_DECISION_CHAIN_TURNS_SQL) {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "définition v38 de decision_chain_turns introuvable dans schema.sql",
+        ));
+    }
+    Ok(v38.replacen(V38_DECISION_CHAIN_TURNS_SQL, "", 1))
 }
 
 fn schema_sql_v38() -> Result<String, StoreError> {

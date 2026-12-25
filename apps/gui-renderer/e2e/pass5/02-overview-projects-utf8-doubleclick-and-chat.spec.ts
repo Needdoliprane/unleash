@@ -88,7 +88,7 @@ test.describe("Pass 5 · 02 — UTF-8, Idempotence Double-Clic, Chat & Guards AP
     // 5. Chat Space : AUD-P5-UNLEASH-027 — Exporter .md désactivé sur conversation vide
     await navigateSpace(page, /^Chat$/i);
     await session.harvestDomControls(page, "chat-empty");
-    const exportBtn = page.getByRole("button", { name: /Exporter \.md/i }).first();
+    const exportBtn = page.getByTestId("chat-export-markdown");
     await expect(exportBtn).toBeVisible();
     await expect(exportBtn).toBeDisabled();
 

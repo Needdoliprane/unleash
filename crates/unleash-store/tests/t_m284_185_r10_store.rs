@@ -616,6 +616,103 @@ fn t_m284_fiab_1602_sealed_report_evidence_frozen_and_v38_migration_backcompat()
 }
 
 #[test]
+fn t_m183_v37_f_m169_atomic_upgrade_to_v39_and_rejects_drifted_v37() -> TestResult {
+    let dir_v37 = local_test_dir("m183-v37-upgrade")?;
+    let cfg_v37 = StoreConfig::new(dir_v37.path());
+    // 1. Créer une base v39 peuplée puis la rétrograder au schéma exact v37 (F_m169).
+    let project_id = ProjectId::from_u128(0x0183_3701);
+    let goal_id = GoalId::from_u128(0x0183_3702);
+    let mission_id = MissionId::from_u128(0x0183_3703);
+    let run_id = RunId::from_u128(0x0183_3704);
+    {
+        let seeded = UnleashStore::open(cfg_v37.clone())?;
+        seed_project_mission_run(
+            &seeded,
+            project_id,
+            goal_id,
+            mission_id,
+            run_id,
+            "principal-v37",
+            "actor-v37",
+        )?;
+        seeded.shutdown()?;
+    }
+    {
+        let schema_v39 = include_str!("../src/schema.sql");
+        let col_line = "    source_evidence_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_evidence_ids_json)),\n";
+        let schema_v38 = schema_v39.replacen(col_line, "", 1);
+        let start_tbl = schema_v38.find("CREATE TABLE report_snapshots (").unwrap();
+        let end_tbl = schema_v38[start_tbl..].find(") STRICT;").unwrap() + ") STRICT;".len();
+        let create_v38_tbl = &schema_v38[start_tbl..start_tbl + end_tbl];
+        let start_trg = schema_v38
+            .find("CREATE TRIGGER trg_report_snapshots_no_update")
+            .unwrap();
+        let end_trg = schema_v38[start_trg..]
+            .find("-- Horloges de la preuve")
+            .unwrap();
+        let tail_triggers = &schema_v38[start_trg..start_trg + end_trg];
+
+        let conn = Connection::open(&cfg_v37.db_path)?;
+        conn.execute_batch(
+            "DROP TRIGGER trg_report_snapshots_no_update;
+             DROP TRIGGER trg_report_snapshots_no_delete;
+             DROP TRIGGER trg_guided_setup_drafts_applied_immutable;
+             DROP TRIGGER trg_guided_setup_drafts_applied_no_delete;
+             DROP TRIGGER trg_guided_setup_validations_no_update;
+             DROP TRIGGER trg_guided_setup_validations_no_delete;
+             DROP TRIGGER trg_guided_setup_applications_no_update;
+             DROP TRIGGER trg_guided_setup_applications_no_delete;
+             DROP TRIGGER trg_workflow_simulations_no_update;
+             DROP TRIGGER trg_workflow_simulations_no_delete;
+             DROP TRIGGER trg_automation_data_revisions_immutable;
+             DROP TRIGGER trg_automation_data_revisions_no_delete;
+             DROP TABLE report_snapshots;
+             DROP TABLE decision_chain_turns;",
+        )?;
+        conn.execute_batch(create_v38_tbl)?;
+        conn.execute_batch(
+            "CREATE INDEX idx_report_snapshots_subject ON report_snapshots(subject_kind, subject_id, created_at_ms DESC);
+             CREATE INDEX idx_report_snapshots_project ON report_snapshots(project_id, created_at_ms DESC);",
+        )?;
+        conn.execute_batch(tail_triggers)?;
+        conn.execute(
+            "UPDATE daemon_state SET schema_version = 37 WHERE singleton = 1",
+            [],
+        )?;
+        conn.pragma_update(None, "user_version", 37_i64)?;
+    }
+
+    // 2. Ouvrir le catalogue v37 avec le binaire v39 : migration atomique v37->v38->v39 sans perte.
+    let upgraded = UnleashStore::open(cfg_v37.clone())?;
+    assert_eq!(upgraded.daemon_state()?.schema_version, 39);
+    let proj = upgraded.get_project(project_id)?;
+    assert_eq!(proj.project_id, project_id);
+    upgraded.shutdown()?;
+
+    // 3. Réouverture à chaud en v39.
+    let reopened = UnleashStore::open(cfg_v37.clone())?;
+    assert_eq!(reopened.daemon_state()?.schema_version, 39);
+    reopened.shutdown()?;
+
+    // 4. Un catalogue v37 dérivé est refusé au précontrôle sans modifier un octet.
+    let dir_drift = local_test_dir("m183-v37-drifted")?;
+    let cfg_drift = StoreConfig::new(dir_drift.path());
+    UnleashStore::open(cfg_drift.clone())?.shutdown()?;
+    {
+        let conn = Connection::open(&cfg_drift.db_path)?;
+        conn.pragma_update(None, "user_version", 37_i64)?;
+        conn.execute_batch("CREATE TABLE drift_v37 (id INTEGER PRIMARY KEY) STRICT;")?;
+    }
+    let preimage = fs::read(&cfg_drift.db_path)?;
+    let err = UnleashStore::open_classified(cfg_drift.clone())
+        .expect_err("un catalogue v37 dérivé doit être refusé");
+    assert_eq!(err.stage, StoreOpenStage::ReadOnlyPreflight);
+    assert!(matches!(err.error, StoreError::SqliteSchemaMismatch(_)));
+    assert_eq!(fs::read(&cfg_drift.db_path)?, preimage);
+    Ok(())
+}
+
+#[test]
 fn t_m284_fiab_1603_clock_regression_on_reopen_keeps_initial_backup_schedule() -> TestResult {
     let dir = local_test_dir("m284-fiab-1603-clock")?;
     let t0_ms: i64 = 1_767_225_600_000;

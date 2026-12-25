@@ -71,32 +71,70 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
       });
       const workDir = mkdtempSync(join(tmpdir(), "unleash-p5-sqlite-"));
       const dataDir = join(workDir, "data");
+      const rdvDir = join(workDir, "rdv");
       const targetBinDir =
         process.env.CARGO_TARGET_DIR || "/Volumes/Home/MacStudioData/Caches/unleash-cargo-target";
       const unleashdBin = join(targetBinDir, "debug", "unleashd");
       const unleashBin = join(targetBinDir, "debug", "unleash");
       const distDir = join(process.cwd(), "dist");
-      const socketPath = join(workDir, "unleashd.sock");
       const launchTokenFile = join(workDir, "launch.token");
       const port = 17845;
 
-      const startDaemon = () =>
-        spawn(unleashdBin, ["--data-dir", dataDir, "--socket", socketPath], {
-          env: {
-            ...process.env,
-            UNLEASH_DATA_DIR: dataDir,
-            OPENROUTER_FREE_ONLY: "true",
+      const startDaemon = async () => {
+        const proc = spawn(
+          unleashdBin,
+          ["--data-root", dataDir, "--rendezvous-dir", rdvDir, "--foreground", "--ready-json"],
+          {
+            env: {
+              ...process.env,
+              OPENROUTER_FREE_ONLY: "true",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
           },
-          stdio: "ignore",
+        );
+        const socketPath = await new Promise<string>((resolve, reject) => {
+          let buf = "";
+          let errBuf = "";
+          const timer = setTimeout(() => {
+            reject(new Error(`unleashd ready-json timeout; stdout=${buf} stderr=${errBuf}`));
+          }, 20_000);
+          proc.stdout.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            for (const line of buf.split("\n")) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("{")) continue;
+              try {
+                const parsed = JSON.parse(trimmed) as { socket_path?: string };
+                if (typeof parsed.socket_path === "string" && parsed.socket_path.length > 0) {
+                  clearTimeout(timer);
+                  resolve(parsed.socket_path);
+                  return;
+                }
+              } catch {
+                // wait for full JSON line
+              }
+            }
+          });
+          proc.stderr.on("data", (chunk: Buffer) => {
+            errBuf += chunk.toString("utf8");
+          });
+          proc.once("exit", (code) => {
+            clearTimeout(timer);
+            reject(new Error(`unleashd exited early code=${String(code)} stderr=${errBuf}`));
+          });
         });
+        return { proc, socketPath };
+      };
 
-      let daemonProc = startDaemon();
+      const initialDaemon = await startDaemon();
+      let daemonProc = initialDaemon.proc;
+      const socketPath = initialDaemon.socketPath;
       const webProc = spawn(
         unleashBin,
         [
           "web",
           "serve",
-          "--bind",
+          "--listen",
           `127.0.0.1:${String(port)}`,
           "--auth-mode",
           "none",
@@ -109,7 +147,7 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
         ],
         {
           env: { ...process.env, OPENROUTER_FREE_ONLY: "true" },
-          stdio: "ignore",
+          stdio: ["ignore", "pipe", "pipe"],
         },
       );
 
@@ -148,18 +186,30 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
         const createBackupBtn = page.getByRole("button", { name: /Créer une sauvegarde/i }).first();
         await expect(createBackupBtn).toBeEnabled();
         await createBackupBtn.click();
+        const backupSummary = page.getByTestId("selected-backup-summary");
+        await expect(backupSummary.locator(".badge-success").first()).toBeVisible({
+          timeout: 25_000,
+        });
         const validateBackupBtn = page.getByRole("button", { name: /Valider la sauvegarde/i }).first();
         await expect(validateBackupBtn).toBeEnabled({ timeout: 25_000 });
         await validateBackupBtn.click();
+        await expect(backupSummary.getByText(/Manifeste validé/i)).toBeVisible({ timeout: 25_000 });
 
         // 3. Crash / Redémarrage réel d'unleashd (CONT-012) -> reprise intégrale SQLite sans perte !
+        session.allowHttpError(/\/api\/v1\/(query|events)/, 503);
+        session.allowConsolePattern(/503|Failed to load resource|Service Unavailable/i);
+        const exitPromise = new Promise<void>((resolve) => {
+          daemonProc.once("exit", () => {
+            resolve();
+          });
+        });
         daemonProc.kill("SIGTERM");
-        await new Promise((res) => setTimeout(res, 1200));
-        daemonProc = startDaemon();
-        await new Promise((res) => setTimeout(res, 2000));
+        await Promise.race([exitPromise, new Promise((res) => setTimeout(res, 5000))]);
+        daemonProc = (await startDaemon()).proc;
 
         await page.reload({ waitUntil: "domcontentloaded" });
         await waitUnleashConnected(page);
+        await navigateSpace(page, /^Vue d'ensemble$/i);
         await expect(page.getByText(localProject).first()).toBeVisible({ timeout: 20_000 });
         await session.harvestDomControls(page, "local-sqlite-post-recovery");
 

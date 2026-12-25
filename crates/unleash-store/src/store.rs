@@ -749,7 +749,9 @@ fn apply_startup_state(
         .map_err(StoreError::from_rusqlite)?;
         (auth, epoch)
     } else {
-        if matches!(schema_state, SchemaState::NeedsUpgradeFromV38) {
+        if matches!(schema_state, SchemaState::NeedsUpgradeFromV37) {
+            schema::upgrade_v37_to_v39(&tx)?;
+        } else if matches!(schema_state, SchemaState::NeedsUpgradeFromV38) {
             schema::upgrade_v38_to_v39(&tx)?;
         }
         let row = read_daemon_state_tx(&tx)?;

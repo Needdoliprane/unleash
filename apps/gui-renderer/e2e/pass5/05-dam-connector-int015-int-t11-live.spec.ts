@@ -86,7 +86,6 @@ test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-
     expect(permCheck).toContain("DAM_AUDIENCE=ovpt.dam.service.v1");
 
     // 2. Appel live mTLS + RFC 9421 Ed25519 vers ovpt-dam:3443 : capabilities
-    const corrCap = `corr-p5-dam-cap-${session.runId}`;
     const capRes = runKubectl(
       profile,
       [
@@ -98,20 +97,21 @@ test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-
         "unleashd",
         "--",
         "/usr/local/bin/unleash",
+        "--json",
         "dam",
         "capabilities",
-        "--correlation-id",
-        corrCap,
-        "--json",
+        "--bridge-dir",
+        "/run/unleashd/dam-bridge",
       ],
       true,
     );
     expect(capRes.status).toBe(0);
     const capJson = JSON.parse(capRes.stdout) as Record<string, unknown>;
-    expect(capJson).toBeTruthy();
+    expect(capJson.status).toBe("ok");
+    expect(capJson.response_signature_verified).toBe(true);
 
-    // 3. Appel live INT-T11 : exécution avec mandat expiré (`--expires-at-epoch 1`) -> refus fail-closed AVANT tout effet DAM
-    const corrT11 = `corr-p5-dam-intt11-${session.runId}`;
+    // 3. Appel live INT-T11 : exécution avec mandat expiré (`--ttl-secs -10`) -> refus fail-closed AVANT tout effet DAM
+    const ledgerTmpPath = `/tmp/p5-dam-ledger-${session.runId}.json`;
     const expiredGrantRes = runKubectl(
       profile,
       [
@@ -123,27 +123,48 @@ test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-
         "unleashd",
         "--",
         "/usr/local/bin/unleash",
+        "--json",
         "dam",
         "execute-grant",
+        "--bridge-dir",
+        "/run/unleashd/dam-bridge",
+        "--ledger-file",
+        ledgerTmpPath,
+        "--workspace-id",
+        "00000000-0000-4000-8000-000000000010",
         "--grant-id",
-        `grant-expired-${session.runId}`,
-        "--idempotency-key",
-        `idem-expired-${session.runId}`,
+        "00000000-0000-4000-8000-000000000011",
+        "--run-id",
+        `run-p5-t11-${session.runId}`,
+        "--tenant-id",
+        "00000000-0000-4000-8000-000000000013",
+        "--actor-iss",
+        `https://sso.${profile.env}.k8s.home.arpa/realms/unleash`,
+        "--actor-sub",
+        "unleash-operator",
         "--asset-id",
-        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000012",
+        "--version-id",
+        "00000000-0000-4000-8000-000000000014",
         "--operation",
-        "read_metadata",
-        "--expires-at-epoch",
-        "1",
-        "--correlation-id",
-        corrT11,
-        "--json",
+        "read-metadata",
+        "--parameters-hash",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "--idempotency-key",
+        `idem-p5-t11-${session.runId}`,
+        "--ttl-secs=-10",
       ],
+      true,
+    );
+    // Nettoyer le ledger temporaire dans /tmp du conteneur unleashd
+    runKubectl(
+      profile,
+      ["-n", profile.namespace, "exec", podName, "-c", "unleashd", "--", "rm", "-f", ledgerTmpPath],
       true,
     );
     expect(expiredGrantRes.status).not.toBe(0);
     const expiredOutput = `${expiredGrantRes.stdout}\n${expiredGrantRes.stderr}`;
-    expect(expiredOutput).toMatch(/expir|revok|refus|INT-T11|grant/i);
+    expect(expiredOutput).toMatch(/expir|revok|refus|INT-T11|grant|mandat/i);
 
     // 4. Vérification UI Connecteurs & Sécurité + VictoriaLogs (`0` secret)
     const { page } = await session.openBrowserContext(browser);

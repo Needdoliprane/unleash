@@ -19,23 +19,42 @@ import {
 } from "./harness";
 
 function buildLinear25StepWorkflow(name: string) {
-  const nodes = Array.from({ length: 25 }, (_, idx) => ({
+  const steps = Array.from({ length: 25 }, (_, idx) => ({
     id: `step_${String(idx + 1).padStart(2, "0")}`,
-    kind: "task",
-    label: `Étape ${String(idx + 1)}`,
-    mode: "replay",
-    model_policy: "forbidden",
-  }));
-  const edges = Array.from({ length: 24 }, (_, idx) => ({
-    from: `step_${String(idx + 1).padStart(2, "0")}`,
-    to: `step_${String(idx + 2).padStart(2, "0")}`,
+    kind: "action",
+    operation: { id: "demo.data.observe", version: 1 },
+    contract_profile: { id: "demo.contract.v1", version: 1 },
+    scope_key: "default",
+    inputs: { label: { source: "literal", value: `Étape ${String(idx + 1)}` } },
+    timeout_seconds: 30,
+    max_attempts: 1,
+    retry_policy: "never",
   }));
   return {
     schema_version: "unleash.workflow.v1.2",
+    workflow_id: `wf.p5.${name.replace(/[^a-z0-9]+/gi, ".").toLowerCase()}`,
+    version: 1,
     name,
+    description: "Workflow déterministe 25 étapes — qualification Pass 5",
     model_policy: "forbidden",
-    nodes,
-    edges,
+    bindings: {},
+    budget: {
+      max_duration_seconds: 300,
+      max_step_activations: 60,
+      max_llm_calls: 0,
+      max_output_tokens: 0,
+      max_cost_microusd: 0,
+      max_agent_executions: 0,
+      max_concurrent_action_executions: 1,
+    },
+    body: {
+      id: "seq_25",
+      kind: "sequence",
+      steps,
+    },
+    completion: {
+      success_when: { op: "exists", path: "/results/step_25" },
+    },
   };
 }
 
@@ -119,31 +138,50 @@ test.describe("Pass 5 · 03 — Workflows 25 Étapes, Torture F5/Back/3 Onglets 
 
         const draftId = crypto.randomUUID();
         const created25 = await postCmd("CreateWorkflowDraft", draftId, 0, {
-          name: doc25.name,
-          workflow_json: doc25,
+          source: { kind: "text", text: JSON.stringify(doc25) },
         });
 
-        // Graphe cyclique A -> B -> A doit être rejeté (soit à la création soit à la validation)
+        // Graphe invalide / cyclique doit être rejeté (soit à la création soit à la validation)
         const cyclicId = crypto.randomUUID();
-        const cyclicCreate = await postCmd("CreateWorkflowDraft", cyclicId, 0, {
+        const cyclicDoc = {
+          schema_version: "unleash.workflow.v1.2",
+          workflow_id: `wf.p5.cyclic.${cyclicName.replace(/[^a-z0-9]+/gi, ".").toLowerCase()}`,
+          version: 1,
           name: cyclicName,
-          workflow_json: {
-            schema_version: "unleash.workflow.v1.2",
-            name: cyclicName,
-            model_policy: "forbidden",
-            nodes: [
-              { id: "a", kind: "task", label: "A", mode: "replay", model_policy: "forbidden" },
-              { id: "b", kind: "task", label: "B", mode: "replay", model_policy: "forbidden" },
-            ],
+          description: "Test négatif graphe cyclique/invalide",
+          model_policy: "forbidden",
+          bindings: {},
+          budget: {
+            max_duration_seconds: 60,
+            max_step_activations: 4,
+            max_llm_calls: 0,
+            max_output_tokens: 0,
+            max_cost_microusd: 0,
+            max_agent_executions: 0,
+            max_concurrent_action_executions: 1,
+          },
+          body: {
+            id: "cyclic_root",
+            kind: "graph_cycle_invalid",
             edges: [
               { from: "a", to: "b" },
               { from: "b", to: "a" },
             ],
           },
+          completion: {
+            success_when: { op: "exists", path: "/results/a" },
+          },
+        };
+        const cyclicCreate = await postCmd("CreateWorkflowDraft", cyclicId, 0, {
+          source: { kind: "text", text: JSON.stringify(cyclicDoc) },
         });
         let cyclicValidateStatus: number | null = null;
         if (cyclicCreate.status === 200) {
-          const val = await postCmd("ValidateWorkflowDraft", cyclicId, 1, {});
+          const val = await postCmd("ValidateWorkflowDraft", crypto.randomUUID(), 0, {
+            draft_id: cyclicId,
+            draft_revision: 1,
+            catalogue_snapshot_ref: null,
+          });
           cyclicValidateStatus = val.status;
         }
 
