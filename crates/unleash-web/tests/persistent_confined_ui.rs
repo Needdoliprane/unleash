@@ -101,6 +101,7 @@ async fn t_m42_persistent_confined_ui_base_path_assets_api_sse_and_fail_closed_a
 
     let cfg = WebConfig {
         listen_addr: "127.0.0.1:0".parse().expect("listen"),
+        public_origin: Some(String::from("https://ai-guard.qa.k8s.home.arpa")),
         base_path: Some(base_path.clone()),
         dist_dir: Some(dist.path().to_path_buf()),
         auth_mode: AuthMode::PersistentConfinedUi,
@@ -401,6 +402,30 @@ async fn t_m42_persistent_confined_ui_base_path_assets_api_sse_and_fail_closed_a
     .expect("ok cmd");
     assert_eq!(ok_cmd.status().as_u16(), 200);
 
+    // AUD-P5-UNLEASH-008 : une origine étrangère HTTPS doit être refusée fail-closed (`403`).
+    let evil_origin_cmd = apply_aiguard_headers(
+        http.post(format!(
+            "http://{}{base_path}/api/v1/command/CreateProject",
+            srv.addr
+        ))
+        .header("Origin", "https://evil.example")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Unleash-CSRF", &csrf)
+        .header("Content-Type", "application/json")
+        .body(cmd_body.to_string()),
+        &hmac_key,
+        tenant_id,
+        "alice-ent-a",
+        "Alice Martin",
+        workspace_id,
+        3,
+        now_ts,
+    )
+    .send()
+    .await
+    .expect("evil origin cmd");
+    assert_eq!(evil_origin_cmd.status().as_u16(), 403);
+
     // Vérifie que le daemon a bien reçu `CreateProject` sous l'identité attestée `aiguard:alice-ent-a`.
     let hellos = daemon.state.lock().expect("lock").received_hellos.clone();
     assert!(
@@ -459,6 +484,7 @@ async fn m55_persistent_confined_ui_rejects_mismatched_or_missing_data_workspace
 
     let cfg = WebConfig {
         listen_addr: "127.0.0.1:0".parse().expect("listen"),
+        public_origin: Some(String::from("https://ai-guard.qa.k8s.home.arpa")),
         base_path: Some(base_path.clone()),
         dist_dir: Some(dist.path().to_path_buf()),
         auth_mode: AuthMode::PersistentConfinedUi,

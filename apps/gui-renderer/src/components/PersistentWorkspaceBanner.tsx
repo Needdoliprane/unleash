@@ -13,15 +13,21 @@ export type PersistentWorkspaceBannerProps = {
   readonly workspace: PersistentWorkspaceStatus;
   readonly dataWorkspaceScope?: DataWorkspaceScopeStatus | null;
   readonly connected: boolean;
+  readonly guardHealthStatus?: "healthy" | "degraded" | "unavailable" | "unknown" | null;
 };
 
 export function PersistentWorkspaceBanner({
   workspace,
   dataWorkspaceScope = null,
   connected,
+  guardHealthStatus,
 }: PersistentWorkspaceBannerProps) {
   const safeReturnUrl = workspace.return_url ? sanitizeHttpsUrl(workspace.return_url) : null;
   const guardRequired = workspace.guardport_mode === "required_fail_closed";
+  // AUD-P5-UNLEASH-012 : lorsque `guardHealthStatus` est sondé (passé par App.tsx),
+  // ne passer au vert « GuardPort v1.1 actif » que si ReadGuardHealth confirme `healthy`.
+  const guardVerifiedHealthy =
+    connected && (guardHealthStatus === undefined || guardHealthStatus === "healthy");
   const effectiveScope: DataWorkspaceScopeStatus | null =
     dataWorkspaceScope ??
     (workspace.data_workspace_id || workspace.data_workspace_slug || workspace.data_workspace_label
@@ -75,18 +81,23 @@ export function PersistentWorkspaceBanner({
       <div className="persistent-workspace-banner-meta">
         <span
           className={
-            guardRequired && connected
+            guardRequired && guardVerifiedHealthy
               ? "persistent-workspace-pill persistent-workspace-pill-ok"
               : "persistent-workspace-pill"
           }
           data-testid="persistent-workspace-guard-pill"
+          data-guard-health={guardHealthStatus ?? "unknown"}
         >
           <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
           <span>
             {guardRequired
-              ? connected
+              ? guardVerifiedHealthy
                 ? "GuardPort v1.1 actif"
-                : "GuardPort v1.1 requis"
+                : connected && guardHealthStatus === "unavailable"
+                  ? "GuardPort v1.1 indisponible"
+                  : connected
+                    ? "GuardPort v1.1 à vérifier"
+                    : "GuardPort v1.1 requis"
               : "GuardPort"}
           </span>
         </span>

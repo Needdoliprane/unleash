@@ -40,6 +40,7 @@ function decodeConnectorTargets(value: unknown) {
 
 export function NativeSecretsSettings({ transport }: { transport: TransportAdapter }) {
   const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const managedModelsOnly = !runtime.allowLocalApiKeys;
   const isRemoteWebWithoutNativeVault =
     managedModelsOnly || (runtime.runtimeMode === "web" && !transport.completeNativeSecretImport);
@@ -97,6 +98,7 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
       ? Boolean(selectedRef.scopeId)
       : isValidUuid(revocationProjectId ?? "");
 
+  const submitting = cmd.state.kind === "submitting";
   const connectorTargetValid =
     targetPreset !== "connector" || isValidUuid(connectorTargetId.trim());
 
@@ -289,9 +291,12 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
         {!isRemoteWebWithoutNativeVault ? (
           <Button
             className="control-button control-button-primary"
-            isDisabled={!connectorTargetValid || nativeImportInFlight}
+            isPending={nativeImportInFlight || submitting}
+            isDisabled={
+              readOnlySession || submitting || !connectorTargetValid || nativeImportInFlight
+            }
             onPress={() => {
-              if (!connectorTargetValid || nativeImportInFlight) {
+              if (readOnlySession || submitting || !connectorTargetValid || nativeImportInFlight) {
                 return;
               }
               const cleanTargetId = connectorTargetId.trim();
@@ -420,9 +425,18 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
         ) : null}
         <Button
           className="control-button"
-          isDisabled={!revocableUuid || !selectedRef || !knownRevocationScope}
+          isPending={submitting}
+          isDisabled={
+            readOnlySession || submitting || !revocableUuid || !selectedRef || !knownRevocationScope
+          }
           onPress={() => {
-            if (!revocableUuid || !selectedRef || !knownRevocationScope) {
+            if (
+              readOnlySession ||
+              submitting ||
+              !revocableUuid ||
+              !selectedRef ||
+              !knownRevocationScope
+            ) {
               return;
             }
             void cmd.submit("RevokeSecretReference", {

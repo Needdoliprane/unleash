@@ -809,6 +809,50 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertIn("contents: read", top_section)
         self.assertNotIn("packages: write", top_section)
 
+    def test_k8s_dam_bridge_isolation_and_openrouter_free_only(self) -> None:
+        # Apache-2.0 standalone autonomy: base and prod-ha MUST stay 100% DAM-bridge free.
+        for standalone in (
+            REPO_ROOT / "deploy" / "k8s" / "base" / "deployment.yaml",
+            REPO_ROOT / "deploy" / "k8s" / "overlays" / "prod-ha" / "deployment-web-ha.yaml",
+        ):
+            text = standalone.read_text(encoding="utf-8")
+            self.assertNotIn("unleash-dam-bridge", text, f"DAM bridge leaked into {standalone}")
+
+        # Homelab overlays (DEV/QA Cloud + Airgap) mount DAM bridge RAM tmpfs (0400) ONLY in unleashd,
+        # NEVER in unleash-web, with optional=true and OPENROUTER_FREE_ONLY=true on unleashd.
+        overlays = (
+            ("dev", "patches-dev.yaml"),
+            ("qa", "patches-qa.yaml"),
+            ("homelab-dev-airgap", "patches-dev-airgap.yaml"),
+            ("homelab-qa-airgap", "patches-qa-airgap.yaml"),
+        )
+        for overlay_name, patch_file in overlays:
+            patch_path = REPO_ROOT / "deploy" / "k8s" / "overlays" / overlay_name / patch_file
+            patch_text = patch_path.read_text(encoding="utf-8")
+            self.assertIn("init-unleashd-dam-bridge", patch_text)
+            self.assertIn("unleash-dam-bridge-config", patch_text)
+            self.assertIn("unleashd-dam-bridge-ram", patch_text)
+            self.assertIn("chmod 0400", patch_text)
+            self.assertIn("OPENROUTER_FREE_ONLY", patch_text)
+            if yaml is not None:
+                docs = [d for d in yaml.safe_load_all(patch_text) if isinstance(d, dict)]
+                dep = next(d for d in docs if d.get("kind") == "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                ctrs = {c["name"]: c for c in pod_spec["containers"]}
+                web_mounts = {m["name"] for m in ctrs["unleash-web"].get("volumeMounts", [])}
+                self.assertTrue(
+                    web_mounts.isdisjoint({"unleashd-dam-bridge-ram", "dam-bridge-src"}),
+                    f"unleash-web must NEVER mount DAM bridge secrets in {overlay_name}",
+                )
+                d_mounts = {m["name"]: m for m in ctrs["unleashd"].get("volumeMounts", [])}
+                self.assertIn("unleashd-dam-bridge-ram", d_mounts)
+                self.assertTrue(d_mounts["unleashd-dam-bridge-ram"].get("readOnly"))
+                d_env = {e["name"]: e.get("value") for e in ctrs["unleashd"].get("env", [])}
+                self.assertEqual(d_env.get("OPENROUTER_FREE_ONLY"), "true")
+                vols = {v["name"]: v for v in pod_spec.get("volumes", [])}
+                self.assertEqual(vols["unleashd-dam-bridge-ram"]["emptyDir"]["medium"], "Memory")
+                self.assertTrue(vols["dam-bridge-src"]["secret"].get("optional"))
+
 
 if __name__ == "__main__":
     unittest.main()

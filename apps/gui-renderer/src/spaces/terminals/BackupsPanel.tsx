@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../../components/SmartField";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { newUuid } from "../../ipc/uuid";
@@ -110,6 +111,8 @@ export function BackupsPanel({
   showHeading?: boolean;
   onMutation?: (() => void) | undefined;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [attempt, setAttempt] = useState(0);
   const [backupId, setBackupId] = useState<string | null>(null);
   const [sessionBackupIds, setSessionBackupIds] = useState<string[]>([]);
@@ -300,6 +303,7 @@ export function BackupsPanel({
           code: null,
         }
       : null);
+  const submitting = cmd.state.kind === "submitting";
   const selectedBackupValidated = effectiveBackupId
     ? (validatedBackupsById[effectiveBackupId] ?? null)
     : null;
@@ -447,8 +451,10 @@ export function BackupsPanel({
       <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
-          isDisabled={!daemonReady}
+          isPending={submitting}
+          isDisabled={readOnlySession || submitting || !daemonReady}
           onPress={() => {
+            if (readOnlySession || submitting) return;
             void cmd.submit("RequestBackup", {
               projectId: null,
               aggregateId: newUuid(),
@@ -461,9 +467,10 @@ export function BackupsPanel({
         </Button>
         <Button
           className="control-button"
-          isDisabled={!daemonReady || !effectiveBackupId}
+          isPending={submitting}
+          isDisabled={readOnlySession || submitting || !daemonReady || !effectiveBackupId}
           onPress={() => {
-            if (!effectiveBackupId) {
+            if (readOnlySession || submitting || !effectiveBackupId) {
               return;
             }
             lastBackupTargetRef.current = effectiveBackupId;
@@ -479,9 +486,15 @@ export function BackupsPanel({
         </Button>
         <Button
           className="control-button"
-          isDisabled={!daemonReady || !effectiveBackupId || isSelectedBackupInvalid}
+          isDisabled={
+            readOnlySession ||
+            submitting ||
+            !daemonReady ||
+            !effectiveBackupId ||
+            isSelectedBackupInvalid
+          }
           onPress={() => {
-            if (!effectiveBackupId || isSelectedBackupInvalid) {
+            if (readOnlySession || submitting || !effectiveBackupId || isSelectedBackupInvalid) {
               return;
             }
             setRestoreConfirmTarget(effectiveBackupId);
@@ -527,12 +540,16 @@ export function BackupsPanel({
             </Button>
             <Button
               className="control-button control-button-primary"
+              isPending={submitting}
               isDisabled={
+                readOnlySession ||
+                submitting ||
                 !daemonReady ||
                 isSelectedBackupInvalid ||
                 restoreConfirmTarget !== effectiveBackupId
               }
               onPress={() => {
+                if (readOnlySession || submitting) return;
                 lastBackupTargetRef.current = restoreConfirmTarget;
                 const expectedDigest =
                   backupManifestRead.state === "ready" &&

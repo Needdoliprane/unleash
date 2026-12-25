@@ -644,6 +644,17 @@ export function App({
     null,
   );
   const [liveStatus, setLiveStatus] = useState("OVPT Unleash prêt");
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [sseConnectedLive, setSseConnectedLive] = useState(true);
+
+  useEffect(() => {
+    if (!isAutoWebMode || !webTransport?.onSseConnectionChange) {
+      return;
+    }
+    return webTransport.onSseConnectionChange((live) => {
+      setSseConnectedLive(live);
+    });
+  }, [isAutoWebMode, webTransport]);
 
   const demoAgents = useMemo(
     () => (effectiveDemoMode ? buildAgentTree(agentCount) : []),
@@ -983,11 +994,14 @@ export function App({
                 ? "Session locale fermée — propagation partagée en attente de confirmation"
                 : "Session locale fermée — propagation partagée non confirmée",
         );
+        setLogoutError(null);
         setAuthProbeNonce((n) => n + 1);
       })
       .catch((error: unknown) => {
         const details = extractErrorDetails(error);
-        setLiveStatus(`Échec de déconnexion : ${details.message}`);
+        const msg = `Échec de déconnexion : ${details.message}`;
+        setLogoutError(msg);
+        setLiveStatus(msg);
       })
       .finally(() => {
         loggingOutRef.current = false;
@@ -996,19 +1010,33 @@ export function App({
   }, [isAutoWebMode, loggingOut, webTransport]);
 
   const handleRefreshAstFromHost = async (): Promise<void> => {
-    const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
-    setDemoReportAstOverride(parsed);
-    setLiveStatus(`Rendu Markdown actualisé côté hôte (${String(parsed.total_nodes)} blocs)`);
+    try {
+      const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
+      setDemoReportAstOverride(parsed);
+      setLiveStatus(`Rendu Markdown actualisé côté hôte (${String(parsed.total_nodes)} blocs)`);
+    } catch (error: unknown) {
+      setLiveStatus(
+        `Impossible d’actualiser le rendu Markdown : ${extractErrorDetails(error).message}`,
+      );
+    }
   };
 
   const projectsError = connectedProjectsDir.projectsRead.state === "error";
 
+  const openProviderSettings = useCallback(() => {
+    setSettingsSubView("profiles");
+    selectSpace("settings");
+  }, [selectSpace]);
+
   const openProviderWizard = useCallback(() => {
-    if (webAuthStatusRef.current?.read_only === true) return;
+    if (webAuthStatusRef.current?.read_only === true) {
+      openProviderSettings();
+      return;
+    }
     setSettingsSubView("profiles");
     selectSpace("settings");
     setProviderWizardRequest((n) => n + 1);
-  }, [selectSpace]);
+  }, [openProviderSettings, selectSpace]);
 
   const openWorkflowWizard = useCallback(() => {
     if (webAuthStatusRef.current?.read_only === true) return;
@@ -1040,6 +1068,32 @@ export function App({
   const scribePublicUrl = webAuthStatus?.scribe_public_url ?? null;
   const allowLocalApiKeys = persistentWorkspace ? persistentWorkspace.allow_local_api_keys : true;
 
+  // AUD-P5-UNLEASH-012 : sonde réelle ReadGuardHealth pour PersistentWorkspaceBanner
+  // (jamais de badge vert GuardPort v1.1 actif fondé uniquement sur unleashd).
+  const persistentGuardRead = useIpcRead(
+    transport,
+    "ReadGuardHealth",
+    persistentWorkspace && daemonReady ? DAEMON_STATUS_REQUEST : null,
+    (value): "healthy" | "degraded" | "unavailable" | "unknown" => {
+      const rec =
+        typeof value === "object" && value !== null && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : null;
+      const hs = typeof rec?.health_status === "string" ? rec.health_status : "unknown";
+      if (hs === "healthy" || hs === "degraded" || hs === "unavailable") {
+        return hs;
+      }
+      return "unknown";
+    },
+    connectedAttempt,
+  );
+  const persistentGuardHealth: "healthy" | "degraded" | "unavailable" | "unknown" =
+    persistentGuardRead.state === "ready"
+      ? persistentGuardRead.data
+      : persistentGuardRead.state === "error"
+        ? "unavailable"
+        : "unknown";
+
   const runtimeContextValue = useMemo<RuntimeContextValue>(
     () => ({
       runtimeMode: effectiveDemoMode ? "demo" : isAutoWebMode ? "web" : "tauri",
@@ -1051,8 +1105,12 @@ export function App({
       hasNativeSecretChannel: Boolean(transport.completeNativeSecretImport),
       hasAifmConfigured: Boolean(persistentWorkspace?.c14_relay_configured),
       localOnlyEnforced: webAuthStatus?.capabilities.local_only_enforced === true,
-      sseConnected: !transportDisconnectDetected && connectionState === "connected",
+      openrouterFreeOnly: webAuthStatus?.capabilities.openrouter_free_only === true,
+      sseConnected: isAutoWebMode
+        ? sseConnectedLive && !transportDisconnectDetected && connectionState === "connected"
+        : !transportDisconnectDetected && connectionState === "connected",
       openProviderWizard,
+      openProviderSettings,
       openWorkflowWizard,
       openQuickModelSwitch,
       openSecurityGuard,
@@ -1066,6 +1124,7 @@ export function App({
       effectiveDemoMode,
       isAutoWebMode,
       openDiffWorkspace,
+      openProviderSettings,
       openProviderWizard,
       openQuickModelSwitch,
       openSecurityGuard,
@@ -1073,11 +1132,23 @@ export function App({
       openWorkflowWizard,
       persistentWorkspace,
       scribePublicUrl,
+      sseConnectedLive,
       transport.completeNativeSecretImport,
       transportDisconnectDetected,
       webAuthStatus,
     ],
   );
+
+  const [selectedDataWorkspace, setSelectedDataWorkspace] = useState<string | null>(null);
+  const activeDataWorkspace =
+    selectedDataWorkspace &&
+    webAuthStatus?.data_workspace_scope?.authorized_workspaces.includes(selectedDataWorkspace)
+      ? selectedDataWorkspace
+      : (webAuthStatus?.data_workspace_scope?.slug ?? null);
+
+  useEffect(() => {
+    webTransport?.setActiveWorkspace?.(activeDataWorkspace);
+  }, [activeDataWorkspace, webTransport]);
 
   if (isWebAuthBlocked && webTransport !== null) {
     return (
@@ -1164,6 +1235,13 @@ export function App({
               workspacesError={catalog.error || Boolean(choice && !listedWorkspace)}
               liveStatus={liveStatus}
               remoteSession={webAuthStatus}
+              activeDataWorkspace={activeDataWorkspace}
+              onSelectDataWorkspace={(slug) => {
+                setSelectedDataWorkspace(slug);
+                webTransport?.setActiveWorkspace?.(slug);
+                setConnectedAttempt((n) => n + 1);
+                setLiveStatus(`Workspace actif basculé sur ${slug}`);
+              }}
               healthPill={
                 <GlobalHealthPill
                   transport={transport}
@@ -1204,7 +1282,26 @@ export function App({
                 workspace={persistentWorkspace}
                 dataWorkspaceScope={dataWorkspaceScope}
                 connected={connectionState === "connected"}
+                guardHealthStatus={persistentGuardHealth}
               />
+            ) : null}
+            {logoutError ? (
+              <div
+                className="remote-unauthenticated-banner"
+                role="alert"
+                data-testid="web-logout-error-banner"
+              >
+                <Icon name="alert" />
+                <span>{logoutError}</span>
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    setLogoutError(null);
+                  }}
+                >
+                  Fermer
+                </Button>
+              </div>
             ) : null}
             {effectiveDemoMode && (
               <div className="demo-mode-banner" role="note" data-testid="demo-mode-banner">

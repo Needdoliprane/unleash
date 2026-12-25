@@ -28,7 +28,7 @@ import type {
 } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { UUID_PATTERN, newUuid } from "../ipc/uuid";
-import { getParityGroupsForSpace, type MappedOperation } from "./registry";
+import { getParityGroupsForSpace, type MappedOperation, type ParityGroupId } from "./registry";
 
 const UUID_REGEX = new RegExp(`^${UUID_PATTERN}$`);
 
@@ -525,7 +525,7 @@ export type RunControlFeedbackState =
   | { readonly kind: "error"; readonly message: string; readonly details?: string }
   | {
       readonly kind: "outcome_unknown";
-      readonly operation: "PauseRun" | "ResumeRun" | "CancelRun";
+      readonly operation: "PauseRun" | "ResumeRun" | "CancelRun" | "StartRun";
       readonly commandId: string;
       readonly projectId: string | null;
       readonly expectedRevision: number;
@@ -562,6 +562,7 @@ export async function executeRunControlWithRetry(
   });
   let nextRev = initialRevision;
   for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
+    let getRunTransportFailed = false;
     try {
       const runSnap = await transport.executeQuery("GetRun", {
         project_id: projectId,
@@ -572,8 +573,21 @@ export async function executeRunControlWithRetry(
       if (latestRev !== null && latestRev > 0) {
         nextRev = latestRev;
       }
-    } catch {
-      // Repli sur la révision déjà connue ou incrémentée après conflit
+    } catch (snapErr) {
+      // AUD-P5-UNLEASH-015 : si la lecture d'état échoue sur perte de service, le signaler
+      // dès le premier essai au lieu de l'avaler silencieusement.
+      const snapDetails = extractErrorDetails(snapErr);
+      if (snapDetails.code === "ServiceUnavailable" || snapDetails.code === "DaemonUnavailable") {
+        getRunTransportFailed = true;
+      }
+    }
+    if (getRunTransportFailed && attemptIdx > 0) {
+      setFeedback({
+        kind: "error",
+        message: `${requestLabel} impossible : service temporairement injoignable lors de la vérification d’état.`,
+        details: `${op} · run=${runId}`,
+      });
+      return;
     }
 
     const attemptCommandId = newUuid();
@@ -1162,14 +1176,17 @@ export function ParityOperationDrawer({
   transport,
   projectId = null,
   defaultAggregateId = null,
+  groupFilter,
 }: {
   spaceId: SpaceId;
   transport: TransportAdapter;
   projectId?: string | null;
   defaultAggregateId?: string | null;
+  groupFilter?: readonly ParityGroupId[];
 }) {
   const editorTitleId = useId();
-  const groups = getParityGroupsForSpace(spaceId);
+  const allGroups = getParityGroupsForSpace(spaceId);
+  const groups = groupFilter ? allGroups.filter((g) => groupFilter.includes(g.id)) : allGroups;
   const [selectedOp, setSelectedOp] = useState<MappedOperation | null>(null);
   const [projectInput, setProjectInput] = useState(projectId ?? "");
   const [aggregateInput, setAggregateInput] = useState(defaultAggregateId ?? "");

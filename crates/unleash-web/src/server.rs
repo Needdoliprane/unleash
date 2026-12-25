@@ -96,6 +96,9 @@ const DEFAULT_OIDC_LOGIN_PER_MIN_PER_IP: u32 = 30;
 /// Plafond par défaut de créations d'auto-sessions sans cookie (modes `none` et `trusted_proxy`) par minute et par IP client.
 const DEFAULT_AUTO_SESSION_PER_MIN_PER_IP: u32 = 60;
 
+/// Plafond par défaut de requêtes `POST /api/v1/query/*` par minute et par IP (`AUD-P5-UNLEASH-014`).
+const DEFAULT_QUERY_PER_MIN_PER_IP: u32 = 600;
+
 /// Options d'exécution injectables de [`WebServer`] (notamment pour les tests déterministes).
 #[derive(Clone)]
 pub struct WebServerOptions {
@@ -177,6 +180,7 @@ struct WebAppState {
     rate_limiter: AuthRateLimiter,
     oidc_login_limiter: IpWindowRateLimiter,
     auto_session_limiter: IpWindowRateLimiter,
+    query_limiter: IpWindowRateLimiter,
     assets: StaticAssets,
     core: Arc<PresentationCore>,
     secret_registry: Arc<Mutex<WebSecretImportRegistry>>,
@@ -313,6 +317,8 @@ impl WebServer {
             options.auto_session_max_per_min_per_ip,
             Duration::from_secs(60),
         );
+        let query_limiter =
+            IpWindowRateLimiter::new(DEFAULT_QUERY_PER_MIN_PER_IP, Duration::from_secs(60));
         let assets = StaticAssets::new(validated.dist_dir.as_deref());
         let keyring = options
             .keyring
@@ -332,6 +338,7 @@ impl WebServer {
             rate_limiter,
             oidc_login_limiter,
             auto_session_limiter,
+            query_limiter,
             assets,
             core,
             secret_registry: Arc::new(Mutex::new(WebSecretImportRegistry::default())),
@@ -440,36 +447,12 @@ impl WebServer {
             "Hôte Web unleash-web démarré"
         );
 
-        let flush_sessions = Arc::clone(&self.state.sessions);
-        let mut flush_shutdown_rx = self.state.shutdown_rx.clone();
-        let pending_flush_handle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = flush_shutdown_rx.changed() => {
-                        if changed.is_err() || *flush_shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tick.tick() => {
-                        if flush_sessions.pending_revocation_count() == 0 {
-                            continue;
-                        }
-                        let sessions_for_blocking = Arc::clone(&flush_sessions);
-                        if let Ok(settled) = tokio::task::spawn_blocking(move || {
-                            sessions_for_blocking.flush_pending_revocations()
-                        }).await && settled > 0 {
-                            tracing::info!(
-                                settled,
-                                "Obligations de révocation de session en attente propagées au registre partagé"
-                            );
-                        }
-                    }
-                }
-            }
-        });
+        let pending_flush_handle = spawn_session_maintenance_task(
+            Arc::clone(&self.state.sessions),
+            Arc::clone(&self.state.core),
+            !matches!(self.state.auth, AuthRuntime::PersistentConfinedUi(_)),
+            self.state.shutdown_rx.clone(),
+        );
 
         loop {
             tokio::select! {
@@ -529,6 +512,71 @@ impl WebServer {
         }
         Ok(())
     }
+}
+
+fn spawn_session_maintenance_task(
+    sessions: Arc<SessionStore>,
+    core: Arc<PresentationCore>,
+    sweep_sse_sessions: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if sessions.pending_revocation_count() > 0 {
+                        let sessions_for_blocking = Arc::clone(&sessions);
+                        if let Ok(settled) = tokio::task::spawn_blocking(move || {
+                            sessions_for_blocking.flush_pending_revocations()
+                        })
+                        .await
+                            && settled > 0
+                        {
+                            tracing::info!(
+                                settled,
+                                "Obligations de révocation de session en attente propagées au registre partagé"
+                            );
+                        }
+                    }
+                    // AUD-P5-UNLEASH-005 : révoque immédiatement tout flux SSE dont la session
+                    // a expiré (TTL absolu / inactivité) ou a été révoquée sur un autre réplica HA.
+                    if sweep_sse_sessions {
+                        let (_, per_session) = core.active_stream_counts();
+                        if !per_session.is_empty() {
+                            let sids: Vec<String> = per_session.into_keys().collect();
+                            let sessions_for_check = Arc::clone(&sessions);
+                            if let Ok(expired_sids) = tokio::task::spawn_blocking(move || {
+                                let _ = sessions_for_check.purge_expired();
+                                sids.into_iter()
+                                    .filter(|sid| !sessions_for_check.is_session_id_active_checked(sid))
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            {
+                                for sid in expired_sids {
+                                    let cancelled = core.cancel_session_streams(&sid);
+                                    if cancelled > 0 {
+                                        tracing::info!(
+                                            cancelled,
+                                            "Flux SSE révoqués après expiration ou révocation HA de session"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn build_tls_acceptor(material: &LoadedTlsMaterial) -> Result<TlsAcceptor, WebError> {
@@ -1017,7 +1065,8 @@ async fn route_request(
             };
             build_error_response(&err, peer.is_secure)
         }
-        (Method::GET, p) => handle_static_asset(p.to_owned(), peer.is_secure, state).await,
+        (Method::GET, p) => handle_static_asset(p.to_owned(), peer.is_secure, state, false).await,
+        (Method::HEAD, p) => handle_static_asset(p.to_owned(), peer.is_secure, state, true).await,
         _ => build_error_response(&HttpApiError::method_not_allowed(), peer.is_secure),
     }
 }
@@ -1034,6 +1083,7 @@ fn is_known_api_path(path: &str) -> bool {
             | "/api/v1/operations"
             | "/api/v1/markdown"
             | "/api/v1/events"
+            | "/api/v1/secrets/import-write-only"
     ) || path.starts_with("/api/v1/query/")
         || path.starts_with("/api/v1/command/")
 }
@@ -1234,6 +1284,7 @@ fn build_auth_status_with_workspaces(
                     .as_ref()
                     .and_then(|pw| pw.return_url.as_deref()),
             ),
+            openrouter_free_only: is_openrouter_free_only_env(),
         },
         persistent_workspace,
         scribe_public_url,
@@ -1501,33 +1552,175 @@ async fn resolve_session_for_logout(
     Ok(Some((raw_token, snapshot)))
 }
 
-fn verify_session_workspace_and_csrf(
-    headers: &HeaderMap,
-    peer: &PeerContext,
-    snapshot: &SessionSnapshot,
-    require_csrf: bool,
+fn is_openrouter_free_only_env() -> bool {
+    std::env::var("OPENROUTER_FREE_ONLY").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn enforce_provider_profile_web_guards(
+    state: &WebAppState,
+    payload: &serde_json::Map<String, serde_json::Value>,
+    actor_label: &str,
 ) -> Result<(), HttpApiError> {
-    if !snapshot.authorized_workspaces.is_empty()
-        && let Some(raw_ws) = headers
-            .get("x-unleash-workspace")
-            .and_then(|v| v.to_str().ok())
+    let provider_kind = payload
+        .get("provider_kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let placement_class = payload
+        .get("placement_class")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let locality = payload
+        .get("locality")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let endpoint = payload
+        .get("endpoint")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let model = payload
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let is_external_cloud = match placement_class.as_deref() {
+        Some("external_cloud") => true,
+        Some("local_loopback" | "self_hosted_private") => false,
+        _ => {
+            if locality.as_deref() == Some("local_only") {
+                false
+            } else {
+                matches!(
+                    provider_kind.as_str(),
+                    "openai"
+                        | "anthropic"
+                        | "openrouter"
+                        | "google_gemini"
+                        | "google_vertex"
+                        | "azure_openai"
+                        | "bedrock"
+                )
+            }
+        }
+    };
+
+    if resolve_local_only_enforced(state, None) && is_external_cloud {
+        tracing::warn!(
+            error_code = "AIRGAP_EXTERNAL_CLOUD_FORBIDDEN",
+            actor = %actor_label,
+            provider_kind = %provider_kind,
+            "SetProviderProfile cloud externe refusé en mode Airgap / local_only (AUD-P5-UNLEASH-001)"
+        );
+        return Err(HttpApiError::forbidden(
+            "Mode Airgap / local_only actif : l'enregistrement d'un fournisseur Cloud externe est interdit.",
+        ));
+    }
+
+    let endpoint_is_openrouter = Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai"));
+    if is_openrouter_free_only_env() && (provider_kind == "openrouter" || endpoint_is_openrouter) {
+        let is_free = !model.is_empty()
+            && (model.ends_with(":free") || model.eq_ignore_ascii_case("openrouter/free"));
+        if !is_free {
+            tracing::warn!(
+                error_code = "OPENROUTER_FREE_ONLY_VIOLATION",
+                actor = %actor_label,
+                model = %model,
+                "SetProviderProfile OpenRouter non-:free refusé (OPENROUTER_FREE_ONLY=true, AUD-P5-UNLEASH-003)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Politique OPENROUTER_FREE_ONLY active : seuls les modèles OpenRouter `:free` (ou `openrouter/free`) sont autorisés.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_payload_workspace_scope(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    authorized_workspaces: &[String],
+    actor_label: &str,
+) -> Result<(), HttpApiError> {
+    if authorized_workspaces.is_empty() {
+        return Ok(());
+    }
+    for key in ["workspace", "workspace_slug", "data_workspace_slug"] {
+        if let Some(raw) = payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-    {
-        let allowed = snapshot
-            .authorized_workspaces
-            .iter()
-            .any(|ws| ws == &raw_ws);
-        if !allowed {
+            && !authorized_workspaces.iter().any(|ws| ws == &raw)
+        {
             tracing::warn!(
                 error_code = "WORKSPACE_SCOPE_FORBIDDEN",
-                actor = %snapshot.actor_label,
-                requested_workspace = %raw_ws,
-                "Accès refusé : workspace OIDC non autorisé pour cette session"
+                actor = %actor_label,
+                payload_field = key,
+                requested_workspace = %raw,
+                "Accès refusé : workspace dans le corps de requête hors périmètre OIDC (AUD-P5-UNLEASH-002)"
             );
             return Err(HttpApiError::forbidden(
                 "Accès refusé : workspace non autorisé pour votre session OIDC.",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_session_workspace_and_csrf(
+    headers: &HeaderMap,
+    query_workspace: Option<&str>,
+    peer: &PeerContext,
+    snapshot: &SessionSnapshot,
+    require_csrf: bool,
+    require_workspace_when_multi: bool,
+) -> Result<(), HttpApiError> {
+    if !snapshot.authorized_workspaces.is_empty() {
+        let presented_ws = headers
+            .get("x-unleash-workspace")
+            .and_then(|v| v.to_str().ok())
+            .or(query_workspace)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        match presented_ws {
+            Some(raw_ws) => {
+                let allowed = snapshot
+                    .authorized_workspaces
+                    .iter()
+                    .any(|ws| ws == &raw_ws);
+                if !allowed {
+                    tracing::warn!(
+                        error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                        actor = %snapshot.actor_label,
+                        requested_workspace = %raw_ws,
+                        "Accès refusé : workspace OIDC non autorisé pour cette session"
+                    );
+                    return Err(HttpApiError::forbidden(
+                        "Accès refusé : workspace non autorisé pour votre session OIDC.",
+                    ));
+                }
+            }
+            None if require_workspace_when_multi && snapshot.authorized_workspaces.len() > 1 => {
+                tracing::warn!(
+                    error_code = "WORKSPACE_HEADER_REQUIRED",
+                    actor = %snapshot.actor_label,
+                    "Accès refusé : en-tête X-Unleash-Workspace obligatoire pour une session multi-workspaces (AUD-P5-UNLEASH-002)"
+                );
+                return Err(HttpApiError::forbidden(
+                    "En-tête X-Unleash-Workspace obligatoire pour une session multi-workspaces.",
+                ));
+            }
+            None => {}
         }
     }
     if require_csrf {
@@ -1559,6 +1752,18 @@ async fn require_authenticated_session(
     state: &WebAppState,
     require_csrf: bool,
 ) -> Result<(String, SessionSnapshot), HttpApiError> {
+    require_authenticated_session_with_workspace(headers, None, peer, state, require_csrf, true)
+        .await
+}
+
+async fn require_authenticated_session_with_workspace(
+    headers: &HeaderMap,
+    query_workspace: Option<&str>,
+    peer: &PeerContext,
+    state: &WebAppState,
+    require_csrf: bool,
+    require_workspace_when_multi: bool,
+) -> Result<(String, SessionSnapshot), HttpApiError> {
     let (raw_token, snapshot) = match &state.auth {
         AuthRuntime::PersistentConfinedUi(proxy_auth) => {
             let verified = proxy_auth.verify_headers(headers)?;
@@ -1578,7 +1783,14 @@ async fn require_authenticated_session(
             .await?
             .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
     };
-    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
+    verify_session_workspace_and_csrf(
+        headers,
+        query_workspace,
+        peer,
+        &snapshot,
+        require_csrf,
+        require_workspace_when_multi,
+    )?;
     Ok((raw_token, snapshot))
 }
 
@@ -1607,7 +1819,7 @@ async fn require_authenticated_session_for_logout(
             .await?
             .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
     };
-    verify_session_workspace_and_csrf(headers, peer, &snapshot, require_csrf)?;
+    verify_session_workspace_and_csrf(headers, None, peer, &snapshot, require_csrf, false)?;
     Ok((raw_token, snapshot))
 }
 
@@ -2269,7 +2481,9 @@ async fn handle_list_operations(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    if let Err(err) = require_authenticated_session(headers, peer, state, false).await {
+    if let Err(err) =
+        require_authenticated_session_with_workspace(headers, None, peer, state, false, false).await
+    {
         return build_error_response(&err, peer.is_secure);
     }
     let ops: Vec<&'static str> = exposed_gui_operations()
@@ -2285,6 +2499,22 @@ async fn handle_query_operation(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
+    if let Err(retry_after) = state.query_limiter.check_and_record(peer.client_ip) {
+        tracing::warn!(
+            error_code = "QUERY_RATE_LIMITED",
+            client_ip = %peer.client_ip,
+            operation = op_name.as_str(),
+            retry_after_secs = retry_after,
+            "Rafale de requêtes /api/v1/query limitée par IP (AUD-P5-UNLEASH-014)"
+        );
+        return build_error_response(
+            &HttpApiError::too_many_requests(
+                "Trop de requêtes de lecture simultanées depuis cette adresse IP.",
+                retry_after,
+            ),
+            peer.is_secure,
+        );
+    }
     let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
@@ -2306,6 +2536,13 @@ async fn handle_query_operation(
             );
         }
     };
+    if let Err(err) = verify_payload_workspace_scope(
+        &input.payload,
+        &session.authorized_workspaces,
+        &session.actor_label,
+    ) {
+        return build_error_response(&err, peer.is_secure);
+    }
     let op_actor = ipc_operator_actor_for_session(&session.actor_label);
     match state
         .core
@@ -2384,6 +2621,19 @@ async fn handle_command_operation(
             );
         }
     };
+    if let Err(err) = verify_payload_workspace_scope(
+        &input.payload,
+        &session.authorized_workspaces,
+        &session.actor_label,
+    ) {
+        return build_error_response(&err, peer.is_secure);
+    }
+    if op == OperationName::SetProviderProfile
+        && let Err(err) =
+            enforce_provider_profile_web_guards(state, &input.payload, &session.actor_label)
+    {
+        return build_error_response(&err, peer.is_secure);
+    }
     let command_id = input.command_id;
     let op_actor = ipc_operator_actor_for_session(&session.actor_label);
     match state
@@ -2454,7 +2704,26 @@ async fn handle_sse_events(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
+    let query_ws = req.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == "workspace" && !v.is_empty() {
+                Some(v.to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let (_, session) = match require_authenticated_session_with_workspace(
+        req.headers(),
+        query_ws.as_deref(),
+        peer,
+        state,
+        true,
+        true,
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -2582,6 +2851,7 @@ async fn handle_static_asset(
     path: String,
     is_secure: bool,
     state: &WebAppState,
+    head_only: bool,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     let assets = state.assets.clone();
     let base_path = state.base_path.clone();
@@ -2597,11 +2867,20 @@ async fn handle_static_asset(
     };
     match resolved {
         Ok(asset) => {
-            let mut resp = Response::new(full_body(Bytes::from(asset.bytes)));
+            let len = asset.bytes.len();
+            let body = if head_only {
+                full_body(Bytes::new())
+            } else {
+                full_body(Bytes::from(asset.bytes))
+            };
+            let mut resp = Response::new(body);
             *resp.status_mut() = StatusCode::OK;
             let headers = resp.headers_mut();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
             headers.insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
+            if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+                headers.insert(CONTENT_LENGTH, len_val);
+            }
             apply_security_headers(headers, is_secure, false);
             resp
         }

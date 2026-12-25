@@ -16,6 +16,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { TransportAdapter } from "../../ipc/types";
 import { newUuid } from "../../ipc/uuid";
 import { extractErrorDetails, useProjectDirectory } from "../../spaces/shared";
@@ -180,6 +181,7 @@ export function WorkflowCreationWizard({
   readonly initialProjectId: string | null;
   readonly onCreated: (draftId: string, source: string, projectId: string) => void;
 }) {
+  const runtime = useRuntimeContext();
   const [wasOpen, setWasOpen] = useState(isOpen);
   const [step, setStep] = useState<1 | 2>(1);
   const [selectedTemplateId, setSelectedTemplateId] =
@@ -266,8 +268,13 @@ export function WorkflowCreationWizard({
               catalogue_snapshot_ref: null,
             },
           });
-        } catch {
-          // La validation complète reste consultable dans l’éditeur.
+        } catch (validationErr) {
+          // AUD-P5-UNLEASH-022 : ne jamais avaler silencieusement un échec de validation.
+          setSaveError(
+            `Brouillon enregistré, mais la vérification automatique a échoué : ${extractErrorDetails(validationErr).message}`,
+          );
+          onCreated(draftId, generatedSource, activeProjectId);
+          return;
         }
       }
       onCreated(draftId, generatedSource, activeProjectId);
@@ -403,13 +410,9 @@ export function WorkflowCreationWizard({
                 <div className="space-form-grid">
                   <FilterableSelect
                     label="Politique IA"
-                    value={policy}
+                    value={policy === "local_only" ? "forbidden" : policy}
                     onChange={(next) => {
-                      if (
-                        next === "forbidden" ||
-                        next === "local_only" ||
-                        next === "allowed_bounded"
-                      ) {
+                      if (next === "forbidden" || next === "allowed_bounded") {
                         setPolicy(next);
                         setCustomSource(null);
                       }
@@ -423,18 +426,15 @@ export function WorkflowCreationWizard({
                         badgeTone: "local",
                       },
                       {
-                        value: "local_only",
-                        label: "Modèle local uniquement",
-                        description: "Aucun envoi vers un fournisseur externe",
-                        badge: "Local",
-                        badgeTone: "local",
-                      },
-                      {
                         value: "allowed_bounded",
-                        label: "Modèle autorisé sous budget borné",
-                        description: "Respecte strictement les plafonds configurés",
-                        badge: "Encadré",
-                        badgeTone: "cloud",
+                        label: runtime.localOnlyEnforced
+                          ? "Modèle souverain autorisé sous budget borné"
+                          : "Modèle autorisé sous budget borné",
+                        description: runtime.localOnlyEnforced
+                          ? "Mode Airgap actif : seuls les modèles locaux/souverains sont autorisés"
+                          : "Respecte strictement les plafonds et profils configurés",
+                        badge: runtime.localOnlyEnforced ? "Local" : "Encadré",
+                        badgeTone: runtime.localOnlyEnforced ? "local" : "cloud",
                       },
                     ]}
                   />

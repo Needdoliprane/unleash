@@ -3,6 +3,7 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import "./explorationV2.css";
@@ -136,6 +137,8 @@ export function ConnectorsSpace({
   projectId?: string | null;
   projectName?: string | null;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
@@ -305,8 +308,9 @@ export function ConnectorsSpace({
               <div className="space-actions">
                 <Button
                   className="control-button"
-                  isDisabled={busy}
+                  isDisabled={readOnlySession || busy}
                   onPress={() => {
+                    if (readOnlySession) return;
                     const aggregateId = connectionId.replace(/^conn-/, "");
                     if (!isValidUuid(aggregateId)) return;
                     void command.submit("CancelAccountConnection", {
@@ -329,8 +333,9 @@ export function ConnectorsSpace({
               <div className="space-actions">
                 <Button
                   className="control-button"
-                  isDisabled={!validAccountTarget}
+                  isDisabled={readOnlySession || !validAccountTarget}
                   onPress={() => {
+                    if (readOnlySession) return;
                     void command.submit("TestConnectorAccount", {
                       projectId: null,
                       aggregateId: selectedAccount.id,
@@ -343,8 +348,9 @@ export function ConnectorsSpace({
                 </Button>
                 <Button
                   className="control-button"
-                  isDisabled={!validAccountTarget || !activeProject}
+                  isDisabled={readOnlySession || !validAccountTarget || !activeProject}
                   onPress={() => {
+                    if (readOnlySession) return;
                     void command.submit("RefreshResource", {
                       projectId: activeProject,
                       aggregateId: selectedAccount.id,
@@ -363,8 +369,9 @@ export function ConnectorsSpace({
                 <div className="space-actions">
                   <Button
                     className="control-button"
-                    isDisabled={!validAccountTarget}
+                    isDisabled={readOnlySession || !validAccountTarget}
                     onPress={() => {
+                      if (readOnlySession) return;
                       void command.submit("DisconnectAccount", {
                         projectId: null,
                         aggregateId: selectedAccount.id,
@@ -450,8 +457,9 @@ export function ConnectorsSpace({
                 <div className="space-actions">
                   <Button
                     className="control-button"
-                    isDisabled={busy || !allowedRoot.trim()}
+                    isDisabled={readOnlySession || busy || !allowedRoot.trim()}
                     onPress={() => {
+                      if (readOnlySession) return;
                       void command.submit("AssignDocumentScope", {
                         projectId: activeProject,
                         payload: { root: allowedRoot.trim(), access_mode: "read_only" },
@@ -482,6 +490,7 @@ export function ConnectorsSpace({
       />
       <ParityOperationDrawer
         spaceId="settings"
+        groupFilter={["PAR-SETTINGS-02"]}
         transport={transport}
         projectId={activeProject}
         defaultAggregateId={selectedAccount?.id ?? null}

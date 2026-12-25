@@ -1069,3 +1069,155 @@ fn t_m88_02_conversation_with_enable_thinking_requires_non_cloud_chat_completion
     );
     Ok(())
 }
+
+#[test]
+fn t_m183_openrouter_free_only_guard_blocks_paid_and_allows_free_models() {
+    use crate::transport::{enforce_openrouter_free_only_str, is_openrouter_free_model};
+
+    // Free models allowed under OPENROUTER_FREE_ONLY=true
+    assert!(is_openrouter_free_model(
+        "meta-llama/llama-3.3-70b-instruct:free"
+    ));
+    assert!(is_openrouter_free_model("openrouter/free"));
+    assert!(
+        enforce_openrouter_free_only_str(
+            "https://openrouter.ai/api/v1/chat/completions",
+            "openrouter",
+            "meta-llama/llama-3.3-70b-instruct:free",
+            true,
+        )
+        .is_ok()
+    );
+    assert!(
+        enforce_openrouter_free_only_str(
+            "https://openrouter.ai/api/v1/chat/completions",
+            "openai-compatible",
+            "openrouter/free",
+            true,
+        )
+        .is_ok()
+    );
+
+    // Paid OpenRouter models MUST fail closed (0 network dispatch) when enforced=true
+    for paid in [
+        "openai/gpt-4o",
+        "anthropic/claude-sonnet-4",
+        "google/gemini-2.5-pro",
+        "openai/gpt-4o-mini:nitro",
+        "",
+    ] {
+        assert!(
+            enforce_openrouter_free_only_str(
+                "https://openrouter.ai/api/v1/chat/completions",
+                "openrouter",
+                paid,
+                true,
+            )
+            .is_err(),
+            "paid OpenRouter model {paid:?} must be refused under OPENROUTER_FREE_ONLY=true"
+        );
+        // Even if provider string is disguised as openai-compatible, openrouter.ai host is caught!
+        assert!(
+            enforce_openrouter_free_only_str(
+                "https://openrouter.ai/api/v1/chat/completions",
+                "openai-compatible",
+                paid,
+                true,
+            )
+            .is_err(),
+            "openrouter.ai host with paid model {paid:?} must be refused"
+        );
+    }
+
+    // Non-OpenRouter providers are unaffected by OPENROUTER_FREE_ONLY=true
+    assert!(
+        enforce_openrouter_free_only_str(
+            "https://api.openai.com/v1/responses",
+            "openai",
+            "gpt-6-luna",
+            true,
+        )
+        .is_ok()
+    );
+    assert!(
+        enforce_openrouter_free_only_str(
+            "https://api.anthropic.com/v1/messages",
+            "anthropic",
+            "claude-haiku-5-5",
+            true,
+        )
+        .is_ok()
+    );
+    // When enforced=false, OpenRouter non-free is not blocked by this guard.
+    assert!(
+        enforce_openrouter_free_only_str(
+            "https://openrouter.ai/api/v1/chat/completions",
+            "openrouter",
+            "openai/gpt-4o",
+            false,
+        )
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn t_m183_airgap_local_llm_503_fails_closed_with_zero_cloud_fallback() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "503 Service Unavailable",
+            "Content-Type: application/json\r\n",
+            "{\"error\":\"ovtp-local-llm unavailable\"}",
+            40,
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let req = FrozenRemoteConversationRequest::new(
+        &format!("https://localhost:{port}/v1/chat/completions"),
+        "openai-compatible",
+        ConversationDialect::OpenaiChatCompletions,
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+        ProfileRef::new(
+            "prof-airgap-nemotron",
+            1,
+            Sha256Digest::from_bytes(b"airgap"),
+        )?,
+        Some(broker.secret.clone()),
+        DataLocality::ApprovedRemote,
+        &history()?,
+        default_test_limits(),
+    )?
+    .with_placement(PlacementClass::SelfHostedPrivate)?
+    .with_enable_thinking(false)?;
+
+    let adopt = Adoption::new(false);
+    let exec = run_with_secret(&broker, req, &adopt, tls.ca.clone()).await?;
+    // 503 on Airgap local LLM MUST fail closed as OutcomeUnknown, ZERO result, ZERO retry, ZERO Cloud fallback!
+    assert!(
+        exec.result.is_none(),
+        "503 must never synthesize an assistant answer"
+    );
+    assert!(
+        exec.refusal.is_none(),
+        "503 is an outage, not a 4xx refusal"
+    );
+    assert!(exec.rate_limited.is_none(), "503 is not 429 rate-limit");
+    assert!(
+        matches!(
+            exec.receipt,
+            Err(unleash_action_broker::ActionBrokerError::OutcomeUnknown { .. })
+        ),
+        "503 from local Airgap LLM must fail closed with OutcomeUnknown without retry or Cloud fallback"
+    );
+    let captured = worker.await??;
+    assert!(
+        std::str::from_utf8(&captured.request)?
+            .starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+        "exactly one request to local Airgap LLM endpoint"
+    );
+    Ok(())
+}

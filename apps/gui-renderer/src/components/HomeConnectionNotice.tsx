@@ -209,7 +209,7 @@ function RecoveryNotice({
           <dl className="mono">
             <div>
               <dt>mode</dt>
-              <dd>mode=read_only_recovery</dd>
+              <dd>{formatEnumLabel("read_only_recovery")} (mode=read_only_recovery)</dd>
             </div>
             {data.state ? (
               <div>

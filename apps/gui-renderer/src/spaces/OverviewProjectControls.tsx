@@ -4,6 +4,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import { decodeConnectedGoals, type ConnectedGoalSummary } from "../ipc/connectedProjections";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -34,6 +35,8 @@ export function OverviewProjectControls({
   refresh: () => void;
   onMutation: (() => void) | undefined;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const { selectedProject } = projectsDir;
   const target = useContext(NavigationTargetContext);
   const scopeMatches =
@@ -452,7 +455,7 @@ export function OverviewProjectControls({
           )}
         </section>
       ) : null}
-      {projectsDir.isGlobal && selectedProject ? (
+      {projectsDir.isGlobal && selectedProject && !readOnlySession ? (
         <div className="space-actions">
           <Button
             className="control-button"
@@ -500,7 +503,8 @@ export function OverviewProjectControls({
             <Button
               type="submit"
               className="control-button control-button-primary"
-              isDisabled={!projectName.trim()}
+              isPending={cmd.state.kind === "submitting"}
+              isDisabled={readOnlySession || cmd.state.kind === "submitting" || !projectName.trim()}
             >
               Créer le projet
             </Button>
@@ -544,7 +548,13 @@ export function OverviewProjectControls({
             <Button
               type="submit"
               className="control-button"
-              isDisabled={!projectsDir.selectedProjectId || !goalTitle.trim()}
+              isPending={cmd.state.kind === "submitting"}
+              isDisabled={
+                readOnlySession ||
+                cmd.state.kind === "submitting" ||
+                !projectsDir.selectedProjectId ||
+                !goalTitle.trim()
+              }
             >
               Créer l’objectif
             </Button>
@@ -566,6 +576,7 @@ export function OverviewProjectControls({
             </div>
             <Button
               className="control-button"
+              isDisabled={readOnlySession}
               aria-expanded={showInlineRevise}
               onPress={() => {
                 if (showInlineRevise) {
@@ -629,8 +640,12 @@ export function OverviewProjectControls({
               <div className="space-actions space-mt-2">
                 <Button
                   className="control-button control-button-primary"
-                  isDisabled={!editProjectName.trim()}
+                  isPending={cmd.state.kind === "submitting"}
+                  isDisabled={
+                    readOnlySession || cmd.state.kind === "submitting" || !editProjectName.trim()
+                  }
                   onPress={() => {
+                    if (readOnlySession || cmd.state.kind === "submitting") return;
                     void cmd.submit("ReviseProject", {
                       projectId: selectedProject.id,
                       aggregateId: selectedProject.id,
@@ -764,8 +779,14 @@ export function OverviewProjectControls({
                 <div className="space-actions space-mt-2">
                   <Button
                     className="control-button"
-                    isDisabled={!editGoalReason.trim() && !editGoalDefRef.trim()}
+                    isPending={cmd.state.kind === "submitting"}
+                    isDisabled={
+                      readOnlySession ||
+                      cmd.state.kind === "submitting" ||
+                      (!editGoalReason.trim() && !editGoalDefRef.trim())
+                    }
                     onPress={() => {
+                      if (readOnlySession || cmd.state.kind === "submitting") return;
                       const defTrim = editGoalDefRef.trim();
                       const reasonTrim = editGoalReason.trim() || "Révision de l’objectif";
                       void cmd.submit("ReviseGoal", {

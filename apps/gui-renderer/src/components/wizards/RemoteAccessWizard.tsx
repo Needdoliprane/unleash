@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Check, Copy, Globe, Laptop, Lock, ShieldCheck, Wifi } from "lucide-react";
 import { useRuntimeContext } from "../../ipc/runtimeContext";
+import { useToast } from "../ui/ToastProvider";
 import { resolveHumanActor } from "../ui/humanIdentity";
 import type { WebAuthMode } from "../../ipc/webBridge";
 
@@ -25,6 +26,7 @@ function authModeHumanLabel(mode: WebAuthMode): string {
 
 export function RemoteAccessWizard() {
   const runtime = useRuntimeContext();
+  const { notify } = useToast();
   const [step, setStep] = useState<1 | 2>(1);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
@@ -38,18 +40,28 @@ export function RemoteAccessWizard() {
     : "unleash web serve --bind 127.0.0.1:8443 --auth-mode one_time_code";
 
   function copyCommand() {
+    const notifyFailure = () => {
+      notify({
+        title: "Copie indisponible",
+        description: "Le presse-papiers requiert une connexion sécurisée (HTTPS ou localhost).",
+        tone: "attention",
+      });
+    };
     try {
-      void navigator.clipboard.writeText(recommendedCli).then(
-        () => {
-          setCopiedCmd(true);
-          window.setTimeout(() => {
-            setCopiedCmd(false);
-          }, 1600);
-        },
-        () => {},
-      );
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard?.writeText) {
+        notifyFailure();
+        return;
+      }
+      void clipboard.writeText(recommendedCli).then(() => {
+        setCopiedCmd(true);
+        notify({ title: "Commande copiée", tone: "success", durationMs: 2200 });
+        window.setTimeout(() => {
+          setCopiedCmd(false);
+        }, 1600);
+      }, notifyFailure);
     } catch {
-      // Clipboard unavailable in restricted context
+      notifyFailure();
     }
   }
 

@@ -370,6 +370,30 @@ export const PROVIDER_WIZARD_PRESETS: readonly [ProviderWizardPreset, ...Provide
     supportsInventoryProbe: true,
     models: [
       {
+        id: "openrouter/free",
+        capabilities: ["tools", "reasoning"],
+        inputUsdPerMillion: 0,
+        outputUsdPerMillion: 0,
+      },
+      {
+        id: "meta-llama/llama-3.3-70b-instruct:free",
+        capabilities: ["tools", "reasoning"],
+        inputUsdPerMillion: 0,
+        outputUsdPerMillion: 0,
+      },
+      {
+        id: "google/gemma-3-27b-it:free",
+        capabilities: ["tools", "vision"],
+        inputUsdPerMillion: 0,
+        outputUsdPerMillion: 0,
+      },
+      {
+        id: "qwen/qwen3-coder:free",
+        capabilities: ["tools", "reasoning"],
+        inputUsdPerMillion: 0,
+        outputUsdPerMillion: 0,
+      },
+      {
         id: "google/gemini-2.5-pro",
         capabilities: ["tools", "vision", "reasoning"],
         inputUsdPerMillion: 1.25,

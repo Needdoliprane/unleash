@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { TransportAdapter } from "../ipc/types";
 import { CatalogDetails, CatalogSteps } from "./catalogPresentation";
 import {
@@ -35,6 +36,8 @@ export function KnowledgeDiscovery({
   searchQuery: string;
   onChange: () => void;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [category, setCategory] = useState("technical_resource");
   const [objectiveInput, setObjectiveInput] = useState<string | null>(null);
   const [justification, setJustification] = useState("");
@@ -89,6 +92,7 @@ export function KnowledgeDiscovery({
     onChange();
   });
   const busy = command.state.kind === "submitting";
+  const locked = readOnlySession || busy;
 
   return (
     <>
@@ -125,8 +129,9 @@ export function KnowledgeDiscovery({
           <div className="space-actions">
             <Button
               className={intent ? "control-button" : "control-button control-button-primary"}
-              isDisabled={busy || !objective.trim()}
+              isDisabled={locked || !objective.trim()}
               onPress={() => {
+                if (locked) return;
                 const requested = { category, objective: objective.trim() };
                 submittedIntent.current = requested;
                 void command.submit("DeclareWorkIntent", {
@@ -140,8 +145,9 @@ export function KnowledgeDiscovery({
             {intent ? (
               <Button
                 className="control-button control-button-primary"
-                isDisabled={busy}
+                isDisabled={locked}
                 onPress={() => {
+                  if (locked) return;
                   void command.submit("DiscoverResources", {
                     projectId: activeProject,
                     payload: {
@@ -183,8 +189,9 @@ export function KnowledgeDiscovery({
               <div className="space-actions">
                 <Button
                   className="control-button"
-                  isDisabled={busy || loadingCatalogRevision || !justification.trim()}
+                  isDisabled={locked || loadingCatalogRevision || !justification.trim()}
                   onPress={() => {
+                    if (locked) return;
                     void command.submit("RecordDiscoveryDecision", {
                       projectId: activeProject,
                       payload: {

@@ -487,6 +487,7 @@ function ScopedChat({
           className="chat-text-button"
           {...(active ? { "data-testid": "chat-export-markdown" } : {})}
           aria-label="Exporter la conversation en Markdown"
+          isDisabled={threadId === null}
           onPress={exportCurrentChatMarkdown}
         >
           <Download size={15} strokeWidth={1.85} aria-hidden="true" />
@@ -520,10 +521,10 @@ function ScopedChat({
                 <Button
                   key={intention.label}
                   className="chat-intention"
-                  isDisabled={sender.locked}
+                  isDisabled={sender.locked || (!("journey" in intention) && readOnlyThread)}
                   onPress={() => {
                     if ("journey" in intention && onOpenJourney) onOpenJourney(intention.journey);
-                    else startWith(intention.body);
+                    else if (!readOnlyThread) startWith(intention.body);
                   }}
                 >
                   <span>{intention.label}</span>

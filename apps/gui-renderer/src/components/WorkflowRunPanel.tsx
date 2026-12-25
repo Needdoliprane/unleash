@@ -13,6 +13,7 @@ import {
 import { Button } from "react-aria-components";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { ProjectContext } from "../ipc/projectContext";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { list, number, record, text } from "../ipc/projections";
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
@@ -268,6 +269,7 @@ type StartFeedback =
   | { kind: "retryable"; command: GuiCommandInput }
   | { kind: "conflict" | "refreshing" }
   | { kind: "stale" }
+  | { kind: "outcome_unknown"; commandId: string; reason: string }
   | { kind: "refused"; explanation: string | null };
 
 function ObservedCsvReports({ snapshot }: { snapshot: Record<string, unknown> }) {
@@ -397,9 +399,12 @@ function RunDetail({
   daemonReady?: boolean;
   onMutation?: (() => void) | undefined;
 }) {
+  const { remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const [feedback, setFeedback] = useState<StartFeedback | null>(null);
   const [controlStatus, setControlStatus] = useState<RunControlFeedbackState | null>(null);
   const [controlling, setControlling] = useState(false);
+  const controlLockRef = useRef(false);
   const [inspectingRun, setInspectingRun] = useState(false);
   const [plannedSteps, setPlannedSteps] = useState<{
     readonly versionId: string;
@@ -506,9 +511,11 @@ function RunDetail({
   }, [daemonReady, rawState, refresh, target.projectId, target.runId, transport]);
 
   async function sendRunControl(op: "PauseRun" | "ResumeRun" | "CancelRun") {
-    if (!controllable || controlling) {
+    // AUD-P5-UNLEASH-015 : verrou useRef synchrone contre le double-clic same-tick.
+    if (readOnlySession || !controllable || controlLockRef.current) {
       return;
     }
+    controlLockRef.current = true;
     setControlling(true);
     try {
       await executeRunControlWithRetry(transport, {
@@ -530,12 +537,13 @@ function RunDetail({
         },
       });
     } finally {
+      controlLockRef.current = false;
       setControlling(false);
     }
   }
 
   async function start() {
-    if (!verified || !canStart || sending.current) return;
+    if (readOnlySession || !verified || !canStart || sending.current) return;
     const command = retry ?? {
       command_id: newUuid(),
       project_id: target.projectId,
@@ -586,6 +594,28 @@ function RunDetail({
                 ? "Une décision est requise."
                 : null;
           setFeedback({ kind: "refused", explanation });
+          return;
+        }
+        // AUD-P5-UNLEASH-016 + T-F005-009 : préserver l'observation de démarrage non confirmé
+        // tout en exposant explicitement l'issue inconnue (`OutcomeUnknown`) et l'inspection du reçu.
+        if (code === "OutcomeUnknown" || retryClass === "after_reconciliation") {
+          const msg =
+            "message" in error &&
+            typeof error.message === "string" &&
+            error.message.trim().length > 0
+              ? error.message.trim()
+              : "Issue inconnue : inspectez le reçu avant toute nouvelle tentative.";
+          setControlStatus({
+            kind: "outcome_unknown",
+            operation: "StartRun",
+            commandId: command.command_id,
+            projectId: target.projectId,
+            expectedRevision: verified.revision,
+            reason: msg,
+            inspectedReceipt: null,
+          });
+          setFeedback({ kind: "observing", previousRevision: verified.revision });
+          refresh();
           return;
         }
       }
@@ -761,6 +791,7 @@ function RunDetail({
         {canStart || feedback !== null ? (
           <Button
             className={startingAction ? "control-button control-button-primary" : "control-button"}
+            isDisabled={readOnlySession && canStart}
             isPending={submitting || read.state === "loading"}
             onPress={() => {
               if (canStart) {
@@ -790,7 +821,7 @@ function RunDetail({
             {detail.rawState === "running" ? (
               <Button
                 className="control-button"
-                isDisabled={controlling || !controllable}
+                isDisabled={readOnlySession || controlling || !controllable}
                 onPress={() => {
                   void sendRunControl("PauseRun");
                 }}
@@ -800,7 +831,7 @@ function RunDetail({
             ) : (
               <Button
                 className="control-button"
-                isDisabled={controlling || !controllable}
+                isDisabled={readOnlySession || controlling || !controllable}
                 onPress={() => {
                   void sendRunControl("ResumeRun");
                 }}
@@ -810,7 +841,7 @@ function RunDetail({
             )}
             <Button
               className="control-button"
-              isDisabled={controlling || !controllable}
+              isDisabled={readOnlySession || controlling || !controllable}
               onPress={() => {
                 void sendRunControl("CancelRun");
               }}
@@ -843,6 +874,11 @@ function RunDetail({
       ) : null}
       {feedback?.kind === "refused" ? (
         <p role="alert">Démarrage refusé. {feedback.explanation}</p>
+      ) : null}
+      {feedback?.kind === "outcome_unknown" ? (
+        <p role="alert" data-testid="run-start-outcome-unknown">
+          Issue inconnue (réconciliation requise) : {feedback.reason}
+        </p>
       ) : null}
       {retry !== null ? <p role="alert">Démarrage temporairement indisponible.</p> : null}
       {detail ? (

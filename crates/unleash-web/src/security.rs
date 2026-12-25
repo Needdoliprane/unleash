@@ -386,7 +386,26 @@ pub(crate) fn validate_origin_and_fetch_site_for_mode(
     let matches_expected = if let Some(expected) = public_origin {
         parsed_origin == *expected
     } else if allow_confined_proxy_origin {
-        parsed_origin.is_https() || is_loopback_host(&parsed_origin.host)
+        // AUD-P5-UNLEASH-008 : jamais de wildcard `https://*` en mode persistent_confined_ui ;
+        // en l'absence de `public_origin`, l'origine doit correspondre strictement à l'hôte
+        // (`X-Forwarded-Host` ou `Host`) et être HTTPS (ou loopback en dev local).
+        let scheme_ok = parsed_origin.is_https() || is_loopback_host(&parsed_origin.host);
+        let expected_host_header = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(HOST))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host_ok = expected_host_header
+            .and_then(split_host_and_port)
+            .is_some_and(|(h, p)| {
+                let norm_host = h.to_ascii_lowercase();
+                let default_port = if parsed_origin.is_https() { 443 } else { 80 };
+                let expected_port = p.unwrap_or(default_port);
+                norm_host == parsed_origin.host && expected_port == parsed_origin.port
+            });
+        scheme_ok && host_ok
     } else {
         let expected_scheme = if is_secure { "https" } else { "http" };
         parsed_origin.scheme == expected_scheme
@@ -1023,5 +1042,37 @@ mod tests {
         let clear = format_clear_oidc_tx_cookie(true);
         assert!(clear.starts_with("__Host-unleash_oidc_tx=;"));
         assert!(clear.contains("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"));
+    }
+
+    #[test]
+    fn aud_p5_unleash_008_confined_proxy_rejects_arbitrary_https_origin() {
+        let bound: SocketAddr = "127.0.0.1:7432".parse().expect("bound");
+        let mut evil = HeaderMap::new();
+        evil.insert(
+            HOST,
+            HeaderValue::from_static("ws-ai-guard.dev.k8s.home.arpa"),
+        );
+        evil.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://evil-cross-site.example"),
+        );
+        assert!(
+            validate_origin_and_fetch_site_for_mode(&evil, None, bound, true, true, true).is_err(),
+            "AUD-P5-UNLEASH-008: arbitrary https:// Origin MUST be rejected in confined proxy mode"
+        );
+
+        let mut same = HeaderMap::new();
+        same.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("ws-ai-guard.dev.k8s.home.arpa"),
+        );
+        same.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://ws-ai-guard.dev.k8s.home.arpa"),
+        );
+        assert!(
+            validate_origin_and_fetch_site_for_mode(&same, None, bound, true, true, true).is_ok(),
+            "same-host proxy Origin MUST be accepted"
+        );
     }
 }

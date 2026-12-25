@@ -13,6 +13,7 @@ use unleash_aifm_bootstrap::BootstrapError;
 use unleash_cli::dev_seed::DevSeedError;
 use unleash_cli::{Cli, CliError, Commands, run_cli};
 use unleash_client::ClientError;
+use unleash_connectors::ConnectorError;
 use unleash_platform::PlatformError;
 use unleash_protocol::{
     CommandReceipt, ErrorCode, IpcError, ProtocolError, ReasonCode, ReceiptState,
@@ -252,6 +253,29 @@ fn web_error_exit(error: &WebError) -> CliExit {
     }
 }
 
+fn connector_error_exit(error: &ConnectorError) -> CliExit {
+    match error {
+        ConnectorError::InvalidConfiguration { .. }
+        | ConnectorError::NotFound { .. }
+        | ConnectorError::UnsupportedFormat { .. }
+        | ConnectorError::PayloadTooLarge { .. } => CliExit::Usage,
+        ConnectorError::Unauthorized { .. }
+        | ConnectorError::ScopeDenied { .. }
+        | ConnectorError::ReadOnlyGrant
+        | ConnectorError::AccessRevoked { .. }
+        | ConnectorError::AccessUnverified { .. }
+        | ConnectorError::AppNotAuthorized { .. }
+        | ConnectorError::AccountIdentityMismatch { .. } => CliExit::Denied,
+        ConnectorError::RevisionConflict { .. } | ConnectorError::CursorExpired { .. } => {
+            CliExit::Conflict
+        }
+        ConnectorError::TransportUnavailable { .. } => CliExit::Unavailable,
+        ConnectorError::OutcomeUnknown { .. } => CliExit::Unknown,
+        ConnectorError::ContractViolation { .. } => CliExit::BusinessFailure,
+        _ => CliExit::Busy,
+    }
+}
+
 fn cli_error_exit(error: &CliError) -> CliExit {
     match error {
         CliError::Platform(platform) => platform_error_exit(platform),
@@ -262,6 +286,7 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         CliError::Update(source) => update_error_exit(source),
         CliError::Bootstrap(source) => bootstrap_error_exit(source),
         CliError::Web(source) => web_error_exit(source),
+        CliError::Connector(source) => connector_error_exit(source),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,

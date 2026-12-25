@@ -2745,6 +2745,51 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         "unauthorized X-Unleash-Workspace MUST return HTTP 403 Forbidden"
     );
 
+    // 4. AUD-P5-UNLEASH-002: Omitting X-Unleash-Workspace on a multi-workspace session MUST fail closed (403)!
+    let missing_ws_query = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("missing ws query");
+    assert_eq!(
+        missing_ws_query.status(),
+        403,
+        "AUD-P5-UNLEASH-002: omitting X-Unleash-Workspace on multi-workspace session MUST return HTTP 403"
+    );
+
+    // 5. AUD-P5-UNLEASH-002: Unauthorized workspace_slug inside JSON payload MUST also return HTTP 403!
+    let body_ws_forbidden = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "workspace_slug": "ws-rd" } }),
+    )
+    .send()
+    .await
+    .expect("body ws forbidden");
+    assert_eq!(
+        body_ws_forbidden.status(),
+        403,
+        "AUD-P5-UNLEASH-002: unauthorized workspace_slug in JSON payload MUST return HTTP 403"
+    );
+
     // 4. M56 adversarial checks: SSE stream targeting unauthorized workspace -> 403 before stream open,
     //    command mutation targeting unauthorized or traversal workspace -> 403 with 0 commands sent to daemon!
     let forbidden_sse = client

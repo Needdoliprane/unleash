@@ -245,6 +245,99 @@ pub(crate) fn is_forbidden_or_loopback_ip_literal(host: Option<&str>) -> bool {
     })
 }
 
+/// Returns `true` when the process environment enforces Airgap / local-only mode
+/// (`OVPT_STACK=airgap`, `AIFM_ALLOW_EXTERNAL=false|0|no|off`, or `AIFM_EGRESS_CLOUD_ALLOWED=false|0|no|off`).
+#[must_use]
+pub fn is_airgap_local_only_env() -> bool {
+    let airgap_stack =
+        std::env::var("OVPT_STACK").is_ok_and(|raw| raw.trim().eq_ignore_ascii_case("airgap"));
+    let flag_false = |name: &str| {
+        std::env::var(name).is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
+    };
+    airgap_stack || flag_false("AIFM_ALLOW_EXTERNAL") || flag_false("AIFM_EGRESS_CLOUD_ALLOWED")
+}
+
+/// Returns `true` when `OPENROUTER_FREE_ONLY` is explicitly enabled in the process environment
+/// (`1`, `true`, `yes`, or `on`, case-insensitive).
+#[must_use]
+pub fn is_openrouter_free_only_env() -> bool {
+    std::env::var("OPENROUTER_FREE_ONLY").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when the request targets `OpenRouter` (either by provider name or endpoint host).
+#[must_use]
+pub fn is_openrouter_endpoint_or_provider(endpoint: &reqwest::Url, provider: &str) -> bool {
+    if provider.trim().eq_ignore_ascii_case("openrouter") {
+        return true;
+    }
+    endpoint.host_str().is_some_and(|host| {
+        let lower = host.trim().to_ascii_lowercase();
+        lower == "openrouter.ai" || lower.ends_with(".openrouter.ai")
+    })
+}
+
+/// Returns `true` when an `OpenRouter` model identifier is explicitly free (`*:free` or `openrouter/free`).
+#[must_use]
+pub fn is_openrouter_free_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    !trimmed.is_empty()
+        && (trimmed.ends_with(":free") || trimmed.eq_ignore_ascii_case("openrouter/free"))
+}
+
+/// Fail-closed budget guard for `OpenRouter`: when `enforced` is `true`, rejects any `OpenRouter`
+/// model that is not strictly `:free` (or `openrouter/free`) before any network dispatch.
+///
+/// # Errors
+/// Returns [`TransportError::InvalidRequest`] when `enforced` is `true` and an `OpenRouter`
+/// target requests a non-free model.
+pub fn enforce_openrouter_free_only(
+    endpoint: &reqwest::Url,
+    provider: &str,
+    model: &str,
+    enforced: bool,
+) -> Result<(), TransportError> {
+    if enforced
+        && is_openrouter_endpoint_or_provider(endpoint, provider)
+        && !is_openrouter_free_model(model)
+    {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(())
+}
+
+/// String-endpoint variant of [`enforce_openrouter_free_only`] for callers that do not depend on `reqwest`.
+///
+/// # Errors
+/// Returns [`TransportError::InvalidRequest`] when `enforced` is `true` and an `OpenRouter`
+/// endpoint or provider requests a non-free model.
+pub fn enforce_openrouter_free_only_str(
+    endpoint: &str,
+    provider: &str,
+    model: &str,
+    enforced: bool,
+) -> Result<(), TransportError> {
+    if !enforced {
+        return Ok(());
+    }
+    if let Ok(parsed) = reqwest::Url::parse(endpoint) {
+        return enforce_openrouter_free_only(&parsed, provider, model, true);
+    }
+    if provider.trim().eq_ignore_ascii_case("openrouter") && !is_openrouter_free_model(model) {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_https_route(
     endpoint: &str,
     expected_path: &str,

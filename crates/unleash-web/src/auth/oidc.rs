@@ -183,7 +183,9 @@ fn is_oidc_session_read_only(roles: &BTreeSet<String>, cfg: &OidcAuthConfig) -> 
             && (cfg.allowed_roles.is_empty() || cfg.allowed_roles.contains(role))
             && !is_viewer_role_name(role, cfg)
     });
-    !operator && roles.iter().any(|role| is_viewer_role_name(role, cfg))
+    // Fail-closed (`AUD-P5-UNLEASH-006`) : tout rôle autorisé qui n'est pas explicitement
+    // un rôle opérateur/admin admis reste cantonné en lecture seule.
+    !operator
 }
 
 /// Client OIDC BFF complet avec cache discovery/JWKS et transactions PKCE scellées (`OPUS-025`).
@@ -1486,6 +1488,10 @@ mod tests {
         assert!(is_oidc_session_read_only(&admin, &cfg));
         // OPUS-102 : un jeton sans aucun rôle échoue fermé en lecture seule.
         assert!(is_oidc_session_read_only(&BTreeSet::new(), &cfg));
+        // AUD-P5-UNLEASH-006 : un rôle personnalisé non opérateur échoue fermé en lecture seule.
+        cfg.allowed_roles = vec!["unleash-operator".into(), "audit-observer".into()];
+        let custom_non_op = BTreeSet::from(["audit-observer".into()]);
+        assert!(is_oidc_session_read_only(&custom_non_op, &cfg));
     }
 
     #[test]

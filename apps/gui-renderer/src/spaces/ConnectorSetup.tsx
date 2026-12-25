@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { CatalogDetails, CatalogMeta } from "./catalogPresentation";
 import { isValidUuid, type SecretRefRow, type useSpaceCommand } from "./shared";
 
@@ -76,6 +77,8 @@ export function ConnectorSetup({
   refs: readonly SecretRefRow[];
   command: ReturnType<typeof useSpaceCommand>;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [provider, setProvider] = useState("google_drive");
   const [notionAuthMode, setNotionAuthMode] = useState("secret_ref");
   const [profile, setProfile] = useState("ovpt_official");
@@ -116,6 +119,7 @@ export function ConnectorSetup({
   const matchingAccount = accounts.find((account) => account.id === target);
   const busy = command.state.kind === "submitting";
   const canConnect =
+    !readOnlySession &&
     !busy &&
     (secretFlow
       ? Boolean(target && secretRef)

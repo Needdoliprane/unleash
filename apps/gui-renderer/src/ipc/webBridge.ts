@@ -23,6 +23,7 @@ export type WebCapabilities = {
   readonly secret_write_only: boolean;
   readonly remote_oauth: boolean;
   readonly local_only_enforced?: boolean;
+  readonly openrouter_free_only?: boolean;
 };
 
 export type DataWorkspaceScopeStatus = {
@@ -146,6 +147,10 @@ function pageLaunchTokenOnce(): string | null {
 export interface WebTransportAdapter extends TransportAdapter {
   setCsrfToken(token: string | null): void;
   getCsrfToken(): string | null;
+  setActiveWorkspace?(slug: string | null): void;
+  getActiveWorkspace?(): string | null;
+  isSseConnected?(): boolean;
+  onSseConnectionChange?(listener: (connected: boolean) => void): () => void;
   fetchAuthStatus(): Promise<WebAuthStatus | null>;
   login(payload: WebLoginPayload): Promise<WebAuthStatus>;
   logout(): Promise<WebLogoutResult>;
@@ -441,6 +446,9 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
       remote_oauth: capabilities.remote_oauth,
       ...(typeof capabilities.local_only_enforced === "boolean"
         ? { local_only_enforced: capabilities.local_only_enforced }
+        : {}),
+      ...(typeof capabilities.openrouter_free_only === "boolean"
+        ? { openrouter_free_only: capabilities.openrouter_free_only }
         : {}),
     },
     ...(persistentWorkspace !== undefined ? { persistent_workspace: persistentWorkspace } : {}),
@@ -747,6 +755,7 @@ function buildEventsUrl(
   baseUrl: string,
   request: GuiSubscribeInput,
   resumeCursor: EventCursor | null,
+  activeWorkspaceSlug?: string | null,
 ): string {
   const params = new URLSearchParams();
   if (request.project_id !== null && request.project_id.length > 0) {
@@ -761,6 +770,9 @@ function buildEventsUrl(
   if (resumeCursor !== null && resumeCursor.stream_id.length > 0) {
     params.set("stream_id", resumeCursor.stream_id);
     params.set("after_sequence", String(resumeCursor.sequence));
+  }
+  if (activeWorkspaceSlug && activeWorkspaceSlug.trim().length > 0) {
+    params.set("workspace", activeWorkspaceSlug.trim());
   }
   const query = params.toString();
   return query.length > 0 ? `${baseUrl}/api/v1/events?${query}` : `${baseUrl}/api/v1/events`;
@@ -798,6 +810,15 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
 
   let storedCsrfToken: string | null = null;
   let readOnlySession = false;
+  let activeWorkspaceSlug: string | null = null;
+  let liveSseStreams = 0;
+  const sseListeners = new Set<(connected: boolean) => void>();
+  const notifySseState = (): void => {
+    const connected = liveSseStreams > 0;
+    for (const listener of sseListeners) {
+      listener(connected);
+    }
+  };
   const launchToken =
     options?.launchToken !== undefined ? options.launchToken : pageLaunchTokenOnce();
   const resolveCsrfToken = (): string | null =>
@@ -812,6 +833,9 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       if (token !== null && token.length > 0) {
         headers.set("X-Unleash-CSRF", token);
       }
+    }
+    if (activeWorkspaceSlug !== null && activeWorkspaceSlug.length > 0) {
+      headers.set("X-Unleash-Workspace", activeWorkspaceSlug);
     }
     return headers;
   };
@@ -909,6 +933,27 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       return resolveCsrfToken();
     },
 
+    setActiveWorkspace(slug: string | null): void {
+      const clean = slug?.trim().toLowerCase() ?? "";
+      activeWorkspaceSlug = clean.length > 0 ? clean : null;
+    },
+
+    getActiveWorkspace(): string | null {
+      return activeWorkspaceSlug;
+    },
+
+    isSseConnected(): boolean {
+      return liveSseStreams > 0;
+    },
+
+    onSseConnectionChange(listener: (connected: boolean) => void): () => void {
+      sseListeners.add(listener);
+      listener(liveSseStreams > 0);
+      return () => {
+        sseListeners.delete(listener);
+      };
+    },
+
     async fetchAuthStatus(): Promise<WebAuthStatus | null> {
       const fetchFn = getFetch();
       if (!fetchFn) {
@@ -937,6 +982,12 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         if (parsed !== null) {
           storedCsrfToken = parsed.csrf_token;
           readOnlySession = parsed.read_only === true;
+          const scope = parsed.data_workspace_scope;
+          if (scope && scope.slug.trim().length > 0) {
+            activeWorkspaceSlug = scope.slug.trim().toLowerCase();
+          } else if (!parsed.authenticated) {
+            activeWorkspaceSlug = null;
+          }
         }
         return parsed;
       } catch {
@@ -957,10 +1008,20 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       }
       storedCsrfToken = parsed.csrf_token;
       readOnlySession = parsed.read_only === true;
+      const scope = parsed.data_workspace_scope;
+      activeWorkspaceSlug =
+        scope && scope.slug.trim().length > 0 ? scope.slug.trim().toLowerCase() : null;
       return parsed;
     },
 
     async logout(): Promise<WebLogoutResult> {
+      // AUD-P5-UNLEASH-019 : appeler /api/v1/auth/logout AVANT de couper les flux SSE ;
+      // en cas d'échec serveur (503/réseau), les flux temps réel restent vivants et l'erreur remonte.
+      const raw = await requestJson<unknown>("/api/v1/auth/logout", {
+        method: "POST",
+        includeCsrf: true,
+        notifyOn401: false,
+      });
       for (const closeStream of Array.from(activeStreamCloses)) {
         closeStream();
       }
@@ -969,12 +1030,8 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         controller.abort();
       }
       pendingNonAuthControllers.clear();
-      const raw = await requestJson<unknown>("/api/v1/auth/logout", {
-        method: "POST",
-        includeCsrf: true,
-        notifyOn401: false,
-      });
       storedCsrfToken = null;
+      activeWorkspaceSlug = null;
       return parseWebLogoutResult(raw);
     },
 
@@ -1051,12 +1108,22 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       let awaitingReconnectRecovery = false;
       let disconnectedNotified = false;
       let pendingDisconnectReason: string | null = null;
+      let countedAsLive = false;
+      const markLive = (live: boolean): void => {
+        if (countedAsLive === live) {
+          return;
+        }
+        countedAsLive = live;
+        liveSseStreams = Math.max(0, liveSseStreams + (live ? 1 : -1));
+        notifySseState();
+      };
 
       const closeStream = (): void => {
         if (closed) {
           return;
         }
         closed = true;
+        markLive(false);
         activeStreamCloses.delete(closeStream);
         if (reconnectTimer !== null) {
           cancelTimer(reconnectTimer);
@@ -1083,7 +1150,12 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         if (isReconnect && lastEventId !== null && lastEventId.length > 0) {
           extraHeaders["Last-Event-ID"] = lastEventId;
         }
-        const url = buildEventsUrl(baseUrl, request, isReconnect ? lastCursor : null);
+        const url = buildEventsUrl(
+          baseUrl,
+          request,
+          isReconnect ? lastCursor : null,
+          activeWorkspaceSlug,
+        );
 
         let response: Response;
         try {
@@ -1130,6 +1202,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       };
 
       const consumeSseResponse = async (response: Response): Promise<void> => {
+        markLive(true);
         let serverSentDisconnect = false;
         const didServerDisconnect = (): boolean => serverSentDisconnect;
 
@@ -1210,6 +1283,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         if (isClosed()) {
           return;
         }
+        markLive(false);
         if (!didServerDisconnect()) {
           if (awaitingReconnectRecovery) {
             if (!disconnectedNotified) {

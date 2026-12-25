@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import { workflowStateLabel } from "../components/workflows/workflowGraphModel";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { CatalogDetails, CatalogSteps, branchLabel } from "./catalogPresentation";
@@ -97,6 +98,8 @@ export function WorkspaceIntegration({
   onChange: () => void;
   onPrepared: (id: string) => void;
 }) {
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const request = useMemo<GuiQueryInput>(
     () => ({ project_id: activeProject, payload: {} }),
     [activeProject],
@@ -182,6 +185,7 @@ export function WorkspaceIntegration({
   const policyVersion = observedPolicy ?? manualPolicy.trim();
   const busy = command.state.kind === "submitting";
   const canPrepare = Boolean(
+    !readOnlySession &&
     targetRef &&
     source.headOid &&
     hex.trim() &&
@@ -339,8 +343,9 @@ export function WorkspaceIntegration({
         {prepared && matchPrepared ? (
           <Button
             className="control-button"
-            isDisabled={busy}
+            isDisabled={readOnlySession || busy}
             onPress={() => {
+              if (readOnlySession) return;
               void command.submit("PublishIntegration", {
                 projectId: activeProject,
                 aggregateId: prepared.id,

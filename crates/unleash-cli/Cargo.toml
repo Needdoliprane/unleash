@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 unleash-client.workspace = true
 unleash-aifm-bootstrap.workspace = true
+unleash-connectors.workspace = true
 unleash-tui.workspace = true
 unleash-web.workspace = true
 unleash-update.workspace = true

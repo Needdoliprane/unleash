@@ -223,9 +223,19 @@ pub async fn run_persistent_ui(
         return Err(err);
     }
 
+    // AUD-P5-UNLEASH-008 : épingle `public_origin` depuis `UNLEASH_WEB_PUBLIC_ORIGIN` (injecté
+    // par AI-Guard `build_zero_secret_worker_env`) ou `UNLEASH_UI_PROXY_ORIGIN` /
+    // `UNLEASH_PUBLIC_ORIGIN` ; sinon `security.rs` impose `Origin == X-Forwarded-Host / Host`.
+    let confined_public_origin = std::env::var("UNLEASH_WEB_PUBLIC_ORIGIN")
+        .ok()
+        .or_else(|| std::env::var("UNLEASH_UI_PROXY_ORIGIN").ok())
+        .or_else(|| std::env::var("UNLEASH_PUBLIC_ORIGIN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let web_cfg = WebConfig {
         listen_addr: cfg.listen_addr,
-        public_origin: None,
+        public_origin: confined_public_origin,
         base_path: cfg.base_path.clone(),
         dist_dir: cfg.dist_dir.clone(),
         auth_mode: AuthMode::PersistentConfinedUi,

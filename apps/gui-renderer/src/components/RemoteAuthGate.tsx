@@ -72,7 +72,7 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
       return {
         title: "Lien de lancement requis",
         subtitle:
-          "Ouvrez le lien affiché par `unleash web serve` ou `make up`. Le jeton est aussi dans le fichier 0600 de `--launch-token-file`. Un autre compte local ne peut pas ouvrir de session.",
+          "Ouvrez le lien de session affiché au démarrage du service Web local. Le jeton d’accès est réservé au compte propriétaire de cette session locale.",
       };
   }
 }

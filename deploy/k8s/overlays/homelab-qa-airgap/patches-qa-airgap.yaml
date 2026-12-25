@@ -64,12 +64,51 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           volumeMounts:
             - name: local-llm-tls-src
               mountPath: /var/run/local-llm-tls-src
               readOnly: true
             - name: unleashd-llm-tls-ram
               mountPath: /run/unleashd/llm-tls
+        - name: init-unleashd-dam-bridge
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # INV-052 + INT-015 : copie l'identité mTLS + clés Ed25519 du pont DAM Airgap (`unleash-dam-bridge`)
+          # dans un tmpfs RAM privé (0400, UID 1000) monté UNIQUEMENT dans `unleashd` (jamais `unleash-web`).
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              rm -f /run/unleashd/dam-bridge/dam-ca.crt /run/unleashd/dam-bridge/client.crt /run/unleashd/dam-bridge/client.key /run/unleashd/dam-bridge/signing.key /run/unleashd/dam-bridge/dam-response.pub
+              if [ -f /var/run/dam-bridge-src/client.key ]; then
+                for f in dam-ca.crt client.crt client.key signing.key dam-response.pub; do
+                  cp -f "/var/run/dam-bridge-src/$f" "/run/unleashd/dam-bridge/$f"
+                  chmod 0400 "/run/unleashd/dam-bridge/$f"
+                done
+              fi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: dam-bridge-src
+              mountPath: /var/run/dam-bridge-src
+              readOnly: true
+            - name: unleashd-dam-bridge-ram
+              mountPath: /run/unleashd/dam-bridge
       containers:
         - name: unleashd
           env:
@@ -81,8 +120,72 @@ spec:
               value: "false"
             - name: AIFM_C14_ALLOWED_EGRESS_CLASSES
               value: local
+            - name: OPENROUTER_FREE_ONLY
+              value: "true"
+            - name: UNLEASH_DAM_BRIDGE_DIR
+              value: /run/unleashd/dam-bridge
             - name: UNLEASH_C14_RELAY_URL
               value: https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447
+            - name: OVPT_DAM_CONTRACT
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: OVPT_DAM_CONTRACT
+                  optional: true
+            - name: INTEGRATION_IDS
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: INTEGRATION_IDS
+                  optional: true
+            - name: DAM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_URL
+                  optional: true
+            - name: DAM_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_ORIGIN
+                  optional: true
+            - name: DAM_AUDIENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_AUDIENCE
+                  optional: true
+            - name: FORBIDDEN_AUDIENCES
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: FORBIDDEN_AUDIENCES
+                  optional: true
+            - name: DAM_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_KID
+                  optional: true
+            - name: DAM_RESPONSE_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_RESPONSE_KID
+                  optional: true
+            - name: CLIENT_CN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_CN
+                  optional: true
+            - name: CLIENT_SPIFFE_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_SPIFFE_URI
+                  optional: true
           lifecycle:
             postStart:
               exec:
@@ -92,6 +195,9 @@ spec:
           volumeMounts:
             - name: unleashd-llm-tls-ram
               mountPath: /run/unleashd/llm-tls
+              readOnly: true
+            - name: unleashd-dam-bridge-ram
+              mountPath: /run/unleashd/dam-bridge
               readOnly: true
             - name: unleash-airgap-config
               mountPath: /etc/unleash-airgap
@@ -103,6 +209,8 @@ spec:
               value: airgap
             - name: AIFM_ALLOW_EXTERNAL
               value: "false"
+            - name: OPENROUTER_FREE_ONLY
+              value: "true"
           startupProbe:
             httpGet:
               httpHeaders:
@@ -138,6 +246,26 @@ spec:
           configMap:
             name: unleash-airgap-config
             defaultMode: 292
+        - name: unleashd-dam-bridge-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: dam-bridge-src
+          secret:
+            secretName: unleash-dam-bridge
+            optional: true
+            defaultMode: 288
+            items:
+              - key: dam-ca.crt
+                path: dam-ca.crt
+              - key: client.crt
+                path: client.crt
+              - key: client.key
+                path: client.key
+              - key: signing.key
+                path: signing.key
+              - key: dam-response.pub
+                path: dam-response.pub
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

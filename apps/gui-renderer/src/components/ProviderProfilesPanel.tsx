@@ -23,6 +23,7 @@ import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/ty
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
+  asOptionalRecord,
   asRecord,
   readOptionalNumber,
   readOptionalString,
@@ -665,6 +666,7 @@ function ProfileRow({
   onDuplicate,
   onDelete,
   mutating,
+  eagerDetail = true,
   onObservedQualification,
 }: {
   profile: ProviderProfileRow;
@@ -678,19 +680,27 @@ function ProfileRow({
   onDuplicate: () => void;
   onDelete: () => void;
   mutating: boolean;
+  eagerDetail?: boolean;
   onObservedQualification?: (reference: string, qualified: boolean) => void;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [loadingMandate, setLoadingMandate] = useState(false);
   const [inspectOpen, setInspectOpen] = useState(false);
+  const [detailRequested, setDetailRequested] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const pending = useRef(false);
+  // AUD-P5-UNLEASH-023 : évite la tempête N+1 de GetProviderProfile sur les listes fournies (> 3 profils).
+  // Le détail n'est chargé que pour le profil sélectionné, inspecté ou explicitement sondé.
+  const shouldFetchDetail = eagerDetail || selected || inspectOpen || detailRequested;
   const request = useMemo(
-    () => ({
-      project_id: scope,
-      payload: { profile_id: profile.id, profile_version: profile.version },
-    }),
-    [scope, profile.id, profile.version],
+    () =>
+      shouldFetchDetail
+        ? {
+            project_id: scope,
+            payload: { profile_id: profile.id, profile_version: profile.version },
+          }
+        : null,
+    [shouldFetchDetail, scope, profile.id, profile.version],
   );
   const detail = useIpcRead(transport, "GetProviderProfile", request, profileDetail, attempt);
   const read: Reading<ProfileDetail> =
@@ -798,6 +808,8 @@ function ProfileRow({
       {isDefault ? <span className="badge">Par défaut pour cette portée</span> : null}
       {read.state === "ready" ? (
         <ProviderProbeOutcome outcome={read.data.latestProbeOutcome} />
+      ) : !shouldFetchDetail ? (
+        <p className="space-muted">Sélectionnez le profil pour consulter sa dernière sonde.</p>
       ) : (
         <p className="space-muted">
           {read.state === "loading"
@@ -809,8 +821,15 @@ function ProfileRow({
         <Button
           className="control-button"
           aria-label={`${probe.needsRead ? "Relire le résultat du test de" : probe.state === "retryable" ? "Reprendre le test de" : "Tester"} ${displayName}`}
-          isDisabled={read.state !== "ready" || probe.checking || loadingMandate}
+          isDisabled={
+            (shouldFetchDetail && read.state !== "ready") || probe.checking || loadingMandate
+          }
           onPress={() => {
+            if (!shouldFetchDetail) {
+              setDetailRequested(true);
+              onSelect();
+              return;
+            }
             void test();
           }}
         >
@@ -1046,7 +1065,8 @@ function ScopedProfiles({
 }) {
   const target = useContext(NavigationTargetContext);
   const runtime = useRuntimeContext();
-  const managedModelsOnly = !runtime.allowLocalApiKeys;
+  const readOnlySession = runtime.remoteSession?.read_only === true;
+  const managedModelsOnly = !runtime.allowLocalApiKeys || readOnlySession;
   const [targetNonce, setTargetNonce] = useState<number | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<ProviderProfileRow | null>(null);
@@ -1115,7 +1135,10 @@ function ScopedProfiles({
   const aggregate =
     scope ?? (generation.state === "ready" ? generation.data.authorityGeneration : null);
   const canSetDefault = Boolean(
-    settings && aggregate && !isOrchestrationCommandLocked(defaultCommand.state),
+    !readOnlySession &&
+    settings &&
+    aggregate &&
+    !isOrchestrationCommandLocked(defaultCommand.state),
   );
   function setDefault(profile: ProviderProfileRow) {
     if (!settings || !aggregate || !canSetDefault) return;
@@ -1176,7 +1199,7 @@ function ScopedProfiles({
   );
 
   async function duplicateProfile(profile: ProviderProfileRow) {
-    if (mutatingRow) return;
+    if (mutatingRow || readOnlySession) return;
     setMutatingRow(true);
     setRowActionMessage(null);
     try {
@@ -1185,13 +1208,44 @@ function ScopedProfiles({
         payload: { profile_id: profile.id, profile_version: profile.version },
       });
       const detail = profileDetail(detailRes.result);
+      const effectivePlacement =
+        detail.placementClass ??
+        profile.placementClass ??
+        ((detail.dataLocality ?? profile.dataLocality) === "local_only"
+          ? "local_loopback"
+          : "self_hosted_private");
+      if (runtime.localOnlyEnforced && effectivePlacement === "external_cloud") {
+        setRowActionMessage(
+          "Mode Airgap actif : impossible de dupliquer un fournisseur Cloud externe.",
+        );
+        return;
+      }
+      const rawDetail = asRecord(detailRes.result);
+      const rawAuth = asOptionalRecord(rawDetail.auth);
+      const rawTls = asOptionalRecord(rawDetail.tls);
+      const rawPricing = asOptionalRecord(rawDetail.pricing);
+      const requiresSecretAuth =
+        effectivePlacement === "external_cloud" || (rawAuth !== null && rawAuth.kind !== "none");
+      if (requiresSecretAuth) {
+        // AUD-P5-UNLEASH-010 : ne jamais dépouiller silencieusement `auth` (secret_ref) ni `pricing`
+        // d'un profil Cloud/authentifié : guider l'opérateur vers l'assistant pour lier sa clé dédiée.
+        setRowActionMessage(
+          "Les profils authentifiés par clé API exigent leur propre secret : ouvrez « Ajouter un fournisseur IA » pour créer un doublon sécurisé.",
+        );
+        return;
+      }
       const preset = findPresetByIdOrKind(profile.provider);
-      const endpoint =
-        detail.endpoint ??
-        preset?.defaultEndpoint ??
-        (profile.dataLocality === "local_only"
+      const fallbackEndpoint =
+        effectivePlacement === "local_loopback"
           ? "http://127.0.0.1:11434"
-          : "https://api.openai.com/v1");
+          : runtime.localOnlyEnforced
+            ? null
+            : (preset?.defaultEndpoint ?? null);
+      const endpoint = detail.endpoint ?? fallbackEndpoint;
+      if (!endpoint) {
+        setRowActionMessage("Adresse du fournisseur manquante : duplication annulée.");
+        return;
+      }
       const baseName = profileDisplayName(profile);
       const copyLabel = sanitizeProfileLabelHeader(`${baseName} (copie)`);
       const nextHeaders: Record<string, string> = { ...detail.extraHeaders };
@@ -1199,7 +1253,7 @@ function ScopedProfiles({
         nextHeaders[PROFILE_LABEL_HEADER] = copyLabel;
       }
       const isLocal =
-        (detail.placementClass ?? profile.placementClass) === "local_loopback" ||
+        effectivePlacement === "local_loopback" ||
         (detail.dataLocality ?? profile.dataLocality) === "local_only";
       const payload: Record<string, unknown> = {
         provider_kind: profile.provider,
@@ -1212,10 +1266,7 @@ function ScopedProfiles({
         endpoint,
         model: profile.model,
         locality: isLocal ? "local_only" : "approved_remote",
-        placement_class:
-          detail.placementClass ??
-          profile.placementClass ??
-          (isLocal ? "local_loopback" : "self_hosted_private"),
+        placement_class: effectivePlacement,
         server_management: "user_managed",
         auth: { kind: "none" },
         limits: {
@@ -1223,8 +1274,14 @@ function ScopedProfiles({
           max_inflight: detail.maxInflight ?? profile.maxInflight ?? 2,
         },
         declared_capabilities: [...detail.declaredCapabilities],
-        pricing: { kind: "none_local" },
+        pricing: rawPricing ?? { kind: "none_local" },
       };
+      // AUD-P5-UNLEASH-010 : préserver intégralement la configuration TLS / mTLS (CA privée, cert/clé client).
+      if (rawTls && Object.keys(rawTls).length > 0) {
+        payload.tls = rawTls;
+      } else if (detail.tls && Object.keys(detail.tls).length > 0) {
+        payload.tls = detail.tls;
+      }
       if (Object.keys(nextHeaders).length > 0) {
         payload.extra_headers = nextHeaders;
       }
@@ -1437,6 +1494,7 @@ function ScopedProfiles({
                     profile={profile}
                     scope={scope}
                     transport={transport}
+                    eagerDetail={activeProfiles.length <= 3}
                     selected={selectedProfile?.reference === profile.reference}
                     isDefault={
                       settings?.profileId === profile.id &&
