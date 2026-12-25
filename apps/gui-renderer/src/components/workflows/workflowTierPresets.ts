@@ -525,6 +525,16 @@ function humanizeStepLabel(node: WorkflowDocument, fallbackId: string): string {
   return fallbackId.replaceAll("_", " ").replaceAll(".", " ");
 }
 
+function collectionSummary(node: WorkflowDocument): string {
+  const max = readOptionalNumber(node, "max_items");
+  const size = readOptionalNumber(node, "batch_size");
+  const bound =
+    max === null
+      ? "Maximum non renseigné"
+      : String(max) + (max === 1 ? " élément au plus" : " éléments au plus");
+  return size === null ? bound : bound + " · " + String(size) + " par lot";
+}
+
 function canMoveSibling(
   path: string,
   index: number,
@@ -566,7 +576,7 @@ export function flattenWorkflowSteps(doc: WorkflowDocument | null): FlatWorkflow
           : kind === "choice"
             ? `${String(Array.isArray(node.cases) ? node.cases.length : 0)} condition(s)`
             : kind === "for_each"
-              ? `Boucle bornée (max ${String(readNumber(node, "max_items", 100))} lots)`
+              ? collectionSummary(node)
               : kind === "repeat"
                 ? `Répétition (max ${String(readNumber(node, "max_iterations", 10))})`
                 : operationId
