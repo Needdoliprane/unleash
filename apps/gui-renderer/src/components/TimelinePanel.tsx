@@ -677,13 +677,19 @@ function ConnectedTimelinePanel({
                 Flux interrompu
                 {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (service déconnecté)"}
               </span>
+            ) : connectionStatus === "connected" && activeStreamStatus === "unavailable" ? (
+              <span className="badge badge-attention" role="status">
+                Flux temps réel indisponible
+              </span>
             ) : laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
                 Flux retardé : {laggingCount} en attente
               </span>
+            ) : connectionStatus === "connected" && activeStreamStatus === "live" ? (
+              <span className="badge badge-success">Flux temps réel actif</span>
             ) : connectionStatus === "connected" ? (
-              <span className="badge badge-success">
-                {activeStreamStatus === "live" ? "Flux temps réel actif" : "Lecture synchronisée"}
+              <span className="badge" role="status">
+                Connexion au flux…
               </span>
             ) : (
               <span className="badge">
