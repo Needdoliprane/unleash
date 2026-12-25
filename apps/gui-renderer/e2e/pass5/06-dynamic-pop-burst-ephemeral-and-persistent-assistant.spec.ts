@@ -699,7 +699,7 @@ test.describe("Pass 5 · 06 — Pop Dynamique AI-Guard + Unleash (Burst 3 Éphé
       session.recordProbe({
         action: "dynamic_pop_burst3_surgical_kill_and_persistent_assistant_survival",
         layer1_front:
-          "AIFM -> AI-Guard burst 3 simultaneous (user1-a/user2-a/user3-a) + surgical kill #2 + persistent Agent Assistant (bruno)",
+          "AIFM -> AI-Guard burst 3 simultaneous (alice/admin-a/admin-entreprise-a) + surgical kill #2 + persistent Agent Assistant (admin)",
         layer2_backend_http_sse: {
           burstStartStatuses: startResults,
           kill2Status,

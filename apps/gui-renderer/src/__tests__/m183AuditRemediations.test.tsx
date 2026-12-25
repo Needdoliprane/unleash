@@ -4,10 +4,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "../components/CommandPalette";
 import { CloudProviderProfileForm } from "../components/CloudProviderProfileForm";
+import { HomeDiagnosticsContents } from "../components/HomeDiagnosticsContents";
 import { InspectorPanel } from "../components/InspectorPanel";
 import { PersistentWorkspaceBanner } from "../components/PersistentWorkspaceBanner";
 import { RemoteAuthGate } from "../components/RemoteAuthGate";
 import { TopBar } from "../components/TopBar";
+import { Drawer } from "../components/ui/Drawer";
 import { GlobalHealthPill } from "../components/ui/GlobalHealthPill";
 import { ToastProvider } from "../components/ui/ToastProvider";
 import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWizard";
@@ -594,5 +596,46 @@ describe("M183 Audit Remediations (RED -> GREEN)", () => {
       </RuntimeContext.Provider>,
     );
     expect(screen.getByRole("button", { name: "Annuler" })).toBeTruthy();
+  });
+
+  it("AUD-P5-UNLEASH-013: HomeDiagnosticsContents retry button and ui/Drawer close button invoke real callbacks", () => {
+    const { transport } = makeStubTransport();
+    const onRefresh = vi.fn();
+    const onCloseDrawer = vi.fn();
+
+    render(
+      <RuntimeContext.Provider value={makeRuntime()}>
+        <HomeDiagnosticsContents
+          status="connected"
+          transport={transport}
+          refreshSignal={0}
+          onRefresh={onRefresh}
+          projectId={null}
+          project={null}
+          projects={{ state: "error", message: "Projets indisponibles", previousData: undefined }}
+          workspace={null}
+          overview={{ state: "error", message: "Vue indisponible", previousData: undefined }}
+          initialReportAst={null}
+          demo={null}
+          agentTree={{ agents: [], pool: null, selectedAgentId: null, onSelectAgent: vi.fn() }}
+          timeline={{ totalEvents: 0, selectedEventId: null, onSelectEvent: vi.fn() }}
+        />
+      </RuntimeContext.Provider>,
+    );
+
+    const retryBtn = screen.getByRole("button", { name: "Réessayer" });
+    fireEvent.click(retryBtn);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    render(
+      <Drawer isOpen onClose={onCloseDrawer} title="Inspection" subtitle="Sous-titre test">
+        <p>Contenu du panneau</p>
+      </Drawer>,
+    );
+
+    const closeBtn = screen.getByRole("button", { name: "Fermer le panneau" });
+    fireEvent.click(closeBtn);
+    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
   });
 });

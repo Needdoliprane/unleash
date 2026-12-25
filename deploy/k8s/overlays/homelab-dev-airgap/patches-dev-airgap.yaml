@@ -91,6 +91,7 @@ spec:
                   chmod 0400 "/run/unleashd/dam-bridge/$f"
                 done
               fi
+              chmod 0500 /run/unleashd/dam-bridge
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
