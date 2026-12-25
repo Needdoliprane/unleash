@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Phase 1 OpenBao + ESO staging mirrors — DEV Airgap (namespace: unleash-airgap).
+# Aligne 100 % avec le socle live ovtp-ops (ARB-2 strict : zero secret fournisseur cloud externe).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash-airgap
+
+resources:
+  - secretstore.yaml
+  - externalsecrets.yaml

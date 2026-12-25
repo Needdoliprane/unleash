@@ -203,7 +203,14 @@ impl fmt::Debug for OidcAuthenticator {
         f.debug_struct("OidcAuthenticator")
             .field("issuer_url", &self.config.issuer_url)
             .field("client_id", &self.config.client_id)
-            .field("has_client_secret", &self.client_secret.is_some())
+            .field(
+                "has_client_secret",
+                &(self.config.client_secret_file.is_some() || self.client_secret.is_some()),
+            )
+            .field(
+                "client_secret_hot_reload",
+                &self.config.client_secret_file.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -613,6 +620,26 @@ impl OidcAuthenticator {
         Ok(doc)
     }
 
+    /// Recharge à chaud le secret client OIDC depuis `auth.oidc.client_secret_file` (compatible
+    /// symlink atomique Kubernetes `..data`, M189), ou retourne le secret statique en mémoire si
+    /// aucun chemin fichier n'est configuré.
+    ///
+    /// Échoue en mode fail-closed si le fichier configuré devient vide, illisible, trop permissif
+    /// ou s'échappe hors de son répertoire de montage.
+    ///
+    /// # Errors
+    /// Retourne [`WebError`] sans jamais exposer la valeur du secret.
+    pub fn reload_client_secret(&self) -> Result<Option<Zeroizing<String>>, WebError> {
+        if let Some(ref path) = self.config.client_secret_file {
+            return crate::config::read_confined_secret_string(
+                path,
+                "auth.oidc.client_secret_file",
+            )
+            .map(Some);
+        }
+        Ok(self.client_secret.clone())
+    }
+
     async fn exchange_code_for_tokens(
         &self,
         discovery: &OidcDiscovery,
@@ -620,6 +647,15 @@ impl OidcAuthenticator {
         code_verifier: &Zeroizing<String>,
         redirect_uri: &str,
     ) -> Result<TokenExchangeResponse, HttpApiError> {
+        let active_client_secret = self.reload_client_secret().map_err(|err| {
+            tracing::error!(
+                error_code = "OIDC_CLIENT_SECRET_RELOAD_FAILED",
+                reason = %err,
+                "Rechargement à chaud du secret client OIDC refusé (fail-closed)"
+            );
+            HttpApiError::internal("Secret client OIDC indisponible ou invalide.")
+        })?;
+
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -627,7 +663,7 @@ impl OidcAuthenticator {
             ("client_id", self.config.client_id.as_str()),
             ("code_verifier", code_verifier.as_str()),
         ];
-        if let Some(ref secret) = self.client_secret {
+        if let Some(ref secret) = active_client_secret {
             form.push(("client_secret", secret.as_str()));
         }
 

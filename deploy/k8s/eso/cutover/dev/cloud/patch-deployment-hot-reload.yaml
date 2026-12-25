@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# Patch Phase 2 Cutover DEV Cloud — montage direct readOnly des Secrets ESO (defaultMode: 288 = 0440)
+# pour rechargement a chaud <= 60 s via bascule atomique kubelet `..data` sans initContainer de copie.
+# Isolation stricte preservee :
+#   - `unleash-web` monte UNIQUEMENT `oidc-secret-src` (/run/secrets/oidc), jamais `dam-bridge-src`.
+#   - `unleashd` monte UNIQUEMENT `dam-bridge-src` (/run/unleashd/dam-bridge), jamais `oidc-secret-src`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash
+spec:
+  template:
+    metadata:
+      annotations:
+        ovtp.io/openbao-hot-reload: "enabled"
+        ovtp.io/openbao-stage: "phase2-cutover"
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: init-unleash-web-secrets
+          $patch: delete
+        - name: init-unleashd-dam-bridge
+          $patch: delete
+      containers:
+        - name: unleashd
+          volumeMounts:
+            # Remplace le montage tmpfs fige `unleashd-dam-bridge-ram` par le Secret projete direct (..data).
+            - name: dam-bridge-src
+              mountPath: /run/unleashd/dam-bridge
+              readOnly: true
+        - name: unleash-web
+          env:
+            - name: OIDC_CLIENT_SECRET_FILE
+              value: /run/secrets/oidc/OIDC_CLIENT_SECRET
+          volumeMounts:
+            - mountPath: /run/unleash/secrets
+              $patch: delete
+            - name: oidc-secret-src
+              mountPath: /run/secrets/oidc
+              readOnly: true
+      volumes:
+        - name: unleash-web-secret-ram
+          $patch: delete
+        - name: unleashd-dam-bridge-ram
+          $patch: delete
+        - name: oidc-secret-src
+          secret:
+            secretName: ovtp-identity-oidc-secret
+            defaultMode: 288
+            items:
+              - key: OIDC_CLIENT_SECRET
+                path: OIDC_CLIENT_SECRET
+        - name: dam-bridge-src
+          secret:
+            secretName: unleash-dam-bridge
+            optional: true
+            defaultMode: 288
+            items:
+              - key: dam-ca.crt
+                path: dam-ca.crt
+              - key: client.crt
+                path: client.crt
+              - key: client.key
+                path: client.key
+              - key: signing.key
+                path: signing.key
+              - key: dam-response.pub
+                path: dam-response.pub

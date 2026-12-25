@@ -245,6 +245,183 @@ pub(crate) fn is_forbidden_or_loopback_ip_literal(host: Option<&str>) -> bool {
     })
 }
 
+/// Environment variable names carrying Cloud LLM provider API keys or ESO secret paths,
+/// strictly forbidden whenever Airgap / local-only mode is enforced (`ARB-2`, M189).
+pub const CLOUD_LLM_API_KEY_ENV_NAMES: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "COHERE_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "UNLEASH_DEV_OPENAI_API_KEY",
+    "UNLEASH_DEV_ANTHROPIC_API_KEY",
+    "UNLEASH_LLM_PROVIDERS_DIR",
+    "UNLEASH_LLM_PROVIDERS_FILE",
+    "LLM_PROVIDERS_SECRET_DIR",
+    "LLM_PROVIDERS_SECRET_FILE",
+];
+
+const MAX_CLOUD_LLM_KEY_FILE_BYTES: usize = 16 * 1024;
+
+/// Returns `true` when the supplied environment map enforces Airgap / local-only mode
+/// (`OVPT_STACK=airgap`, `AIFM_ALLOW_EXTERNAL=false|0|no|off`, or `AIFM_EGRESS_CLOUD_ALLOWED=false|0|no|off`).
+#[must_use]
+pub fn is_airgap_local_only_from_vars<I, K, V>(vars: I) -> bool
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut airgap = false;
+    for (k, v) in vars {
+        let key = k.as_ref();
+        let val = v.as_ref().trim();
+        let is_airgap_var = (key == "OVPT_STACK" && val.eq_ignore_ascii_case("airgap"))
+            || (matches!(key, "AIFM_ALLOW_EXTERNAL" | "AIFM_EGRESS_CLOUD_ALLOWED")
+                && matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                ));
+        if is_airgap_var {
+            airgap = true;
+        }
+    }
+    airgap
+}
+
+/// Returns `true` when `name` identifies a Cloud LLM provider API key or `llm-providers` secret
+/// binding forbidden in Airgap mode (`ARB-2`).
+#[must_use]
+pub fn is_forbidden_airgap_cloud_llm_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    CLOUD_LLM_API_KEY_ENV_NAMES.contains(&upper.as_str())
+        || upper.ends_with("_LLM_API_KEY")
+        || upper.starts_with("UNLEASH_LLM_PROVIDERS_")
+}
+
+/// Fail-closed Airgap `ARB-2` guard: when Airgap / local-only mode is active in `vars` (or
+/// forced via `force_airgap`), rejects any non-empty Cloud LLM provider API key or `llm-providers`
+/// secret variable without ever logging or returning the secret value.
+///
+/// # Errors
+/// Returns a redacted diagnostic string naming only the offending variable when `ARB-2` is violated.
+pub fn enforce_airgap_zero_cloud_llm_env<I, K, V>(vars: I, force_airgap: bool) -> Result<(), String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let collected: Vec<(String, String)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
+        .collect();
+    let airgap = force_airgap
+        || is_airgap_local_only_from_vars(collected.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if !airgap {
+        return Ok(());
+    }
+    for (name, value) in &collected {
+        if !value.trim().is_empty() && is_forbidden_airgap_cloud_llm_env_name(name) {
+            return Err(format!(
+                "invariant Airgap ARB-2 violé : variable LLM Cloud interdite en mode Airgap ({name})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed Airgap `ARB-2` directory guard: refuses any mounted non-empty `llm-providers`
+/// secret directory when Airgap mode is active.
+///
+/// # Errors
+/// Returns a diagnostic message when Airgap mode is active and `dir` exposes any secret entry.
+pub fn enforce_airgap_zero_cloud_llm_dir(
+    dir: &std::path::Path,
+    airgap_enforced: bool,
+) -> Result<(), String> {
+    if !airgap_enforced || !dir.exists() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|_| {
+        String::from("invariant Airgap ARB-2 violé : répertoire llm-providers monté en mode Airgap")
+    })?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with('.') {
+            return Err(String::from(
+                "invariant Airgap ARB-2 violé : secret llm-providers présent en mode Airgap",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hot-reloads a Cloud LLM provider API key from an ESO-mounted secret directory (`..data`
+/// atomic symlink compatible) with strict confinement and `Zeroizing` memory hygiene.
+///
+/// Always fails closed when `airgap_enforced` is `true` (`ARB-2`: 0 Cloud LLM key in Airgap).
+///
+/// # Errors
+/// Returns [`TransportError::InvalidRequest`] when Airgap mode is active, the key name is invalid,
+/// the file escapes `dir` via symlink, permissions are too wide on Unix, or the file is empty/oversized.
+pub fn load_cloud_llm_provider_key_from_dir(
+    dir: &std::path::Path,
+    key_name: &str,
+    airgap_enforced: bool,
+) -> Result<Zeroizing<String>, TransportError> {
+    if airgap_enforced {
+        return Err(TransportError::InvalidRequest);
+    }
+    if key_name.is_empty()
+        || key_name.len() > 128
+        || key_name.starts_with('.')
+        || key_name.contains("..")
+        || !key_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(TransportError::InvalidRequest);
+    }
+    let canon_dir = std::fs::canonicalize(dir).map_err(|_| TransportError::InvalidRequest)?;
+    let target = dir.join(key_name);
+    let canon_target =
+        std::fs::canonicalize(&target).map_err(|_| TransportError::InvalidRequest)?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err(TransportError::InvalidRequest);
+    }
+    let meta = std::fs::metadata(&canon_target).map_err(|_| TransportError::InvalidRequest)?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLOUD_LLM_KEY_FILE_BYTES as u64 {
+        return Err(TransportError::InvalidRequest);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7000) != 0 || (mode & 0o037) != 0 || (mode & 0o400) == 0 {
+            return Err(TransportError::InvalidRequest);
+        }
+    }
+    let raw =
+        Zeroizing::new(std::fs::read(&canon_target).map_err(|_| TransportError::InvalidRequest)?);
+    if raw.is_empty() || raw.len() > MAX_CLOUD_LLM_KEY_FILE_BYTES {
+        return Err(TransportError::InvalidRequest);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| TransportError::InvalidRequest)?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
 /// Returns `true` when the process environment enforces Airgap / local-only mode
 /// (`OVPT_STACK=airgap`, `AIFM_ALLOW_EXTERNAL=false|0|no|off`, or `AIFM_EGRESS_CLOUD_ALLOWED=false|0|no|off`).
 #[must_use]

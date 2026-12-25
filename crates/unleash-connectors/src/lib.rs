@@ -22,6 +22,7 @@ mod http;
 pub mod oauth;
 pub mod policy;
 pub mod providers;
+pub mod transit_kms;
 pub mod types;
 
 pub use oauth::{
@@ -50,6 +51,11 @@ pub use providers::{
     OVPT_DAM_MAX_SIGNATURE_WINDOW_SECS, OidcIdentityProbeInput, OneDriveConnector, OvptDamConfig,
     OvptDamConnector, OvptDamEndpointPolicy, SystemConnectorClock, verify_mcp_account_probe,
     verify_no_storage_credentials,
+};
+pub use transit_kms::{
+    DEFAULT_K8S_SA_TOKEN_PATH, OPENBAO_TRANSIT_CIPHERTEXT_PREFIX,
+    OPENBAO_TRANSIT_MAX_PLAINTEXT_BYTES, OPENBAO_TRANSIT_MAX_RESPONSE_BYTES, OpenBaoTransitClient,
+    OpenBaoTransitConfig,
 };
 pub use types::{
     CaptureConsistency, ClientProfile, ConnectorCapability, ConnectorError, ConnectorGrant,

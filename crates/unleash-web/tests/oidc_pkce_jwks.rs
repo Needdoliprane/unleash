@@ -141,7 +141,7 @@ struct IssuedAuthCode {
 struct OidcIdpState {
     issuer: String,
     expected_client_id: String,
-    expected_client_secret: String,
+    expected_client_secret: Mutex<String>,
     rng: SystemRandom,
     ed_key: Ed25519KeyPair,
     rogue_ed_key: Ed25519KeyPair,
@@ -248,7 +248,7 @@ impl LocalHttpsIdp {
         let state = Arc::new(OidcIdpState {
             issuer: issuer.clone(),
             expected_client_id: client_id.to_owned(),
-            expected_client_secret: client_secret.to_owned(),
+            expected_client_secret: Mutex::new(client_secret.to_owned()),
             rng,
             ed_key,
             rogue_ed_key,
@@ -292,6 +292,16 @@ impl LocalHttpsIdp {
 
     fn set_behavior(&self, b: TokenBehavior) {
         *self.state.behavior.lock().expect("lock") = b;
+    }
+
+    fn set_expected_client_secret(&self, secret: &str) {
+        secret.clone_into(
+            &mut self
+                .state
+                .expected_client_secret
+                .lock()
+                .expect("secret lock"),
+        );
     }
 
     fn mint_authorization_code(&self, authorize_url: &str) -> (String, String) {
@@ -477,11 +487,15 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
             let form: HashMap<String, String> =
                 url::form_urlencoded::parse(&bytes).into_owned().collect();
 
+            let expected_secret = state
+                .expected_client_secret
+                .lock()
+                .expect("secret lock")
+                .clone();
             if form.get("grant_type").map(String::as_str) != Some("authorization_code")
                 || form.get("client_id").map(String::as_str)
                     != Some(state.expected_client_id.as_str())
-                || form.get("client_secret").map(String::as_str)
-                    != Some(state.expected_client_secret.as_str())
+                || form.get("client_secret").map(String::as_str) != Some(expected_secret.as_str())
             {
                 return idp_json(
                     StatusCode::UNAUTHORIZED,
@@ -3087,6 +3101,202 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         0,
         "ws-alpha session MUST see 0 projects from ws-rh or ws-finance"
     );
+
+    server.shutdown().await;
+}
+
+// M189 Phase 1 — Hot-reload OIDC client_secret_file via atomic Kubernetes `..data` symlink swap,
+// fail-closed on empty/unreadable/symlink-escape/bad-perms, and zero canary leak in Debug/logs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_m189_oidc_client_secret_file_hot_reload_via_k8s_dotdot_data_and_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let capture = TracingCapture::global();
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_1890));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-m189";
+    let canary_v1 = "CANARY_M189_OIDC_SECRET_V1_908172";
+    let canary_v2 = "CANARY_M189_OIDC_SECRET_V2_554433";
+
+    let idp = LocalHttpsIdp::start(&pki, client_id, canary_v1).await;
+    idp.set_behavior(TokenBehavior {
+        alg: SigningAlg::EdDsa,
+        access_realm_roles: vec![String::from("unleash-operator")],
+        ..TokenBehavior::default()
+    });
+
+    // Simulate a real Kubernetes Secret mount layout with `..data` atomic symlink swap:
+    //   <mount>/..2026_12_25_01/OIDC_CLIENT_SECRET (0440)
+    //   <mount>/..data -> ..2026_12_25_01
+    //   <mount>/OIDC_CLIENT_SECRET -> ..data/OIDC_CLIENT_SECRET
+    let mount_dir = local_test_dir("oidc-k8s-mount").expect("mount dir");
+    let ts1 = mount_dir.path().join("..2026_12_25_01");
+    std::fs::create_dir(&ts1).expect("mkdir ts1");
+    let ts1_secret = ts1.join("OIDC_CLIENT_SECRET");
+    std::fs::write(&ts1_secret, format!("{canary_v1}\n")).expect("write v1");
+    std::fs::set_permissions(&ts1_secret, std::fs::Permissions::from_mode(0o440)).expect("chmod");
+
+    let dotdot_data = mount_dir.path().join("..data");
+    symlink("..2026_12_25_01", &dotdot_data).expect("symlink ..data -> ts1");
+    let secret_link = mount_dir.path().join("OIDC_CLIENT_SECRET");
+    symlink("..data/OIDC_CLIENT_SECRET", &secret_link).expect("symlink OIDC_CLIENT_SECRET");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_link.clone()),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    // Debug representation of ValidatedConfig MUST NOT leak canary or secret path.
+    let validated_for_debug = cfg.clone().validate().expect("validate v1");
+    let dbg_str = format!("{validated_for_debug:?}");
+    assert!(
+        !dbg_str.contains(canary_v1),
+        "ValidatedConfig Debug MUST NOT contain client secret canary"
+    );
+    assert!(
+        dbg_str.contains("[REDACTED]"),
+        "ValidatedConfig Debug must redact secret"
+    );
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // 1. Login before rotation succeeds with V1 secret.
+    let (cb1, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(cb1.status(), 302, "login V1 must succeed");
+    assert!(
+        extract_set_cookie_pair(&cb1, SECURE_SESSION_COOKIE_NAME).is_some(),
+        "login V1 must issue session cookie"
+    );
+
+    // 2. Atomic Kubernetes `..data` symlink swap to V2 secret WITHOUT restarting server!
+    let ts2 = mount_dir.path().join("..2026_12_25_02");
+    std::fs::create_dir(&ts2).expect("mkdir ts2");
+    let ts2_secret = ts2.join("OIDC_CLIENT_SECRET");
+    std::fs::write(&ts2_secret, format!("{canary_v2}\n")).expect("write v2");
+    std::fs::set_permissions(&ts2_secret, std::fs::Permissions::from_mode(0o440)).expect("chmod");
+    let dotdot_tmp = mount_dir.path().join("..data_tmp");
+    symlink("..2026_12_25_02", &dotdot_tmp).expect("symlink ..data_tmp -> ts2");
+    std::fs::rename(&dotdot_tmp, &dotdot_data).expect("atomic rename ..data_tmp -> ..data");
+    std::fs::remove_dir_all(&ts1).expect("cleanup ts1");
+
+    idp.set_expected_client_secret(canary_v2);
+
+    let (cb2, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(
+        cb2.status(),
+        302,
+        "login V2 after atomic `..data` swap MUST succeed without restarting unleash-web"
+    );
+    assert!(
+        extract_set_cookie_pair(&cb2, SECURE_SESSION_COOKIE_NAME).is_some(),
+        "login V2 must issue session cookie"
+    );
+
+    // 3. Fail-closed when rotated secret file becomes EMPTY (0 bytes) — zero token call sent!
+    let ts3_empty = mount_dir.path().join("..2026_12_25_03_empty");
+    std::fs::create_dir(&ts3_empty).expect("mkdir ts3");
+    let ts3_secret = ts3_empty.join("OIDC_CLIENT_SECRET");
+    std::fs::write(&ts3_secret, b"").expect("write empty");
+    std::fs::set_permissions(&ts3_secret, std::fs::Permissions::from_mode(0o440)).expect("chmod");
+    symlink("..2026_12_25_03_empty", &dotdot_tmp).expect("symlink empty");
+    std::fs::rename(&dotdot_tmp, &dotdot_data).expect("swap empty");
+
+    let calls_before_empty = idp.state.token_exchange_calls.load(Ordering::Relaxed);
+    let (cb_empty, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert!(
+        cb_empty.status().is_client_error() || cb_empty.status().is_server_error(),
+        "empty OIDC_CLIENT_SECRET_FILE MUST fail closed, got {}",
+        cb_empty.status()
+    );
+    assert!(
+        extract_set_cookie_pair(&cb_empty, SECURE_SESSION_COOKIE_NAME).is_none(),
+        "empty secret MUST NOT issue session cookie"
+    );
+    assert_eq!(
+        idp.state.token_exchange_calls.load(Ordering::Relaxed),
+        calls_before_empty,
+        "fail-closed reload MUST abort BEFORE contacting token_endpoint"
+    );
+    let empty_body = cb_empty.text().await.expect("empty body");
+    assert!(!empty_body.contains(canary_v1) && !empty_body.contains(canary_v2));
+
+    // 4. Fail-closed when file permissions become world-readable (0o644).
+    let ts4_perms = mount_dir.path().join("..2026_12_25_04_perms");
+    std::fs::create_dir(&ts4_perms).expect("mkdir ts4");
+    let ts4_secret = ts4_perms.join("OIDC_CLIENT_SECRET");
+    std::fs::write(&ts4_secret, format!("{canary_v2}\n")).expect("write ts4");
+    std::fs::set_permissions(&ts4_secret, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    symlink("..2026_12_25_04_perms", &dotdot_tmp).expect("symlink ts4");
+    std::fs::rename(&dotdot_tmp, &dotdot_data).expect("swap ts4");
+
+    let (cb_perms, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert!(
+        cb_perms.status().is_client_error() || cb_perms.status().is_server_error(),
+        "world-readable OIDC_CLIENT_SECRET_FILE MUST fail closed, got {}",
+        cb_perms.status()
+    );
+
+    // 5. Fail-closed when `..data` escapes outside the secret mount directory.
+    let outside_dir = local_test_dir("oidc-outside").expect("outside dir");
+    let outside_secret = outside_dir.path().join("OIDC_CLIENT_SECRET");
+    std::fs::write(&outside_secret, format!("{canary_v2}\n")).expect("write outside");
+    std::fs::set_permissions(&outside_secret, std::fs::Permissions::from_mode(0o400))
+        .expect("chmod");
+    symlink(outside_dir.path(), &dotdot_tmp).expect("symlink escape");
+    std::fs::rename(&dotdot_tmp, &dotdot_data).expect("swap escape");
+
+    let (cb_escape, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert!(
+        cb_escape.status().is_client_error() || cb_escape.status().is_server_error(),
+        "symlink escaping mount dir MUST fail closed, got {}",
+        cb_escape.status()
+    );
+
+    // 6. Self-heal once `..data` swaps back to valid V2 secret!
+    symlink("..2026_12_25_02", &dotdot_tmp).expect("symlink recover");
+    std::fs::rename(&dotdot_tmp, &dotdot_data).expect("swap recover");
+    let (cb_recover, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(
+        cb_recover.status(),
+        302,
+        "valid V2 secret after recovery MUST succeed without restart"
+    );
+
+    // 7. Zero canary leak anywhere in captured tracing logs.
+    let logs = capture.snapshot();
+    for canary in [canary_v1, canary_v2] {
+        assert!(
+            !logs.contains(canary),
+            "OIDC client secret canary MUST NEVER leak into tracing logs"
+        );
+    }
 
     server.shutdown().await;
 }

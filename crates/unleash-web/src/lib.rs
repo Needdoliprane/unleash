@@ -38,11 +38,13 @@ pub use config::{
     AuthMode, DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS, DEFAULT_LISTEN_ADDR,
     DEFAULT_MAX_CONCURRENT_SSE_GLOBAL, DEFAULT_MAX_CONCURRENT_SSE_PER_SESSION,
     DEFAULT_ONE_TIME_CODE_TTL_SECS, DEFAULT_SESSION_IDLE_TIMEOUT_SECS, DEFAULT_SESSION_TTL_SECS,
-    LoadedTlsMaterial, MAX_CONFIG_FILE_BYTES, MAX_PUBLIC_PEM_FILE_BYTES, MAX_SECRET_FILE_BYTES,
-    NormalizedOrigin, OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig,
-    PersistentConfinedUiConfig, TrustedProxyConfig, ValidatedConfig, WebAuthConfig, WebConfig,
-    WebConfigFile, WebTlsConfig, default_oidc_workspace_claim_paths, read_confined_secret_bytes,
-    read_confined_secret_string, validate_https_return_url, validate_web_base_path,
+    ENV_OIDC_CLIENT_SECRET_FILE, ENV_UNLEASH_OIDC_CLIENT_SECRET_FILE, LoadedTlsMaterial,
+    MAX_CONFIG_FILE_BYTES, MAX_PUBLIC_PEM_FILE_BYTES, MAX_SECRET_FILE_BYTES, NormalizedOrigin,
+    OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig, PersistentConfinedUiConfig,
+    TrustedProxyConfig, ValidatedConfig, WebAuthConfig, WebConfig, WebConfigFile, WebTlsConfig,
+    default_oidc_workspace_claim_paths, enforce_web_airgap_zero_cloud_llm_env,
+    read_confined_secret_bytes, read_confined_secret_string,
+    resolve_oidc_client_secret_file_from_lookup, validate_https_return_url, validate_web_base_path,
 };
 pub use error::WebError;
 pub use secrets::{
