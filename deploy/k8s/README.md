@@ -267,3 +267,55 @@ kubectl --context qa -n unleash-airgap rollout status deploy/unleash --timeout=2
 kubectl --context qa apply -k deploy/k8s/overlays/qa
 kubectl --context qa apply -k deploy/k8s/overlays/homelab-qa-airgap
 ```
+
+## 9. Gestion centralisée des secrets OpenBao + ESO (`deploy/k8s/eso/`)
+
+La gestion déclarative des secrets applicatifs repose sur **OpenBao** (namespace socle `ovtp-secrets`, vague `v2`) et **External Secrets Operator (`external-secrets.io/v1`)**, dans le strict respect du cloisonnement par environnement (`dev` ≠ `qa`), par stack (`cloud` ≠ `airgap`), par conteneur (`unleash-web` ≠ `unleashd`) et avec **zéro `ClusterRole`, `ClusterRoleBinding` ou `ClusterSecretStore`** (`automountServiceAccountToken: false`).
+
+### Architecture `SecretStore` & isolement
+
+- **`SecretStore/openbao-unleash`** (un par namespace : `unleash` en Cloud, `unleash-airgap` en Airgap) :
+  - Endpoint interne TLS strict : `https://openbao.ovtp-secrets.svc.cluster.local:8200` (`path: secret`, `version: v2`).
+  - Vérification TLS stricte via `caProvider` (`ConfigMap/ovtp-identity-config`, clé `ca.crt`, validation complète de la chaîne CA du cluster).
+  - Authentification Kubernetes dédiée par namespace : `mountPath: kubernetes`, `serviceAccountRef: eso-unleash-auth` (pré-provisionné par `ovtp-ops`), rôle `eso-unleash-cloud` (`unleash`) ou `eso-unleash-airgap` (`unleash-airgap`).
+
+### Phase 1 — Miroirs Staging sans impact (actifs sur DEV & QA)
+
+Les bundles Phase 1 restent strictement non intrusifs vis-à-vis des overlays existants (`deploy/k8s/overlays/*` inchangés, zéro redémarrage de pod) et synchronisent les miroirs `*-eso-staging` (`creationPolicy: Owner`, `deletionPolicy: Retain`, `refreshInterval: 15s`) :
+
+| Cible | Kustomization Phase 1 | Chemins OpenBao KV v2 synchronisés |
+| :--- | :--- | :--- |
+| **DEV Cloud** (`unleash`) | [`eso/staging/dev/cloud`](eso/staging/dev/cloud/kustomization.yaml) | `ovpt/dev/unleash/cloud/{oidc,dam-bridge}` |
+| **DEV Airgap** (`unleash-airgap`) | [`eso/staging/dev/airgap`](eso/staging/dev/airgap/kustomization.yaml) | `ovpt/dev/unleash/airgap/{oidc,dam-bridge,local-llm-tls}` |
+| **QA Cloud** (`unleash`) | [`eso/staging/qa/cloud`](eso/staging/qa/cloud/kustomization.yaml) | `ovpt/qa/unleash/cloud/{oidc,dam-bridge}` |
+| **QA Airgap** (`unleash-airgap`) | [`eso/staging/qa/airgap`](eso/staging/qa/airgap/kustomization.yaml) | `ovpt/qa/unleash/airgap/{oidc,dam-bridge,local-llm-tls}` |
+
+### Phase 2 — Bundles Cutover & Hot-Reload sans coupure (prêts-à-appliquer)
+
+Les bundles Phase 2 incluent chaque overlay de base sans le modifier, déclarent les `ExternalSecret` sur les secrets finaux (`creationPolicy: Merge` pour adoption sans coupure, puis transition documentée vers `Owner` en conservant `deletionPolicy: Retain`, `refreshInterval: 30s`) et appliquent `patch-deployment-hot-reload.yaml` :
+
+- **DEV** : [`eso/cutover/dev/cloud`](eso/cutover/dev/cloud/kustomization.yaml) · [`eso/cutover/dev/airgap`](eso/cutover/dev/airgap/kustomization.yaml)
+- **QA** : [`eso/cutover/qa/cloud`](eso/cutover/qa/cloud/kustomization.yaml) · [`eso/cutover/qa/airgap`](eso/cutover/qa/airgap/kustomization.yaml)
+- **Rechargement à chaud (`<= 60 s`, compatible `..data`)** : `patch-deployment-hot-reload.yaml` retire les `initContainers` de copie tmpfs figée et monte directement en lecture seule (`defaultMode: 288` = `0440`, sans `subPath`) :
+  - dans **`unleash-web`** uniquement : `Secret/ovtp-identity-oidc-secret` sur `/run/secrets/oidc` + `OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc/OIDC_CLIENT_SECRET` (jamais d'accès à `unleash-dam-bridge` ni `ovtp-local-llm-client-tls`) ;
+  - dans **`unleashd`** uniquement : `Secret/unleash-dam-bridge` sur `/run/unleashd/dam-bridge` (`signing.key`, `dam-response.pub`, mTLS) et, en Airgap uniquement, `Secret/ovtp-local-llm-client-tls` sur `/run/unleashd/llm-tls` (jamais d'accès à `ovtp-identity-oidc-secret`).
+- **Invariant Airgap `ARB-2` (strict)** : le manifest opt-in Cloud [`eso/cutover/dev/cloud/externalsecret-llm-providers.yaml`](eso/cutover/dev/cloud/externalsecret-llm-providers.yaml) / [`eso/cutover/qa/cloud/externalsecret-llm-providers.yaml`](eso/cutover/qa/cloud/externalsecret-llm-providers.yaml) (`ovpt/<env>/unleash/cloud/llm-providers` → `Secret/unleash-llm-providers`) existe **exclusivement en Cloud**. Aucune clé ni référence fournisseur LLM cloud n'existe dans `unleash-airgap` (seul `ovtp-local-llm-client-tls` mTLS y est autorisé).
+- **OpenBao Transit KMS (optionnel)** : le socle `ovtp-ops` pré-provisionne par environnement la clé Transit `<env>-unleash-kek` (`dev-unleash-kek`, `qa-unleash-kek`), les rôles `transit-unleash-cloud` / `transit-unleash-airgap` liés à `ServiceAccount/unleash` ainsi que l'egress ciblé TCP `8200` (`NetworkPolicy/allow-unleash-to-openbao` + `CiliumNetworkPolicy/openbao-transit-v2-netpol`). L'activation côté `unleashd` reste opt-in et sans impact en Phase 1.
+
+### Validation `--dry-run=server` et tests offline
+
+```bash
+# Contrôle offline complet des 8 cibles + invariant ARB-2 + confinement hot-reload
+python3 -B -m unittest discover -v -s tools -p "test_eso_manifests.py"
+
+# Validation serveur sans écriture (Phase 1 staging & Phase 2 cutover)
+source ~/homelab-k8s/env.sh && \
+  kubectl --context dev apply --dry-run=server -k deploy/k8s/eso/staging/dev/cloud && \
+  kubectl --context dev apply --dry-run=server -k deploy/k8s/eso/staging/dev/airgap && \
+  kubectl --context dev apply --dry-run=server -k deploy/k8s/eso/cutover/dev/cloud && \
+  kubectl --context dev apply --dry-run=server -k deploy/k8s/eso/cutover/dev/airgap && \
+  kubectl --context qa apply --dry-run=server -k deploy/k8s/eso/staging/qa/cloud && \
+  kubectl --context qa apply --dry-run=server -k deploy/k8s/eso/staging/qa/airgap && \
+  kubectl --context qa apply --dry-run=server -k deploy/k8s/eso/cutover/qa/cloud && \
+  kubectl --context qa apply --dry-run=server -k deploy/k8s/eso/cutover/qa/airgap
+```

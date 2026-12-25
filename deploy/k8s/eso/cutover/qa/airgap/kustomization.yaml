@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Phase 2 OpenBao + ESO cutover bundle — QA Airgap (namespace: unleash-airgap).
+# NE PAS APPLIQUER LIVE EN PHASE 1 (valider uniquement via kubectl --context qa apply --dry-run=server -k).
+# Conserve le digest OCI immuable QA (qa-immutable-images), PSS restricted et l'invariant ARB-2.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash-airgap
+
+resources:
+  - ../../../../overlays/homelab-qa-airgap
+  - secretstore.yaml
+  - externalsecrets.yaml
+
+patches:
+  - path: patch-deployment-hot-reload.yaml

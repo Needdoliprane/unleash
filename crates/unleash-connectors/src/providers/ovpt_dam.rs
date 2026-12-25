@@ -19,9 +19,10 @@
 use core::fmt::{self, Write as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -69,6 +70,10 @@ pub const OVPT_DAM_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACTOR_BYTES: usize = 4096;
 const NONCE_RAW_BYTES: usize = 32;
 const NONCE_B64URL_LEN: usize = 43;
+const MAX_BRIDGE_FILE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_PUB_KEYS: usize = 16;
+const BEGIN_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----";
+const END_PUBLIC_KEY_PEM: &str = "-----END PUBLIC KEY-----";
 
 /// Préfixe SPKI DER canonique RFC 8410 pour une clé publique Ed25519 (12 octets + 32 octets bruts).
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -205,8 +210,8 @@ fn validate_cluster_dam_host(host: &Host<&str>) -> Result<(), ConnectorError> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DamDnsResolver {
-    allow_loopback_only: bool,
+pub(crate) struct DamDnsResolver {
+    pub(crate) allow_loopback_only: bool,
 }
 
 impl reqwest::dns::Resolve for DamDnsResolver {
@@ -278,6 +283,7 @@ pub struct OvptDamConfig {
     client_key_pem: Zeroizing<Vec<u8>>,
     signing_key_pkcs8_pem: Zeroizing<Vec<u8>>,
     dam_response_pub_pem: Vec<u8>,
+    bridge_dir: Option<PathBuf>,
     endpoint_policy: OvptDamEndpointPolicy,
     timeouts: HttpTimeouts,
     clock: Arc<dyn ClockPort>,
@@ -294,6 +300,7 @@ impl fmt::Debug for OvptDamConfig {
             .field("response_key_id", &self.response_key_id)
             .field("client_cn", &self.client_cn)
             .field("client_spiffe_uri", &self.client_spiffe_uri)
+            .field("bridge_dir", &self.bridge_dir)
             .field("client_key_pem", &"[REDACTED]")
             .field("signing_key_pkcs8_pem", &"[REDACTED]")
             .field("endpoint_policy", &self.endpoint_policy)
@@ -340,8 +347,55 @@ impl OvptDamConfig {
         timeouts: HttpTimeouts,
         clock: Arc<dyn ClockPort>,
     ) -> Result<Self, ConnectorError> {
-        let parsed_url = endpoint_policy.validate_url(dam_url.as_ref())?;
-        let contract = contract.into().trim().to_owned();
+        let contract = contract.into();
+        let audience = audience.into();
+        let key_id = key_id.into();
+        Self::new_internal(
+            dam_url.as_ref(),
+            &contract,
+            &audience,
+            forbidden_audiences,
+            &key_id,
+            response_key_id,
+            client_cn,
+            client_spiffe_uri,
+            dam_ca_pem,
+            client_cert_pem,
+            Zeroizing::new(client_key_pem),
+            Zeroizing::new(signing_key_pkcs8_pem),
+            dam_response_pub_pem,
+            None,
+            endpoint_policy,
+            timeouts,
+            clock,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructeur interne partagé entre OvptDamConfig::new et from_lookup_and_dir"
+    )]
+    fn new_internal(
+        dam_url: &str,
+        contract: &str,
+        audience: &str,
+        forbidden_audiences: Vec<String>,
+        key_id: &str,
+        response_key_id: Option<String>,
+        client_cn: Option<String>,
+        client_spiffe_uri: Option<String>,
+        dam_ca_pem: Vec<u8>,
+        client_cert_pem: Vec<u8>,
+        client_key_pem: Zeroizing<Vec<u8>>,
+        signing_key_pkcs8_pem: Zeroizing<Vec<u8>>,
+        dam_response_pub_pem: Vec<u8>,
+        bridge_dir: Option<PathBuf>,
+        endpoint_policy: OvptDamEndpointPolicy,
+        timeouts: HttpTimeouts,
+        clock: Arc<dyn ClockPort>,
+    ) -> Result<Self, ConnectorError> {
+        let parsed_url = endpoint_policy.validate_url(dam_url)?;
+        let contract = contract.trim().to_owned();
         if contract != OVPT_DAM_CONTRACT {
             return Err(ConnectorError::InvalidConfiguration {
                 reason: format!(
@@ -349,7 +403,7 @@ impl OvptDamConfig {
                 ),
             });
         }
-        let audience = audience.into().trim().to_owned();
+        let audience = audience.trim().to_owned();
         if forbidden_audiences.iter().any(|f| f == &audience)
             || audience == OVPT_DAM_FORBIDDEN_AUDIENCE_AIFM
             || audience != OVPT_DAM_AUDIENCE
@@ -360,7 +414,7 @@ impl OvptDamConfig {
                 ),
             });
         }
-        let key_id = key_id.into().trim().to_owned();
+        let key_id = key_id.trim().to_owned();
         validate_header_token(&key_id, "DAM_KID")?;
         if let Some(ref resp_kid) = response_key_id {
             validate_header_token(resp_kid.trim(), "DAM_RESPONSE_KID")?;
@@ -379,7 +433,7 @@ impl OvptDamConfig {
         }
         let _ = combine_mtls_identity(&client_cert_pem, &client_key_pem)?;
         let _ = parse_ed25519_signing_key_pem(&signing_key_pkcs8_pem)?;
-        let _ = parse_ed25519_public_pem(&dam_response_pub_pem)?;
+        let _ = parse_ed25519_public_pems(&dam_response_pub_pem)?;
 
         Ok(Self {
             dam_url: parsed_url,
@@ -392,9 +446,10 @@ impl OvptDamConfig {
             client_spiffe_uri,
             dam_ca_pem,
             client_cert_pem,
-            client_key_pem: Zeroizing::new(client_key_pem),
-            signing_key_pkcs8_pem: Zeroizing::new(signing_key_pkcs8_pem),
+            client_key_pem,
+            signing_key_pkcs8_pem,
             dam_response_pub_pem,
+            bridge_dir,
             endpoint_policy,
             timeouts,
             clock,
@@ -465,36 +520,40 @@ impl OvptDamConfig {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
 
-        let read_file = |name: &str| -> Result<Vec<u8>, ConnectorError> {
-            fs::read(bridge_dir.join(name)).map_err(|_| ConnectorError::InvalidConfiguration {
-                reason: format!("fichier PKI DAM manquant ou illisible : {name}"),
-            })
-        };
+        let bundle = read_dam_bridge_bundle(bridge_dir)?;
 
-        let dam_ca_pem = read_file("dam-ca.crt")?;
-        let client_cert_pem = read_file("client.crt")?;
-        let client_key_pem = read_file("client.key")?;
-        let signing_key_pkcs8_pem = read_file("signing.key")?;
-        let dam_response_pub_pem = read_file("dam-response.pub")?;
-
-        Self::new(
-            dam_url,
-            contract,
-            audience,
+        Self::new_internal(
+            &dam_url,
+            &contract,
+            &audience,
             forbidden_audiences,
-            key_id,
+            &key_id,
             response_key_id,
             client_cn,
             client_spiffe_uri,
-            dam_ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            signing_key_pkcs8_pem,
-            dam_response_pub_pem,
+            bundle.dam_ca,
+            bundle.client_cert,
+            bundle.client_key,
+            bundle.signing_key_pkcs8,
+            bundle.dam_response_pub,
+            Some(bridge_dir.to_path_buf()),
             OvptDamEndpointPolicy::ClusterMtlsHttps,
             HttpTimeouts::default(),
             clock,
         )
+    }
+
+    /// Associe un répertoire de bundle PKI `unleash-dam-bridge` pour le rechargement à chaud.
+    #[must_use]
+    pub fn with_bridge_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.bridge_dir = Some(dir.into());
+        self
+    }
+
+    /// Répertoire de bundle PKI `unleash-dam-bridge` configuré pour le rechargement à chaud.
+    #[must_use]
+    pub fn bridge_dir(&self) -> Option<&Path> {
+        self.bridge_dir.as_deref()
     }
 
     /// URL de base validée du service DAM `:3443`.
@@ -1274,6 +1333,13 @@ pub enum DamGrantExecutionOutcome {
     },
 }
 
+struct DamCryptoMaterial {
+    bundle_fingerprint: [u8; 32],
+    client: reqwest::Client,
+    signing_key: Ed25519KeyPair,
+    response_pub_keys: Vec<[u8; 32]>,
+}
+
 /// Adaptateur client natif `Unleash <-> OVPT-DAM` (`INT-015`, `INT-T11`).
 ///
 /// Ne conserve aucun état métier alternatif hors du [`DamGrantExecutionLedger`] explicite,
@@ -1281,9 +1347,7 @@ pub enum DamGrantExecutionOutcome {
 /// la signature Ed25519 de chaque réponse du DAM.
 pub struct OvptDamConnector {
     config: OvptDamConfig,
-    client: reqwest::Client,
-    signing_key: Ed25519KeyPair,
-    response_pub_raw: [u8; 32],
+    material: RwLock<Arc<DamCryptoMaterial>>,
 }
 
 impl fmt::Debug for OvptDamConnector {
@@ -1294,6 +1358,16 @@ impl fmt::Debug for OvptDamConnector {
     }
 }
 
+impl fmt::Display for OvptDamConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "OvptDamConnector(url={}, contract={}, key_id={}, keys=[REDACTED])",
+            self.config.dam_url, self.config.contract, self.config.key_id
+        )
+    }
+}
+
 impl OvptDamConnector {
     /// Construit l'adaptateur mTLS + `RFC 9421` Ed25519 en mode fail-closed.
     ///
@@ -1301,45 +1375,89 @@ impl OvptDamConnector {
     /// Retourne [`ConnectorError::InvalidConfiguration`] si le client TLS ou les clés Ed25519
     /// sont invalides.
     pub fn new(config: OvptDamConfig) -> Result<Self, ConnectorError> {
-        let signing_key = parse_ed25519_signing_key_pem(&config.signing_key_pkcs8_pem)?;
-        let response_pub_raw = parse_ed25519_public_pem(&config.dam_response_pub_pem)?;
-        let identity = combine_mtls_identity(&config.client_cert_pem, &config.client_key_pem)?;
-        let ca_certs = reqwest::Certificate::from_pem_bundle(&config.dam_ca_pem).map_err(|_| {
-            ConnectorError::InvalidConfiguration {
-                reason: "échec de chargement du bundle CA dam-ca.crt".to_owned(),
-            }
-        })?;
-
-        let allow_loopback_only = matches!(
+        let initial_material = build_dam_crypto_material(
             config.endpoint_policy,
-            OvptDamEndpointPolicy::LoopbackMtlsHttpsForTest
-        );
-        let client = reqwest::Client::builder()
-            .tls_backend_rustls()
-            .https_only(true)
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .dns_resolver(Arc::new(DamDnsResolver {
-                allow_loopback_only,
-            }))
-            .identity(identity)
-            .tls_certs_only(ca_certs)
-            .connect_timeout(Duration::from_millis(config.timeouts.connect_ms.max(1)))
-            .read_timeout(Duration::from_millis(config.timeouts.read_ms.max(1)))
-            .timeout(Duration::from_millis(config.timeouts.total_ms.max(1)))
-            .build()
-            .map_err(|_| ConnectorError::InvalidConfiguration {
-                reason: "échec de construction du client mTLS rustls vers OVPT-DAM".to_owned(),
-            })?;
-
+            config.timeouts,
+            &config.dam_ca_pem,
+            &config.client_cert_pem,
+            &config.client_key_pem,
+            &config.signing_key_pkcs8_pem,
+            &config.dam_response_pub_pem,
+        )?;
         Ok(Self {
             config,
-            client,
-            signing_key,
-            response_pub_raw,
+            material: RwLock::new(Arc::new(initial_material)),
         })
+    }
+
+    /// Recharge à chaud les matériaux cryptographiques `unleash-dam-bridge` depuis `bridge_dir`.
+    ///
+    /// - Retourne `Ok(false)` sans accès disque lorsque `bridge_dir` n'est pas configuré.
+    /// - Calcule une empreinte `SHA-256` sur les 5 fichiers confinés (`dam-ca.crt`, `client.crt`,
+    ///   `client.key`, `signing.key`, `dam-response.pub`) et réutilise le jeu actif (`Ok(false)`)
+    ///   lorsque l'empreinte est inchangée.
+    /// - Si l'empreinte a changé, valide intégralement les 5 matériaux PEM (y compris 1 ou plusieurs
+    ///   blocs `PUBLIC KEY` dans `dam-response.pub`), reconstruit le client mTLS `rustls` et
+    ///   bascule atomiquement sous verrou (`Ok(true)`).
+    /// - En mode fail-closed, tout fichier absent, vide, corrompu, surdimensionné (`> 256 KiB`) ou
+    ///   échappant par symlink hors de `bridge_dir` retourne [`ConnectorError::InvalidConfiguration`]
+    ///   sans jamais exposer de contenu PEM ou clé.
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError::InvalidConfiguration`] si la lecture confinée, la validation PEM
+    /// ou la reconstruction du client mTLS échoue.
+    pub fn reload_bridge_materials(&self) -> Result<bool, ConnectorError> {
+        let Some(ref dir) = self.config.bridge_dir else {
+            return Ok(false);
+        };
+        let bundle = read_dam_bridge_bundle(dir)?;
+        let new_fp = compute_bundle_fingerprint(
+            &bundle.dam_ca,
+            &bundle.client_cert,
+            &bundle.client_key,
+            &bundle.signing_key_pkcs8,
+            &bundle.dam_response_pub,
+        );
+        {
+            let guard = self
+                .material
+                .read()
+                .map_err(|_| ConnectorError::InvalidConfiguration {
+                    reason: "verrou interne de matériaux cryptographiques DAM empoisonné"
+                        .to_owned(),
+                })?;
+            if guard.bundle_fingerprint == new_fp {
+                return Ok(false);
+            }
+        }
+        let next_material = build_dam_crypto_material(
+            self.config.endpoint_policy,
+            self.config.timeouts,
+            &bundle.dam_ca,
+            &bundle.client_cert,
+            &bundle.client_key,
+            &bundle.signing_key_pkcs8,
+            &bundle.dam_response_pub,
+        )?;
+        let mut write_guard =
+            self.material
+                .write()
+                .map_err(|_| ConnectorError::InvalidConfiguration {
+                    reason: "verrou d'écriture de matériaux cryptographiques DAM empoisonné"
+                        .to_owned(),
+                })?;
+        *write_guard = Arc::new(next_material);
+        Ok(true)
+    }
+
+    fn current_material(&self) -> Result<Arc<DamCryptoMaterial>, ConnectorError> {
+        let guard = self
+            .material
+            .read()
+            .map_err(|_| ConnectorError::InvalidConfiguration {
+                reason: "verrou interne de matériaux cryptographiques DAM empoisonné".to_owned(),
+            })?;
+        Ok(Arc::clone(&guard))
     }
 
     /// Interroge `GET /service/v1/integrations/capabilities` (sans `x-ovpt-actor`, signé `RFC 9421`).
@@ -1890,6 +2008,11 @@ impl OvptDamConnector {
         body: Option<&[u8]>,
         is_write: bool,
     ) -> Result<(u16, Vec<u8>, String), ConnectorError> {
+        if self.config.bridge_dir.is_some() {
+            let _ = self.reload_bridge_materials()?;
+        }
+        let material = self.current_material()?;
+
         let base_trimmed = self.config.dam_url.as_str().trim_end_matches('/');
         let rel_trimmed = relative_path.trim_start_matches('/');
         let full_url_str = format!("{base_trimmed}/{rel_trimmed}");
@@ -1904,6 +2027,7 @@ impl OvptDamConnector {
         let body_slice = body.unwrap_or(&[]);
 
         let signed_headers = self.sign_rfc9421_request(
+            &material.signing_key,
             method.as_str(),
             url.as_str(),
             &correlation_id,
@@ -1913,7 +2037,7 @@ impl OvptDamConnector {
             now_unix,
         )?;
 
-        let mut req_builder = self.client.request(method, url);
+        let mut req_builder = material.client.request(method, url);
         for (name, value) in &signed_headers {
             req_builder = req_builder.header(name.as_str(), value.as_str());
         }
@@ -1926,7 +2050,7 @@ impl OvptDamConnector {
                 reason: "échec de construction de la requête signée DAM".to_owned(),
             })?;
 
-        let response = self.client.execute(req).await.map_err(|err| {
+        let response = material.client.execute(req).await.map_err(|err| {
             let reason = sanitize_dam_reqwest_error(&err);
             if is_write {
                 ConnectorError::OutcomeUnknown {
@@ -1964,6 +2088,7 @@ impl OvptDamConnector {
         // Vérification obligatoire de la signature Ed25519 de la réponse DAM avant toute interprétation !
         let verify_now_unix = self.config.clock.now_ms().as_i64() / 1_000;
         self.verify_rfc9421_response(
+            &material.response_pub_keys,
             status.as_u16(),
             &headers,
             &resp_body,
@@ -1980,6 +2105,7 @@ impl OvptDamConnector {
     )]
     fn sign_rfc9421_request(
         &self,
+        signing_key: &Ed25519KeyPair,
         method: &str,
         target_uri: &str,
         correlation_id: &str,
@@ -2056,7 +2182,7 @@ impl OvptDamConnector {
         }
         let _ = write!(base, "\"@signature-params\": {sig_params}");
 
-        let sig = self.signing_key.sign(base.as_bytes());
+        let sig = signing_key.sign(base.as_bytes());
         headers.push(("signature-input".to_owned(), format!("sig1={sig_params}")));
         headers.push((
             "signature".to_owned(),
@@ -2067,6 +2193,7 @@ impl OvptDamConnector {
 
     fn verify_rfc9421_response(
         &self,
+        response_pub_keys: &[[u8; 32]],
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
@@ -2156,31 +2283,390 @@ impl OvptDamConnector {
             }
         }
 
-        let mut base = String::new();
-        for comp in &parsed.covered {
-            let val = if comp == "@status" {
-                status.to_string()
-            } else if comp.starts_with('@') {
-                return Err(ConnectorError::ContractViolation {
-                    reason: format!("composant dérivé RFC 9421 non supporté : {comp}"),
-                });
-            } else {
-                single_header_str(headers, comp)
-                    .ok_or_else(|| ConnectorError::ContractViolation {
-                        reason: format!("en-tête couvert absent dans la réponse DAM : {comp}"),
-                    })?
-                    .to_owned()
-            };
-            let _ = writeln!(base, "\"{comp}\": {val}");
-        }
-        let _ = write!(base, "\"@signature-params\": {}", parsed.raw_params);
-
-        UnparsedPublicKey::new(&ED25519, &self.response_pub_raw)
-            .verify(base.as_bytes(), &sig_bytes)
-            .map_err(|_| ConnectorError::ContractViolation {
+        let base = build_rfc9421_response_signature_base(&parsed, status, headers)?;
+        let verified = response_pub_keys.iter().any(|pub_raw| {
+            UnparsedPublicKey::new(&ED25519, pub_raw)
+                .verify(base.as_bytes(), &sig_bytes)
+                .is_ok()
+        });
+        if !verified {
+            return Err(ConnectorError::ContractViolation {
                 reason: "signature Ed25519 de réponse DAM invalide (fail-closed)".to_owned(),
-            })
+            });
+        }
+        Ok(())
     }
+}
+
+fn build_rfc9421_response_signature_base(
+    parsed: &ParsedSigInput,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<String, ConnectorError> {
+    let mut base = String::new();
+    for comp in &parsed.covered {
+        let val = if comp == "@status" {
+            status.to_string()
+        } else if comp.starts_with('@') {
+            return Err(ConnectorError::ContractViolation {
+                reason: format!("composant dérivé RFC 9421 non supporté : {comp}"),
+            });
+        } else {
+            single_header_str(headers, comp)
+                .ok_or_else(|| ConnectorError::ContractViolation {
+                    reason: format!("en-tête couvert absent dans la réponse DAM : {comp}"),
+                })?
+                .to_owned()
+        };
+        let _ = writeln!(base, "\"{comp}\": {val}");
+    }
+    let _ = write!(base, "\"@signature-params\": {}", parsed.raw_params);
+    Ok(base)
+}
+
+struct DamBridgeBundle {
+    dam_ca: Vec<u8>,
+    client_cert: Vec<u8>,
+    client_key: Zeroizing<Vec<u8>>,
+    signing_key_pkcs8: Zeroizing<Vec<u8>>,
+    dam_response_pub: Vec<u8>,
+}
+
+enum ConfinedReadFailure {
+    TransientNotFound,
+    Fatal(ConnectorError),
+}
+
+fn read_dam_bridge_bundle(bridge_dir: &Path) -> Result<DamBridgeBundle, ConnectorError> {
+    if bridge_dir.as_os_str().is_empty()
+        || bridge_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "chemin de répertoire bridge DAM invalide ou contenant '..'".to_owned(),
+        });
+    }
+
+    for attempt in 0..2 {
+        let canon_dir = match fs::canonicalize(bridge_dir) {
+            Ok(path) => path,
+            Err(err) if attempt == 0 && err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(ConnectorError::InvalidConfiguration {
+                    reason: "répertoire bridge DAM introuvable ou illisible".to_owned(),
+                });
+            }
+        };
+        if !canon_dir.is_dir() {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "le chemin bridge DAM n'est pas un répertoire".to_owned(),
+            });
+        }
+
+        let data_link_before = fs::read_link(canon_dir.join("..data")).ok();
+        let read_all = || -> Result<DamBridgeBundle, ConfinedReadFailure> {
+            let dam_ca = read_confined_bridge_file(&canon_dir, "dam-ca.crt")?.to_vec();
+            let client_cert = read_confined_bridge_file(&canon_dir, "client.crt")?.to_vec();
+            let client_key = read_confined_bridge_file(&canon_dir, "client.key")?;
+            let signing_key_pkcs8 = read_confined_bridge_file(&canon_dir, "signing.key")?;
+            let dam_response_pub =
+                read_confined_bridge_file(&canon_dir, "dam-response.pub")?.to_vec();
+            Ok(DamBridgeBundle {
+                dam_ca,
+                client_cert,
+                client_key,
+                signing_key_pkcs8,
+                dam_response_pub,
+            })
+        };
+
+        let bundle = match read_all() {
+            Ok(bundle) => bundle,
+            Err(ConfinedReadFailure::TransientNotFound) if attempt == 0 => continue,
+            Err(ConfinedReadFailure::TransientNotFound) => {
+                return Err(ConnectorError::InvalidConfiguration {
+                    reason: "fichier PKI DAM manquant lors de la lecture du bundle".to_owned(),
+                });
+            }
+            Err(ConfinedReadFailure::Fatal(err)) => return Err(err),
+        };
+
+        let data_link_after = fs::read_link(canon_dir.join("..data")).ok();
+        if data_link_before != data_link_after {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "rotation atomique concurrente instable dans le répertoire bridge DAM"
+                    .to_owned(),
+            });
+        }
+        return Ok(bundle);
+    }
+
+    Err(ConnectorError::InvalidConfiguration {
+        reason: "échec de lecture confinée du répertoire bridge DAM".to_owned(),
+    })
+}
+
+fn read_confined_bridge_file(
+    canon_dir: &Path,
+    file_name: &str,
+) -> Result<Zeroizing<Vec<u8>>, ConfinedReadFailure> {
+    let resolved = resolve_confined_bridge_path(canon_dir, file_name)?;
+    read_bounded_regular_bridge_file(&resolved, file_name)
+}
+
+fn resolve_confined_bridge_path(
+    canon_dir: &Path,
+    file_name: &str,
+) -> Result<PathBuf, ConfinedReadFailure> {
+    let mut comps = Path::new(file_name).components();
+    let single_normal =
+        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if file_name.is_empty()
+        || !single_normal
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: "nom de fichier PKI DAM invalide".to_owned(),
+            },
+        ));
+    }
+
+    let candidate = canon_dir.join(file_name);
+    let sym_meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinedReadFailure::TransientNotFound);
+        }
+        Err(_) => {
+            return Err(ConfinedReadFailure::Fatal(
+                ConnectorError::InvalidConfiguration {
+                    reason: format!("fichier PKI DAM illisible : {file_name}"),
+                },
+            ));
+        }
+    };
+    if sym_meta.file_type().is_symlink()
+        && let Ok(target) = fs::read_link(&candidate)
+        && target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("traversée '..' interdite dans le symlink PKI DAM : {file_name}"),
+            },
+        ));
+    }
+
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinedReadFailure::TransientNotFound);
+        }
+        Err(_) => {
+            return Err(ConfinedReadFailure::Fatal(
+                ConnectorError::InvalidConfiguration {
+                    reason: format!("résolution canonique PKI DAM refusée : {file_name}"),
+                },
+            ));
+        }
+    };
+    if !resolved.starts_with(canon_dir) || resolved == canon_dir {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("symlink PKI DAM hors répertoire bridge refusé : {file_name}"),
+            },
+        ));
+    }
+    Ok(resolved)
+}
+
+fn read_bounded_regular_bridge_file(
+    resolved: &Path,
+    file_name: &str,
+) -> Result<Zeroizing<Vec<u8>>, ConfinedReadFailure> {
+    let meta = match fs::metadata(resolved) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinedReadFailure::TransientNotFound);
+        }
+        Err(_) => {
+            return Err(ConfinedReadFailure::Fatal(
+                ConnectorError::InvalidConfiguration {
+                    reason: format!("métadonnées PKI DAM illisibles : {file_name}"),
+                },
+            ));
+        }
+    };
+    let max_u64 = u64::try_from(MAX_BRIDGE_FILE_BYTES).unwrap_or(u64::MAX);
+    if !meta.is_file() {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("fichier PKI DAM non régulier refusé : {file_name}"),
+            },
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("fichier PKI DAM vide refusé : {file_name}"),
+            },
+        ));
+    }
+    if meta.len() > max_u64 {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!(
+                    "fichier PKI DAM dépasse la borne de {MAX_BRIDGE_FILE_BYTES} octets : {file_name}"
+                ),
+            },
+        ));
+    }
+
+    let file = match fs::File::open(resolved) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinedReadFailure::TransientNotFound);
+        }
+        Err(_) => {
+            return Err(ConfinedReadFailure::Fatal(
+                ConnectorError::InvalidConfiguration {
+                    reason: format!("ouverture du fichier PKI DAM refusée : {file_name}"),
+                },
+            ));
+        }
+    };
+    let opened_meta = file.metadata().map_err(|_| {
+        ConfinedReadFailure::Fatal(ConnectorError::InvalidConfiguration {
+            reason: format!("métadonnées du fichier PKI DAM illisibles : {file_name}"),
+        })
+    })?;
+    if !opened_meta.is_file() {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("fichier PKI DAM non régulier refusé : {file_name}"),
+            },
+        ));
+    }
+
+    let mut content = Zeroizing::new(Vec::new());
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut content)
+        .map_err(|_| {
+            ConfinedReadFailure::Fatal(ConnectorError::InvalidConfiguration {
+                reason: format!("échec de lecture du fichier PKI DAM : {file_name}"),
+            })
+        })?;
+    if content.is_empty() {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!("fichier PKI DAM vide refusé : {file_name}"),
+            },
+        ));
+    }
+    if content.len() > MAX_BRIDGE_FILE_BYTES {
+        return Err(ConfinedReadFailure::Fatal(
+            ConnectorError::InvalidConfiguration {
+                reason: format!(
+                    "fichier PKI DAM dépasse la borne de {MAX_BRIDGE_FILE_BYTES} octets : {file_name}"
+                ),
+            },
+        ));
+    }
+    Ok(content)
+}
+
+fn compute_bundle_fingerprint(
+    dam_ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    signing_key_pkcs8_pem: &[u8],
+    dam_response_pub_pem: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ovpt-dam-bridge-bundle-v1\0");
+    for part in [
+        dam_ca_pem,
+        client_cert_pem,
+        client_key_pem,
+        signing_key_pkcs8_pem,
+        dam_response_pub_pem,
+    ] {
+        let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn build_dam_crypto_material(
+    endpoint_policy: OvptDamEndpointPolicy,
+    timeouts: HttpTimeouts,
+    dam_ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    signing_key_pkcs8_pem: &[u8],
+    dam_response_pub_pem: &[u8],
+) -> Result<DamCryptoMaterial, ConnectorError> {
+    let signing_key = parse_ed25519_signing_key_pem(signing_key_pkcs8_pem)?;
+    let response_pub_keys = parse_ed25519_public_pems(dam_response_pub_pem)?;
+    let identity = combine_mtls_identity(client_cert_pem, client_key_pem)?;
+    let ca_certs = reqwest::Certificate::from_pem_bundle(dam_ca_pem).map_err(|_| {
+        ConnectorError::InvalidConfiguration {
+            reason: "échec de chargement du bundle CA dam-ca.crt".to_owned(),
+        }
+    })?;
+    if ca_certs.is_empty() {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "dam-ca.crt vide".to_owned(),
+        });
+    }
+
+    let allow_loopback_only = matches!(
+        endpoint_policy,
+        OvptDamEndpointPolicy::LoopbackMtlsHttpsForTest
+    );
+    let client = reqwest::Client::builder()
+        .tls_backend_rustls()
+        .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(DamDnsResolver {
+            allow_loopback_only,
+        }))
+        .identity(identity)
+        .tls_certs_only(ca_certs)
+        .connect_timeout(Duration::from_millis(timeouts.connect_ms.max(1)))
+        .read_timeout(Duration::from_millis(timeouts.read_ms.max(1)))
+        .timeout(Duration::from_millis(timeouts.total_ms.max(1)))
+        .build()
+        .map_err(|_| ConnectorError::InvalidConfiguration {
+            reason: "échec de construction du client mTLS rustls vers OVPT-DAM".to_owned(),
+        })?;
+
+    let bundle_fingerprint = compute_bundle_fingerprint(
+        dam_ca_pem,
+        client_cert_pem,
+        client_key_pem,
+        signing_key_pkcs8_pem,
+        dam_response_pub_pem,
+    );
+
+    Ok(DamCryptoMaterial {
+        bundle_fingerprint,
+        client,
+        signing_key,
+        response_pub_keys,
+    })
 }
 
 /// Vérifie récursivement qu'aucun credential S3 ou SMB n'apparaît dans un payload DAM (`INT-015`).
@@ -2286,10 +2772,12 @@ fn decode_pem_block(
             reason: format!("pied PEM '{end_marker}' manquant"),
         }
     })?;
-    let b64: String = body_part
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
+    let b64 = Zeroizing::new(
+        body_part
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>(),
+    );
     let decoded =
         STANDARD
             .decode(b64.as_bytes())
@@ -2313,25 +2801,80 @@ fn parse_ed25519_signing_key_pem(pem_bytes: &[u8]) -> Result<Ed25519KeyPair, Con
     })
 }
 
-fn parse_ed25519_public_pem(pem_bytes: &[u8]) -> Result<[u8; 32], ConnectorError> {
-    let der = decode_pem_block(pem_bytes, "PUBLIC KEY")?;
-    if der.len() != ED25519_SPKI_PREFIX.len() + 32
-        || der.get(..ED25519_SPKI_PREFIX.len()) != Some(ED25519_SPKI_PREFIX.as_slice())
-    {
+fn parse_ed25519_public_pems(pem_bytes: &[u8]) -> Result<Vec<[u8; 32]>, ConnectorError> {
+    let text =
+        std::str::from_utf8(pem_bytes).map_err(|_| ConnectorError::InvalidConfiguration {
+            reason: "PEM PUBLIC KEY non UTF-8 dans dam-response.pub".to_owned(),
+        })?;
+    let mut remaining = text.trim();
+    if remaining.is_empty() {
         return Err(ConnectorError::InvalidConfiguration {
-            reason: "clé publique Ed25519 SPKI (dam-response.pub) invalide".to_owned(),
+            reason: "dam-response.pub vide".to_owned(),
         });
     }
-    let raw_slice = der.get(ED25519_SPKI_PREFIX.len()..).ok_or_else(|| {
-        ConnectorError::InvalidConfiguration {
-            reason: "longueur SPKI Ed25519 invalide".to_owned(),
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    while !remaining.is_empty() {
+        if keys.len() >= MAX_RESPONSE_PUB_KEYS {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "trop de blocs PUBLIC KEY dans dam-response.pub".to_owned(),
+            });
         }
-    })?;
-    raw_slice
-        .try_into()
-        .map_err(|_| ConnectorError::InvalidConfiguration {
-            reason: "clé publique Ed25519 doit mesurer exactement 32 octets".to_owned(),
-        })
+        let Some(after_begin) = remaining.strip_prefix(BEGIN_PUBLIC_KEY_PEM) else {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "bloc PEM PUBLIC KEY malformé dans dam-response.pub".to_owned(),
+            });
+        };
+        let Some((body_part, after_end)) = after_begin.split_once(END_PUBLIC_KEY_PEM) else {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "pied PEM '-----END PUBLIC KEY-----' manquant dans dam-response.pub"
+                    .to_owned(),
+            });
+        };
+        if body_part.contains("-----BEGIN") {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "bloc PEM PUBLIC KEY imbriqué ou tronqué dans dam-response.pub".to_owned(),
+            });
+        }
+        let b64: String = body_part
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der =
+            STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|_| ConnectorError::InvalidConfiguration {
+                    reason: "contenu base64 PEM PUBLIC KEY invalide dans dam-response.pub"
+                        .to_owned(),
+                })?;
+        if der.len() != ED25519_SPKI_PREFIX.len() + 32
+            || der.get(..ED25519_SPKI_PREFIX.len()) != Some(ED25519_SPKI_PREFIX.as_slice())
+        {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "clé publique Ed25519 SPKI (dam-response.pub) invalide".to_owned(),
+            });
+        }
+        let raw_slice = der.get(ED25519_SPKI_PREFIX.len()..).ok_or_else(|| {
+            ConnectorError::InvalidConfiguration {
+                reason: "longueur SPKI Ed25519 invalide".to_owned(),
+            }
+        })?;
+        let key: [u8; 32] =
+            raw_slice
+                .try_into()
+                .map_err(|_| ConnectorError::InvalidConfiguration {
+                    reason: "clé publique Ed25519 doit mesurer exactement 32 octets".to_owned(),
+                })?;
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        remaining = after_end.trim();
+    }
+    if keys.is_empty() {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "aucune clé publique Ed25519 valide dans dam-response.pub".to_owned(),
+        });
+    }
+    Ok(keys)
 }
 
 fn combine_mtls_identity(
