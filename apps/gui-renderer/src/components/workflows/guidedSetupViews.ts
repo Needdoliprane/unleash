@@ -137,8 +137,8 @@ export function parseOptionalMicros(
   if (!trimmed) {
     return { ok: true, value: null };
   }
-  const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num < 0) {
+  const num = /^\d+$/u.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isSafeInteger(num)) {
     return { ok: false, error: "Le budget maximal doit être un entier >= 0 (micro-USD)." };
   }
   return { ok: true, value: num };
