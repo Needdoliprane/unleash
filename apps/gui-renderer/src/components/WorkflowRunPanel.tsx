@@ -35,7 +35,6 @@ import { GitBranch } from "lucide-react";
 import { SmartField } from "./SmartField";
 import {
   WorkflowRunFlowChart,
-  isLiveStepWaiting,
   type LiveWorkflowStepProgress,
   type LiveWorkflowStepState,
 } from "./charts/WorkflowRunFlowChart";
@@ -125,6 +124,14 @@ function normalizeLiveStepState(raw: string, approvalRequired = false): LiveWork
   return "pending";
 }
 
+// Active work takes precedence. A node is complete only when all its iterations succeeded.
+function iterationPriority(state: LiveWorkflowStepState): number {
+  if (state === "succeeded") return 0;
+  if (state === "pending") return 1;
+  if (state === "failed") return 2;
+  return 3;
+}
+
 function extractLiveSteps(
   fields: Record<string, unknown>,
   forEachCursors: readonly ForEachCursorView[],
@@ -156,7 +163,7 @@ function extractLiveSteps(
       rec.approval_required === true,
     );
     const prev = byId.get(nodeId);
-    if (!prev || prev.state === "pending" || state === "running" || isLiveStepWaiting(state)) {
+    if (!prev || iterationPriority(state) >= iterationPriority(prev.state)) {
       byId.set(nodeId, {
         id: nodeId,
         label: isValidUuid(nodeId) ? "Étape d’exécution" : workflowLabel(nodeId),
