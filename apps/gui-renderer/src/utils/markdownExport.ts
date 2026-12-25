@@ -137,18 +137,21 @@ function triggerTextDownload(filename: string, content: string, mimeType: string
   try {
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
     const link = document.createElement("a");
     link.href = url;
     link.download = filename;
     link.rel = "noopener";
     link.style.display = "none";
     document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => {
-      URL.revokeObjectURL(url);
-    }, 1000);
-    return true;
+    try {
+      link.click();
+      return true;
+    } finally {
+      link.remove();
+    }
   } catch {
     return false;
   }
