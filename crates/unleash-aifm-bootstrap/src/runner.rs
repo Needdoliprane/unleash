@@ -64,9 +64,9 @@ use crate::wire_v2::{
     ToolProxyExecuteRequest, WorkerArtifactReceipt, WorkerArtifactRequest, WorkerCheckpointReceipt,
     WorkerCheckpointRequest, WorkerEventKind, WorkerEventReceipt, WorkerEventRequest,
     WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext, WorkerResumeContextRequest,
-    require_canonical_uuid, sanitize_empty_action_payload, validate_connector_id, validate_pod_uid,
-    validate_sanitized_action_payload, validate_step_identifier,
-    validate_strict_https_endpoint_url,
+    checked_next_event_sequence, require_canonical_uuid, sanitize_empty_action_payload,
+    validate_connector_id, validate_pod_uid, validate_sanitized_action_payload,
+    validate_step_identifier, validate_strict_https_endpoint_url,
 };
 use crate::workspace_scope::DataWorkspaceScope;
 
@@ -1940,10 +1940,10 @@ impl WorkerV2StepContext {
         approval_request_id: Option<String>,
         counters: Option<BTreeMap<String, u64>>,
     ) -> Result<WorkerEventReceipt, BootstrapError> {
-        let seq = self
+        let prev_seq = self
             .next_event_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(1);
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = checked_next_event_sequence(prev_seq)?;
         let req = WorkerEventRequest::new(
             self.claim_start.mission_id,
             self.claim_start.attempt_id,
@@ -2359,9 +2359,8 @@ where
             "failed" | "cancelled" | "aborted"
         ) {
             if is_v2_manifest || mission_kind != MissionKind::CommitReview {
-                let seq = next_event_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(1);
+                let prev_seq = next_event_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let seq = checked_next_event_sequence(prev_seq)?;
                 let fail_event = WorkerEventRequest::new(
                     claim_start.mission_id,
                     claim_start.attempt_id,
@@ -2761,9 +2760,8 @@ async fn suspend_pod1_with_checkpoint(
     // Réserver la séquence de l'événement APPROVAL_REQUIRED avant de sceller le blob checkpoint
     // pour que Pod 2 (même sans journal local Pod 1) poursuive strictement monotone sur
     // `worker-events:{mission_id}` côté AIFM C12.
-    let approval_seq = next_event_seq
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .saturating_add(1);
+    let prev_approval_seq = next_event_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let approval_seq = checked_next_event_sequence(prev_approval_seq)?;
     let (ckpt_req, checkpoint_digest) = build_checkpoint_request_from_pending(
         mission_kind,
         claim_start,
@@ -2948,9 +2946,8 @@ async fn complete_v2_step_with_artifacts(
         receipts.push(rcpt);
     }
 
-    let seq = next_event_seq
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .saturating_add(1);
+    let prev_done_seq = next_event_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = checked_next_event_sequence(prev_done_seq)?;
     let artifacts_u64 = u64::try_from(receipts.len()).unwrap_or(u64::MAX);
     let mut counters = counters_map(&[
         ("steps_completed", steps_completed),
@@ -3232,24 +3229,25 @@ pub async fn run_worker_resume_with_options(
             } else {
                 "denied_or_revoked"
             };
-            let revoked_seq = saved_ckpt
+            let revoked_base = saved_ckpt
                 .as_ref()
                 .and_then(|c| c.last_event_sequence)
-                .unwrap_or(2)
-                .saturating_add(1);
-            if let Ok(end_event) = WorkerEventRequest::new(
-                mission_id,
-                attempt_id,
-                revoked_seq,
-                WorkerEventKind::RunRevoked,
-                saved_ckpt
-                    .as_ref()
-                    .map_or_else(|| String::from("approval_gate"), |c| c.step_id.clone()),
-                String::from(status_label),
-                100,
-                saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
-                None,
-            ) {
+                .unwrap_or(2);
+            if let Ok(revoked_seq) = checked_next_event_sequence(revoked_base)
+                && let Ok(end_event) = WorkerEventRequest::new(
+                    mission_id,
+                    attempt_id,
+                    revoked_seq,
+                    WorkerEventKind::RunRevoked,
+                    saved_ckpt
+                        .as_ref()
+                        .map_or_else(|| String::from("approval_gate"), |c| c.step_id.clone()),
+                    String::from(status_label),
+                    100,
+                    saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
+                    None,
+                )
+            {
                 let ev_rev_idem = derive_v2_idempotency_key(
                     "event",
                     mission_id,
@@ -3327,8 +3325,8 @@ pub async fn run_worker_resume_with_options(
                     .and_then(|v| v.get("last_event_sequence")?.as_u64())
             })
             .unwrap_or(2);
-        let resumed_seq = base_seq.saturating_add(1);
-        let done_seq = resumed_seq.saturating_add(1);
+        let resumed_seq = checked_next_event_sequence(base_seq)?;
+        let done_seq = checked_next_event_sequence(resumed_seq)?;
 
         let resumed_event = WorkerEventRequest::new(
             claim_start.mission_id,
@@ -3512,8 +3510,8 @@ pub async fn run_worker_resume_with_options(
         .last_event_sequence
         .or_else(|| saved_ckpt.as_ref().and_then(|c| c.last_event_sequence))
         .unwrap_or(2);
-    let resumed_seq = base_seq.saturating_add(1);
-    let done_seq = resumed_seq.saturating_add(1);
+    let resumed_seq = checked_next_event_sequence(base_seq)?;
+    let done_seq = checked_next_event_sequence(resumed_seq)?;
     let resumed_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
