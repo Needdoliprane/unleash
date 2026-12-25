@@ -106,6 +106,7 @@ cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/
 | **Supervision AI-Guard (`GuardPort v1.1`)** | `make up-guard` | Démontre `https_mtls` + HMAC + `allow` / `deny` / `require_approval` (`approval_v1`) + kill-switch |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | Valide les overlays [`deploy/k8s/overlays/dev`](deploy/k8s/overlays/dev/kustomization.yaml) & `qa` et déploie DEV si `KUBECONFIG` est configuré |
 | **Kubernetes Airgap B2B (Stack 2)** | `kubectl apply -k deploy/k8s/overlays/homelab-dev-airgap` | Overlays isolés [`homelab-dev-airgap`](deploy/k8s/overlays/homelab-dev-airgap/kustomization.yaml) & [`homelab-qa-airgap`](deploy/k8s/overlays/homelab-qa-airgap/kustomization.yaml) (`unleash-airgap`, zéro egress Internet, `NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` mTLS — voir [`deploy/k8s/README.md`](deploy/k8s/README.md)) |
+| **Kubernetes QA Démo Publique** | `kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa-demo` | Overlays additifs [`qa-demo`](deploy/k8s/overlays/qa-demo/kustomization.yaml) (`unleash.cloud.demo.ovpt.ai`) & [`homelab-qa-airgap-demo`](deploy/k8s/overlays/homelab-qa-airgap-demo/kustomization.yaml) (`unleash.airgap.demo.ovpt.ai`, voir [`deploy/k8s/README.md`](deploy/k8s/README.md)) |
 
 ---
 

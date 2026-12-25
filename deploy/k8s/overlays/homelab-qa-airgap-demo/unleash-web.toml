@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# Configuration `unleash-web` pour Kubernetes QA Airgap Démo Publique (`unleash.airgap.demo.ovpt.ai`, Mandat 173).
+# Zéro secret dans ce fichier : le secret client OIDC est lu depuis le tmpfs privé `0400`
+# alimenté par `init-unleash-web-secrets` depuis le Secret pré-provisionné `ovtp-demo-identity-oidc-secret`.
+
+[web]
+listen_addr = "0.0.0.0:7432"
+public_origin = "https://unleash.airgap.demo.ovpt.ai"
+dist_dir = "/usr/share/unleash-web/dist"
+auth_mode = "oidc"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+# OPUS-178 : sous-réseaux exacts des nœuds workers QA (Traefik) + loopback uniquement.
+trusted_proxies = ["10.120.0.0/24", "10.120.2.0/24", "10.120.4.0/24", "127.0.0.1/32", "::1/128"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64
+
+[web.auth.oidc]
+# Parité stricte d'issuer entre navigateur et pod K8s QA Airgap Démo (`ovtp-demo-identity`, résolu via CoreDNS -> Traefik in-cluster).
+issuer_url = "https://sso.demo.ovpt.ai/realms/unleash"
+client_id = "unleash-web"
+client_secret_file = "/run/unleash/secrets/unleash_oidc_client_secret"
+ca_cert_file = "/etc/ovtp-pki/ca.crt"
+scopes = ["openid", "profile", "email"]
+# Fail-closed : les comptes opérateur (`unleash-operator`, user1/user2) accèdent en lecture/écriture ;
+# les comptes lecteur (`unleash-viewer`, user3..user10) restent cantonnés en lecture seule (`CDX-UNL-008`).
+allowed_roles = ["unleash-operator", "unleash-viewer"]
+allowed_subjects = []
+# Défense en profondeur inter-entreprises (`AUD-P5-UNLEASH-002`) : résout uniquement `affectation`
+# (`Direction-A`/`RH-A` vs `Direction-B`/`RH-B`), évitant toute collision de segment terminal sur `groups`.
+workspace_claim_paths = ["affectation"]

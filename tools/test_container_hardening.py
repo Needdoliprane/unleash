@@ -853,6 +853,168 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertEqual(vols["unleashd-dam-bridge-ram"]["emptyDir"]["medium"], "Memory")
                 self.assertTrue(vols["dam-bridge-src"]["secret"].get("optional"))
 
+    def test_k8s_qa_demo_public_overlays_additive_and_hardened(self) -> None:
+        import shutil
+        import tomllib
+
+        expected_web_keys = {
+            "listen_addr",
+            "public_origin",
+            "dist_dir",
+            "auth_mode",
+            "allow_unauthenticated_remote",
+            "allow_insecure_http_remote",
+            "allow_web_secret_write_only",
+            "trusted_proxies",
+            "session_ttl_secs",
+            "session_idle_timeout_secs",
+            "max_concurrent_sse_per_session",
+            "max_concurrent_sse_global",
+            "auth",
+        }
+        expected_oidc_keys = {
+            "issuer_url",
+            "client_id",
+            "client_secret_file",
+            "ca_cert_file",
+            "scopes",
+            "allowed_roles",
+            "allowed_subjects",
+            "workspace_claim_paths",
+        }
+
+        specs = (
+            (
+                "qa-demo",
+                "../qa",
+                "unleash",
+                "unleash.cloud.demo.ovpt.ai",
+                "unleash.qa.k8s.home.arpa",
+                "patches-qa-demo.yaml",
+            ),
+            (
+                "homelab-qa-airgap-demo",
+                "../homelab-qa-airgap",
+                "unleash-airgap",
+                "unleash.airgap.demo.ovpt.ai",
+                "unleash-airgap.qa.k8s.home.arpa",
+                "patches-qa-airgap-demo.yaml",
+            ),
+        )
+
+        kubectl_bin = shutil.which("kubectl")
+        for overlay_name, parent_rel, ns, demo_host, lan_host, patch_file in specs:
+            odir = REPO_ROOT / "deploy" / "k8s" / "overlays" / overlay_name
+            self.assertTrue(odir.is_dir(), f"Missing demo overlay: {odir}")
+
+            # Zero imagePullSecrets or legacy ovpt/unleash references in QA demo overlays.
+            for fpath in odir.rglob("*"):
+                if fpath.is_file():
+                    raw = fpath.read_text(encoding="utf-8")
+                    self.assertNotIn("imagePullSecrets", raw, f"{fpath}")
+                    self.assertIsNone(LEGACY_OVPT_REPO_RE.search(raw), f"{fpath}")
+
+            kust_text = (odir / "kustomization.yaml").read_text(encoding="utf-8")
+            self.assertIn(f"namespace: {ns}", kust_text)
+            self.assertIn(f"- {parent_rel}", kust_text)
+            self.assertIn("- certificate-demo.yaml", kust_text)
+            self.assertIn("- traefik-routing-demo.yaml", kust_text)
+            self.assertIn("behavior: replace", kust_text)
+
+            cert_text = (odir / "certificate-demo.yaml").read_text(encoding="utf-8")
+            self.assertIn("name: unleash-web-demo-tls", cert_text)
+            self.assertIn("secretName: unleash-web-demo-tls", cert_text)
+            self.assertIn(f"commonName: {demo_host}", cert_text)
+            self.assertIn(f"- {demo_host}", cert_text)
+            self.assertIn("name: homelab-ca", cert_text)
+            self.assertIn("kind: ClusterIssuer", cert_text)
+            self.assertIn("algorithm: RSA", cert_text)
+            self.assertIn("size: 2048", cert_text)
+            self.assertIn("rotationPolicy: Always", cert_text)
+
+            route_text = (odir / "traefik-routing-demo.yaml").read_text(encoding="utf-8")
+            self.assertIn("name: unleash-web-demo-headers", route_text)
+            self.assertIn('Clear-Site-Data: ""', route_text)
+            self.assertIn('X-Powered-By: ""', route_text)
+            self.assertIn("name: unleash-web-demo", route_text)
+            self.assertIn("- websecure", route_text)
+            self.assertIn("- demo-websecure", route_text)
+            self.assertIn(f"Host(`{demo_host}`)", route_text)
+            self.assertIn("serversTransport: unleash-web-sse", route_text)
+            self.assertIn("flushInterval: 1ms", route_text)
+            self.assertIn("secretName: unleash-web-demo-tls", route_text)
+
+            patch_text = (odir / patch_file).read_text(encoding="utf-8")
+            self.assertIn("secretName: ovtp-demo-identity-oidc-secret", patch_text)
+            self.assertIn("name: ovtp-demo-identity-config", patch_text)
+            self.assertEqual(patch_text.count(f"value: {demo_host}"), 3)
+
+            toml_cfg = tomllib.loads((odir / "unleash-web.toml").read_text(encoding="utf-8"))
+            self.assertEqual(set(toml_cfg.keys()), {"web"})
+            web = toml_cfg["web"]
+            self.assertEqual(set(web.keys()), expected_web_keys)
+            self.assertEqual(web["public_origin"], f"https://{demo_host}")
+            self.assertEqual(web["auth_mode"], "oidc")
+            self.assertIs(web["allow_unauthenticated_remote"], False)
+            self.assertIs(web["allow_insecure_http_remote"], False)
+            self.assertIs(web["allow_web_secret_write_only"], False)
+            self.assertEqual(
+                web["trusted_proxies"],
+                ["10.120.0.0/24", "10.120.2.0/24", "10.120.4.0/24", "127.0.0.1/32", "::1/128"],
+            )
+            oidc = web["auth"]["oidc"]
+            self.assertEqual(set(oidc.keys()), expected_oidc_keys)
+            self.assertEqual(oidc["issuer_url"], "https://sso.demo.ovpt.ai/realms/unleash")
+            self.assertEqual(oidc["client_id"], "unleash-web")
+            self.assertEqual(
+                oidc["client_secret_file"], "/run/unleash/secrets/unleash_oidc_client_secret"
+            )
+            self.assertEqual(oidc["ca_cert_file"], "/etc/ovtp-pki/ca.crt")
+            self.assertEqual(oidc["allowed_roles"], ["unleash-operator", "unleash-viewer"])
+            self.assertEqual(oidc["workspace_claim_paths"], ["affectation"])
+
+            if kubectl_bin is not None:
+                res = subprocess.run(
+                    [kubectl_bin, "kustomize", str(odir)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"kubectl kustomize failed for {odir}: {res.stderr}")
+                rendered = res.stdout
+                self.assertIn("secretName: ovtp-demo-identity-oidc-secret", rendered)
+                self.assertIn("name: ovtp-demo-identity-config", rendered)
+                self.assertIn(f"Host(`{demo_host}`)", rendered)
+                self.assertIn(f"Host(`{lan_host}`)", rendered)
+                self.assertIn("@sha256:", rendered)
+                if yaml is not None:
+                    docs = [d for d in yaml.safe_load_all(rendered) if isinstance(d, dict)]
+                    routes = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "IngressRoute"}
+                    self.assertEqual(routes["unleash-web"]["spec"]["entryPoints"], ["websecure"])
+                    self.assertEqual(
+                        routes["unleash-web-demo"]["spec"]["entryPoints"],
+                        ["websecure", "demo-websecure"],
+                    )
+                    dep = next(d for d in docs if d.get("kind") == "Deployment")
+                    ps = dep["spec"]["template"]["spec"]
+                    for ctr in [*ps.get("initContainers", []), *ps["containers"]]:
+                        self.assertRegex(ctr["image"], DIGEST_RE)
+                    web_ctr = next(c for c in ps["containers"] if c["name"] == "unleash-web")
+                    for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
+                        self.assertEqual(
+                            web_ctr[probe_name]["httpGet"]["httpHeaders"],
+                            [{"name": "Host", "value": demo_host}],
+                        )
+                    vols = {v["name"]: v for v in ps["volumes"]}
+                    self.assertEqual(
+                        vols["oidc-secret-src"]["secret"]["secretName"],
+                        "ovtp-demo-identity-oidc-secret",
+                    )
+                    self.assertEqual(
+                        vols["ovtp-ca"]["configMap"]["name"],
+                        "ovtp-demo-identity-config",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

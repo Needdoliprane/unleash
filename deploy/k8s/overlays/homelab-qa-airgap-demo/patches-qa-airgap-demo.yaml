@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# Patch additif QA Airgap Démo Publique (`unleash.airgap.demo.ovpt.ai`, Mandat 173).
+# Bascule le secret client OIDC et la CA vers `ovtp-demo-identity-oidc-secret` / `ovtp-demo-identity-config`
+# et aligne l'en-tête `Host` des sondes `unleash-web` sur l'origine publique démo Airgap (anti-DNS-rebinding).
+# Préserve 100 % l'isolation Airgap zéro egress Internet, `IngressRoute/unleash-web` (`unleash-airgap.qa.k8s.home.arpa`,
+# `websecure` uniquement) et les ressources internes `ovtp-identity-*`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash-airgap
+spec:
+  template:
+    spec:
+      containers:
+        - name: unleash-web
+          startupProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.airgap.demo.ovpt.ai
+          readinessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.airgap.demo.ovpt.ai
+          livenessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.airgap.demo.ovpt.ai
+      volumes:
+        - name: oidc-secret-src
+          secret:
+            secretName: ovtp-demo-identity-oidc-secret
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-demo-identity-config

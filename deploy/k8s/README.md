@@ -228,3 +228,42 @@ kubectl --context qa apply -k deploy/k8s/overlays/homelab-qa-airgap
 kubectl --context qa -n unleash-airgap rollout status deploy/unleash --timeout=240s
 python3 -B tools/e2e/verify_k8s_unleash_airgap.py --env qa --compare-dev --expected-digest sha256:<digest-oci-index>
 ```
+
+## 8. Démo Publique QA (`*.{cloud,airgap}.demo.ovpt.ai`, Mandat 173)
+
+Deux overlays Kustomize **additifs** préparent l'exposition publique QA derrière Caddy VPS (`demo-gate` + tunnel `frpc` → `traefik-demo:9443` `demo-websecure`) et le Keycloak démo isolé (`ovtp-demo-identity`, `https://sso.demo.ovpt.ai/realms/unleash`) sans jamais altérer DEV ni les ressources LAN internes :
+
+| Stack | Namespace QA | Overlay Kustomize | Hôte Démo Public (`entryPoints: [websecure, demo-websecure]`) | Certificat (`homelab-ca`) | Identité consommée |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Cloud** | `unleash` | [`overlays/qa-demo`](overlays/qa-demo/kustomization.yaml) *(hérite de `../qa`)* | `unleash.cloud.demo.ovpt.ai` | `Certificate/unleash-web-demo-tls` | `ConfigMap/ovtp-demo-identity-config` + `Secret/ovtp-demo-identity-oidc-secret` |
+| **Airgap B2B** | `unleash-airgap` | [`overlays/homelab-qa-airgap-demo`](overlays/homelab-qa-airgap-demo/kustomization.yaml) *(hérite de `../homelab-qa-airgap`)* | `unleash.airgap.demo.ovpt.ai` | `Certificate/unleash-web-demo-tls` | `ConfigMap/ovtp-demo-identity-config` + `Secret/ovtp-demo-identity-oidc-secret` |
+
+Invariants garantis :
+
+- **Zéro impact LAN / DEV** : `IngressRoute/unleash-web` (`unleash.qa.k8s.home.arpa` et `unleash-airgap.qa.k8s.home.arpa`) reste intact sur `entryPoints: [websecure]` uniquement (jamais `demo-websecure`), `ConfigMap/ovtp-identity-config` et `Secret/ovtp-identity-oidc-secret` ne sont ni modifiés ni supprimés, et le digest immuable `@sha256:…` est hérité à l'identique sans `imagePullSecrets`.
+- **Cookies & `demo-gate` (`ovpt_demo_session`)** : `unleash-web` pose `__Host-unleash_session` (`HttpOnly; Secure; SameSite=Strict; Path=/`) et `__Host-unleash_oidc_tx` (`HttpOnly; Secure; SameSite=Lax; Path=/`) sans collision avec `ovpt_demo_session` (`Domain=.demo.ovpt.ai`). Le middleware additif `Middleware/unleash-web-demo-headers` retire l'en-tête de réponse `Clear-Site-Data` sur la seule route démo afin d'empêcher `POST /api/v1/auth/logout` de purger le cookie `ovpt_demo_session` du portail démo tout en conservant la révocation serveur et l'effacement `Max-Age=0` de `__Host-unleash_session`.
+- **Rôles & isolation inter-entreprises (`AUD-P5-UNLEASH-002`)** : `allowed_roles = ["unleash-operator", "unleash-viewer"]` (comptes `user1`/`user2` en lecture/écriture, `user3..user10` cantonnés en lecture seule `read_only=true`) et `workspace_claim_paths = ["affectation"]` (`Direction-A`/`RH-A` vs `Direction-B`/`RH-B`, 100 % disjoints entre entreprises A..E). Les 3 sondes HTTP `unleash-web` (`startupProbe`, `readinessProbe`, `livenessProbe`) envoient l'en-tête `Host` démo exact (protection anti-DNS-rebinding).
+- **Prérequis Airgap côté plateforme** : en mode Airgap (`unleash-airgap`), la résolution de `sso.demo.ovpt.ai` vers CoreDNS → Traefik in-cluster (zéro egress Internet) exige l'autorisation DNS L7 exacte `matchName: "sso.demo.ovpt.ai"` dans `CiliumClusterwideNetworkPolicy/ovtp-airgap-dns-l7`.
+
+Validation serveur sans mutation (Phase 1) puis bascule contrôlée (Phase 2) :
+
+```bash
+source ~/homelab-k8s/env.sh
+
+# Phase 1 : validation serveur uniquement (0 mutation QA)
+kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa-demo
+kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/homelab-qa-airgap-demo
+
+# Phase 2 : bascule live QA Démo Publique (après feu vert cutover)
+kubectl --context qa apply -k deploy/k8s/overlays/qa-demo
+kubectl --context qa -n unleash wait --for=condition=Ready certificate/unleash-web-demo-tls --timeout=120s
+kubectl --context qa -n unleash rollout status deploy/unleash --timeout=240s
+
+kubectl --context qa apply -k deploy/k8s/overlays/homelab-qa-airgap-demo
+kubectl --context qa -n unleash-airgap wait --for=condition=Ready certificate/unleash-web-demo-tls --timeout=120s
+kubectl --context qa -n unleash-airgap rollout status deploy/unleash --timeout=240s
+
+# Retour arrière immédiat vers les overlays QA LAN internes
+kubectl --context qa apply -k deploy/k8s/overlays/qa
+kubectl --context qa apply -k deploy/k8s/overlays/homelab-qa-airgap
+```
