@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { formatUsdMicros } from "../../ipc/usdAmount";
 import {
   asOptionalRecord,
   readNumber,
@@ -14,13 +15,6 @@ import {
   suggestedActivations,
   type WorkflowDocument,
 } from "./visualWorkflowEditorModel";
-
-const WORKFLOW_COST_USD_FORMAT = new Intl.NumberFormat("fr-FR", {
-  style: "currency",
-  currency: "USD",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 6,
-});
 
 export type WorkflowTierId = "tier-1-debutant" | "tier-2-pro" | "tier-3-avance" | "tier-4-enfer-26";
 
@@ -663,7 +657,7 @@ export function summarizeWorkflowScale(doc: WorkflowDocument | null): WorkflowSc
   const maxOutputTokens = budget ? readNumber(budget, "max_output_tokens", 0) : 0;
   const maxDurationSeconds = budget ? readNumber(budget, "max_duration_seconds", 60) : 60;
   const maxCostMicroUsd = budget ? readNumber(budget, "max_cost_microusd", 0) : 0;
-  const costUsd = WORKFLOW_COST_USD_FORMAT.format(Math.max(0, maxCostMicroUsd) / 1_000_000);
+  const costUsd = formatUsdMicros(Math.max(0, maxCostMicroUsd));
 
   const criticalSteps = flat.filter((s) => s.kind !== "sequence");
   const criticalPathLabels = criticalSteps.map((s) => s.label);

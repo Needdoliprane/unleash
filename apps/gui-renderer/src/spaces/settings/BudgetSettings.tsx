@@ -82,7 +82,6 @@ export function BudgetSettings({
   const limit = Number(limitText);
   const canSaveLimit = Number.isInteger(limit) && limit >= 1 && limit <= 50;
   const budgetMicros = usdToMicros(budgetText);
-  const previewBudgetUsd = budgetMicros !== null ? budgetMicros / 1_000_000 : null;
   const command = useSpaceCommand(transport, refresh);
 
   return (
@@ -207,7 +206,7 @@ export function BudgetSettings({
         </div>
         <div className="ui-budget-layout">
           <BudgetAllocationChart
-            previewLimitUsd={previewBudgetUsd}
+            previewLimitMicros={budgetMicros}
             modelPolicyCount={totalModelPolicyCount}
           />
           <div className="ui-budget-controls">
