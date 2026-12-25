@@ -34,7 +34,7 @@ spec:
                   chmod 0400 "/run/unleashd/dam-bridge/$f"
                 done
               fi
-              chmod 0500 /run/unleashd/dam-bridge
+              # Note PodSecurity restricted (UID 10001, CAP_ALL dropped): /run/unleashd/dam-bridge is an emptyDir Memory mountpoint (root:10001), mounted readOnly exclusively in unleashd; each secret file is 0400 owned by 10001:10001.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
