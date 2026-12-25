@@ -537,19 +537,22 @@ function ConnectedTimelinePanel({
       item.envelope.aggregate_id.toLowerCase().includes(needle) ||
       JSON.stringify(item.envelope.payload).toLowerCase().includes(needle);
 
+    // Both reads are newest first. A late reply can already cover the live arrivals.
+    const mergeFirstPage = (page: TimelineEventItem[]): TimelineEventItem[] => {
+      const first = page[0]?.envelope;
+      const newer = activeLiveEvents.filter(
+        (live) =>
+          matchesNeedle(live) &&
+          (!first ||
+            live.envelope.stream_id !== first.stream_id ||
+            live.envelope.sequence > first.sequence) &&
+          !page.some((item) => item.envelope.event_id === live.envelope.event_id),
+      );
+      return [...newer, ...page];
+    };
     if (searchRead.state === "ready") {
       const serverItems = searchRead.data.items;
-      const merged =
-        activeCursor === null
-          ? [
-              ...activeLiveEvents.filter(
-                (live) =>
-                  matchesNeedle(live) &&
-                  !serverItems.some((s) => s.envelope.event_id === live.envelope.event_id),
-              ),
-              ...serverItems,
-            ]
-          : serverItems;
+      const merged = activeCursor === null ? mergeFirstPage(serverItems) : serverItems;
       return {
         items: merged,
         nextCursor: searchRead.data.nextCursor,
@@ -560,13 +563,7 @@ function ConnectedTimelinePanel({
 
     const useRecent = activeCursor === null && needle === "";
     if (useRecent && activityRead.state === "ready") {
-      const base = activityRead.data.recentEvents;
-      const merged = [
-        ...activeLiveEvents.filter(
-          (live) => !base.some((b) => b.envelope.event_id === live.envelope.event_id),
-        ),
-        ...base,
-      ].filter(matchesNeedle);
+      const merged = mergeFirstPage(activityRead.data.recentEvents);
       return {
         items: merged,
         nextCursor: null as string | null,
