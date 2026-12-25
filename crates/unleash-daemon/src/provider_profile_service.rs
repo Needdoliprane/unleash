@@ -196,13 +196,15 @@ fn secret_binding(
 }
 
 fn enforce_profile_env_policies(payload: &SetProviderProfilePayload) -> Result<(), StoreError> {
-    if unleash_model_router::transport::is_airgap_local_only_env()
-        && payload.effective_placement_class() == PlacementClass::ExternalCloud
-    {
-        return Err(StoreError::Unauthorized(
-            "Mode Airgap / local_only actif : fournisseur Cloud externe interdit (AUD-P5-UNLEASH-001)"
-                .to_owned(),
-        ));
+    if unleash_model_router::transport::is_airgap_local_only_env() {
+        unleash_model_router::transport::enforce_airgap_zero_cloud_llm_env(std::env::vars(), true)
+            .map_err(StoreError::Unauthorized)?;
+        if payload.effective_placement_class() == PlacementClass::ExternalCloud {
+            return Err(StoreError::Unauthorized(
+                "Mode Airgap / local_only actif : fournisseur Cloud externe interdit (AUD-P5-UNLEASH-001)"
+                    .to_owned(),
+            ));
+        }
     }
     if unleash_model_router::transport::is_openrouter_free_only_env() {
         let provider_label =

@@ -67,6 +67,135 @@ pub const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
 /// Plafond de lecture d'un certificat ou bundle PEM public (`1 MiB`).
 pub const MAX_PUBLIC_PEM_FILE_BYTES: usize = 1024 * 1024;
 
+/// Variable d'environnement prioritaire désignant le fichier contenant le secret client OIDC
+/// (compatible montage Kubernetes `Secret` / rotation à chaud ESO `..data`, M189).
+pub const ENV_OIDC_CLIENT_SECRET_FILE: &str = "OIDC_CLIENT_SECRET_FILE";
+
+/// Alias compatible Unleash de [`ENV_OIDC_CLIENT_SECRET_FILE`].
+pub const ENV_UNLEASH_OIDC_CLIENT_SECRET_FILE: &str = "UNLEASH_OIDC_CLIENT_SECRET_FILE";
+
+/// Variables d'environnement secrètes LLM Cloud strictement interdites en mode Airgap (`ARB-2`, M189).
+const AIRGAP_FORBIDDEN_CLOUD_LLM_ENV_NAMES: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "COHERE_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "UNLEASH_DEV_OPENAI_API_KEY",
+    "UNLEASH_DEV_ANTHROPIC_API_KEY",
+    "UNLEASH_LLM_PROVIDERS_DIR",
+    "UNLEASH_LLM_PROVIDERS_FILE",
+    "LLM_PROVIDERS_SECRET_DIR",
+    "LLM_PROVIDERS_SECRET_FILE",
+];
+
+/// Résout le chemin effectif du fichier secret client OIDC (`OIDC_CLIENT_SECRET_FILE` ->
+/// `UNLEASH_OIDC_CLIENT_SECRET_FILE` -> valeur TOML `client_secret_file`).
+///
+/// Échoue en mode fail-closed si une variable d'environnement est définie mais vide/blanche
+/// afin d'empêcher tout déclassement silencieux d'un client confidentiel en client public.
+///
+/// # Errors
+/// Retourne [`WebError::SecretFile`] si une variable d'environnement configurée est vide.
+pub fn resolve_oidc_client_secret_file_from_lookup<F>(
+    configured: Option<&Path>,
+    lookup: F,
+) -> Result<Option<PathBuf>, WebError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for (env_name, field) in [
+        (ENV_OIDC_CLIENT_SECRET_FILE, "OIDC_CLIENT_SECRET_FILE"),
+        (
+            ENV_UNLEASH_OIDC_CLIENT_SECRET_FILE,
+            "UNLEASH_OIDC_CLIENT_SECRET_FILE",
+        ),
+    ] {
+        if let Some(raw) = lookup(env_name) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(WebError::SecretFile {
+                    field,
+                    reason: String::from(
+                        "variable d'environnement définie mais vide (refus fail-closed)",
+                    ),
+                });
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
+        }
+    }
+    Ok(configured.map(Path::to_path_buf))
+}
+
+fn origin_host_is_airgap(origin: &NormalizedOrigin) -> bool {
+    origin.host.split('.').any(|label| {
+        label
+            .split(['-', '_'])
+            .any(|token| token.eq_ignore_ascii_case("airgap"))
+    })
+}
+
+/// Garde Airgap `ARB-2` côté `unleash-web` : lorsque le mode Airgap / `local_only` est actif
+/// (par variables d'environnement ou origine publique Airgap), interdit toute clé API LLM Cloud
+/// ou variable de montage `llm-providers` dans l'environnement.
+///
+/// # Errors
+/// Retourne [`WebError::Config`] en ne citant que le nom de la variable fautive (jamais sa valeur).
+pub fn enforce_web_airgap_zero_cloud_llm_env<I, K, V>(
+    vars: I,
+    force_airgap: bool,
+) -> Result<(), WebError>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let collected: Vec<(String, String)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
+        .collect();
+    let mut airgap = force_airgap;
+    for (k, v) in &collected {
+        let val = v.trim();
+        let is_airgap_var = (k == "OVPT_STACK" && val.eq_ignore_ascii_case("airgap"))
+            || (matches!(
+                k.as_str(),
+                "AIFM_ALLOW_EXTERNAL" | "AIFM_EGRESS_CLOUD_ALLOWED"
+            ) && matches!(
+                val.to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ));
+        if is_airgap_var {
+            airgap = true;
+        }
+    }
+    if !airgap {
+        return Ok(());
+    }
+    for (name, value) in &collected {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let upper = name.trim().to_ascii_uppercase();
+        let forbidden = AIRGAP_FORBIDDEN_CLOUD_LLM_ENV_NAMES.contains(&upper.as_str())
+            || upper.ends_with("_LLM_API_KEY")
+            || upper.starts_with("UNLEASH_LLM_PROVIDERS_");
+        if forbidden {
+            return Err(WebError::Config(format!(
+                "invariant Airgap ARB-2 violé : variable LLM Cloud interdite en mode Airgap ({name})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Profil d'authentification configuré sur `unleash-web` (`ADR-27`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -672,13 +801,43 @@ impl WebConfig {
 
     /// Valide la configuration en mode fail-closed et charge en mémoire protégée les matériels requis.
     ///
+    /// Applique les surcharges d'environnement sécurisées (`OIDC_CLIENT_SECRET_FILE` /
+    /// `UNLEASH_OIDC_CLIENT_SECRET_FILE`) ainsi que le garde Airgap `ARB-2`.
+    ///
     /// # Errors
     /// Retourne [`WebError`] dès qu'une règle de sécurité, borne ou permission échoue.
+    pub fn validate(self) -> Result<ValidatedConfig, WebError> {
+        let env_pairs: Vec<(String, String)> = std::env::vars().collect();
+        self.validate_with_env_vars(&env_pairs)
+    }
+
+    /// Variante testable de [`Self::validate`] avec environnement injecté sans muter le processus.
+    ///
+    /// # Errors
+    /// Retourne [`WebError`] dès qu'une règle de sécurité, borne, permission ou garde Airgap échoue.
     #[expect(
         clippy::too_many_lines,
-        reason = "Validation séquentielle fail-closed complète de WebConfig (ADR-27 + Mandat 42)"
+        reason = "Validation séquentielle fail-closed complète de WebConfig (ADR-27 + Mandat 42 + M189)"
     )]
-    pub fn validate(self) -> Result<ValidatedConfig, WebError> {
+    pub fn validate_with_env_vars(
+        mut self,
+        env_vars: &[(String, String)],
+    ) -> Result<ValidatedConfig, WebError> {
+        if self.auth_mode == AuthMode::Oidc
+            && let Some(ref mut oidc) = self.auth.oidc
+        {
+            let resolved = resolve_oidc_client_secret_file_from_lookup(
+                oidc.client_secret_file.as_deref(),
+                |key| {
+                    env_vars
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                },
+            )?;
+            oidc.client_secret_file = resolved;
+        }
         self.validate_no_claude_paths()?;
         self.validate_numeric_bounds()?;
 
@@ -720,7 +879,14 @@ impl WebConfig {
                 .as_ref()
                 .is_some_and(|o| !is_loopback_host(&o.host));
 
-        // 2. Politique `auth_mode == None` en mode distant (écoute non loopback ou `public_origin` distant).
+        // 2. Garde Airgap ARB-2 : zéro clé API LLM Cloud si Airgap actif par environnement ou origine.
+        let airgap_origin = public_origin.as_ref().is_some_and(origin_host_is_airgap);
+        enforce_web_airgap_zero_cloud_llm_env(
+            env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            airgap_origin,
+        )?;
+
+        // 2bis. Politique `auth_mode == None` en mode distant (écoute non loopback ou `public_origin` distant).
         if remote_mode && self.auth_mode == AuthMode::None && !self.allow_unauthenticated_remote {
             return Err(WebError::Config(String::from(
                 "auth_mode = \"none\" est refusé en mode distant sans allow_unauthenticated_remote = true",
@@ -1591,41 +1757,51 @@ fn open_confined_secret_fd_fallback(
         field,
         reason: format!("répertoire parent non résoluble : {err}"),
     })?;
-    let canon_target = std::fs::canonicalize(full_path).map_err(|err| WebError::SecretFile {
-        field,
-        reason: format!("chemin secret non résoluble : {err}"),
-    })?;
-    if !canon_target.starts_with(&canon_parent) {
-        return Err(WebError::SecretFile {
+    // Tolère au plus une rotation atomique `..data` concurrente entre `canonicalize` et `openat`.
+    for attempt in 0..2 {
+        let canon_target =
+            std::fs::canonicalize(full_path).map_err(|err| WebError::SecretFile {
+                field,
+                reason: format!("chemin secret non résoluble : {err}"),
+            })?;
+        if !canon_target.starts_with(&canon_parent) {
+            return Err(WebError::SecretFile {
+                field,
+                reason: String::from("lien symbolique sortant du répertoire de montage refusé"),
+            });
+        }
+        let expected_meta =
+            std::fs::symlink_metadata(&canon_target).map_err(|err| WebError::SecretFile {
+                field,
+                reason: format!("stat impossible : {err}"),
+            })?;
+        let fd = openat(
+            dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|err| WebError::SecretFile {
             field,
-            reason: String::from("lien symbolique sortant du répertoire de montage refusé"),
-        });
-    }
-    let expected_meta =
-        std::fs::symlink_metadata(&canon_target).map_err(|err| WebError::SecretFile {
-            field,
-            reason: format!("stat impossible : {err}"),
+            reason: format!("ouverture openat refusée : {}", std::io::Error::from(err)),
         })?;
-    let fd = openat(
-        dir_fd,
-        file_name,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|err| WebError::SecretFile {
-        field,
-        reason: format!("ouverture openat refusée : {}", std::io::Error::from(err)),
-    })?;
-    let file = File::from(fd);
-    let actual_meta = file.metadata().map_err(|err| WebError::SecretFile {
-        field,
-        reason: format!("fstat après ouverture impossible : {err}"),
-    })?;
-    if actual_meta.dev() != expected_meta.dev() || actual_meta.ino() != expected_meta.ino() {
-        return Err(WebError::SecretFile {
+        let file = File::from(fd);
+        let actual_meta = file.metadata().map_err(|err| WebError::SecretFile {
             field,
-            reason: String::from("changement concurrent du fichier secret détecté"),
-        });
+            reason: format!("fstat après ouverture impossible : {err}"),
+        })?;
+        if actual_meta.dev() == expected_meta.dev() && actual_meta.ino() == expected_meta.ino() {
+            return Ok(rustix::fd::OwnedFd::from(file));
+        }
+        if attempt == 1 {
+            return Err(WebError::SecretFile {
+                field,
+                reason: String::from("changement concurrent du fichier secret détecté"),
+            });
+        }
     }
-    Ok(rustix::fd::OwnedFd::from(file))
+    Err(WebError::SecretFile {
+        field,
+        reason: String::from("changement concurrent du fichier secret détecté"),
+    })
 }

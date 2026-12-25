@@ -80,6 +80,14 @@ pub fn build_web_config(args: &WebServeArgs) -> Result<WebConfig, CliError> {
     if let Some(ref dist) = args.dist_dir {
         cfg.dist_dir = Some(dist.clone());
     }
+    if cfg.auth_mode == AuthMode::Oidc
+        && let Some(ref mut oidc) = cfg.auth.oidc
+    {
+        oidc.client_secret_file = unleash_web::resolve_oidc_client_secret_file_from_lookup(
+            oidc.client_secret_file.as_deref(),
+            |key| std::env::var(key).ok(),
+        )?;
+    }
     Ok(cfg)
 }
 

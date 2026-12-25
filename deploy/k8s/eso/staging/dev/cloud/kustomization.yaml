@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Phase 1 OpenBao + ESO staging mirrors — DEV Cloud (namespace: unleash).
+# Aligne 100 % avec le socle live ovtp-ops (zero ClusterRole / ClusterSecretStore).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - secretstore.yaml
+  - externalsecrets.yaml

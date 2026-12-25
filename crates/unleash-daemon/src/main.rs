@@ -120,6 +120,12 @@ async fn main() -> ExitCode {
         tracing::error!(error_code = "HA_COORDINATOR_UNAVAILABLE", %error, "Démarrage refusé");
         return ExitCode::FAILURE;
     }
+    if let Err(error) =
+        unleash_model_router::transport::enforce_airgap_zero_cloud_llm_env(std::env::vars(), false)
+    {
+        tracing::error!(error_code = "AIRGAP_CLOUD_LLM_KEY_FORBIDDEN", %error, "Démarrage refusé (ARB-2)");
+        return ExitCode::FAILURE;
+    }
     if args.verify_integrity_on_boot
         && let Some(ref data_root) = args.data_root
     {

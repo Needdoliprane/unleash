@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Phase 2 OpenBao + ESO cutover bundle — DEV Cloud (namespace: unleash).
+# NE PAS APPLIQUER LIVE EN PHASE 1 (valider uniquement via kubectl --context dev apply --dry-run=server -k).
+# Inclut l'overlay DEV existant sans le modifier + SecretStore + ExternalSecrets + patch hot-reload.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - ../../../../overlays/dev
+  - secretstore.yaml
+  - externalsecrets.yaml
+  # Opt-in Cloud uniquement (decommenter apres peuplement OpenBao ovpt/dev/unleash/cloud/llm-providers) :
+  # - externalsecret-llm-providers.yaml
+
+patches:
+  - path: patch-deployment-hot-reload.yaml

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Phase 2 OpenBao + ESO cutover bundle — QA Cloud (namespace: unleash).
+# NE PAS APPLIQUER LIVE EN PHASE 1 (valider uniquement via kubectl --context qa apply --dry-run=server -k).
+# Conserve le digest OCI immuable QA (qa-immutable-images) et PSS restricted sans toucher overlays/qa.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - ../../../../overlays/qa
+  - secretstore.yaml
+  - externalsecrets.yaml
+  # Opt-in Cloud uniquement (decommenter apres peuplement OpenBao ovpt/qa/unleash/cloud/llm-providers) :
+  # - externalsecret-llm-providers.yaml
+
+patches:
+  - path: patch-deployment-hot-reload.yaml
