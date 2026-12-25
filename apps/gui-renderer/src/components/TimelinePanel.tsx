@@ -326,6 +326,8 @@ function DemoTimelinePanel({
   );
 }
 
+type TimelinePage = { cursor: string; beforeSequence: number | undefined };
+
 function ConnectedTimelinePanel({
   compact,
   transport,
@@ -353,8 +355,8 @@ function ConnectedTimelinePanel({
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
   const [isComposing, setIsComposing] = useState(false);
-  const [activeCursor, setActiveCursor] = useState<string | null>(null);
-  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>([]);
+  const [activeCursor, setActiveCursor] = useState<TimelinePage | null>(null);
+  const [cursorHistory, setCursorHistory] = useState<Array<TimelinePage | null>>([]);
   const [liveState, setLiveState] = useState<{
     key: string;
     events: TimelineEventItem[];
@@ -387,7 +389,10 @@ function ConnectedTimelinePanel({
       payload.query = committedFilter.trim();
     }
     if (activeCursor !== null) {
-      payload.opaque_cursor = activeCursor;
+      payload.opaque_cursor = activeCursor.cursor;
+      if (activeCursor.beforeSequence !== undefined) {
+        payload.before_sequence = activeCursor.beforeSequence;
+      }
     }
     return { project_id: projectId, payload };
   }, [activeCursor, committedFilter, pageSize, projectId, shouldRead]);
@@ -852,7 +857,13 @@ function ConnectedTimelinePanel({
                 return;
               }
               setCursorHistory((hist) => [...hist, activeCursor]);
-              setActiveCursor(nextCursor);
+              // Anchor the offset to the first server page, excluding newer live arrivals.
+              const beforeSequence =
+                activeCursor?.beforeSequence ??
+                (searchRead.state === "ready"
+                  ? searchRead.data.items[0]?.envelope.sequence
+                  : undefined);
+              setActiveCursor({ cursor: nextCursor, beforeSequence });
             }}
           >
             Page suivante
