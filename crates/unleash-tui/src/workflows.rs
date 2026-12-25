@@ -970,6 +970,37 @@ fn run_step_lines(result: &Value) -> Vec<String> {
     lines
 }
 
+fn append_csv_totals(lines: &mut Vec<String>, column: &Value) {
+    // ReconciliationSummary carries signed i128 totals as decimal strings.
+    let amounts: Vec<_> = [
+        ("left_total_minor", "Total à gauche"),
+        ("right_total_minor", "Total à droite"),
+        ("delta_minor", "Écart observé"),
+    ]
+    .into_iter()
+    .filter_map(|(field, side)| {
+        let amount = column.get(field)?.as_str()?;
+        Some(sanitize_single_line(&format!("{side} : {amount}")))
+    })
+    .collect();
+    let name = sanitize_single_line(column.get("column").and_then(Value::as_str).unwrap_or("?"));
+    let mut prefix = format!("CSV {name} · ");
+    // Long headings get their own rows. Keep every total intact at 80 columns.
+    let width = prefix.width();
+    if amounts.iter().any(|value| width + value.width() > 76) {
+        let mut heading = String::from("CSV colonne : ");
+        for cluster in name.graphemes(true) {
+            if heading.width() + cluster.width() > 76 {
+                lines.push(std::mem::take(&mut heading));
+            }
+            heading.push_str(cluster);
+        }
+        lines.push(heading);
+        prefix = String::from("  ");
+    }
+    lines.extend(amounts.into_iter().map(|value| format!("{prefix}{value}")));
+}
+
 fn csv_report_output_lines(outputs: &Value) -> Vec<String> {
     if outputs.get("report_complete").is_none() {
         return Vec::new();
@@ -994,6 +1025,19 @@ fn csv_report_output_lines(outputs: &Value) -> Vec<String> {
     }
     if let Some(summary) = outputs.get("summary") {
         for (key, label) in [
+            ("left_row_count", "Lignes à gauche"),
+            ("right_row_count", "Lignes à droite"),
+            ("matched_count", "Lignes concordantes"),
+            ("missing_left_count", "Absentes à gauche"),
+            ("missing_right_count", "Absentes à droite"),
+            ("mismatch_count", "Écarts de colonnes ou de montants"),
+            ("duplicate_count", "Groupes de clés en doublon"),
+        ] {
+            if let Some(count) = summary.get(key).and_then(Value::as_u64) {
+                lines.push(format!("CSV {label} : {count}"));
+            }
+        }
+        for (key, label) in [
             ("counts", "CSV décomptes"),
             ("amount_totals", "CSV montants exacts"),
         ] {
@@ -1004,6 +1048,15 @@ fn csv_report_output_lines(outputs: &Value) -> Vec<String> {
                             .as_str()
                             .map_or_else(|| value.to_string(), str::to_owned);
                         lines.push(sanitize_single_line(&format!("{label} · {name} : {text}")));
+                    }
+                } else if key == "amount_totals"
+                    && let Some(columns) = value.as_array()
+                {
+                    if !columns.is_empty() {
+                        lines.push("CSV montants exacts (unités mineures)".to_owned());
+                    }
+                    for column in columns {
+                        append_csv_totals(&mut lines, column);
                     }
                 } else {
                     lines.push(sanitize_single_line(&format!("{label} : {value}")));

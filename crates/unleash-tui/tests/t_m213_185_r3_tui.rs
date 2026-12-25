@@ -1125,3 +1125,182 @@ fn fiab_769_guided_draft_full_read_clears_removed_budget_when_key_omitted() {
         "FIAB-769: le cliché serveur en conflit doit refléter le budget retiré"
     );
 }
+
+fn observed_csv_screen(summary: Value, width: u16) -> String {
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(
+        Op::GetRun,
+        json!({
+            "run_id": ID_A, "mission_id": ID_B, "state": "succeeded",
+            "replay_actions": [{
+                "action_id": ID_C, "step_id": ID_X, "replay_worker_id": ID_D,
+                "definition_node_id": "compare", "action_type": "demo.data.reconcile",
+                "state": "observed_success", "revision": 2, "fence": 1,
+                "outputs": {
+                    "report_complete": true, "all_matched": false, "mutation_count": 0,
+                    "summary": summary
+                }
+            }]
+        }),
+    );
+    ui.screen(width, 48)
+}
+
+fn csv_summary() -> Value {
+    // ReconciliationSummary serializes exact signed i128 totals as decimal strings.
+    json!({
+        "amount_totals": [
+            {
+                "column": "net",
+                "delta_minor": "-7",
+                "left_total_minor": "9007199254740993",
+                "right_total_minor": "9007199254741000"
+            },
+            {
+                "column": "taxe",
+                "delta_minor": "0",
+                "left_total_minor": "-22",
+                "right_total_minor": "-22"
+            }
+        ],
+        "duplicate_count": 0,
+        "left_row_count": 4,
+        "matched_count": 2,
+        "mismatch_count": 1,
+        "missing_left_count": 0,
+        "missing_right_count": 1,
+        "right_row_count": 3
+    })
+}
+
+#[test]
+fn workflow_run_csv_renders_flat_reconciliation_counts() {
+    for width in [120, 80] {
+        let view = observed_csv_screen(csv_summary(), width);
+        for expected in [
+            "Lignes à gauche : 4",
+            "Lignes à droite : 3",
+            "Lignes concordantes : 2",
+            "Absentes à gauche : 0",
+            "Absentes à droite : 1",
+            "Écarts de colonnes ou de montants : 1",
+            "Groupes de clés en doublon : 0",
+        ] {
+            assert!(
+                view.contains(expected),
+                "compteur absent {expected} à {width} colonnes\n{view}"
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_run_csv_preserves_exact_minor_units_per_column() {
+    let view = observed_csv_screen(csv_summary(), 80);
+    for expected in [
+        "net · Total à gauche : 9007199254740993",
+        "net · Total à droite : 9007199254741000",
+        "net · Écart observé : -7",
+        "taxe · Total à gauche : -22",
+        "taxe · Total à droite : -22",
+        "taxe · Écart observé : 0",
+    ] {
+        assert!(view.contains(expected), "total absent {expected}\n{view}");
+    }
+    assert!(!view.contains("montants exacts : ["));
+}
+
+#[test]
+fn workflow_run_csv_keeps_prior_maps_without_inventing_missing_counts() {
+    let view = observed_csv_screen(
+        json!({
+            "counts":{"matched":7}, "amount_totals":{"left":"-9007199254740993"}
+        }),
+        80,
+    );
+    assert!(view.contains("décomptes · matched : 7"));
+    assert!(view.contains("montants exacts · left : -9007199254740993"));
+    assert!(!view.contains("Lignes à gauche"));
+}
+
+#[test]
+fn workflow_run_csv_keeps_exact_values_below_long_column_names() {
+    for size in 45_usize..=128 {
+        let prefix = "q".repeat(size - 1);
+        let first = format!("{prefix}a");
+        let second = format!("{prefix}b");
+        let mut summary = csv_summary();
+        summary["amount_totals"][0]["column"] = json!(first);
+        summary["amount_totals"][1]["column"] = json!(second);
+        for width in [80, 120] {
+            let view = observed_csv_screen(summary.clone(), width);
+            assert!(
+                view.contains("9007199254740993"),
+                "montant gauche perdu pour {size} caractères à {width} colonnes\n{view}"
+            );
+            let text: String = view
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix('│')
+                        .and_then(|row| row.strip_suffix('│'))
+                        .map(str::trim)
+                })
+                .collect();
+            let after_first = text.split_once(&first).expect("premier nom entier").1;
+            let (left, right) = after_first.split_once(&second).expect("second nom entier");
+            assert!(left.contains("Total à gauche : 9007199254740993"));
+            assert!(left.contains("Total à droite : 9007199254741000"));
+            assert!(left.contains("Écart observé : -7"));
+            assert!(right.contains("Total à gauche : -22"));
+            assert!(right.contains("Total à droite : -22"));
+            assert!(right.contains("Écart observé : 0"));
+            assert!(!right.contains("9007199254740993"));
+            assert!(!left.contains("Écart observé : 0"));
+            if size == 128 && width == 80 {
+                println!("Colonnes distinctes, 80×48\n{view}");
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_run_csv_keeps_signed_totals_after_scrolling_to_the_last_column() {
+    let name = "e\u{301}".repeat(128);
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    let mut summary = csv_summary();
+    summary["amount_totals"][0] = json!({
+        "column":"taxe","left_total_minor":"-22",
+        "right_total_minor":"-22","delta_minor":"0"
+    });
+    summary["amount_totals"][1] = json!({
+        "column":name,"left_total_minor":"9007199254740993",
+        "right_total_minor":"9007199254741000","delta_minor":"-7"
+    });
+    ui.send(Op::GetRun,json!({
+        "run_id":ID_A,"mission_id":ID_B,"state":"succeeded",
+        "replay_actions":[{
+           "action_id":ID_C,"action_type":"demo.data.reconcile","definition_node_id":"compare",
+           "step_id":ID_X,"replay_worker_id":ID_D,"revision":2,"fence":1,"state":"observed_success",
+           "outputs":{"report_complete":true,"all_matched":false,"mutation_count":0,"summary":summary}
+        }]
+    }));
+    for width in [80, 120] {
+        ui.key(KeyCode::Home);
+        let beginning = ui.screen(width, 24);
+        assert!(beginning.contains("Lignes à gauche : 4"));
+        ui.key(KeyCode::End);
+        let end = ui.screen(width, 24);
+        assert!(
+            end.contains("Total à gauche : 9007199254740993"),
+            "fin du rapport tronquée\n{end}"
+        );
+        assert_eq!(end.matches("9007199254740993").count(), 1);
+        assert!(end.contains("Total à droite : 9007199254741000"));
+        assert!(end.contains("Écart observé : -7"));
+        if width == 80 {
+            println!("Fin du rapport, 80×24\n{end}");
+        }
+        ui.key(KeyCode::Home);
+        assert_eq!(beginning, ui.screen(width, 24));
+    }
+}
