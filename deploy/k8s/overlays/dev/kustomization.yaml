@@ -26,7 +26,7 @@ patches:
 
 images:
   - name: ghcr.io/ovpt-production/unleash
-    # Qualified immutable linux/amd64 OCI index (F_m183, Debian 13 Trixie, no git, SBOM + SLSA v1 mode=max, 0C/0H Docker Scout on exact manifest M, single-build ASTRA-120 CI run 51693239837, Mandat 180 Pass 5) mirrored bit-for-bit to Harbor DEV.
+    # Qualified immutable linux/amd64 OCI index (F_m183r2, Debian 13 Trixie, no git, SBOM + SLSA v1 mode=max, 0C/0H Docker Scout on exact manifest M, single-build ASTRA-120 CI run 51716045979, Mandat 180 Pass 5 R2) mirrored bit-for-bit to Harbor DEV.
     newName: registry.k8s.home.arpa/dev/unleash
-    newTag: sha-8b37691f
-    digest: sha256:a84e57b265e0e3e8f433dfe48c1dadd830ab120e54dcb36f4d59c747effb00ed
+    newTag: sha-228cf357
+    digest: sha256:401f6b05220293d900863afbbf4496e9bed0087a9ffe1014a728718a204c55b5

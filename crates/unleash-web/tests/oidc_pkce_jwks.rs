@@ -60,6 +60,7 @@ use unleash_web::{
     WebAuthConfig, WebAuthStatus, WebConfig, WebLogoutResult, WebServerOptions, WebTlsConfig,
 };
 use url::Url;
+use uuid::Uuid;
 
 use common::{
     FixtureDaemon, RunningWebServer, TestPki, TracingCapture, extract_set_cookie_pair, recv_json,
@@ -2842,6 +2843,249 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
             .received_commands
             .is_empty(),
         "0 command must reach daemon when X-Unleash-Workspace is unauthorized or malformed"
+    );
+
+    // 6. AUD-P5-UNLEASH-002 (Blocker #2): Full server-side cross-workspace project & SSE isolation!
+    // Create P_rh in ws-rh and P_finance in ws-finance, then prove ListProjects, GetProject,
+    // ReviseProject and SSE /api/v1/events strictly isolate the two workspaces on the server.
+    let p_rh = Uuid::new_v4();
+    let p_fin = Uuid::new_v4();
+    for (ws, pid, name) in [
+        ("ws-rh", p_rh, "Projet RH Confidentiel"),
+        ("ws-finance", p_fin, "Projet Finance Confidentiel"),
+    ] {
+        let cr = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/CreateProject"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", ws),
+            &json!({
+                "command_id": Uuid::new_v4(),
+                "aggregate_id": pid,
+                "project_id": pid,
+                "expected_revision": 0,
+                "payload": { "name": name }
+            }),
+        )
+        .send()
+        .await
+        .expect("create scoped project");
+        assert_eq!(cr.status(), 200, "CreateProject in {ws} MUST succeed");
+    }
+
+    // ListProjects with X-Unleash-Workspace: ws-finance MUST return ONLY P_finance (0 RH leak).
+    let list_fin = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListProjects"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("list finance");
+    assert_eq!(list_fin.status(), 200);
+    let list_fin_json: Value =
+        serde_json::from_str(&list_fin.text().await.expect("text")).expect("json");
+    let fin_rows = list_fin_json["result"]["items"]
+        .as_array()
+        .expect("result items array");
+    let fin_projects = list_fin_json["result"]["projects"]
+        .as_array()
+        .expect("result projects array");
+    assert_eq!(fin_projects.len(), 1);
+    assert_eq!(fin_projects[0]["project_id"], p_fin.to_string());
+    assert_eq!(
+        fin_rows.len(),
+        1,
+        "ws-finance ListProjects MUST strip ws-rh projects server-side"
+    );
+    assert_eq!(fin_rows[0]["project_id"], p_fin.to_string());
+
+    // GetProject(P_rh) & ReviseProject(P_rh) under ws-finance MUST fail closed with 403!
+    let cross_get = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetProject"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": p_rh, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("cross get");
+    assert_eq!(
+        cross_get.status(),
+        403,
+        "AUD-P5-UNLEASH-002: cross-workspace GetProject(P_rh) under ws-finance MUST return 403"
+    );
+
+    let cmds_before_cross = daemon.state.lock().expect("lock").received_commands.len();
+    let cross_revise = with_json(
+        client
+            .post(format!("{web_base}/api/v1/command/ReviseProject"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({
+            "command_id": Uuid::new_v4(),
+            "aggregate_id": p_rh,
+            "project_id": p_rh,
+            "expected_revision": 1,
+            "payload": { "name": "Pirated" }
+        }),
+    )
+    .send()
+    .await
+    .expect("cross revise");
+    assert_eq!(
+        cross_revise.status(),
+        403,
+        "AUD-P5-UNLEASH-002: cross-workspace ReviseProject(P_rh) under ws-finance MUST return 403"
+    );
+    assert_eq!(
+        daemon.state.lock().expect("lock").received_commands.len(),
+        cmds_before_cross,
+        "0 cross-workspace mutation may reach unleashd"
+    );
+
+    // SSE targeting P_rh under ws-finance MUST be rejected 403 before stream open!
+    let cross_sse = client
+        .get(format!(
+            "{web_base}/api/v1/events?workspace=ws-finance&project_id={p_rh}"
+        ))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+        )
+        .header("x-unleash-csrf", &csrf)
+        .send()
+        .await
+        .expect("cross sse");
+    assert_eq!(
+        cross_sse.status(),
+        403,
+        "AUD-P5-UNLEASH-002: SSE stream for project P_rh under ws-finance MUST fail closed with 403"
+    );
+
+    // 7. Single-workspace OIDC session (`authorized_workspaces = ["ws-alpha"]`, len == 1):
+    // omitting X-Unleash-Workspace on ListProjects, CreateProject, and GET /api/v1/events MUST ALSO return 403!
+    let mut single_extra = serde_json::Map::new();
+    single_extra.insert(String::from("affectation"), json!(["ws-alpha"]));
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("user-single-ws"),
+        name: Some(String::from("Utilisateur Alpha")),
+        access_realm_roles: vec![String::from("unleash-operator")],
+        extra_id_claims: single_extra,
+        ..TokenBehavior::default()
+    });
+    let (cb_single, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(cb_single.status(), 302);
+    let (single_tok, _) =
+        extract_set_cookie_pair(&cb_single, SECURE_SESSION_COOKIE_NAME).expect("single cookie");
+    let st_single = client
+        .get(format!("{web_base}/api/v1/auth/status"))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={single_tok}"),
+        )
+        .send()
+        .await
+        .expect("single status");
+    assert_eq!(st_single.status(), 200);
+    let st_single_json: Value =
+        serde_json::from_str(&st_single.text().await.expect("text")).expect("json");
+    let single_csrf = st_single_json["csrf_token"]
+        .as_str()
+        .expect("csrf")
+        .to_owned();
+
+    let single_no_hdr_query = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListProjects"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={single_tok}"),
+            )
+            .header("x-unleash-csrf", &single_csrf),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("single no hdr query");
+    assert_eq!(
+        single_no_hdr_query.status(),
+        403,
+        "AUD-P5-UNLEASH-002: single-workspace session omitting X-Unleash-Workspace on ListProjects MUST return 403"
+    );
+
+    let single_no_hdr_sse = client
+        .get(format!("{web_base}/api/v1/events"))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={single_tok}"),
+        )
+        .header("x-unleash-csrf", &single_csrf)
+        .send()
+        .await
+        .expect("single no hdr sse");
+    assert_eq!(
+        single_no_hdr_sse.status(),
+        403,
+        "AUD-P5-UNLEASH-002: single-workspace session omitting X-Unleash-Workspace/?workspace on SSE MUST return 403"
+    );
+
+    // With X-Unleash-Workspace: ws-alpha, ListProjects succeeds and sees 0 ws-rh/ws-finance projects!
+    let single_ok_list = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListProjects"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={single_tok}"),
+            )
+            .header("x-unleash-csrf", &single_csrf)
+            .header("x-unleash-workspace", "ws-alpha"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("single ok list");
+    assert_eq!(single_ok_list.status(), 200);
+    let single_list_json: Value =
+        serde_json::from_str(&single_ok_list.text().await.expect("text")).expect("json");
+    assert_eq!(
+        single_list_json["result"]["items"]
+            .as_array()
+            .expect("items array")
+            .len(),
+        0,
+        "ws-alpha session MUST see 0 projects from ws-rh or ws-finance"
     );
 
     server.shutdown().await;

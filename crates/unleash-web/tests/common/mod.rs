@@ -219,14 +219,43 @@ async fn handle_daemon_conn(
             if let Some(delay) = snap_delay {
                 tokio::time::sleep(delay).await;
             }
-            let resp = QueryResponse {
-                request_id: query.request_id,
-                watermark: Some(EventCursor::new(cur_stream, Sequence::new(snap_seq))),
-                result: json!({
+            let result_val = if query.query_type == "ListProjects" {
+                let st = state.lock().expect("lock");
+                let created: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        let name = c
+                            .payload
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("project");
+                        json!({
+                            "project_id": pid.to_string(),
+                            "name": name,
+                        })
+                    })
+                    .collect();
+                json!({
                     "query_type": query.query_type,
                     "mode": "ready",
                     "snapshot_seq": snap_seq,
-                }),
+                    "items": created,
+                    "projects": created,
+                })
+            } else {
+                json!({
+                    "query_type": query.query_type,
+                    "mode": "ready",
+                    "snapshot_seq": snap_seq,
+                })
+            };
+            let resp = QueryResponse {
+                request_id: query.request_id,
+                watermark: Some(EventCursor::new(cur_stream, Sequence::new(snap_seq))),
+                result: result_val,
             };
             write_json(&mut stream, &resp).await?;
         } else if let Ok(sub_req) = from_json_str_strict::<SubscribeEventsRequest>(&raw) {

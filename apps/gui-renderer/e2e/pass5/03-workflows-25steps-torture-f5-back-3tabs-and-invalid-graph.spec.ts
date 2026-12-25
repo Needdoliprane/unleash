@@ -334,6 +334,19 @@ test.describe("Pass 5 · 03 — Workflows 25 Étapes, Torture F5/Back/3 Onglets 
       draftProjection.text.includes("step_25");
     expect(foundDraft).toBe(true);
 
+    session.recordButtonProof({
+      buttonId: "WORKFLOW-WIZARD-OPEN-AUD004",
+      space: "workflows",
+      label: "Nouveau workflow guidé -> Continuer -> Fermer (AUD-004 + 25 steps)",
+      layer1_click: "Click Nouveau workflow guidé, click Continuer, click Fermer",
+      layer2_api: `POST /api/v1/command/CreateWorkflowDraft -> ${String(wfApi.created25Status)} + cyclic rejected (${String(cyclicRejected)})`,
+      layer3_backend: `SQLite GetWorkflowDraft draft_id=${wfApi.draftId} contains step_25=${String(foundDraft)}`,
+      layer4_ui:
+        "workflow-wizard-modal visible with 0 misleading local_only option then closed to count=0",
+      layer5_f5_session2:
+        "Verified across F5 reload, Back/Forward, and 3 concurrent tabs after abrupt tab2 close",
+    });
+
     session.recordProbe({
       action: "workflows_25steps_f5_back_3tabs_cyclic_and_aud004",
       layer1_front:

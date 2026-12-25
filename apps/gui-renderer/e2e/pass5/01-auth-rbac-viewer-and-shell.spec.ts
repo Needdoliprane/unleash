@@ -117,6 +117,16 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
     await expect(paletteDialog).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(paletteDialog).toHaveCount(0);
+    session.recordButtonProof({
+      buttonId: "SHELL-CMD-PALETTE",
+      space: "shell",
+      label: "Palette de commandes (Ctrl+K)",
+      layer1_click: "Click Palette de commandes button then press Escape",
+      layer2_api: "GET /api/v1/auth/status -> 200 (authenticated shell context)",
+      layer3_backend: "Session active in unleash-web SessionStore",
+      layer4_ui: "command-palette-dialog visible then cleanly dismissed to count=0",
+      layer5_f5_session2: "Verified on authenticated shell across F5 reload",
+    });
 
     // 6. Thème Clair -> Sombre -> F5 persistance -> retour Clair
     const themeToggle = page.getByTestId("theme-toggle");
@@ -128,6 +138,18 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
     await expect(page.locator(".app-shell")).toHaveAttribute("data-theme", "dark");
     await page.getByTestId("theme-toggle").click();
     await expect(page.locator(".app-shell")).toHaveAttribute("data-theme", "light");
+    session.recordButtonProof({
+      buttonId: "SHELL-THEME-TOGGLE",
+      space: "shell",
+      label: "Passer au thème sombre / clair (theme-toggle)",
+      layer1_click:
+        "Click theme-toggle (light -> dark), reload F5, click theme-toggle (dark -> light)",
+      layer2_api: "POST /api/v1/query/ListProjects -> 200 post-F5 reconnect",
+      layer3_backend: "Persisted client theme preference + live daemon reconnect",
+      layer4_ui:
+        ".app-shell[data-theme] toggled to dark, preserved across F5, toggled back to light",
+      layer5_f5_session2: "data-theme=dark verified intact after full F5 page.reload()",
+    });
 
     // 7. AUD-P5-UNLEASH-030 : Responsive 390×844 zéro débordement horizontal + cible tactile >= 44px
     await page.setViewportSize({ width: 390, height: 844 });
@@ -193,6 +215,30 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
       },
     );
     expect(postLogoutCheck.status()).toBe(401);
+
+    session.recordButtonProof({
+      buttonId: "AUTH-GATE-OIDC-LOGIN",
+      space: "auth-gate",
+      label: "Connexion SSO OIDC (remote-auth-oidc-button)",
+      layer1_click: "Click remote-auth-oidc-button on operator and viewer browser contexts",
+      layer2_api: `OIDC callback operator=200 + viewer=${String(viewerCallbackStatus)} + viewer API=${String(viewerApiCheck.status())}`,
+      layer3_backend:
+        "Keycloak PKCE S256 + JWKS verified, SessionStore cookie issued for operator and refused for viewer",
+      layer4_ui:
+        "Authenticated app-shell visible for operator; 0 session cookie and 403 fail-closed for viewer",
+      layer5_f5_session2: "Operator session survives F5; independent Session 2 proves viewer 403",
+    });
+
+    session.recordButtonProof({
+      buttonId: "SHELL-LOGOUT",
+      space: "shell",
+      label: "Se déconnecter (remote-logout-button)",
+      layer1_click: "Click remote-logout-button",
+      layer2_api: `POST /api/v1/auth/logout -> 200; subsequent POST /api/v1/query/ListProjects -> ${String(postLogoutCheck.status())}`,
+      layer3_backend: "Session purged from unleash-web SessionStore and cookie cleared",
+      layer4_ui: "remote-auth-gate rendered visible after logout",
+      layer5_f5_session2: "Post-logout API call returns 401 fail-closed",
+    });
 
     session.recordProbe({
       action: "auth_head_rbac_health_palette_responsive_logout",

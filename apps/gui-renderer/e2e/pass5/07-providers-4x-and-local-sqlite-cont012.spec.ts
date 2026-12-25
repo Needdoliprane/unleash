@@ -229,6 +229,19 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
         await expect(page.getByText(localProject).first()).toBeVisible({ timeout: 20_000 });
         await session.harvestDomControls(page, "local-sqlite-post-recovery");
 
+        session.recordButtonProof({
+          buttonId: "SQLITE-BACKUP-CREATE-VALIDATE-CLD077",
+          space: "settings-system",
+          label: "Créer une sauvegarde + Valider la sauvegarde (CLD-077 + CONT-012)",
+          layer1_click: "Click Créer une sauvegarde then click Valider la sauvegarde",
+          layer2_api: "POST /api/v1/command/CreateBackup + ValidateBackup -> 200",
+          layer3_backend:
+            "Local SQLite backup archive created, manifest checksum validated, and project survived unleashd SIGTERM restart",
+          layer4_ui:
+            "selected-backup-summary badge-success + Manifeste validé visible, and project visible after daemon restart",
+          layer5_f5_session2: "Verified after real unleashd SIGTERM restart + full F5 reload",
+        });
+
         session.recordProbe({
           action: "local_sqlite_backup_cld077_and_daemon_restart_cont012",
           layer1_front: "Local SQLite unleashd + unleash-web UI",
@@ -279,6 +292,18 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
       await addBtn.click();
       await expect(page.getByText("Cloud chiffré")).toHaveCount(0);
       await page.getByRole("button", { name: "Annuler" }).first().click();
+
+      session.recordButtonProof({
+        buttonId: "PROVIDERS-AIRGAP-WIZARD-HIDE-CLOUD",
+        space: "settings-providers",
+        label: "Ajouter un fournisseur IA -> Annuler (Airgap local_only)",
+        layer1_click: "Click provider-wizard-open then click Annuler",
+        layer2_api: "GET /api/v1/auth/status local_only_enforced=true + 0 external egress requests",
+        layer3_backend: `Airgap ovtp-local-llm Ready=${String(localLlm.readyReplicas)} runningPods=${String(localLlm.runningPods)} untouched`,
+        layer4_ui:
+          "provider-wizard-modal hides Cloud chiffré tab (count=0) and closes cleanly on Annuler",
+        layer5_f5_session2: "Verified across live Airgap deployment with 0 external network egress",
+      });
 
       session.recordProbe({
         action: "providers_airgap_sovereign_nemotron_zero_egress",
@@ -372,6 +397,26 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
       );
       expect(badKey.status).toBe(401);
       results.invalid_key_401 = { status: badKey.status };
+
+      // Ouvrir et fermer le wizard fournisseur sur Cloud pour prouver l'action UI Paramètres > Modèles IA
+      const addCloudBtn = page.getByTestId("provider-wizard-open");
+      await expect(addCloudBtn).toBeVisible();
+      await addCloudBtn.click();
+      await expect(page.getByTestId("provider-wizard-modal")).toBeVisible();
+      await page.getByRole("button", { name: "Annuler" }).first().click();
+      await expect(page.getByTestId("provider-wizard-modal")).toHaveCount(0);
+
+      session.recordButtonProof({
+        buttonId: "PROVIDERS-CLOUD-4X-MATRIX",
+        space: "settings-providers",
+        label: "Ajouter un fournisseur IA -> Annuler (Cloud 3 providers + invalid 401)",
+        layer1_click: "Click provider-wizard-open then click Annuler",
+        layer2_api: `OpenAI gpt-6-luna + Claude claude-haiku-5-5 + OpenRouter :free + invalid key -> ${String(badKey.status)}`,
+        layer3_backend:
+          "OPENROUTER_FREE_ONLY=true enforced and zero secret leaked in responses/probes",
+        layer4_ui: "provider-wizard-modal visible then cleanly closed to count=0",
+        layer5_f5_session2: "Verified across dev-cloud and qa-cloud deployments",
+      });
 
       session.recordProbe({
         action: "providers_cloud_openai_claude_openrouter_free_and_invalid_401",

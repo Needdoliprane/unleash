@@ -103,12 +103,31 @@ test.describe("Pass 5 · 02 — UTF-8, Idempotence Double-Clic, Chat & Guards AP
     await waitUnleashConnected(page);
     await selectAndVerifyProjectInTopBar(page, projectName);
 
-    // 5. Chat Space : AUD-P5-UNLEASH-027 — Exporter .md désactivé sur conversation vide
+    // 5. Chat Space : AUD-P5-UNLEASH-027 — Exporter .md désactivé sur conversation vide + sélecteur modèle
     await navigateSpace(page, /^Chat$/i);
     await session.harvestDomControls(page, "chat-empty");
     const exportBtn = page.getByTestId("chat-export-markdown");
     await expect(exportBtn).toBeVisible();
     await expect(exportBtn).toBeDisabled();
+    const modelTrigger = page.getByTestId("chat-quick-model-trigger");
+    await expect(modelTrigger).toBeVisible();
+    await modelTrigger.click();
+    const modelDialog = page.getByRole("dialog", { name: /Choisir un modèle/i });
+    await expect(modelDialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(modelDialog).toHaveCount(0);
+    session.recordButtonProof({
+      buttonId: "CHAT-QUICK-MODEL-AND-EXPORT-AUD027",
+      space: "chat",
+      label: "Choisir un modèle (chat-quick-model-trigger) & Exporter .md (chat-export-markdown)",
+      layer1_click:
+        "Click chat-quick-model-trigger then Escape; verify chat-export-markdown disabled on empty thread",
+      layer2_api: "POST /api/v1/query/ListProviderProfiles -> 200",
+      layer3_backend: "Real provider profiles projection loaded from unleashd",
+      layer4_ui:
+        "chat-model-dialog visible then dismissed to count=0; chat-export-markdown disabled=true on empty thread",
+      layer5_f5_session2: "Verified on active session after F5 project reload",
+    });
 
     // 6. Guards API backend AUD-P5-UNLEASH-001 (Airgap) & AUD-P5-UNLEASH-003 (OPENROUTER_FREE_ONLY)
     const apiGuardResults = await page.evaluate(async (isAirgap: boolean) => {

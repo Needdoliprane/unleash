@@ -8,10 +8,11 @@
 //!   et les assets statiques confinés (`/`, `/assets/*`).
 //! - Arrêt propre sur signal sans jamais arrêter `unleashd` (`INV-032`).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -36,6 +37,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::Instrument as _;
 use unleash_client::{ClientConfig, CommandCorrelationQueue};
+use unleash_domain::ProjectId;
 use unleash_gui_core::{
     FORBIDDEN_GUI_OPERATIONS, GuiCommandInput, GuiMarkdownInput, GuiQueryInput,
     MAX_GUI_PAYLOAD_BYTES, PresentationCore, PresentationError, StreamLimits,
@@ -69,7 +71,9 @@ use crate::session::{
     MAX_ACTIVE_SESSIONS, SessionSnapshot, SessionStore, constant_time_eq_str,
     generate_random_token_256, sha256_digest,
 };
-use crate::sse::{DEFAULT_SSE_HEARTBEAT_INTERVAL, SseBody, SseEventSink, parse_sse_request};
+use crate::sse::{
+    DEFAULT_SSE_HEARTBEAT_INTERVAL, SseBody, SseEventSink, WorkspaceSseScope, parse_sse_request,
+};
 
 /// Plafond de taille des requêtes d'authentification (`16 KiB`).
 const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
@@ -184,6 +188,8 @@ struct WebAppState {
     assets: StaticAssets,
     core: Arc<PresentationCore>,
     secret_registry: Arc<Mutex<WebSecretImportRegistry>>,
+    /// Index serveur `project_id -> workspace_slug` pour l'isolation cross-workspace (`AUD-P5-UNLEASH-002`).
+    workspace_projects: Arc<RwLock<HashMap<ProjectId, String>>>,
     keyring: Arc<dyn KeyringPort>,
     heartbeat_interval: Duration,
     body_read_timeout: Duration,
@@ -342,6 +348,7 @@ impl WebServer {
             assets,
             core,
             secret_registry: Arc::new(Mutex::new(WebSecretImportRegistry::default())),
+            workspace_projects: Arc::new(RwLock::new(HashMap::new())),
             keyring,
             heartbeat_interval: options.heartbeat_interval,
             body_read_timeout: options.body_read_timeout.max(Duration::from_millis(50)),
@@ -1682,16 +1689,38 @@ fn verify_session_workspace_and_csrf(
     query_workspace: Option<&str>,
     peer: &PeerContext,
     snapshot: &SessionSnapshot,
+    confined_workspace_slug: Option<&str>,
     require_csrf: bool,
-    require_workspace_when_multi: bool,
-) -> Result<(), HttpApiError> {
+    require_workspace_when_scoped: bool,
+) -> Result<Option<String>, HttpApiError> {
+    let presented_ws = headers
+        .get("x-unleash-workspace")
+        .and_then(|v| v.to_str().ok())
+        .or(query_workspace)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut active_workspace: Option<String> = None;
+
+    if let Some(confined_slug) = confined_workspace_slug {
+        let expected = confined_slug.trim().to_ascii_lowercase();
+        if let Some(ref raw_ws) = presented_ws
+            && raw_ws != &expected
+        {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %snapshot.actor_label,
+                expected_workspace = %expected,
+                requested_workspace = %raw_ws,
+                "Accès refusé : workspace demandé différent du workspace confiné AI-Guard (AUD-P5-UNLEASH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : workspace non autorisé pour cet atelier confiné.",
+            ));
+        }
+    }
+
     if !snapshot.authorized_workspaces.is_empty() {
-        let presented_ws = headers
-            .get("x-unleash-workspace")
-            .and_then(|v| v.to_str().ok())
-            .or(query_workspace)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
         match presented_ws {
             Some(raw_ws) => {
                 let allowed = snapshot
@@ -1709,15 +1738,17 @@ fn verify_session_workspace_and_csrf(
                         "Accès refusé : workspace non autorisé pour votre session OIDC.",
                     ));
                 }
+                active_workspace = Some(raw_ws);
             }
-            None if require_workspace_when_multi && snapshot.authorized_workspaces.len() > 1 => {
+            None if require_workspace_when_scoped => {
                 tracing::warn!(
                     error_code = "WORKSPACE_HEADER_REQUIRED",
                     actor = %snapshot.actor_label,
-                    "Accès refusé : en-tête X-Unleash-Workspace obligatoire pour une session multi-workspaces (AUD-P5-UNLEASH-002)"
+                    authorized_count = snapshot.authorized_workspaces.len(),
+                    "Accès refusé : en-tête X-Unleash-Workspace obligatoire pour toute session scopée par workspace (AUD-P5-UNLEASH-002)"
                 );
                 return Err(HttpApiError::forbidden(
-                    "En-tête X-Unleash-Workspace obligatoire pour une session multi-workspaces.",
+                    "En-tête X-Unleash-Workspace obligatoire pour une session scopée par workspace.",
                 ));
             }
             None => {}
@@ -1743,6 +1774,70 @@ fn verify_session_workspace_and_csrf(
             return Err(HttpApiError::forbidden("Jeton X-Unleash-CSRF invalide."));
         }
     }
+    Ok(active_workspace)
+}
+
+fn extract_payload_project_id(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ProjectId> {
+    payload
+        .get("project_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+        .map(ProjectId::from_uuid)
+}
+
+fn verify_project_workspace_access(
+    state: &WebAppState,
+    active_workspace: &str,
+    project_id: Option<ProjectId>,
+    payload: &serde_json::Map<String, serde_json::Value>,
+    actor_label: &str,
+    is_create_project: bool,
+    create_target_project: Option<ProjectId>,
+) -> Result<(), HttpApiError> {
+    let guard = state
+        .workspace_projects
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if is_create_project {
+        if let Some(target_pid) = create_target_project
+            && let Some(owner) = guard.get(&target_pid)
+            && owner != active_workspace
+        {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                active_workspace = %active_workspace,
+                project_id = %target_pid,
+                "CreateProject refusé : project_id déjà rattaché à un autre workspace (AUD-P5-UNLEASH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : ce projet appartient à un autre workspace.",
+            ));
+        }
+        return Ok(());
+    }
+    for pid in [project_id, extract_payload_project_id(payload)]
+        .into_iter()
+        .flatten()
+    {
+        let allowed = guard
+            .get(&pid)
+            .is_some_and(|owner| owner == active_workspace);
+        if !allowed {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                active_workspace = %active_workspace,
+                project_id = %pid,
+                "Accès refusé : projet hors du workspace actif de la session (AUD-P5-UNLEASH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : projet hors du périmètre de votre workspace actif.",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1751,7 +1846,7 @@ async fn require_authenticated_session(
     peer: &PeerContext,
     state: &WebAppState,
     require_csrf: bool,
-) -> Result<(String, SessionSnapshot), HttpApiError> {
+) -> Result<(String, SessionSnapshot, Option<String>), HttpApiError> {
     require_authenticated_session_with_workspace(headers, None, peer, state, require_csrf, true)
         .await
 }
@@ -1762,10 +1857,10 @@ async fn require_authenticated_session_with_workspace(
     peer: &PeerContext,
     state: &WebAppState,
     require_csrf: bool,
-    require_workspace_when_multi: bool,
-) -> Result<(String, SessionSnapshot), HttpApiError> {
-    let (raw_token, snapshot) = match &state.auth {
-        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+    require_workspace_when_scoped: bool,
+) -> Result<(String, SessionSnapshot, Option<String>), HttpApiError> {
+    let (raw_token, snapshot, confined_slug) =
+        if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
             (
                 String::new(),
@@ -1777,21 +1872,24 @@ async fn require_authenticated_session_with_workspace(
                     csrf_token: verified.csrf_token,
                     authorized_workspaces: Vec::new(),
                 },
+                proxy_auth.config().data_workspace_slug.clone(),
             )
-        }
-        _ => resolve_active_session(headers, peer, state)
-            .await?
-            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
-    };
-    verify_session_workspace_and_csrf(
+        } else {
+            let (tok, snap) = resolve_active_session(headers, peer, state)
+                .await?
+                .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?;
+            (tok, snap, None)
+        };
+    let active_ws = verify_session_workspace_and_csrf(
         headers,
         query_workspace,
         peer,
         &snapshot,
+        confined_slug.as_deref(),
         require_csrf,
-        require_workspace_when_multi,
+        require_workspace_when_scoped,
     )?;
-    Ok((raw_token, snapshot))
+    Ok((raw_token, snapshot, active_ws))
 }
 
 async fn require_authenticated_session_for_logout(
@@ -1800,8 +1898,8 @@ async fn require_authenticated_session_for_logout(
     state: &WebAppState,
     require_csrf: bool,
 ) -> Result<(String, SessionSnapshot), HttpApiError> {
-    let (raw_token, snapshot) = match &state.auth {
-        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+    let (raw_token, snapshot, confined_slug) =
+        if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
             (
                 String::new(),
@@ -1813,13 +1911,23 @@ async fn require_authenticated_session_for_logout(
                     csrf_token: verified.csrf_token,
                     authorized_workspaces: Vec::new(),
                 },
+                proxy_auth.config().data_workspace_slug.clone(),
             )
-        }
-        _ => resolve_session_for_logout(headers, peer, state)
-            .await?
-            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
-    };
-    verify_session_workspace_and_csrf(headers, None, peer, &snapshot, require_csrf, false)?;
+        } else {
+            let (tok, snap) = resolve_session_for_logout(headers, peer, state)
+                .await?
+                .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?;
+            (tok, snap, None)
+        };
+    let _ = verify_session_workspace_and_csrf(
+        headers,
+        None,
+        peer,
+        &snapshot,
+        confined_slug.as_deref(),
+        require_csrf,
+        false,
+    )?;
     Ok((raw_token, snapshot))
 }
 
@@ -2515,10 +2623,11 @@ async fn handle_query_operation(
             peer.is_secure,
         );
     }
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
-        Ok(pair) => pair,
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let (_, session, active_ws) =
+        match require_authenticated_session(req.headers(), peer, state, true).await {
+            Ok(triple) => triple,
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     let op = match resolve_web_operation(&op_name, OperationKind::Query) {
         Ok(op) => op,
         Err(err) => return build_error_response(&err, peer.is_secure),
@@ -2543,13 +2652,43 @@ async fn handle_query_operation(
     ) {
         return build_error_response(&err, peer.is_secure);
     }
+    if let Some(ref ws) = active_ws
+        && let Err(err) = verify_project_workspace_access(
+            state,
+            ws,
+            input.project_id,
+            &input.payload,
+            &session.actor_label,
+            false,
+            None,
+        )
+    {
+        return build_error_response(&err, peer.is_secure);
+    }
     let op_actor = ipc_operator_actor_for_session(&session.actor_label);
     match state
         .core
         .execute_query_as_operator(op, input, op_actor.as_deref())
         .await
     {
-        Ok(resp) => build_json_response(StatusCode::OK, &resp, peer.is_secure, &[], false),
+        Ok(mut resp) => {
+            if let Some(ws) = active_ws
+                && matches!(
+                    op,
+                    OperationName::ListProjects
+                        | OperationName::GetOverview
+                        | OperationName::GetSnapshot
+                        | OperationName::GetStateSnapshot
+                )
+            {
+                let scope = WorkspaceSseScope {
+                    active_workspace: ws,
+                    project_workspaces: Arc::clone(&state.workspace_projects),
+                };
+                scope.filter_projects_value(&mut resp.result);
+            }
+            build_json_response(StatusCode::OK, &resp, peer.is_secure, &[], false)
+        }
         Err(err) => build_error_response(&HttpApiError::from_presentation(&err), peer.is_secure),
     }
 }
@@ -2580,16 +2719,51 @@ fn ipc_operator_actor_for_session(actor_label: &str) -> Option<String> {
     Some(format!("{prefix}sha256:{short_hex}"))
 }
 
+fn record_command_post_effects(
+    state: &WebAppState,
+    actor_label: &str,
+    active_ws: Option<&str>,
+    create_target_project: Option<ProjectId>,
+    receipt: &unleash_protocol::CommandReceipt,
+    maybe_secret_meta: Option<unleash_gui_core::BeginSecretImportMeta>,
+) {
+    if let (Some(ws), Some(created_pid)) = (active_ws, create_target_project) {
+        let mut guard = state
+            .workspace_projects
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(created_pid, ws.to_owned());
+    }
+    if state.config.allow_web_secret_write_only
+        && let Some(meta) = maybe_secret_meta
+    {
+        let accepted_at_ms = u64::try_from(receipt.accepted_at.timestamp_millis()).ok();
+        let mut reg = state
+            .secret_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(err) = reg.register(actor_label, &meta, accepted_at_ms) {
+            tracing::warn!(
+                error_code = "SECRET_IMPORT_SESSION_REJECTED",
+                actor = %actor_label,
+                error = %err.payload.message,
+                "Enregistrement session BeginSecretImport refusé"
+            );
+        }
+    }
+}
+
 async fn handle_command_operation(
     op_name: String,
     req: Request<Incoming>,
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
-        Ok(pair) => pair,
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let (_, session, active_ws) =
+        match require_authenticated_session(req.headers(), peer, state, true).await {
+            Ok(triple) => triple,
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     if session.read_only {
         tracing::warn!(
             error_code = "VIEWER_MUTATION_FORBIDDEN",
@@ -2628,6 +2802,24 @@ async fn handle_command_operation(
     ) {
         return build_error_response(&err, peer.is_secure);
     }
+    let create_target_project = (op == OperationName::CreateProject).then(|| {
+        input
+            .project_id
+            .unwrap_or_else(|| ProjectId::from_uuid(input.aggregate_id))
+    });
+    if let Some(ref ws) = active_ws
+        && let Err(err) = verify_project_workspace_access(
+            state,
+            ws,
+            input.project_id,
+            &input.payload,
+            &session.actor_label,
+            op == OperationName::CreateProject,
+            create_target_project,
+        )
+    {
+        return build_error_response(&err, peer.is_secure);
+    }
     if op == OperationName::SetProviderProfile
         && let Err(err) =
             enforce_provider_profile_web_guards(state, &input.payload, &session.actor_label)
@@ -2649,23 +2841,14 @@ async fn handle_command_operation(
                 receipt_state = ?receipt.state,
                 "Commande web exécutée"
             );
-            if state.config.allow_web_secret_write_only
-                && let Some(meta) = maybe_secret_meta
-            {
-                let accepted_at_ms = u64::try_from(receipt.accepted_at.timestamp_millis()).ok();
-                let mut reg = state
-                    .secret_registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Err(err) = reg.register(&session.actor_label, &meta, accepted_at_ms) {
-                    tracing::warn!(
-                        error_code = "SECRET_IMPORT_SESSION_REJECTED",
-                        actor = %session.actor_label,
-                        error = %err.payload.message,
-                        "Enregistrement session BeginSecretImport refusé"
-                    );
-                }
-            }
+            record_command_post_effects(
+                state,
+                &session.actor_label,
+                active_ws.as_deref(),
+                create_target_project,
+                &receipt,
+                maybe_secret_meta,
+            );
             build_json_response(StatusCode::OK, &receipt, peer.is_secure, &[], false)
         }
         Err(err) => build_error_response(&HttpApiError::from_presentation(&err), peer.is_secure),
@@ -2714,7 +2897,7 @@ async fn handle_sse_events(
             }
         })
     });
-    let (_, session) = match require_authenticated_session_with_workspace(
+    let (_, session, active_ws) = match require_authenticated_session_with_workspace(
         req.headers(),
         query_ws.as_deref(),
         peer,
@@ -2724,15 +2907,36 @@ async fn handle_sse_events(
     )
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
     let parsed = match parse_sse_request(req.uri().query(), req.headers()) {
         Ok(p) => p,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
+    let sse_scope = active_ws.map(|ws| WorkspaceSseScope {
+        active_workspace: ws,
+        project_workspaces: Arc::clone(&state.workspace_projects),
+    });
+    if let (Some(scope), Some(pid)) = (sse_scope.as_ref(), parsed.subscribe_input.project_id)
+        && !scope.allows_project(pid)
+    {
+        tracing::warn!(
+            error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+            actor = %session.actor_label,
+            active_workspace = %scope.active_workspace,
+            project_id = %pid,
+            "Abonnement SSE refusé : project_id hors du workspace actif (AUD-P5-UNLEASH-002)"
+        );
+        return build_error_response(
+            &HttpApiError::forbidden(
+                "Accès refusé : abonnement SSE interdit pour un projet hors de votre workspace actif.",
+            ),
+            peer.is_secure,
+        );
+    }
 
-    let (sink, rx) = SseEventSink::pair();
+    let (sink, rx) = SseEventSink::pair_scoped(sse_scope);
     let (_cursor, lease) = match state
         .core
         .subscribe_events_with_sink(
@@ -2801,10 +3005,11 @@ async fn handle_secret_import_write_only(
             false,
         );
     }
-    let (_, session) = match require_authenticated_session(req.headers(), peer, state, true).await {
-        Ok(pair) => pair,
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let (_, session, _) =
+        match require_authenticated_session(req.headers(), peer, state, true).await {
+            Ok(triple) => triple,
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     if session.read_only {
         tracing::warn!(
             error_code = "VIEWER_SECRET_IMPORT_FORBIDDEN",

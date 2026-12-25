@@ -9,8 +9,9 @@
 //!   toute déconnexion client ou révocation de session libère immédiatement le quota sans jamais
 //!   arrêter `unleashd`.
 
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -134,22 +135,110 @@ fn parse_last_event_id_header(headers: &HeaderMap) -> Option<EventCursor> {
     ))
 }
 
+/// Périmètre d'isolation serveur par workspace appliqué aux projections et au flux SSE
+/// (`AUD-P5-UNLEASH-002`, `ovpt.workspaces.v1`).
+#[derive(Clone)]
+pub(crate) struct WorkspaceSseScope {
+    pub(crate) active_workspace: String,
+    pub(crate) project_workspaces: Arc<RwLock<HashMap<ProjectId, String>>>,
+}
+
+impl WorkspaceSseScope {
+    /// Retourne `true` uniquement si `project_id` est rattaché au workspace actif de la session.
+    #[must_use]
+    pub(crate) fn allows_project(&self, project_id: ProjectId) -> bool {
+        let guard = self
+            .project_workspaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&project_id)
+            .is_some_and(|owner| owner == &self.active_workspace)
+    }
+
+    /// Filtre récursivement les tableaux de projets dans un résultat JSON (liste directe ou
+    /// champs `projects` / `items`) pour ne conserver que ceux du workspace actif.
+    pub(crate) fn filter_projects_value(&self, value: &mut serde_json::Value) {
+        let filter_vec = |items: &mut Vec<serde_json::Value>| {
+            items.retain(|item| {
+                let Some(raw_pid) = item
+                    .as_object()
+                    .and_then(|obj| obj.get("project_id"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return true;
+                };
+                Uuid::parse_str(raw_pid)
+                    .map(ProjectId::from_uuid)
+                    .is_ok_and(|pid| self.allows_project(pid))
+            });
+        };
+
+        match value {
+            serde_json::Value::Array(items) => filter_vec(items),
+            serde_json::Value::Object(map) => {
+                for key in ["projects", "items"] {
+                    if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
+                        filter_vec(items);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Puits [`EventStreamSink`] borné alimentant une réponse SSE HTTP.
 pub(crate) struct SseEventSink {
     tx: mpsc::Sender<GuiStreamNotification>,
+    workspace_scope: Option<WorkspaceSseScope>,
 }
 
 impl SseEventSink {
-    pub(crate) fn pair() -> (Arc<Self>, mpsc::Receiver<GuiStreamNotification>) {
+    pub(crate) fn pair_scoped(
+        workspace_scope: Option<WorkspaceSseScope>,
+    ) -> (Arc<Self>, mpsc::Receiver<GuiStreamNotification>) {
         let (tx, rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
-        (Arc::new(Self { tx }), rx)
+        (
+            Arc::new(Self {
+                tx,
+                workspace_scope,
+            }),
+            rx,
+        )
     }
 }
 
 impl EventStreamSink for SseEventSink {
     fn send(&self, notification: GuiStreamNotification) -> Result<(), String> {
+        let filtered = if let Some(ref scope) = self.workspace_scope {
+            match notification {
+                GuiStreamNotification::Events { mut events, cursor } => {
+                    events.retain(|ev| ev.project_id.is_none_or(|pid| scope.allows_project(pid)));
+                    if events.is_empty() {
+                        return Ok(());
+                    }
+                    GuiStreamNotification::Events { events, cursor }
+                }
+                GuiStreamNotification::SnapshotLoaded {
+                    watermark,
+                    mut snapshot,
+                    resync_reason,
+                } => {
+                    scope.filter_projects_value(&mut snapshot);
+                    GuiStreamNotification::SnapshotLoaded {
+                        watermark,
+                        snapshot,
+                        resync_reason,
+                    }
+                }
+                other @ GuiStreamNotification::Disconnected { .. } => other,
+            }
+        } else {
+            notification
+        };
         self.tx
-            .try_send(notification)
+            .try_send(filtered)
             .map_err(|err| format!("canal SSE fermé ou saturé : {err}"))
     }
 
@@ -262,5 +351,121 @@ impl Body for SseBody {
         }
 
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    use chrono::Utc;
+    use serde_json::{Map, json};
+    use unleash_domain::{ProjectId, ReceiptId, Revision, Sequence, Sha256Digest, StreamId};
+    use unleash_gui_core::{EventStreamSink as _, GuiStreamNotification};
+    use unleash_protocol::{EventCausation, EventCursor, EventEnvelope, Sensitivity};
+    use uuid::Uuid;
+
+    use super::{SseEventSink, WorkspaceSseScope};
+
+    fn make_test_event(
+        stream_id: StreamId,
+        seq: u64,
+        project_id: Option<ProjectId>,
+    ) -> EventEnvelope {
+        EventEnvelope {
+            event_id: Uuid::new_v4(),
+            stream_id,
+            sequence: Sequence::new(seq),
+            event_type: format!("TestEvent{seq}"),
+            schema_version: 1,
+            occurred_at: Utc::now(),
+            recorded_at: Utc::now(),
+            project_id,
+            aggregate_id: Uuid::new_v4(),
+            aggregate_revision: Revision::new(seq),
+            actor_ref: String::from("oidc:test"),
+            correlation_id: Uuid::new_v4(),
+            causation: EventCausation::from_command_receipt(ReceiptId::from_u128(1)),
+            command_id: None,
+            payload_hash: Sha256Digest::from_bytes(b"sse-ws-test"),
+            payload: Map::new(),
+            sensitivity: Sensitivity::Public,
+        }
+    }
+
+    #[test]
+    fn aud_p5_unleash_002_sse_sink_filters_cross_workspace_events_and_snapshots() {
+        let p_alpha = ProjectId::from_uuid(Uuid::new_v4());
+        let p_beta = ProjectId::from_uuid(Uuid::new_v4());
+        let mut owners = HashMap::new();
+        owners.insert(p_alpha, String::from("ws-alpha"));
+        owners.insert(p_beta, String::from("ws-beta"));
+
+        let scope = WorkspaceSseScope {
+            active_workspace: String::from("ws-alpha"),
+            project_workspaces: Arc::new(RwLock::new(owners)),
+        };
+        let (sink, mut rx) = SseEventSink::pair_scoped(Some(scope));
+        let stream_id = StreamId::from_uuid(Uuid::new_v4());
+
+        // 1. Pure cross-workspace batch (ws-beta only) MUST be dropped completely (0 frame queued).
+        let beta_only = GuiStreamNotification::Events {
+            events: vec![make_test_event(stream_id, 1, Some(p_beta))],
+            cursor: EventCursor::new(stream_id, Sequence::new(1)),
+        };
+        assert!(sink.send(beta_only).is_ok());
+        assert!(
+            rx.try_recv().is_err(),
+            "cross-workspace SSE batch MUST NOT be delivered to ws-alpha"
+        );
+
+        // 2. Mixed batch MUST strip ws-beta events and keep ONLY ws-alpha events.
+        let mixed = GuiStreamNotification::Events {
+            events: vec![
+                make_test_event(stream_id, 2, Some(p_beta)),
+                make_test_event(stream_id, 3, Some(p_alpha)),
+            ],
+            cursor: EventCursor::new(stream_id, Sequence::new(3)),
+        };
+        assert!(sink.send(mixed).is_ok());
+        let received = rx.try_recv().ok();
+        match received {
+            Some(GuiStreamNotification::Events { events, .. }) => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events.first().and_then(|ev| ev.project_id), Some(p_alpha));
+            }
+            other => panic!("expected Events notification, got {other:?}"),
+        }
+
+        // 3. SnapshotLoaded MUST strip ws-beta projects from snapshot.projects.
+        let snap = GuiStreamNotification::SnapshotLoaded {
+            watermark: EventCursor::new(stream_id, Sequence::new(4)),
+            snapshot: json!({
+                "projects": [
+                    { "project_id": p_alpha.to_string(), "name": "Alpha" },
+                    { "project_id": p_beta.to_string(), "name": "Beta" }
+                ]
+            }),
+            resync_reason: None,
+        };
+        assert!(sink.send(snap).is_ok());
+        let received_snap = rx.try_recv().ok();
+        match received_snap {
+            Some(GuiStreamNotification::SnapshotLoaded { snapshot, .. }) => {
+                let projects = snapshot
+                    .get("projects")
+                    .and_then(serde_json::Value::as_array);
+                assert_eq!(projects.map(Vec::len), Some(1));
+                assert_eq!(
+                    projects
+                        .and_then(|rows| rows.first())
+                        .and_then(|row| row.get("name"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("Alpha")
+                );
+            }
+            other => panic!("expected SnapshotLoaded, got {other:?}"),
+        }
     }
 }
