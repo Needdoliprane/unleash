@@ -69,12 +69,13 @@ export function ModelCostComparisonChart({
 
   const allLocalZero =
     profileRows.length > 0 && profileRows.every((r) => r.inputUsd === 0 && r.outputUsd === 0);
+  const withReferences = allLocalZero && !localOnly;
   const rows: CostRow[] =
     profileRows.length === 0
       ? localOnly
         ? [{ model: "Modèle local", inputUsd: 0, outputUsd: 0, tier: "local" }]
         : [...REFERENCE_COMPARISON]
-      : allLocalZero && !localOnly
+      : withReferences
         ? [...profileRows.slice(0, 3), ...CLOUD_REFERENCE_BARS]
         : profileRows.slice(0, 6);
 
@@ -114,8 +115,12 @@ export function ModelCostComparisonChart({
           </div>
         </div>
         <span className="ui-chart-pill">Entrée vs Sortie</span>
-        {profileRows.length > 6 && !allLocalZero ? (
-          <span className="ui-chart-caption">Graphique limité aux six premiers profils.</span>
+        {profileRows.length > rows.length - (withReferences ? CLOUD_REFERENCE_BARS.length : 0) ? (
+          <span className="ui-chart-caption">
+            {withReferences
+              ? "Graphique limité aux trois premiers profils."
+              : "Graphique limité aux six premiers profils."}
+          </span>
         ) : null}
       </div>
 
