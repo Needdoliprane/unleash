@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Skeleton } from "./Skeleton";
 import { Button, Input, Label, SearchField } from "react-aria-components";
-import { buildEventPage } from "../data/m0Fixtures";
+import { buildEventPage, demoEventWindows } from "../data/m0Fixtures";
 import {
   decodeActivitySnapshot,
   decodeSearchEventsPage,
@@ -108,8 +108,8 @@ function TimelineEventCaption({ item, compact }: { item: TimelineEventItem; comp
 
 function DemoTimelinePanel({
   compact,
-  totalEvents,
-  pageSize,
+  totalEvents: sourceCount,
+  pageSize: requestedSize,
   laggingCount,
   selectedEventId,
   onSelectEvent,
@@ -121,15 +121,24 @@ function DemoTimelinePanel({
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
 }) {
-  const [pageOffset, setPageOffset] = useState(0);
+  const [requestedOffset, setPageOffset] = useState(0);
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
   const [isComposing, setIsComposing] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const pageSize = Math.min(200, Math.max(1, requestedSize));
+  const windows = useMemo(
+    () => demoEventWindows(committedFilter, sourceCount, pageSize),
+    [committedFilter, sourceCount, pageSize],
+  );
+  const totalEvents = windows?.total ?? sourceCount;
+  const lastOffset = Math.max(0, Math.floor((totalEvents - 1) / pageSize) * pageSize);
+  const pageOffset = Math.min(lastOffset, Math.floor(requestedOffset / pageSize) * pageSize);
+  const start = windows ? (windows.starts[pageOffset / pageSize] ?? sourceCount) : pageOffset;
   const page = useMemo(
-    () => buildEventPage(pageOffset, pageSize, committedFilter, totalEvents),
-    [pageOffset, pageSize, committedFilter, totalEvents],
+    () => buildEventPage(start, pageSize, committedFilter, sourceCount),
+    [start, pageSize, committedFilter, sourceCount],
   );
 
   const virtualizer = useVirtualizer({
@@ -187,14 +196,16 @@ function DemoTimelinePanel({
                 <summary>État du journal</summary>
                 <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
                 <span className="badge">
-                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                  Fenêtre : {totalEvents ? pageOffset + 1 : 0}..
+                  {Math.min(totalEvents, pageOffset + pageSize)}
                 </span>
               </details>
             ) : (
               <>
                 <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
                 <span className="badge">
-                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                  Fenêtre : {totalEvents ? pageOffset + 1 : 0}..
+                  {Math.min(totalEvents, pageOffset + pageSize)}
                 </span>
               </>
             )}
@@ -291,7 +302,7 @@ function DemoTimelinePanel({
             className="control-button"
             isDisabled={!canPrev}
             onPress={() => {
-              setPageOffset((prev) => Math.max(0, prev - pageSize));
+              setPageOffset(Math.max(0, pageOffset - pageSize));
             }}
           >
             Page précédente
@@ -300,9 +311,7 @@ function DemoTimelinePanel({
             className="control-button"
             isDisabled={!canNext}
             onPress={() => {
-              setPageOffset((prev) =>
-                Math.min(Math.max(0, totalEvents - pageSize), prev + pageSize),
-              );
+              setPageOffset(Math.min(lastOffset, pageOffset + pageSize));
             }}
           >
             Page suivante
@@ -310,7 +319,7 @@ function DemoTimelinePanel({
           <Button
             className="control-button"
             onPress={() => {
-              setPageOffset(Math.max(0, totalEvents - pageSize));
+              setPageOffset(lastOffset);
             }}
           >
             Fin ({totalEvents.toLocaleString("fr-FR").replace(/[\u202f\u00a0]/g, " ")})
