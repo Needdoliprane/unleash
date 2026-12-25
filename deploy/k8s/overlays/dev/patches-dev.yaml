@@ -51,6 +51,7 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           volumeMounts:
             - name: dam-bridge-src
               mountPath: /var/run/dam-bridge-src
@@ -64,16 +65,75 @@ spec:
               value: "true"
             - name: UNLEASH_DAM_BRIDGE_DIR
               value: /run/unleashd/dam-bridge
-          envFrom:
-            - configMapRef:
-                name: unleash-dam-bridge-config
-                optional: true
+            - name: OVPT_DAM_CONTRACT
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: OVPT_DAM_CONTRACT
+                  optional: true
+            - name: INTEGRATION_IDS
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: INTEGRATION_IDS
+                  optional: true
+            - name: DAM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_URL
+                  optional: true
+            - name: DAM_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_ORIGIN
+                  optional: true
+            - name: DAM_AUDIENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_AUDIENCE
+                  optional: true
+            - name: FORBIDDEN_AUDIENCES
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: FORBIDDEN_AUDIENCES
+                  optional: true
+            - name: DAM_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_KID
+                  optional: true
+            - name: DAM_RESPONSE_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_RESPONSE_KID
+                  optional: true
+            - name: CLIENT_CN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_CN
+                  optional: true
+            - name: CLIENT_SPIFFE_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_SPIFFE_URI
+                  optional: true
           volumeMounts:
             - name: unleashd-dam-bridge-ram
               mountPath: /run/unleashd/dam-bridge
               readOnly: true
         - name: unleash-web
           # unleash-web ne monte JAMAIS `unleashd-dam-bridge-ram` ni `dam-bridge-src`.
+          env:
+            - name: OPENROUTER_FREE_ONLY
+              value: "true"
           startupProbe:
             httpGet:
               httpHeaders:

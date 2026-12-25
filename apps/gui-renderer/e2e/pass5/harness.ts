@@ -96,9 +96,7 @@ export const PASS5_MEDIA_ROOT = (() => {
     process.env.OVPT_PASS5_MEDIA_ROOT?.trim() ||
     "/Volumes/Home/MacStudioData/demo/unleash/pass5-qualif-e2e";
   if (root.includes("user-journeys")) {
-    throw new Error(
-      `ÉTANCHÉITÉ ÉTAGE 1 VIOLÉE : sortie interdite dans user-journeys/ (${root})`,
-    );
+    throw new Error(`ÉTANCHÉITÉ ÉTAGE 1 VIOLÉE : sortie interdite dans user-journeys/ (${root})`);
   }
   return root;
 })();
@@ -361,7 +359,9 @@ export class Pass5Session {
           (p) => p.status === res.status() && p.urlPattern.test(url),
         );
         if (!allowed) {
-          this.unexpectedHttpErrors.push(`${res.request().method()} ${String(res.status())} ${url}`);
+          this.unexpectedHttpErrors.push(
+            `${res.request().method()} ${String(res.status())} ${url}`,
+          );
         }
       }
     });
@@ -410,7 +410,9 @@ export class Pass5Session {
         if (files[0]) sourceWebm = join(this.rawVideoDir, files[0]);
       }
       if (!sourceWebm || !existsSync(sourceWebm)) {
-        throw new Error(`Enregistrement vidéo brut absent pour ${this.envProfile}/${this.specSlug}`);
+        throw new Error(
+          `Enregistrement vidéo brut absent pour ${this.envProfile}/${this.specSlug}`,
+        );
       }
       const ff = spawnSync(
         "ffmpeg",

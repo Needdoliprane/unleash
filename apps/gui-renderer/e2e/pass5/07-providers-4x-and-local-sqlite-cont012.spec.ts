@@ -155,7 +155,9 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
         // Attendre que unleash-web réponde 200 sur /api/v1/healthz
         let ready = false;
         for (let i = 0; i < 40; i += 1) {
-          const r = await fetch(`http://127.0.0.1:${String(port)}/api/v1/healthz`).catch(() => null);
+          const r = await fetch(`http://127.0.0.1:${String(port)}/api/v1/healthz`).catch(
+            () => null,
+          );
           if (r && r.status === 200) {
             ready = true;
             break;
@@ -175,14 +177,26 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
 
         // 1. Créer un projet UTF-8 sur SQLite locale
         const localProject = `e2e-${session.runId}-SQLite-Autonome`;
-        await page.getByRole("button", { name: /^Nouveau projet$/i }).first().click();
-        await page.getByLabel(/Nom du projet/i).first().fill(localProject);
-        await page.getByRole("button", { name: /^Créer le projet$/i }).first().click();
+        await page
+          .getByRole("button", { name: /^Nouveau projet$/i })
+          .first()
+          .click();
+        await page
+          .getByLabel(/Nom du projet/i)
+          .first()
+          .fill(localProject);
+        await page
+          .getByRole("button", { name: /^Créer le projet$/i })
+          .first()
+          .click();
         await expect(page.getByText(localProject).first()).toBeVisible({ timeout: 20_000 });
 
         // 2. Sauvegarde + Validation (CLD-077) depuis Paramètres > Système & Sauvegardes
         await navigateSpace(page, /^Paramètres$/i);
-        await page.getByRole("tab", { name: /Système & Sauvegardes/i }).first().click();
+        await page
+          .getByRole("tab", { name: /Système & Sauvegardes/i })
+          .first()
+          .click();
         const createBackupBtn = page.getByRole("button", { name: /Créer une sauvegarde/i }).first();
         await expect(createBackupBtn).toBeEnabled();
         await createBackupBtn.click();
@@ -190,7 +204,9 @@ test.describe("Pass 5 · 07 — 4 Providers (OpenAI/Claude/OpenRouter :free/Airg
         await expect(backupSummary.locator(".badge-success").first()).toBeVisible({
           timeout: 25_000,
         });
-        const validateBackupBtn = page.getByRole("button", { name: /Valider la sauvegarde/i }).first();
+        const validateBackupBtn = page
+          .getByRole("button", { name: /Valider la sauvegarde/i })
+          .first();
         await expect(validateBackupBtn).toBeEnabled({ timeout: 25_000 });
         await validateBackupBtn.click();
         await expect(backupSummary.getByText(/Manifeste validé/i)).toBeVisible({ timeout: 25_000 });

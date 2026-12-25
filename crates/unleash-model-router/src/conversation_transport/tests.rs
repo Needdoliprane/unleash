@@ -1211,8 +1211,7 @@ async fn t_m183_airgap_local_llm_503_fails_closed_with_zero_cloud_fallback() -> 
             exec.receipt,
             Err(unleash_action_broker::ActionBrokerError::OutcomeUnknown { .. })
         ),
-        "503 from local Airgap LLM must fail closed with OutcomeUnknown without retry or Cloud fallback: {:?}",
-        exec.receipt
+        "503 from local Airgap LLM must fail closed with OutcomeUnknown without retry or Cloud fallback"
     );
     let captured = worker.await??;
     assert!(

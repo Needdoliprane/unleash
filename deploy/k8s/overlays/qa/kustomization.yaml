@@ -26,9 +26,9 @@ patches:
 
 images:
   - name: ghcr.io/ovpt-production/unleash
-    # Exact immutable linux/amd64 OCI index digest qualified on K8s DEV (F_m169, Debian 13 Trixie, no git, SBOM + SLSA v1 mode=max, 0C/0H/0M/0L Docker Scout on exact manifest M, single-build ASTRA-120 CI run 50848428363, Mandat 169 Pass 4).
+    # Exact immutable linux/amd64 OCI index digest qualified on K8s DEV (F_m183, Debian 13 Trixie, no git, SBOM + SLSA v1 mode=max, 0C/0H Docker Scout on exact manifest M, single-build ASTRA-120 CI run 51693239837, Mandat 180 Pass 5).
     # Public Docker Hub repo `docker.io/dolicorp/unleash` (zero imagePullSecret required).
     # Satisfies ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.
     newName: docker.io/dolicorp/unleash
-    newTag: sha-9c13e28c
-    digest: sha256:dd23a103fb6d438371049c743920d4945f72b738eea1482646dc83daa26feefe
+    newTag: sha-8b37691f
+    digest: sha256:a84e57b265e0e3e8f433dfe48c1dadd830ab120e54dcb36f4d59c747effb00ed

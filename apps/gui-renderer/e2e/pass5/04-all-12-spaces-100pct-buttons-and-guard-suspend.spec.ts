@@ -100,9 +100,11 @@ test.describe("Pass 5 · 04 — 12 Espaces, 100 % Contrôles & Remédiations AUD
     // Persistance F5 + vérification SQLite ReadPolicySummary
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitUnleashConnected(page);
-    const policyAfterSuspend = execUnleashOpQuery(profile, "ReadPolicySummary", []) as {
+    const policyAfterSuspendEnv = execUnleashOpQuery(profile, "ReadPolicySummary", []) as {
+      result?: { active_suspensions_count?: number };
       active_suspensions_count?: number;
     };
+    const policyAfterSuspend = policyAfterSuspendEnv.result ?? policyAfterSuspendEnv;
     expect(policyAfterSuspend.active_suspensions_count ?? 0).toBeGreaterThanOrEqual(1);
 
     // Nettoyage propre : reprendre le sujet suspendu via ResumeSubject pour laisser l'env propre
@@ -128,9 +130,15 @@ test.describe("Pass 5 · 04 — 12 Espaces, 100 % Contrôles & Remédiations AUD
 
     // Onglets restants de Paramètres : Budgets & Capacité + Système & Sauvegardes
     await navigateSpace(page, /^Paramètres$/i);
-    await page.getByRole("tab", { name: /Budgets & Capacité/i }).first().click();
+    await page
+      .getByRole("tab", { name: /Budgets & Capacité/i })
+      .first()
+      .click();
     await session.harvestDomControls(page, "settings-budgets-capacity");
-    await page.getByRole("tab", { name: /Système & Sauvegardes/i }).first().click();
+    await page
+      .getByRole("tab", { name: /Système & Sauvegardes/i })
+      .first()
+      .click();
     await session.harvestDomControls(page, "settings-system-backups");
 
     session.recordButtonProof({

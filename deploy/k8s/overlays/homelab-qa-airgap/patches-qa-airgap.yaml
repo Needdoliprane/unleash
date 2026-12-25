@@ -64,6 +64,7 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           volumeMounts:
             - name: local-llm-tls-src
               mountPath: /var/run/local-llm-tls-src
@@ -101,6 +102,7 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           volumeMounts:
             - name: dam-bridge-src
               mountPath: /var/run/dam-bridge-src
@@ -124,10 +126,66 @@ spec:
               value: /run/unleashd/dam-bridge
             - name: UNLEASH_C14_RELAY_URL
               value: https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447
-          envFrom:
-            - configMapRef:
-                name: unleash-dam-bridge-config
-                optional: true
+            - name: OVPT_DAM_CONTRACT
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: OVPT_DAM_CONTRACT
+                  optional: true
+            - name: INTEGRATION_IDS
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: INTEGRATION_IDS
+                  optional: true
+            - name: DAM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_URL
+                  optional: true
+            - name: DAM_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_ORIGIN
+                  optional: true
+            - name: DAM_AUDIENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_AUDIENCE
+                  optional: true
+            - name: FORBIDDEN_AUDIENCES
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: FORBIDDEN_AUDIENCES
+                  optional: true
+            - name: DAM_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_KID
+                  optional: true
+            - name: DAM_RESPONSE_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: DAM_RESPONSE_KID
+                  optional: true
+            - name: CLIENT_CN
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_CN
+                  optional: true
+            - name: CLIENT_SPIFFE_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: unleash-dam-bridge-config
+                  key: CLIENT_SPIFFE_URI
+                  optional: true
           lifecycle:
             postStart:
               exec:
@@ -151,6 +209,8 @@ spec:
               value: airgap
             - name: AIFM_ALLOW_EXTERNAL
               value: "false"
+            - name: OPENROUTER_FREE_ONLY
+              value: "true"
           startupProbe:
             httpGet:
               httpHeaders:

@@ -59,20 +59,38 @@ test.describe("Pass 5 · 02 — UTF-8, Idempotence Double-Clic, Chat & Guards AP
         createProjectCalls += 1;
       }
     });
-    await Promise.all([
-      submitCreateBtn.click(),
-      submitCreateBtn.click({ force: true }).catch(() => {}),
-      submitCreateBtn.click({ force: true }).catch(() => {}),
-    ]);
-    await expect(page.getByText(projectName).first()).toBeVisible({ timeout: 20_000 });
+    const createRespPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/v1/command/CreateProject"),
+      { timeout: 20_000 },
+    );
+    await submitCreateBtn.scrollIntoViewIfNeeded();
+    const box = await submitCreateBtn.boundingBox();
+    if (!box) throw new Error("Bouton Créer le projet sans boundingBox");
+    // Triple-clic souris réel rapide au centre exact du bouton -> 1 seule commande CreateProject
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { clickCount: 3 });
+    const createResp = await createRespPromise;
+    expect(createResp.status()).toBe(200);
+    await page.waitForTimeout(400);
     expect(createProjectCalls).toBe(1);
 
     // 3. Vérification Couche 3 SQLite réelle côté unleashd (strictement 1 projet avec ce nom)
     const projectsSql = execUnleashOpQuery(profile, "ListProjects", []) as {
+      result?:
+        | Array<{ project_id: string; name: string }>
+        | {
+            items?: Array<{ project_id: string; name: string }>;
+            projects?: Array<{ project_id: string; name: string }>;
+          };
       items?: Array<{ project_id: string; name: string }>;
       projects?: Array<{ project_id: string; name: string }>;
     };
-    const projectRows = projectsSql.items ?? projectsSql.projects ?? [];
+    const projectRows = Array.isArray(projectsSql.result)
+      ? projectsSql.result
+      : (projectsSql.result?.items ??
+        projectsSql.result?.projects ??
+        projectsSql.items ??
+        projectsSql.projects ??
+        []);
     const matching = projectRows.filter((p) => p.name === projectName);
     expect(matching.length).toBe(1);
     const createdProject = matching[0];
@@ -144,7 +162,10 @@ test.describe("Pass 5 · 02 — UTF-8, Idempotence Double-Clic, Chat & Guards AP
     }
 
     // 7. Session 2 indépendante (nouveau contexte navigateur) vérifie que le projet UTF-8 persiste
-    const ctx2 = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+    const ctx2 = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      ignoreHTTPSErrors: true,
+    });
     const page2 = await ctx2.newPage();
     await loginViaKeycloak(page2, profile.unleashUrl, operator);
     await waitUnleashConnected(page2);

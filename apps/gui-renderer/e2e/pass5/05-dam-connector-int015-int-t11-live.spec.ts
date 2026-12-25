@@ -39,13 +39,25 @@ test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-
 
     // 1. Vérification K8s stricte : unleashd monte dam-bridge en tmpfs RAM, unleash-web ZERO montage/env DAM
     const podName = getUnleashPodName(profile);
-    const podSpecRaw = runKubectl(profile, ["-n", profile.namespace, "get", "pod", podName, "-o", "json"]).stdout;
+    const podSpecRaw = runKubectl(profile, [
+      "-n",
+      profile.namespace,
+      "get",
+      "pod",
+      podName,
+      "-o",
+      "json",
+    ]).stdout;
     const podSpec = JSON.parse(podSpecRaw) as {
       spec: {
         containers: Array<{
           name: string;
           volumeMounts?: Array<{ name: string; mountPath: string; readOnly?: boolean }>;
           envFrom?: Array<{ configMapRef?: { name?: string } }>;
+          env?: Array<{
+            name: string;
+            valueFrom?: { configMapKeyRef?: { name?: string; key?: string } };
+          }>;
         }>;
       };
     };
@@ -56,14 +68,25 @@ test.describe("Pass 5 · 05 — Connecteur Natif Unleash <-> DAM (INT-015 & INT-
     expect(
       (unleashdC?.volumeMounts ?? []).some((m) => m.mountPath === "/run/unleashd/dam-bridge"),
     ).toBe(true);
+    // INV-052 : 0 envFrom générique sur unleashd ; variables contrat DAM injectées explicitement via configMapKeyRef
+    expect((unleashdC?.envFrom ?? []).length).toBe(0);
     expect(
-      (unleashdC?.envFrom ?? []).some((e) => e.configMapRef?.name === "unleash-dam-bridge-config"),
-    ).toBe(true);
+      (unleashdC?.env ?? []).filter(
+        (e) => e.valueFrom?.configMapKeyRef?.name === "unleash-dam-bridge-config",
+      ).length,
+    ).toBeGreaterThanOrEqual(8);
+    expect((unleashWebC?.volumeMounts ?? []).some((m) => m.mountPath.includes("dam-bridge"))).toBe(
+      false,
+    );
     expect(
-      (unleashWebC?.volumeMounts ?? []).some((m) => m.mountPath.includes("dam-bridge")),
+      (unleashWebC?.envFrom ?? []).some(
+        (e) => e.configMapRef?.name === "unleash-dam-bridge-config",
+      ),
     ).toBe(false);
     expect(
-      (unleashWebC?.envFrom ?? []).some((e) => e.configMapRef?.name === "unleash-dam-bridge-config"),
+      (unleashWebC?.env ?? []).some(
+        (e) => e.valueFrom?.configMapKeyRef?.name === "unleash-dam-bridge-config",
+      ),
     ).toBe(false);
 
     // Vérifier permissions 0400 sur les clés montées dans unleashd (0 SMB, 0 S3)

@@ -31,5 +31,5 @@ configMapGenerator:
 images:
   - name: ghcr.io/ovpt-production/unleash
     newName: docker.io/dolicorp/unleash
-    newTag: sha-9c13e28c
-    digest: sha256:dd23a103fb6d438371049c743920d4945f72b738eea1482646dc83daa26feefe
+    newTag: sha-8b37691f
+    digest: sha256:a84e57b265e0e3e8f433dfe48c1dadd830ab120e54dcb36f4d59c747effb00ed

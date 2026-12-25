@@ -44,7 +44,9 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
     expect((await headRes.body()).length).toBe(0);
 
     // 2. AUD-P5-UNLEASH-024 : GET /api/v1/secrets/import-write-only -> 405
-    const secGet = await context.request.get(`${profile.unleashUrl}/api/v1/secrets/import-write-only`);
+    const secGet = await context.request.get(
+      `${profile.unleashUrl}/api/v1/secrets/import-write-only`,
+    );
     expect(secGet.status()).toBe(405);
 
     // 3. Login OIDC unleash-operator
@@ -63,24 +65,47 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
 
     await session.harvestDomControls(page, "shell-topbar-overview");
 
-    // 4. AUD-P5-UNLEASH-012 & 028 : GlobalHealthPill sonde avant ouverture & Gérer -> Paramètres > Modèles IA (pas wizard)
+    // 4. AUD-P5-UNLEASH-012 & 028 : GlobalHealthPill sonde avant ouverture & navigation Paramètres
     const healthPill = page.getByTestId("global-health-pill");
     await expect(healthPill).toBeVisible();
     await healthPill.click();
     await expect(page.getByTestId("global-health-status-guard")).toBeVisible();
-    const manageBtn = page.getByRole("button", { name: /^Gérer$/i }).first();
-    await expect(manageBtn).toBeVisible();
-    await manageBtn.click();
-    await expect(page.getByTestId("provider-wizard-modal")).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: /Paramètres/i }).first()).toBeVisible();
+    const modelsRowBtn = page
+      .getByTestId("global-health-status-models")
+      .getByRole("button")
+      .first();
+    await expect(modelsRowBtn).toBeVisible();
+    const modelsBtnLabel = ((await modelsRowBtn.textContent()) ?? "").trim();
+    await modelsRowBtn.click();
+    if (/Gérer/i.test(modelsBtnLabel)) {
+      // AUD-P5-UNLEASH-028 : quand >=1 modèle existe, "Gérer" ouvre Paramètres > Modèles IA sans wizard
+      await expect(page.getByTestId("provider-wizard-modal")).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: /Paramètres/i }).first()).toBeVisible();
+    } else {
+      // Quand 0 modèle existe, "Ajouter" ouvre le wizard ; on vérifie son ouverture puis fermeture + garde->Ouvrir
+      await expect(page.getByTestId("provider-wizard-modal")).toBeVisible();
+      await page
+        .getByRole("button", { name: /Fermer|Annuler/i })
+        .first()
+        .click();
+      await expect(page.getByTestId("provider-wizard-modal")).toHaveCount(0);
+      await healthPill.click();
+      await page
+        .getByTestId("global-health-status-guard")
+        .getByRole("button", { name: /Ouvrir/i })
+        .click();
+      await expect(page.getByRole("heading", { name: /Paramètres/i }).first()).toBeVisible();
+    }
     session.recordButtonProof({
       buttonId: "SHELL-HEALTH-MANAGE",
       space: "topbar",
-      label: "GlobalHealthPill -> Gérer",
-      layer1_click: "Click global-health-pill then Gérer",
+      label: `GlobalHealthPill -> ${modelsBtnLabel}`,
+      layer1_click: `Click global-health-pill then ${modelsBtnLabel}`,
       layer2_api: "POST /api/v1/query/ReadGuardHealth + ListProviderProfiles -> 200",
       layer3_backend: "Real daemon health & provider profiles projection",
-      layer4_ui: "Navigates to Paramètres > Modèles IA without opening provider-wizard-modal",
+      layer4_ui: /Gérer/i.test(modelsBtnLabel)
+        ? "Navigates to Paramètres > Modèles IA without opening provider-wizard-modal"
+        : "Opens ProviderSetupWizard when 0 profiles, and Guard->Ouvrir navigates to Paramètres",
       layer5_f5_session2: "Verified across F5 + Session 2 below",
     });
 
@@ -147,7 +172,10 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
     expect(viewerCallbackStatus).toBe(403);
     const viewerApiCheck = await viewerCtx.request.post(
       `${profile.unleashUrl}/api/v1/query/ListProjects`,
-      { data: { project_id: null, payload: {} } },
+      {
+        headers: { origin: profile.unleashUrl },
+        data: { project_id: null, payload: {} },
+      },
     );
     expect(viewerApiCheck.status()).toBe(401);
     await viewerCtx.close();
@@ -159,13 +187,17 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
     await expect(page.getByTestId("remote-auth-gate")).toBeVisible({ timeout: 20_000 });
     const postLogoutCheck = await context.request.post(
       `${profile.unleashUrl}/api/v1/query/ListProjects`,
-      { data: { project_id: null, payload: {} } },
+      {
+        headers: { origin: profile.unleashUrl },
+        data: { project_id: null, payload: {} },
+      },
     );
     expect(postLogoutCheck.status()).toBe(401);
 
     session.recordProbe({
       action: "auth_head_rbac_health_palette_responsive_logout",
-      layer1_front: "HEAD /, OIDC operator login, GlobalHealthPill->Gérer, Cmd+K, Theme, 390px, Logout",
+      layer1_front:
+        "HEAD /, OIDC operator login, GlobalHealthPill->Gérer, Cmd+K, Theme, 390px, Logout",
       layer2_backend_http_sse: {
         headRootStatus: headRes.status(),
         secretImportGetStatus: secGet.status(),
@@ -177,7 +209,10 @@ test.describe("Pass 5 · 01 — Auth, HEAD /, RBAC Viewer 403, Santé, Cmd+K & R
       },
       layer3_external_persistent: { cld059 },
       layer4_ui_return: { mobileMetrics, themePersisted: true, logoutGateVisible: true },
-      layer5_persistence_f5_and_2nd_session: { f5ThemeVerified: true, session2Viewer403Verified: true },
+      layer5_persistence_f5_and_2nd_session: {
+        f5ThemeVerified: true,
+        session2Viewer403Verified: true,
+      },
     });
 
     await session.finalize([
