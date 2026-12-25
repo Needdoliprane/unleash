@@ -1335,3 +1335,117 @@ fn fiab_600_reports_catalog_tracks_next_cursor_loads_once_dedups_and_handles_ref
     press(&mut s, &tx, KeyCode::Home);
     assert_eq!(s.spaces.reports.selected, 0);
 }
+
+fn report_comparison_visible(linear: bool, second: bool, entries: Value, partial: bool) -> String {
+    use unleash_protocol::dto::CompareReportsResponse;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = linear;
+    send_update(
+        &mut s,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    if second {
+        press(&mut s, &tx, KeyCode::Down);
+    }
+    trigger_palette(&mut s, &tx, Op::CompareReports);
+    let BackendCommand::Query {
+        operation: Op::CompareReports,
+        payload,
+        ..
+    } = rx.try_recv().expect("comparaison demandée")
+    else {
+        panic!("lecture de comparaison attendue")
+    };
+    let q: CompareReportsQuery = serde_json::from_value(Value::Object(payload)).unwrap();
+    let (left, right) = if second {
+        (REP_B, REP_A)
+    } else {
+        (REP_A, REP_B)
+    };
+    assert_eq!(
+        (q.left_report_id.as_str(), q.right_report_id.as_str()),
+        (left, right)
+    );
+    let mut value = json!({"left_report_id":left,"right_report_id":right,"entries":entries,
+        "missing_sections":[],"truncated":partial});
+    if partial {
+        value["next_cursor"] = json!("offset:1");
+        value["missing_sections"] = json!(["report:recette (absent)"]);
+    }
+    let dto: CompareReportsResponse = serde_json::from_value(value).unwrap();
+    send_update(
+        &mut s,
+        Op::CompareReports,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let screen = render_screen(&mut s, 80, 24);
+    press(&mut s, &tx, KeyCode::Esc);
+    assert!(s.query_inspector.is_none());
+    assert_eq!(s.spaces.reports.selected, usize::from(second));
+    assert!(rx.try_recv().is_err());
+    screen
+}
+
+#[test]
+fn report_comparison_keeps_both_references_and_the_states_of_all_six_sections() {
+    for linear in [false, true] {
+        let screen = report_comparison_visible(
+            linear,
+            false,
+            json!([
+                {"key":"costs","summary":"costs (modified)"},
+                {"key":"deliverables","summary":"deliverables (added)"},
+                {"key":"discovery","summary":"discovery (removed)"},
+                {"key":"evidence","summary":"evidence (unavailable)"},
+                {"key":"outcome","summary":"outcome (unchanged)"},
+                {"key":"uncertainties","summary":"uncertainties (modified)"}
+            ]),
+            false,
+        );
+        for expected in [
+            REP_A,
+            REP_B,
+            "costs : modifiée",
+            "deliverables : ajoutée",
+            "discovery : retirée",
+            "evidence : indisponible",
+            "outcome : inchangée",
+            "uncertainties : modifiée",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "section de comparaison manquante {expected} en mode linéaire {linear}\n{screen}"
+            );
+        }
+        assert!(!screen.contains("Comparaison partielle"));
+        println!("Comparaison 80×24, linéaire={linear}\n{screen}");
+    }
+}
+
+#[test]
+fn report_comparison_maps_a_partial_page_to_the_selected_order() {
+    let screen = report_comparison_visible(
+        false,
+        true,
+        json!([{"key":"costs","summary":"costs (removed)"}]),
+        true,
+    );
+    assert!(
+        screen.contains(&format!("Rapport ouvert : {REP_B}")),
+        "{screen}"
+    );
+    assert!(screen.contains(&format!("Second rapport : {REP_A}")));
+    assert!(screen.contains("costs : retirée"));
+    assert!(screen.contains("Comparaison partielle"));
+    assert!(screen.contains("Sources indisponibles : 1"));
+    assert!(screen.contains("report:recette (absent)"));
+}
+
+#[test]
+fn report_comparison_distinguishes_an_empty_page_from_unchanged_sections() {
+    let screen = report_comparison_visible(false, false, json!([]), false);
+    assert!(screen.contains("Aucune section sur cette page"), "{screen}");
+    assert!(!screen.contains("inchangée"));
+}
