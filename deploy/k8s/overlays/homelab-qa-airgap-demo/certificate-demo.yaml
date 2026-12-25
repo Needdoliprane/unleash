@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: unleash-web-demo-tls
+  namespace: unleash-airgap
+  labels:
+    app.kubernetes.io/part-of: ovpt-unleash
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/environment: qa-airgap
+    ovtp.io/stack: airgap
+    ovtp.io/demo-public: "true"
+spec:
+  secretName: unleash-web-demo-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  commonName: unleash.airgap.demo.ovpt.ai
+  dnsNames:
+    - unleash.airgap.demo.ovpt.ai
+  usages:
+    - server auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: homelab-ca
+    kind: ClusterIssuer

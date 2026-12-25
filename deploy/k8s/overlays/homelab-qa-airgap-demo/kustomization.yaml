@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Overlay Kustomize additif QA Démo Publique — Stack 2 Airgap B2B (`unleash.airgap.demo.ovpt.ai`, Mandat 173).
+# Hérite intégralement de `../homelab-qa-airgap` : préserve 100 % le digest immuable `@sha256:`, PSS `restricted`,
+# la politique zéro egress Internet (`unleash-airgap-egress-netpol`, CA privée OVPT uniquement, `OVPT_STACK=airgap`,
+# `AIFM_ALLOW_EXTERNAL=false`, mTLS `ovtp-local-llm`), l'IngressRoute LAN `unleash-airgap.qa.k8s.home.arpa` sur
+# `entryPoints: [websecure]` uniquement, et laisse intacts `ovtp-identity-config` / `ovtp-identity-oidc-secret`.
+# Ajoute `Certificate/unleash-web-demo-tls` (`homelab-ca`, SAN exact) + `IngressRoute/unleash-web-demo`
+# sur `entryPoints: [websecure, demo-websecure]`, et bascule OIDC + CA vers `ovtp-demo-identity-config`
+# / `ovtp-demo-identity-oidc-secret` (`https://sso.demo.ovpt.ai/realms/unleash`, résolu via CoreDNS -> Traefik in-cluster).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash-airgap
+
+resources:
+  - ../homelab-qa-airgap
+  - certificate-demo.yaml
+  - traefik-routing-demo.yaml
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: unleash-web-config
+    behavior: replace
+    files:
+      - unleash-web.toml
+
+patches:
+  - path: patches-qa-airgap-demo.yaml
