@@ -899,6 +899,95 @@ fn fiab_596_reports_complete_without_verdict_displays_complete_verdict_inconnu()
     );
 }
 
+#[test]
+fn report_snapshot_replaces_catalog_completeness_for_the_same_report() {
+    let (tx, _) = mpsc::channel(8);
+    let mut state = base_state();
+    state.capabilities.linear_reader_mode = true;
+    send_update(
+        &mut state,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    let mut partial = snapshot_fixture(REP_A, 0);
+    partial["status"] = json!("partial");
+    partial["missing_sources"] = json!(["source:1 (purged)", "source:2 (unavailable)"]);
+    let dto: ReportSnapshotProjection = serde_json::from_value(partial.clone()).unwrap();
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let screen = render_screen(&mut state, 150, 40);
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.contains(REP_A) && line.contains("partial")),
+        "snapshot status missing: {screen}"
+    );
+    assert!(screen.contains("Sources manquantes : 2"), "{screen}");
+    press(&mut state, &tx, KeyCode::Char('j'));
+    send_update(&mut state, Op::GetReportSnapshot, partial);
+    let next = render_screen(&mut state, 150, 40);
+    assert!(!next.contains("Sources manquantes"), "{next}");
+    assert!(
+        next.lines()
+            .any(|line| line.contains(REP_B) && line.contains("complete"))
+    );
+    press(&mut state, &tx, KeyCode::Char('k'));
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        snapshot_fixture(REP_A, 1),
+    );
+    let again = render_screen(&mut state, 150, 40);
+    assert!(
+        again
+            .lines()
+            .any(|line| line.contains(REP_A) && line.contains("complete"))
+    );
+    assert!(!again.contains("Sources manquantes"));
+}
+
+#[test]
+fn report_catalog_change_invalidates_the_previously_loaded_rows() {
+    let mut state = base_state();
+    state.capabilities.linear_reader_mode = true;
+    let mut catalog = reports_fixture(&[REP_A], None);
+    send_update(&mut state, Op::ListReports, catalog.clone());
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        snapshot_fixture(REP_A, 1),
+    );
+    let before = render_screen(&mut state, 150, 40);
+    assert!(before.contains("Facture-01"));
+    send_update(&mut state, Op::ListReports, catalog.clone());
+    assert!(render_screen(&mut state, 150, 40).contains("Facture-01"));
+    catalog["items"][0]["status"] = json!("partial");
+    let dto: ListReportsResponse = serde_json::from_value(catalog).unwrap();
+    send_update(
+        &mut state,
+        Op::ListReports,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let partial = render_screen(&mut state, 150, 40);
+    assert!(partial.contains("partial · ok"), "{partial}");
+    assert!(!partial.contains("Facture-01"), "stale snapshot: {partial}");
+    let mut detail = snapshot_fixture(REP_A, 1);
+    detail["status"] = json!("partial");
+    detail["missing_sources"] = json!(["source:1 (purged)"]);
+    let dto: ReportSnapshotProjection = serde_json::from_value(detail).unwrap();
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let loaded = render_screen(&mut state, 150, 40);
+    assert!(loaded.contains("Facture-01"));
+    assert!(loaded.contains("Sources manquantes : 1"), "{loaded}");
+}
+
 /// `FIAB-597` (plan-13): `Activity` réinitialise `cost_summary` et `last_observation` lorsqu'une
 /// nouvelle réponse `SearchEvents` remplace les résultats précédents (avec ou sans coût, ou vide).
 #[test]

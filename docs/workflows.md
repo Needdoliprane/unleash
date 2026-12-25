@@ -114,3 +114,7 @@ En replay, un rapprochement CSV dans `after_batch` vérifie les sources épingl�
 Quand une opération tardive déclenche l’expiration, le pilote diffuse l’événement déjà enregistré aux abonnés. Ils peuvent observer le blocage ou la fin du run sans attendre une nouvelle écriture.
 
 Si le manifeste épinglé est indisponible ou endommagé, le pilote journalise le défaut de lecture et diffère la reprise. Après restauration du manifeste, un nouveau réveil peut poursuivre le même run sous les contrôles de délai, de bail et de réconciliation habituels.
+
+## Lire un rapport dans le terminal
+
+Dans **Reports**, ouvrez le rapport sélectionné avec `GetReportSnapshot`. Son statut reflète cette lecture, même si le catalogue l’indiquait complet. Le panneau des preuves indique le nombre de sources manquantes. Si une actualisation change le statut, rouvrez le rapport pour charger ses lignes à jour.
