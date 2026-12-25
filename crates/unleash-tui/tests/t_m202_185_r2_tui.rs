@@ -802,6 +802,77 @@ fn fiab_594_csv_editor_rejects_duplicate_headers_on_load_and_submission() {
     );
 }
 
+#[test]
+fn report_linear_follows_the_selected_row_and_keeps_its_report() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = true;
+    send_update(
+        &mut s,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    send_update(&mut s, Op::GetReportSnapshot, snapshot_fixture(REP_A, 45));
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::End);
+    assert_eq!(s.spaces.reports.selected_row, 44);
+    assert_eq!(s.spaces.reports.selected, 0);
+    for (width, height) in [(80, 24), (120, 40)] {
+        let view = render_screen(&mut s, width, height);
+        assert!(
+            view.contains("> #45 Facture-45 -> [ObservedFailure]"),
+            "sélection en dehors de la lecture linéaire\n{view}"
+        );
+        assert!(view.contains(REP_A));
+        assert!(!view.contains("> #1 Facture-01"));
+        println!("Fin de lecture {width}×{height}\n{view}");
+    }
+    press(&mut s, &tx, KeyCode::Home);
+    assert!(render_screen(&mut s, 80, 24).contains("> #1 Facture-01"));
+    press(&mut s, &tx, KeyCode::PageDown);
+    let selected = s.spaces.reports.selected_row + 1;
+    assert!(render_screen(&mut s, 80, 24).contains(&format!("> #{selected} ")));
+}
+
+#[test]
+fn report_linear_keeps_catalog_selection_and_cost_visible_after_a_long_list() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = true;
+    let reports: Vec<_> = (1..=35)
+        .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+        .collect();
+    let mut page = reports_fixture(
+        &reports.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    );
+    page["items"][34]["cost_summary"] = json!("219 µUSD settled");
+    send_update(&mut s, Op::ListReports, page);
+    press(&mut s, &tx, KeyCode::End);
+    let view = render_screen(&mut s, 80, 24);
+    assert_eq!(s.spaces.reports.selected, 34);
+    assert!(
+        view.contains(&format!("> {}", reports[34])),
+        "dernière sélection absente\n{view}"
+    );
+    send_update(
+        &mut s,
+        Op::GetReportSnapshot,
+        snapshot_fixture(&reports[34], 45),
+    );
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::Tab);
+    let detail = render_screen(&mut s, 80, 24);
+    assert!(
+        detail.contains("219 µUSD settled"),
+        "coût de la sélection absent\n{detail}"
+    );
+    assert!(detail.contains(&reports[34]));
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::Home);
+    assert!(render_screen(&mut s, 80, 24).contains(&format!("> {}", reports[0])));
+}
+
 /// `FIAB-595` (plan-11): le panneau `RowsAndAssertions` de `Reports` possède sa propre navigation
 /// et fenêtre permettant d'atteindre les lignes au-delà de la 20e (`Up`/`Down`/`j`/`k`/`Page`/`End`).
 #[test]

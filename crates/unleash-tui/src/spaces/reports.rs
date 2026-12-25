@@ -902,7 +902,21 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         )),
         Line::from(count_line),
     ];
-    for (idx, r) in rep.reports.iter().enumerate() {
+    // Put the focused pane and its selected item before rows outside the viewport.
+    if rep.pane == ReportsPane::RowsAndAssertions {
+        if let Some(report) = rep.reports.get(rep.selected) {
+            lines.push(Line::from(format!("Rapport : {}", report.report_id)));
+        }
+        lines.extend(
+            assertion_lines(rep, None, ascii)
+                .into_iter()
+                .skip(rep.selected_row),
+        );
+    }
+    if rep.pane == ReportsPane::EvidenceAndRepair {
+        lines.extend(evidence_lines(rep, ascii));
+    }
+    for (idx, r) in rep.reports.iter().enumerate().skip(rep.selected) {
         let mark = if idx == rep.selected { "> " } else { "  " };
         lines.push(Line::from(format!(
             "{mark}{} [{}] {}",
@@ -911,7 +925,11 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             r.title
         )));
     }
-    lines.extend(assertion_lines(rep, None, ascii));
-    lines.extend(evidence_lines(rep, ascii));
+    if rep.pane != ReportsPane::RowsAndAssertions {
+        lines.extend(assertion_lines(rep, None, ascii));
+    }
+    if rep.pane != ReportsPane::EvidenceAndRepair {
+        lines.extend(evidence_lines(rep, ascii));
+    }
     lines
 }
