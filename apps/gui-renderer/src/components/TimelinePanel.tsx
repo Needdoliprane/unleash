@@ -530,12 +530,14 @@ function ConnectedTimelinePanel({
       return { items: [], nextCursor: null as string | null, isLoading: false, hasError: false };
     }
     const needle = committedFilter.trim().toLowerCase();
+    // Match the fields searched by SearchEvents. JSON number spelling and integer
+    // property order may differ after decoding in JavaScript.
     const matchesNeedle = (item: TimelineEventItem): boolean =>
       !needle ||
-      item.summary.toLowerCase().includes(needle) ||
-      item.envelope.event_type.toLowerCase().includes(needle) ||
-      item.envelope.aggregate_id.toLowerCase().includes(needle) ||
-      JSON.stringify(item.envelope.payload).toLowerCase().includes(needle);
+      [item.envelope.event_type, item.envelope.actor_ref, JSON.stringify(item.envelope.payload)]
+        .join(" ")
+        .toLowerCase()
+        .includes(needle);
 
     // Both reads are newest first. A late reply can already cover the live arrivals.
     const mergeFirstPage = (page: TimelineEventItem[]): TimelineEventItem[] => {
@@ -715,7 +717,7 @@ function ConnectedTimelinePanel({
             <Label className="filter-label">Filtrer</Label>
             <Input
               className="control-input"
-              placeholder="Type, agrégat, texte..."
+              placeholder="Type, acteur, contenu..."
               data-testid="timeline-filter-input"
               onCompositionStart={() => {
                 setIsComposing(true);
