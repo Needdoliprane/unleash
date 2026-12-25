@@ -869,6 +869,164 @@ fn fiab_768_workflow_run_detail_fits_wide_headers_so_last_duration_visible_at_80
     }
 }
 
+#[test]
+fn workflow_run_keeps_step_coordinates_visible_at_standard_widths() {
+    use unleash_protocol::workflow_step::WorkflowStepProjection;
+
+    let step: WorkflowStepProjection = serde_json::from_value(json!({
+        "step_id": ID_C, "definition_node_id": "consolidation-des-montants",
+        "iteration_id": ID_X, "iteration_vector": [4, 17], "step_attempt": 3,
+        "state": "failed", "revision": 29, "duration_ms": 0, "failure_code": "SOURCE_UNAVAILABLE"
+    }))
+    .unwrap();
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(
+        Op::GetRun,
+        json!({
+            "run_id": ID_A, "mission_id": ID_B, "state": "failed",
+            "steps_coverage": {"status":"complete"}, "steps": [step]
+        }),
+    );
+    for (width, height) in [(160, 40), (120, 40), (80, 24)] {
+        for key in [KeyCode::Home, KeyCode::End] {
+            ui.key(key);
+            let screen = ui.screen(width, height);
+            for item in [
+                ID_C,
+                "consolidation-des-montants",
+                "tentative 3",
+                "rév 29",
+                "[4,17]",
+                "Durée observée 0 ms",
+                "SOURCE_UNAVAILABLE",
+            ] {
+                assert!(
+                    screen.contains(item),
+                    "missing {item} at {width}x{height}: {screen}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_run_keeps_the_outcome_of_a_replay_action_readable() {
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(Op::GetRun, json!({
+        "run_id": ID_A, "mission_id": ID_B, "state": "blocked",
+        "replay_actions": [{
+            "action_id": ID_C, "step_id":ID_X, "replay_worker_id": ID_D,
+            "definition_node_id":"consolidation-des-montants",
+            "action_type":"demo.data.observe", "state":"outcome_unknown", "fence": 3, "revision": 7
+        }]
+    }));
+    for width in [120, 80] {
+        ui.key(KeyCode::End);
+        let screen = ui.screen(width, 24);
+        assert!(screen.contains(ID_C) && screen.contains("consolidation-des-montants"));
+        assert!(
+            screen.contains("outcome_unknown"),
+            "missing action outcome: {screen}"
+        );
+        assert!(!screen.contains("Durée observée"));
+    }
+}
+
+fn workflow_cells(view: &str) -> String {
+    view.lines()
+        .filter_map(|line| {
+            line.strip_prefix('│')
+                .and_then(|row| row.strip_suffix('│'))
+                .map(str::trim)
+        })
+        .collect()
+}
+
+#[test]
+fn workflow_run_pairs_long_nodes_with_their_own_action_and_output() {
+    for size in [60_usize, 80, 128] {
+        let prefix = "n".repeat(size - 1);
+        let pending = format!("{prefix}p");
+        let done = format!("{prefix}d");
+        let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+        ui.send(
+            Op::GetRun,
+            json!({
+                "run_id":ID_A,"mission_id":ID_B,"state":"blocked",
+                "replay_actions":[
+                  {"action_id":ID_C,"step_id":ID_X,"replay_worker_id":ID_D,
+                   "definition_node_id":pending,"action_type":"demo.data.observe",
+                   "state":"outcome_unknown","revision":2,"fence":1,"outputs":{"mutation_count":0}},
+                  {"action_id":ID_D,"step_id":ID_B,"replay_worker_id":ID_X,
+                   "definition_node_id":done,"action_type":"demo.data.observe",
+                   "state":"observed_success","revision":2,"fence":1,"outputs":{"mutation_count":0}}
+                ]
+            }),
+        );
+        for width in [80, 120, 160] {
+            let view = ui.screen(width, 24);
+            let text = workflow_cells(&view);
+            let before = text.split_once(ID_C).expect("première action visible").1;
+            let (unknown, success) = before.split_once(ID_D).expect("seconde action visible");
+            assert!(
+                unknown.contains("outcome_unknown"),
+                "état incertain perdu, nœud de {size} à {width} colonnes\n{view}"
+            );
+            assert!(unknown.contains(&pending) && !unknown.contains(&done));
+            assert!(!unknown.contains("Mutations observées"));
+            assert!(success.contains(&done) && !success.contains(&pending));
+            assert!(success.contains("observed_success"));
+            assert_eq!(success.matches("Mutations observées : 0").count(), 1);
+            assert_eq!(text.matches("Mutations observées").count(), 1);
+            if size == 128 && width == 80 {
+                println!("Actions, 80×24\n{view}");
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_run_keeps_long_step_coordinates_and_result_in_the_same_block() {
+    use unleash_protocol::workflow_step::WorkflowStepProjection;
+    for size in [60_usize, 80, 128] {
+        let name = format!("{}z", "n".repeat(size - 1));
+        let step: WorkflowStepProjection = serde_json::from_value(json!({
+            "step_id":ID_C,"definition_node_id":name,"step_attempt":12,
+            "iteration_id":ID_D,"iteration_vector":[4,17,999999],"revision":913,
+            "state":"failed","duration_ms":0,"failure_code":"SOURCE_UNAVAILABLE"
+        }))
+        .unwrap();
+        let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+        ui.send(
+            Op::GetRun,
+            json!({"run_id":ID_A,"mission_id":ID_B,"state":"failed",
+           "steps_coverage":{"status":"complete"},"steps":[step]}),
+        );
+        for width in [80, 120] {
+            let view = ui.screen(width, 24);
+            let text = workflow_cells(&view);
+            for expected in [
+                ID_C,
+                name.as_str(),
+                "failed",
+                "tentative 12",
+                "rév 913",
+                "[4,17,999999]",
+                "Durée observée 0 ms",
+                "SOURCE_UNAVAILABLE",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "lecture incomplète {expected} à {width} colonnes\n{view}"
+                );
+            }
+            if size == 128 && width == 80 {
+                println!("Étape, 80×24\n{view}");
+            }
+        }
+    }
+}
+
 /// `FIAB-769` (plan 12): une lecture complète `GetGuidedSetupDraft` omettant `budget_micros`
 /// réinitialise le plafond local à `None` au lieu de conserver l'ancien plafond, sans écraser
 /// des modifications locales non sauvegardées (`dirty`).

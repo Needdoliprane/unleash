@@ -843,6 +843,25 @@ fn error_line(label: &str, reason: &str, width: usize, ascii_only: bool) -> Line
     ))
 }
 
+// Keep the cached row count stable when the terminal is resized. Reserve four
+// cells for the frame at the supported minimum width of 80 columns.
+const RUN_DETAIL_CELLS: usize = 76;
+
+fn push_run_field(lines: &mut Vec<String>, text: &str) {
+    let text = sanitize_single_line(text);
+    let (mut start, mut width) = (0, 0);
+    for (offset, cluster) in text.grapheme_indices(true) {
+        let cells = cluster.width();
+        if width + cells > RUN_DETAIL_CELLS {
+            lines.push(text[start..offset].to_owned());
+            start = offset;
+            width = 0;
+        }
+        width += cells;
+    }
+    lines.push(text[start..].to_owned());
+}
+
 fn run_step_lines(result: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(steps) = result.get("steps").and_then(Value::as_array) {
@@ -858,17 +877,29 @@ fn run_step_lines(result: &Value) -> Vec<String> {
         for step in steps {
             let text = |key| step.get(key).and_then(Value::as_str).unwrap_or("?");
             lines.push(sanitize_single_line(&format!(
-                "{} · nœud {} · {} · tentative {} · rév {} · itérations {}",
+                "Étape {} · {}",
                 text("step_id"),
-                text("definition_node_id"),
                 text("state"),
+            )));
+            push_run_field(
+                &mut lines,
+                &format!("  nœud {}", text("definition_node_id")),
+            );
+            lines.push(format!(
+                "  tentative {} · rév {}",
                 step.get("step_attempt")
                     .map_or_else(|| "?".into(), Value::to_string),
                 step.get("revision")
                     .map_or_else(|| "?".into(), Value::to_string),
-                step.get("iteration_vector")
-                    .map_or_else(|| "[]".into(), Value::to_string)
-            )));
+            ));
+            push_run_field(
+                &mut lines,
+                &format!(
+                    "  itérations {}",
+                    step.get("iteration_vector")
+                        .map_or_else(|| "[]".into(), Value::to_string)
+                ),
+            );
             if let Some(duration) = step.get("duration_ms").and_then(Value::as_u64) {
                 lines.push(format!("  Durée observée {duration} ms"));
             }
@@ -891,12 +922,19 @@ fn run_step_lines(result: &Value) -> Vec<String> {
                     .and_then(Value::as_str)
                     .unwrap_or("état non fourni");
                 lines.push(sanitize_single_line(&format!(
-                    "Action {} · nœud {node} · {state}",
+                    "Action {}",
                     action
                         .get("action_id")
                         .and_then(Value::as_str)
                         .unwrap_or("?")
                 )));
+                let caption = sanitize_single_line(&format!("  nœud {node} · {state}"));
+                if caption.width() <= RUN_DETAIL_CELLS {
+                    lines.push(caption);
+                } else {
+                    push_run_field(&mut lines, &format!("  nœud {node}"));
+                    lines.push(sanitize_single_line(&format!("  état {state}")));
+                }
                 if let Some(duration) = action.get("duration_ms").and_then(Value::as_u64) {
                     lines.push(format!("  Durée observée {duration} ms"));
                 }
