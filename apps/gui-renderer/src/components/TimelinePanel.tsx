@@ -372,6 +372,8 @@ function ConnectedTimelinePanel({
   }));
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const [inspectedItem, setInspectedItem] = useState<TimelineEventItem | null>(null);
+  const [readRevision, setReadRevision] = useState(0);
   const effectiveAttempt = attempt + refreshSignal;
   const shouldRead = Boolean(transport && enabled && connectionStatus === "connected");
   const streamKey = `${projectId ?? "all"}:${String(effectiveAttempt)}`;
@@ -414,14 +416,14 @@ function ConnectedTimelinePanel({
     "GetActivitySnapshot",
     activityReq,
     decodeActivitySnapshot,
-    effectiveAttempt,
+    effectiveAttempt + readRevision,
   );
   const searchRead = useIpcRead(
     dummyTransport,
     "SearchEvents",
     searchReq,
     decodeSearchEventsPage,
-    effectiveAttempt,
+    effectiveAttempt + readRevision,
   );
 
   useEffect(() => {
@@ -430,6 +432,7 @@ function ConnectedTimelinePanel({
     }
     let cancelled = false;
     let subscription: StreamSubscription | null = null;
+    let lastCursor: EventCursor | null = null;
     void transport
       .subscribeEvents(
         { project_id: projectId, aggregate_id: null, batch_limit: Math.min(200, pageSize) },
@@ -438,20 +441,27 @@ function ConnectedTimelinePanel({
             return;
           }
           if (notification.kind === "snapshot_loaded") {
+            const resumes =
+              !notification.resync_reason &&
+              lastCursor?.stream_id === notification.watermark.stream_id &&
+              lastCursor.sequence <= notification.watermark.sequence;
+            if (!resumes && (lastCursor !== null || notification.resync_reason)) {
+              // Refresh the page independently, without opening another subscription.
+              setActiveCursor(null);
+              setCursorHistory([]);
+              setInspectedItem(null);
+              setReadRevision((revision) => revision + 1);
+            }
+            lastCursor = notification.watermark;
             setLiveState((prev) => ({
               key: streamKey,
-              events:
-                prev.key === streamKey &&
-                !notification.resync_reason &&
-                prev.watermark?.stream_id === notification.watermark.stream_id &&
-                prev.watermark.sequence <= notification.watermark.sequence
-                  ? prev.events
-                  : [],
+              events: prev.key === streamKey && resumes ? prev.events : [],
               watermark: notification.watermark,
               streamStatus: "live",
               disconnectReason: notification.resync_reason,
             }));
           } else if (notification.kind === "events") {
+            lastCursor = notification.cursor;
             const incoming = notification.events.flatMap((ev) => {
               const item = eventEnvelopeToTimelineItem(ev);
               return item ? [item] : [];
@@ -488,6 +498,7 @@ function ConnectedTimelinePanel({
           return;
         }
         subscription = sub;
+        lastCursor ??= sub.cursor;
         setLiveState((prev) => ({
           key: streamKey,
           events: prev.key === streamKey ? prev.events : [],
@@ -612,8 +623,6 @@ function ConnectedTimelinePanel({
       };
     },
   });
-
-  const [inspectedItem, setInspectedItem] = useState<TimelineEventItem | null>(null);
 
   const handleRetry = useCallback(() => {
     setAttempt((n) => n + 1);
