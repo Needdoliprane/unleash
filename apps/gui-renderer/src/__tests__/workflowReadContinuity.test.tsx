@@ -3,6 +3,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { WorkflowRunViewer } from "../components/WorkflowRunPanel";
+import type { WorkflowStepProjection } from "../generated/WorkflowStepProjection";
 import type { QueryResponse, TransportAdapter } from "../ipc/types";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
@@ -131,3 +132,52 @@ it.each(["running", "failed", "cancelled", "succeeded"])(
     );
   },
 );
+
+it.each([
+  ["awaiting_decision", undefined, "awaiting_decision", "Décision requise"],
+  ["blocked", undefined, "blocked", "Bloqué"],
+  ["waiting_evidence", undefined, "waiting_evidence", "Preuve attendue"],
+  ["running", undefined, "running", "En cours"],
+  ["running", true, "awaiting_approval", "Approbation requise"],
+  ["blocked", true, "awaiting_approval", "Approbation requise"],
+] as const)(
+  "le bandeau conserve le motif de %s avec approval_required=%s",
+  async (state, approval, expected, label) => {
+    const step: WorkflowStepProjection = {
+      step_id: stepId,
+      definition_node_id: "traitement",
+      iteration_vector: [],
+      step_attempt: 1,
+      revision: 1,
+      state,
+      ...(approval ? { approval_required: approval } : {}),
+    };
+    await observe(() => Promise.resolve(response("running", { steps: [step] })));
+    const detail = screen.getByTestId("workflow-active-step-callout");
+    expect(detail).toHaveTextContent(label);
+    expect(detail).toHaveAttribute("data-step-state", expected);
+    expect(screen.getByTestId("workflow-live-steps-strip").firstElementChild).toHaveAttribute(
+      "data-step-state",
+      expected,
+    );
+    if (!approval) expect(detail).not.toHaveTextContent("Approbation");
+  },
+);
+
+it("conserve l’issue inconnue d’une action sans projection d’étape", async () => {
+  await observe(() =>
+    Promise.resolve(
+      response("blocked", {
+        steps: [],
+        replay_actions: [
+          { action_id: stepId, definition_node_id: "traitement", state: "outcome_unknown" },
+        ],
+      }),
+    ),
+  );
+  expect(screen.getByTestId("workflow-active-step-callout")).toHaveTextContent("Issue inconnue");
+  expect(screen.getByTestId("workflow-live-steps-strip").firstElementChild).toHaveAttribute(
+    "data-step-state",
+    "outcome_unknown",
+  );
+});

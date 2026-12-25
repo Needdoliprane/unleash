@@ -35,6 +35,7 @@ import { GitBranch } from "lucide-react";
 import { SmartField } from "./SmartField";
 import {
   WorkflowRunFlowChart,
+  isLiveStepWaiting,
   type LiveWorkflowStepProgress,
   type LiveWorkflowStepState,
 } from "./charts/WorkflowRunFlowChart";
@@ -99,20 +100,25 @@ function normalizeLiveStepState(raw: string, approvalRequired = false): LiveWork
   if (
     value === "approval_required" ||
     value === "awaiting_approval" ||
-    value === "approval_pending" ||
-    value === "awaiting_decision" ||
-    value === "paused" ||
-    value === "blocked"
+    value === "approval_pending"
   ) {
     return "awaiting_approval";
+  }
+  if (
+    value === "awaiting_decision" ||
+    value === "waiting_evidence" ||
+    value === "blocked" ||
+    value === "paused" ||
+    value === "outcome_unknown"
+  ) {
+    return value;
   }
   if (
     value === "running" ||
     value === "dispatching" ||
     value === "dispatched" ||
     value === "in_flight" ||
-    value === "awaiting_observation" ||
-    value === "waiting_evidence"
+    value === "awaiting_observation"
   ) {
     return "running";
   }
@@ -150,7 +156,7 @@ function extractLiveSteps(
       rec.approval_required === true,
     );
     const prev = byId.get(nodeId);
-    if (!prev || prev.state === "pending" || state === "running" || state === "awaiting_approval") {
+    if (!prev || prev.state === "pending" || state === "running" || isLiveStepWaiting(state)) {
       byId.set(nodeId, {
         id: nodeId,
         label: isValidUuid(nodeId) ? "Étape d’exécution" : workflowLabel(nodeId),
