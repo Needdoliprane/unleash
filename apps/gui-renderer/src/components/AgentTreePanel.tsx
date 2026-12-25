@@ -43,6 +43,14 @@ export function AgentTreePanel({
     let activeCount = 0;
     let blockedCount = 0;
     let dormantCount = 0;
+    const stateLabels = new Map<string, string>();
+    const displayedState = (code: string) => {
+      const known = stateLabels.get(code);
+      if (known !== undefined) return known;
+      const label = formatEnumLabel(code);
+      stateLabels.set(code, label);
+      return label;
+    };
     const searchIndex = agents.map((agent) => {
       const state = agent.logicalState;
       if (state === "active") activeCount++;
@@ -50,7 +58,16 @@ export function AgentTreePanel({
       else if (state === "dormant") dormantCount++;
       return {
         agent,
-        haystack: [agent.name, displayNames.get(agent.id) ?? "", agent.role, state, agent.model]
+        haystack: [
+          agent.name,
+          displayNames.get(agent.id) ?? "",
+          agent.role,
+          state,
+          displayedState(state),
+          agent.invocationState,
+          displayedState(agent.invocationState),
+          agent.model,
+        ]
           .join("\0")
           .toLowerCase(),
       };
