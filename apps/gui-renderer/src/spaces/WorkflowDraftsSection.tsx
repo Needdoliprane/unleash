@@ -822,8 +822,13 @@ export function WorkflowDraftsSection({
     let nextSource = draftSource;
     if (definition) {
       const baseName = readString(definition, "name", "Workflow");
-      const copyName = `${baseName} (copie)`;
-      const slug = sanitizeFilenameSegment(copyName, "copie").replace(/-/g, ".");
+      const suffix = " (copie)";
+      const copyName =
+        Array.from(baseName)
+          .slice(0, 256 - suffix.length)
+          .join("") + suffix;
+      const stem = sanitizeFilenameSegment(baseName, "").replace(/-+$/u, "").replace(/-/g, ".");
+      const slug = stem ? `${stem}.copie` : "copie";
       nextSource = JSON.stringify(
         {
           ...definition,
