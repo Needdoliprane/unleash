@@ -34,7 +34,7 @@
       },
       {
         "name": "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256",
-        "value": "d8417500dbd7a49e21902678b45c520f39f30fe154f176bb3f9b9921144c73ec"
+        "value": "1e33b88c12767214cf17e90460be37600c43d3a7ff9dfa8c3e04fb2db5458eef"
       },
       {
         "name": "unleash:components:cargo:workspace",
@@ -46,7 +46,7 @@
       },
       {
         "name": "unleash:components:npm:external",
-        "value": "515"
+        "value": "525"
       },
       {
         "name": "unleash:sbom:generation_mode",
@@ -19180,6 +19180,30 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/%40bcoe/v8-coverage@1.0.2",
+      "name": "@bcoe/v8-coverage",
+      "version": "1.0.2",
+      "scope": "required",
+      "purl": "pkg:npm/%40bcoe/v8-coverage@1.0.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "eb300193f10203f418482435346895c306d07ab50267e4d06e9eb843702099f36fbab1c7d23f13b576b5a9b4a15c0eaaaa4a408f85795bca4fea62ded6670ca8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/%40codemirror/language@6.13.1",
       "name": "@codemirror/language",
       "version": "6.13.1",
@@ -22780,6 +22804,30 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/%40vitest/coverage-v8@4.1.12",
+      "name": "@vitest/coverage-v8",
+      "version": "4.1.12",
+      "scope": "required",
+      "purl": "pkg:npm/%40vitest/coverage-v8@4.1.12",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e92eff8959272a094b031305c5018da69048d22a894b636033a141c5abe2b63eca683abfbf2c0e5867fa746bbb1762f5432d06e92dee4e9eda1ac847af32bc24"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/%40vitest/expect@4.1.12",
       "name": "@vitest/expect",
       "version": "4.1.12",
@@ -23389,6 +23437,30 @@
         {
           "alg": "SHA-512",
           "content": "387ff6139160db487668fadb7be40bf09650164a34619685fa3e269d0ec11a17dabceecea522daf1ad32f6c070a261dd49b9214d2f1340d6b205f9d6e43c1bbd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/ast-v8-to-istanbul@1.1.1",
+      "name": "ast-v8-to-istanbul",
+      "version": "1.1.1",
+      "scope": "required",
+      "purl": "pkg:npm/ast-v8-to-istanbul@1.1.1",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "426cce6bcc699d58e4d9ba2d30c8d14f1ccbec4a6c22f67bb158a8a5634d2510eb043e4cf9aca33e7ef392ac25639605ed6ae7d6704764885987601a7843de5e"
         }
       ],
       "properties": [
@@ -26236,6 +26308,30 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/html-escaper@2.0.2",
+      "name": "html-escaper",
+      "version": "2.0.2",
+      "scope": "required",
+      "purl": "pkg:npm/html-escaper@2.0.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1f688cb5dd08e0cb7979889aa517480e3a7e5f37a55d0d2d144e094bb605c057af5d73263a9f66c8dad4bc28340fac2cf22aa444f05f28781bc228354a694b7e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/http-proxy-agent@7.0.2",
       "name": "http-proxy-agent",
       "version": "7.0.2",
@@ -27124,6 +27220,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/istanbul-lib-coverage@3.2.2",
+      "name": "istanbul-lib-coverage",
+      "version": "3.2.2",
+      "scope": "required",
+      "purl": "pkg:npm/istanbul-lib-coverage@3.2.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3bc769b05fabd1657ff0c35129f9e6aed09686e2a3c6bab6c3e8e9cc12f95192938b62de5569d63a6591c4595eb0938d99cfb02c01af29064439a9e4a342c54e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/istanbul-lib-report@3.0.1",
+      "name": "istanbul-lib-report",
+      "version": "3.0.1",
+      "scope": "required",
+      "purl": "pkg:npm/istanbul-lib-report@3.0.1",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1827c4d66b6c1c63842c253c7bf67b616ce99b26ebc7ff9d4937cbaef63ca9199a63acd74ca5a7e964088da005c34ebd89c9ba19530d920bb437323888f65437"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/istanbul-reports@3.2.0",
+      "name": "istanbul-reports",
+      "version": "3.2.0",
+      "scope": "required",
+      "purl": "pkg:npm/istanbul-reports@3.2.0",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1c6616592fde86a4d5df1375d22db7b643e4a47e3a30b08830534269a28d6af0174c5d5192ac5ac043ed9e39c667a5ca4889c12a488e03904a4be699898dc0bc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/jiti@2.7.0",
       "name": "jiti",
       "version": "2.7.0",
@@ -27133,6 +27301,30 @@
         {
           "alg": "SHA-512",
           "content": "002ffb2687c9bd91abae779635a12725e38b531f89946b7bb4d6b4c198913d3e0c635c267ca8eddbee8eda9daecf6fac92597c39966624c36a7a47bb90a6cd81"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/js-tokens@10.0.3",
+      "name": "js-tokens",
+      "version": "10.0.3",
+      "scope": "required",
+      "purl": "pkg:npm/js-tokens@10.0.3",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "867c42e09a85185bf55712bf4796fb8fed08aebc1095a1a4324fd00dee85b77279f3fe443ebb0832ebe3c28c46c2d7a61bdf08287d17b601359c13b17c89a080"
         }
       ],
       "properties": [
@@ -27925,6 +28117,54 @@
         {
           "alg": "SHA-512",
           "content": "a0b2c2dbe62f4147c06bebf1a2e7c4ff273589c6fceccf625c846a02847fd84844ffc71bdd217ff868b4736072d41fb9573d9edaf42d52f1e2bb5fbadd99e1fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/magicast@0.5.5",
+      "name": "magicast",
+      "version": "0.5.5",
+      "scope": "required",
+      "purl": "pkg:npm/magicast@0.5.5",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "52271d5cdf3343724797156afb6f1a7cc5cfaf5cfb58d63afbb1099f34dd41691302530b1797cd0822b1247050c0668d191d75e7cd44890990cf1ef7f8cbeccc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/make-dir@4.0.0",
+      "name": "make-dir",
+      "version": "4.0.0",
+      "scope": "required",
+      "purl": "pkg:npm/make-dir@4.0.0",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8577544d960854eb75131fff8c0422fb04d9669529c018ffd10b0ecea7a06f7ac630c78989212ee712c79d87c1ad1578447dbe38248e3bde48b3fef1d562786f"
         }
       ],
       "properties": [

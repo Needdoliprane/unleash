@@ -86,5 +86,27 @@ export default defineConfig({
     exclude: ["**/node_modules/**", "**/dist/**", "e2e/**"],
     css: { include: [/\/src\/spaces\/chat\/chat\.css\?raw$/] },
     testTimeout: 20_000,
+    coverage: {
+      provider: "v8",
+      reportsDirectory: "coverage",
+      reporter: ["text-summary", "json-summary", "lcov"],
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: [
+        "src/generated/**",
+        "src/generated-gui/**",
+        "src/__tests__/**",
+        "src/test/**",
+        "src/data/m0Fixtures.ts",
+        "src/main.tsx",
+        "src/vite-env.d.ts",
+        "**/*.d.ts",
+        "**/*.test.{ts,tsx}",
+        "**/*.spec.{ts,tsx}",
+      ],
+      thresholds: {
+        branches: 81.5,
+        lines: 86.0,
+      },
+    },
   },
 });
