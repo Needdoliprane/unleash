@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useState } from "react";
-import type { GuiQueryInput, OperationName, TransportAdapter } from "./types";
+import type { GuiQueryInput, OperationName, QueryResponse, TransportAdapter } from "./types";
 
 export type ReadingPhase = "loading" | "loaded_empty" | "loaded_data" | "error" | "stale";
 
@@ -33,6 +33,11 @@ export function useIpcRead<T>(
   request: GuiQueryInput | null,
   read: (value: unknown) => T,
   attempt = 0,
+  load?: (
+    transport: TransportAdapter,
+    request: GuiQueryInput,
+    current: () => boolean,
+  ) => Promise<QueryResponse>,
 ): Reading<T> {
   const [settled, setSettled] = useState<{
     request: GuiQueryInput;
@@ -79,7 +84,10 @@ export function useIpcRead<T>(
         };
       });
     }
-    void transport.executeQuery(operation, request).then(
+    const response = load
+      ? load(transport, request, () => current)
+      : transport.executeQuery(operation, request);
+    void response.then(
       ({ result }) => {
         try {
           finish({ state: "ready", data: read(result) });
@@ -110,7 +118,7 @@ export function useIpcRead<T>(
     return () => {
       current = false;
     };
-  }, [attempt, operation, read, request, transport]);
+  }, [attempt, operation, read, request, transport, load]);
 
   const currentProjectId = request?.project_id ?? null;
   const previousData =

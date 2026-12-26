@@ -140,6 +140,37 @@ function decodeWorkflows(value: unknown): WorkflowCatalogRow[] {
   }));
 }
 
+async function workflowPages(
+  transport: TransportAdapter,
+  request: GuiQueryInput,
+  current: () => boolean,
+) {
+  const reply = await transport.executeQuery("ListWorkflows", request);
+  const first = asOptionalRecord(reply.result);
+  let cursor = readOptionalString(first ?? {}, "next_cursor");
+  if (!cursor || !current()) return reply;
+  const items = decodeRecordList(reply.result, ["workflows", "items"]);
+  const ids = new Set(items.map((item) => item.workflow_version_id));
+  const seen = new Set<string>();
+  while (cursor) {
+    if (seen.has(cursor)) throw new Error("Page de workflows répétée.");
+    seen.add(cursor);
+    const page = await transport.executeQuery("ListWorkflows", {
+      ...request,
+      payload: { ...request.payload, opaque_cursor: cursor },
+    });
+    if (!current()) return reply;
+    for (const entry of decodeRecordList(page.result, ["workflows", "items"])) {
+      const id = entry.workflow_version_id;
+      if (id && ids.has(id)) continue;
+      ids.add(id);
+      items.push(entry);
+    }
+    cursor = readOptionalString(asOptionalRecord(page.result) ?? {}, "next_cursor");
+  }
+  return { ...reply, result: { items, action_catalogue: first?.action_catalogue } };
+}
+
 function decodeDrafts(value: unknown) {
   return {
     workflows: decodeWorkflows(value),
@@ -341,6 +372,7 @@ export function WorkflowDraftsSection({
     projectReq,
     decodeWorkflows,
     attempt,
+    workflowPages,
   );
   useEffect(() => {
     if (
@@ -377,7 +409,14 @@ export function WorkflowDraftsSection({
         : null,
     [activeProject],
   );
-  const draftsRead = useIpcRead(transport, "ListWorkflows", draftsReq, decodeDrafts, attempt);
+  const draftsRead = useIpcRead(
+    transport,
+    "ListWorkflows",
+    draftsReq,
+    decodeDrafts,
+    attempt,
+    workflowPages,
+  );
   const actionCatalogue =
     draftsRead.state === "ready"
       ? draftsRead.data.actionCatalogue
@@ -637,6 +676,7 @@ export function WorkflowDraftsSection({
       ? draftsRead.data.workflows.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
       : [];
   const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion?.id);
+  const catalogReady = !activeProject || workflowsRead.state === "ready";
   const blockingCommand =
     cmd.state.kind === "submitting" ||
     cmd.state.kind === "outcome_unknown" ||
@@ -888,7 +928,7 @@ export function WorkflowDraftsSection({
           <Button
             className="control-button"
             data-testid={`workflow-draft-duplicate-${draftId}`}
-            isDisabled={!activeProject || draftReadBusy || blockingCommand}
+            isDisabled={!activeProject || draftReadBusy || blockingCommand || !catalogReady}
             onPress={duplicateCurrentDraft}
           >
             <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
@@ -986,7 +1026,7 @@ export function WorkflowDraftsSection({
         <div className="space-stack">
           <WorkflowTierGallery
             onLoadPreset={loadTierPreset}
-            disabled={draftReadBusy || blockingCommand}
+            disabled={draftReadBusy || blockingCommand || !catalogReady}
             activeWorkflowId={workflowId}
           />
           <form
@@ -1058,7 +1098,7 @@ export function WorkflowDraftsSection({
             <summary>Charger un autre modèle prêt à l’emploi (4 paliers)</summary>
             <WorkflowTierGallery
               onLoadPreset={loadTierPreset}
-              disabled={draftReadBusy || blockingCommand}
+              disabled={draftReadBusy || blockingCommand || !catalogReady}
               activeWorkflowId={workflowId}
             />
           </details>
@@ -1123,6 +1163,7 @@ export function WorkflowDraftsSection({
               }
               disabled={draftReadBusy || blockingCommand || stage !== "graph"}
               canEditProject={Boolean(activeProject)}
+              catalogReady={catalogReady}
             />
           ) : null}
           {dryRunMissingProjectError ? (
