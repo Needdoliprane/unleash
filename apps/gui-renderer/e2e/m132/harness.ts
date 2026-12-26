@@ -319,19 +319,9 @@ export function probeUnleashPodNdjsonAndEnv(profile: CampaignProfile): {
     }
   }
 
-  // Vérifier l'absence de secrets LLM dans l'env du pod (exigence Airgap & Zero-Secret)
-  const envRes = runKubectl(
-    profile,
-    ["-n", profile.namespace, "exec", pod, "-c", "unleashd", "--", "sh", "-c", "env | cut -d= -f1"],
-    true,
-  );
-  const envKeys = envRes.stdout.split(/\r?\n/).filter(Boolean);
-  const forbiddenEnvKeys = envKeys.filter((k) =>
-    /(OPENAI_API_KEY|ANTHROPIC_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|UNLEASH_DEV_)/i.test(k),
-  );
-
-  // Vérifier les fichiers SQLite sur disque local du pod
-  const lsRes = runKubectl(
+  // Vérifier l'absence de secrets LLM dans l'env du pod et les fichiers SQLite (100% distroless,
+  // RBH-004 : allowFail=false strict — zéro faux vert Zero-Secret !).
+  const rtRes = runKubectl(
     profile,
     [
       "-n",
@@ -341,15 +331,41 @@ export function probeUnleashPodNdjsonAndEnv(profile: CampaignProfile): {
       "-c",
       "unleashd",
       "--",
-      "sh",
-      "-c",
-      "ls -1 /var/lib/unleash/data /var/lib/unleash-persist 2>/dev/null || true",
+      "/usr/local/bin/unleash",
+      "--json",
+      "runtime",
+      "inspect-runtime",
+      "--env-keys-only",
+      "--list-dir",
+      "/var/lib/unleash/data",
+      "--list-dir",
+      "/var/lib/unleash-persist",
     ],
-    true,
+    false,
   );
-  const sqliteFilesPresent = lsRes.stdout
-    .split(/\r?\n/)
-    .map((s) => s.trim())
+  const rtDoc = JSON.parse(rtRes.stdout) as {
+    status?: string;
+    env_keys?: string[];
+    dir_listings?: Record<
+      string,
+      { exists?: boolean; entries?: Array<{ path?: string; type?: string }> }
+    >;
+  };
+  if (rtDoc.status !== "ok" || !Array.isArray(rtDoc.env_keys) || rtDoc.env_keys.length === 0) {
+    throw new Error(
+      `inspect-runtime a retourné un payload invalide ou vide pour ${pod}: ${rtRes.stdout.slice(0, 240)}`,
+    );
+  }
+  const forbiddenEnvKeys = rtDoc.env_keys.filter((k) =>
+    /(OPENAI_API_KEY|ANTHROPIC_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|UNLEASH_DEV_)/i.test(k),
+  );
+
+  const listedEntries = [
+    ...(rtDoc.dir_listings?.["/var/lib/unleash/data"]?.entries ?? []),
+    ...(rtDoc.dir_listings?.["/var/lib/unleash-persist"]?.entries ?? []),
+  ];
+  const sqliteFilesPresent = listedEntries
+    .map((e) => (e.path ?? "").split("/").pop() ?? "")
     .filter((s) => s.endsWith(".db") || s.endsWith(".sqlite") || s === "current");
 
   return {
@@ -809,49 +825,47 @@ export async function loginViaKeycloak(
 ): Promise<{ finalUrl: string; status: number | null }> {
   const expectSuccess = options?.expectSuccess ?? true;
   const resp = await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-  await page.waitForTimeout(900);
 
-  // Cliquer sur le bouton SSO Unleash / AIFM / AI-Guard si affiché
-  const ssoButton = page.locator(
-    options?.oidcButtonTestId
-      ? `[data-testid="${options.oidcButtonTestId}"]`
-      : '[data-testid="remote-auth-oidc-button"], button:has-text("Se connecter avec SSO"), button:has-text("Se connecter"), a:has-text("Se connecter")',
-  );
-  if (
-    await ssoButton
+  const ssoSelector = options?.oidcButtonTestId
+    ? `[data-testid="${options.oidcButtonTestId}"]`
+    : '[data-testid="remote-auth-oidc-button"], button:has-text("Se connecter avec SSO"), button:has-text("Se connecter"), a:has-text("Se connecter")';
+  const usernameSelector = "#username, input[name='username']";
+  const connectedSelector = ".app-shell, [data-testid='connection-status-badge']";
+
+  // Attente événementielle déterministe (0 waitForTimeout, 0 garde silencieux isVisible().catch()) :
+  // attend que le bouton SSO, le formulaire Keycloak ou le shell déjà connecté apparaisse.
+  await page
+    .locator(`${ssoSelector}, ${usernameSelector}, ${connectedSelector}`)
+    .first()
+    .waitFor({ state: "visible", timeout: 20_000 });
+
+  const ssoButton = page.locator(ssoSelector).first();
+  if ((await ssoButton.count()) > 0 && (await ssoButton.isVisible())) {
+    await ssoButton.click();
+    await page
+      .locator(`${usernameSelector}, ${connectedSelector}`)
       .first()
-      .isVisible({ timeout: 5_000 })
-      .catch(() => false)
-  ) {
-    await ssoButton.first().click();
-    await page.waitForLoadState("domcontentloaded", { timeout: 30_000 }).catch(() => {});
+      .waitFor({ state: "visible", timeout: 30_000 });
   }
 
-  // Formulaire Keycloak si redirigé vers sso.*
-  const usernameInput = page.locator("#username, input[name='username']");
-  if (
-    await usernameInput
-      .first()
-      .isVisible({ timeout: 15_000 })
-      .catch(() => false)
-  ) {
-    await usernameInput.first().fill(user.username);
+  const usernameInput = page.locator(usernameSelector).first();
+  if ((await usernameInput.count()) > 0 && (await usernameInput.isVisible())) {
+    await usernameInput.fill(user.username);
     await page.locator("#password, input[name='password']").first().fill(user.password);
-    const submitResPromise = page
-      .waitForResponse((r) => r.url().includes("/callback") || r.url().startsWith(targetUrl), {
-        timeout: 30_000,
-      })
-      .catch(() => null);
+    const submitResPromise = page.waitForResponse(
+      (r) => r.url().includes("/callback") || r.url().startsWith(targetUrl),
+      { timeout: 30_000 },
+    );
     await page.locator("#kc-login, button[type='submit'], input[type='submit']").first().click();
     const cbResp = await submitResPromise;
-    await page.waitForLoadState("domcontentloaded", { timeout: 30_000 }).catch(() => {});
+    await page.waitForLoadState("domcontentloaded", { timeout: 30_000 });
     if (!expectSuccess) {
-      return { finalUrl: page.url(), status: cbResp?.status() ?? resp?.status() ?? null };
+      return { finalUrl: page.url(), status: cbResp.status() };
     }
   }
 
   if (expectSuccess) {
-    await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
+    await page.waitForLoadState("load", { timeout: 20_000 });
   }
   return { finalUrl: page.url(), status: resp?.status() ?? null };
 }
@@ -877,26 +891,30 @@ export async function selectAndVerifyProjectInTopBar(
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const showBtn = page.getByRole("button", { name: "Afficher les choix Projet actif" }).first();
-    if (await showBtn.isVisible().catch(() => false)) {
+    if ((await showBtn.count()) > 0 && (await showBtn.isVisible())) {
       await showBtn.click();
     } else {
       await combo.click();
     }
-    await combo.selectText().catch(() => {});
-    await combo.press("Backspace").catch(() => {});
-    await combo.pressSequentially(projectName, { delay: 12 });
+    await combo.fill("");
+    await combo.pressSequentially(projectName, { delay: 10 });
     const opt = page.getByRole("option", { name: projectName }).first();
-    if (await opt.isVisible({ timeout: 5_000 }).catch(() => false)) {
+    try {
+      await opt.waitFor({ state: "visible", timeout: 5_000 });
       await opt.click();
       await expect(combo).toHaveValue(projectName, { timeout: 10_000 });
       return;
+    } catch {
+      await page.keyboard.press("Escape");
+      const refreshBtn = page.getByRole("button", { name: /Actualiser la vue/i }).first();
+      if ((await refreshBtn.count()) > 0 && (await refreshBtn.isVisible())) {
+        const [refreshResp] = await Promise.all([
+          page.waitForResponse((r) => r.url().includes("/api/v1/query/"), { timeout: 10_000 }),
+          refreshBtn.click(),
+        ]);
+        expect(refreshResp.status()).toBeLessThan(500);
+      }
     }
-    await page.keyboard.press("Escape").catch(() => {});
-    const refreshBtn = page.getByRole("button", { name: /Actualiser la vue/i }).first();
-    if (await refreshBtn.isVisible().catch(() => false)) {
-      await refreshBtn.click();
-    }
-    await page.waitForTimeout(1500);
   }
   throw new Error(`Projet « ${projectName} » introuvable dans le sélecteur Projet actif`);
 }
@@ -921,19 +939,18 @@ export async function navigateSpace(page: Page, spaceLabelRegex: RegExp): Promis
   if (matched) {
     const spaceId = matched[1];
     const panel = page.locator(`#space-panel-${spaceId}`);
-    if (!(await panel.isVisible().catch(() => false))) {
+    if ((await panel.count()) === 0 || !(await panel.isVisible())) {
       const tab = page.locator(`#space-tab-${spaceId}`);
       await expect(tab).toBeVisible({ timeout: 15_000 });
       await tab.click();
       await expect(panel).toBeVisible({ timeout: 15_000 });
     }
-    await humanPause(page, 900);
     return;
   }
   const tab = page.getByRole("tab", { name: spaceLabelRegex }).first();
   await expect(tab).toBeVisible({ timeout: 15_000 });
   await tab.click();
-  await humanPause(page, 900);
+  await expect(tab).toHaveAttribute("aria-selected", "true", { timeout: 15_000 });
 }
 
 export class M132ScenarioSession {

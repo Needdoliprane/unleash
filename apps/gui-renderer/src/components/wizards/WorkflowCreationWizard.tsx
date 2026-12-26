@@ -186,6 +186,7 @@ export function WorkflowCreationWizard({
   const runtime = useRuntimeContext();
   const [wasOpen, setWasOpen] = useState(isOpen);
   const pendingDraft = useRef<string | null>(null);
+  const templateRadioRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   useLayoutEffect(() => {
     return () => {
       pendingDraft.current = null;
@@ -388,18 +389,38 @@ export function WorkflowCreationWizard({
                 role="radiogroup"
                 aria-label="Modèles de workflow"
               >
-                {WORKFLOW_TEMPLATES.map((item) => {
-                  const active = item.id === selectedTemplateId;
+                {WORKFLOW_TEMPLATES.map((item, index) => {
+                  const active = item.id === template.id;
                   return (
                     <button
                       key={item.id}
+                      ref={(el) => {
+                        templateRadioRefs.current[item.id] = el;
+                      }}
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       className={active ? "ui-preset-card ui-preset-card-active" : "ui-preset-card"}
                       data-testid={`workflow-template-${item.id}`}
                       onClick={() => {
                         pickTemplate(item);
+                      }}
+                      onKeyDown={(event) => {
+                        const delta =
+                          event.key === "ArrowRight" || event.key === "ArrowDown"
+                            ? 1
+                            : event.key === "ArrowLeft" || event.key === "ArrowUp"
+                              ? -1
+                              : 0;
+                        if (delta === 0) return;
+                        event.preventDefault();
+                        const nextIndex =
+                          (index + delta + WORKFLOW_TEMPLATES.length) % WORKFLOW_TEMPLATES.length;
+                        const nextTemplate = WORKFLOW_TEMPLATES[nextIndex];
+                        if (!nextTemplate) return;
+                        pickTemplate(nextTemplate);
+                        templateRadioRefs.current[nextTemplate.id]?.focus();
                       }}
                     >
                       <div className="ui-preset-card-top">
@@ -414,7 +435,7 @@ export function WorkflowCreationWizard({
               </div>
             ) : null}
 
-            {step === 2 ? (
+            {!savedNotice && step === 2 ? (
               <div className="space-stack">
                 <label className="space-field">
                   <span>Nom du workflow</span>

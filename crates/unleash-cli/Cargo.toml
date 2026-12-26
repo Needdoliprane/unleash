@@ -39,6 +39,7 @@ rustix = { workspace = true, features = ["event"] }
 semver = { version = "1.0", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -48,6 +49,5 @@ uuid = { workspace = true, features = ["v4"] }
 base64 = "0.23"
 ring.workspace = true
 serde_jcs.workspace = true
-sha2.workspace = true
 unleash-gui.workspace = true
 unleash-testkit.workspace = true

@@ -538,16 +538,16 @@ pub(crate) fn tx_revise_project(
         });
     }
 
-    let cur_rev: Option<i64> = tx
+    let cur_row: Option<(i64, String)> = tx
         .query_row(
-            "SELECT revision FROM projects WHERE project_id = ?1",
+            "SELECT revision, settings_json FROM projects WHERE project_id = ?1",
             [project_id.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(StoreError::from_rusqlite)?;
 
-    let Some(rev) = cur_rev else {
+    let Some((rev, existing_settings_raw)) = cur_row else {
         return Err(StoreError::NotFound(format!("project {project_id}")));
     };
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(i64::MAX);
@@ -580,7 +580,19 @@ pub(crate) fn tx_revise_project(
 
     let sources_str = serde_json::to_string(sources)?;
     let repos_str = serde_json::to_string(repositories)?;
-    let settings_str = serde_json::to_string(settings_json)?;
+    let mut merged_settings = settings_json.clone();
+    if let Ok(Value::Object(existing_map)) = serde_json::from_str::<Value>(&existing_settings_raw)
+        && let Some(ws_val) = existing_map
+            .get("workspace_slug")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && let Value::Object(ref mut next_map) = merged_settings
+    {
+        next_map
+            .entry(String::from("workspace_slug"))
+            .or_insert_with(|| Value::String(ws_val.to_owned()));
+    }
+    let settings_str = serde_json::to_string(&merged_settings)?;
     let next_rev = rev.saturating_add(1);
 
     tx.execute(

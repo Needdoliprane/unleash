@@ -26,6 +26,8 @@ use crate::{
 struct CreateProjectPayload {
     name: Option<String>,
     weight: Option<i64>,
+    #[serde(default, rename = "workspace_slug")]
+    _workspace_slug: Option<String>,
 }
 
 pub(super) struct CreateProject<'a> {

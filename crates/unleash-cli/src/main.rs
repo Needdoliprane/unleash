@@ -547,11 +547,16 @@ fn parse_cli_matches() -> Result<clap::ArgMatches, ExitCode> {
 
 fn write_cli_success_output(cli: &Cli, val: &Value, emit_json: bool) -> Result<(), ExitCode> {
     let mut out = std::io::stdout().lock();
+    let is_runtime = matches!(cli.command, Commands::Runtime { .. });
     let write_result = if !emit_json
         && let Commands::Provider { action } = &cli.command
         && let Some(human) = unleash_cli::provider::render_provider_human(action, val)
     {
         writeln!(out, "{human}")
+    } else if is_runtime && (emit_json || unleash_platform::logging::is_json_log_format_env()) {
+        // RBH-011 / M296 §164 : une seule ligne JSON compacte pour les sous-commandes runtime.
+        let rendered = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
+        writeln!(out, "{rendered}")
     } else {
         let rendered = serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_owned());
         writeln!(out, "{rendered}")
@@ -574,6 +579,53 @@ fn write_cli_success_output(cli: &Cli, val: &Value, emit_json: bool) -> Result<(
         return Err(CliExit::Busy.into());
     }
     Ok(())
+}
+
+fn init_cli_tracing(cli: &Cli, is_runtime_ndjson: bool) {
+    match &cli.command {
+        Commands::Web { .. } => {
+            unleash_platform::logging::init_service_tracing(
+                "unleash-web",
+                unleash_platform::logging::LogLevel::Info,
+                !cli.json,
+            );
+        }
+        Commands::AutoEntrypoint
+        | Commands::Worker {
+            action:
+                unleash_cli::WorkerCommand::PersistentUi(_) | unleash_cli::WorkerCommand::Mission(_),
+        } => {
+            unleash_platform::logging::init_service_tracing(
+                "unleash-worker",
+                unleash_platform::logging::LogLevel::Info,
+                !cli.json,
+            );
+        }
+        Commands::Runtime { .. } => {
+            // RBH-011 : les initContainers K8s (`UNLEASH_LOG_FORMAT=json`, sans `--json`)
+            // émettent un événement NDJSON canonique OVPT via tracing sur stdout ; `--json`
+            // garde stdout dédié à la charge JSON compacte (logs sur stderr).
+            unleash_platform::logging::init_service_tracing(
+                "unleash-runtime",
+                if is_runtime_ndjson {
+                    unleash_platform::logging::LogLevel::Info
+                } else {
+                    unleash_platform::logging::LogLevel::Warn
+                },
+                is_runtime_ndjson,
+            );
+        }
+        Commands::Tui { .. } => {
+            unleash_platform::logging::init_stderr_tracing_if_env_set();
+        }
+        _ => {
+            unleash_platform::logging::init_service_tracing(
+                "unleash-cli",
+                unleash_platform::logging::LogLevel::Warn,
+                false,
+            );
+        }
+    }
 }
 
 #[tokio::main]
@@ -606,40 +658,21 @@ async fn main() -> ExitCode {
                     | unleash_cli::WorkerCommand::Mission(_),
             }
     );
-    match &cli.command {
-        Commands::Web { .. } => {
-            unleash_platform::logging::init_service_tracing(
-                "unleash-web",
-                unleash_platform::logging::LogLevel::Info,
-                !cli.json,
-            );
-        }
-        Commands::AutoEntrypoint
-        | Commands::Worker {
-            action:
-                unleash_cli::WorkerCommand::PersistentUi(_) | unleash_cli::WorkerCommand::Mission(_),
-        } => {
-            unleash_platform::logging::init_service_tracing(
-                "unleash-worker",
-                unleash_platform::logging::LogLevel::Info,
-                !cli.json,
-            );
-        }
-        Commands::Tui { .. } => {
-            unleash_platform::logging::init_stderr_tracing_if_env_set();
-        }
-        _ => {
-            unleash_platform::logging::init_service_tracing(
-                "unleash-cli",
-                unleash_platform::logging::LogLevel::Warn,
-                false,
-            );
-        }
-    }
+    let is_runtime_ndjson = matches!(&cli.command, Commands::Runtime { .. })
+        && !cli.json
+        && unleash_platform::logging::is_json_log_format_env();
+    init_cli_tracing(&cli, is_runtime_ndjson);
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
-            if ((!matches!(cli.command, Commands::Tui { .. }) && !is_long_running_service)
+            if is_runtime_ndjson {
+                let summary = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                let status = val
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("ok");
+                tracing::info!(status = status, summary = %summary, "runtime.command.completed");
+            } else if ((!matches!(cli.command, Commands::Tui { .. }) && !is_long_running_service)
                 || emit_json)
                 && let Err(code) = write_cli_success_output(&cli, &val, emit_json)
             {
@@ -648,12 +681,16 @@ async fn main() -> ExitCode {
             success_exit(&val).into()
         }
         Err(err) => {
-            if is_long_running_service
+            if (is_long_running_service || is_runtime_ndjson)
                 && !emit_json
                 && unleash_platform::logging::is_json_log_format_env()
             {
                 tracing::error!(
-                    error_code = "SERVICE_RUNTIME_ERROR",
+                    error_code = if is_runtime_ndjson {
+                        "RUNTIME_COMMAND_ERROR"
+                    } else {
+                        "SERVICE_RUNTIME_ERROR"
+                    },
                     error = %err,
                     "service.exited_with_error"
                 );

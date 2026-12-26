@@ -383,101 +383,75 @@ def verify_k8s_resources_and_isolation(homelab_dir: Path, env: str) -> tuple[str
             f"[{env}] unleash-web must NEVER mount {mpath}"
         )
 
-    # Runtime verification inside unleashd: UDS 0600, 0 listening TCP sockets owned by unleashd,
-    # zero OIDC secret paths, local non-NFS FS on /var/lib/unleash (REQ-CORE-001),
-    # and TrueNAS NFS mount on /var/lib/unleash-persist.
-    probe_sh = r"""
-set -eu
-printf '===SOCK===\n'
-stat -c '%a %F' /run/unleash-rdv/rdv/daemon.sock
-printf '===NO_SECRET===\n'
-if [ -e /run/unleash/secrets ] || [ -e /var/run/oidc-secret-src ]; then
-  echo SECRET_FOUND
-else
-  echo SECRET_ABSENT
-fi
-printf '===LOCAL_FS===\n'
-grep ' /var/lib/unleash ' /proc/mounts || true
-printf '===PERSIST_NFS===\n'
-grep ' /var/lib/unleash-persist ' /proc/mounts || true
-printf '===FDS===\n'
-for p in /proc/[0-9]*; do
-  [ -r "$p/comm" ] || continue
-  comm=$(cat "$p/comm" 2>/dev/null || true)
-  for fd in "$p"/fd/*; do
-    [ -L "$fd" ] || continue
-    tgt=$(readlink "$fd" 2>/dev/null || true)
-    case "$tgt" in
-      socket:\[*\]) printf '%s %s %s\n' "${p#/proc/}" "$comm" "$tgt" ;;
-    esac
-  done
-done
-printf '===TCP===\n'
-cat /proc/net/tcp 2>/dev/null || true
-printf '===TCP6===\n'
-cat /proc/net/tcp6 2>/dev/null || true
-"""
+    # Runtime verification inside unleashd (100% distroless native CLI, M299 Lot B2):
+    # UDS 0600, 0 listening TCP sockets owned by unleashd, zero OIDC secret paths,
+    # local non-NFS FS on /var/lib/unleash (REQ-CORE-001), and TrueNAS NFS on /var/lib/unleash-persist.
     exec_d = kubectl(
-        homelab_dir, env, "-n", "unleash", "exec", pod_name, "-c", "unleashd", "--", "/bin/sh", "-c", probe_sh
+        homelab_dir,
+        env,
+        "-n",
+        "unleash",
+        "exec",
+        pod_name,
+        "-c",
+        "unleashd",
+        "--",
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-runtime",
+        "--check-mode",
+        "/run/unleash-rdv/rdv/daemon.sock:0600",
+        "--stat",
+        "/run/unleash-rdv/rdv/daemon.sock",
+        "--assert-absent",
+        "/run/unleash/secrets",
+        "--assert-absent",
+        "/var/run/oidc-secret-src",
     )
-    sections: dict[str, str] = {}
-    current_key = ""
-    buf_lines: list[str] = []
-    for line in exec_d.stdout.splitlines():
-        if line.startswith("===") and line.endswith("==="):
-            if current_key:
-                sections[current_key] = "\n".join(buf_lines)
-            current_key = line.strip("=")
-            buf_lines = []
-        else:
-            buf_lines.append(line)
-    if current_key:
-        sections[current_key] = "\n".join(buf_lines)
+    rt_d = json.loads(exec_d.stdout)
+    assert rt_d.get("status") == "ok", f"[{env}] unleashd inspect-runtime failed: {rt_d!r}"
 
-    sock_info = sections.get("SOCK", "").strip()
-    assert sock_info.startswith("600 ") and "socket" in sock_info.lower(), (
-        f"[{env}] INV-032: expected /run/unleash-rdv/rdv/daemon.sock mode 0600 socket, got {sock_info!r}"
-    )
-    assert sections.get("NO_SECRET", "").strip() == "SECRET_ABSENT", (
-        f"[{env}] INV-052: OIDC secret path unexpectedly visible inside unleashd"
+    sock_stat = (rt_d.get("stats") or {}).get("/run/unleash-rdv/rdv/daemon.sock") or {}
+    sock_mode = str(sock_stat.get("mode_octal") or "").lstrip("0")
+    assert sock_stat.get("exists") is True and sock_stat.get("is_socket") is True and sock_mode == "600", (
+        f"[{env}] INV-032: expected /run/unleash-rdv/rdv/daemon.sock mode 0600 socket, got {sock_stat!r}"
     )
 
-    local_mount_lines = [ln.strip() for ln in sections.get("LOCAL_FS", "").splitlines() if ln.strip()]
-    assert local_mount_lines, f"[{env}] REQ-CORE-001: missing local volume mount on /var/lib/unleash"
-    local_parts = local_mount_lines[-1].split()
-    assert len(local_parts) >= 3, f"[{env}] Unexpected /proc/mounts line for /var/lib/unleash: {local_mount_lines[-1]!r}"
-    local_fstype = local_parts[2].lower()
-    assert not any(bad in local_fstype for bad in ("nfs", "fuse", "cifs", "smb", "9p")), (
+    absent_verified = set(rt_d.get("absent_verified") or [])
+    for forbidden_secret_path in ("/run/unleash/secrets", "/var/run/oidc-secret-src"):
+        assert forbidden_secret_path in absent_verified, (
+            f"[{env}] INV-052: {forbidden_secret_path} absence not verified inside unleashd ({rt_d!r})"
+        )
+
+    mounts = rt_d.get("mounts") or []
+    local_mounts = [m for m in mounts if m.get("mountpoint") == "/var/lib/unleash"]
+    assert local_mounts, f"[{env}] REQ-CORE-001: missing local volume mount on /var/lib/unleash"
+    local_fstype = str(local_mounts[-1].get("fstype") or "").lower()
+    assert local_fstype and not any(bad in local_fstype for bad in ("nfs", "fuse", "cifs", "smb", "9p")), (
         f"[{env}] REQ-CORE-001: /var/lib/unleash must be a local non-NFS FS, got {local_fstype!r}"
     )
 
-    persist_mount_lines = [ln.strip() for ln in sections.get("PERSIST_NFS", "").splitlines() if ln.strip()]
-    assert persist_mount_lines, f"[{env}] Missing TrueNAS NFS PVC mount on /var/lib/unleash-persist"
-    persist_parts = persist_mount_lines[-1].split()
-    assert len(persist_parts) >= 3 and "nfs" in persist_parts[2].lower(), (
-        f"[{env}] Expected NFS mount on /var/lib/unleash-persist, got {persist_mount_lines[-1]!r}"
+    persist_mounts = [m for m in mounts if m.get("mountpoint") == "/var/lib/unleash-persist"]
+    assert persist_mounts, f"[{env}] Missing TrueNAS NFS PVC mount on /var/lib/unleash-persist"
+    persist_fstype = str(persist_mounts[-1].get("fstype") or "")
+    assert "nfs" in persist_fstype.lower(), (
+        f"[{env}] Expected NFS mount on /var/lib/unleash-persist, got {persist_mounts[-1]!r}"
     )
 
-    unleashd_inodes: dict[str, str] = {}
-    for line in sections.get("FDS", "").splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[2].startswith("socket:[") and parts[2].endswith("]"):
-            inode = parts[2][len("socket:[") : -1]
-            unleashd_inodes[inode] = f"pid={parts[0]}({parts[1]})"
-
-    listening_all = parse_listening_tcp_inodes(sections.get("TCP", "")) + parse_listening_tcp_inodes(
-        sections.get("TCP6", "")
-    )
-    unleashd_tcp_listeners = [
-        (port, inode, unleashd_inodes[inode])
-        for port, inode in listening_all
-        if inode in unleashd_inodes
+    # In a Kubernetes Pod, unleashd and unleash-web share the same network namespace (/proc/net/tcp).
+    # Only unleash-web's declared port (7432) may listen in the Pod netns; unleashd itself opens
+    # zero TCP sockets (INV-032) and listens exclusively on UDS /run/unleash-rdv/rdv/daemon.sock.
+    pod_tcp_listeners = rt_d.get("listening_tcp") or []
+    unexpected_tcp = [
+        entry for entry in pod_tcp_listeners if int(entry.get("port") or 0) != 7432
     ]
-    assert not unleashd_tcp_listeners, (
-        f"[{env}] INV-032 VIOLATION: unleashd owns listening TCP sockets: {unleashd_tcp_listeners}"
+    assert not unexpected_tcp, (
+        f"[{env}] INV-032 VIOLATION: unexpected listening TCP sockets in pod netns: {unexpected_tcp}"
     )
 
-    # Runtime verification inside unleash-web: neither /var/lib/unleash nor /var/lib/unleash-persist may exist
+    # Runtime verification inside unleash-web (100% distroless): neither /var/lib/unleash nor
+    # /var/lib/unleash-persist may exist.
     exec_w = kubectl(
         homelab_dir,
         env,
@@ -488,18 +462,25 @@ cat /proc/net/tcp6 2>/dev/null || true
         "-c",
         "unleash-web",
         "--",
-        "/bin/sh",
-        "-c",
-        "if [ -e /var/lib/unleash ] || [ -e /var/lib/unleash-persist ]; then echo DATA_FOUND; else echo DATA_ABSENT; fi",
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-runtime",
+        "--assert-absent",
+        "/var/lib/unleash",
+        "--assert-absent",
+        "/var/lib/unleash-persist",
     )
-    assert exec_w.stdout.strip() == "DATA_ABSENT", (
-        f"[{env}] unleash-web must not have /var/lib/unleash or /var/lib/unleash-persist mounted"
+    rt_w = json.loads(exec_w.stdout)
+    absent_w = set(rt_w.get("absent_verified") or [])
+    assert rt_w.get("status") == "ok" and {"/var/lib/unleash", "/var/lib/unleash-persist"} <= absent_w, (
+        f"[{env}] unleash-web must not have /var/lib/unleash or /var/lib/unleash-persist mounted: {rt_w!r}"
     )
 
     print(
         f"  [PASS] Check 01 (K8s): pod={pod_name} 2/2 Ready 0 restarts, Cert Ready, PVC Bound "
         f"({cfg['storage_class']}), REQ-CORE-001 (local {local_fstype} /var/lib/unleash + "
-        f"{persist_parts[2]} /var/lib/unleash-persist), INV-032 (unleashd 0 TCP sockets, UDS 0600), "
+        f"{persist_fstype} /var/lib/unleash-persist), INV-032 (unleashd 0 TCP sockets, UDS 0600), "
         "INV-052 (secret/data isolation)"
     )
     return pod_name, digests
@@ -821,21 +802,33 @@ def snapshot_witness(
     row = response["result"]
     if row["project_id"] != project or state["stream_id"] != response["watermark"]["stream_id"]:
         raise RuntimeError("Unexpected project or stream in witness")
-    probe = """grep -Eq ' /var/lib/unleash-persist nfs[0-9]* ' /proc/mounts || exit 2
-test -s /var/lib/unleash/data/unleash-authority.db || exit 2
-if test -s /var/lib/unleash-persist/current/unleash-authority.db; then
-  grep -aFq -- "$1" /var/lib/unleash-persist/current/unleash-authority.db
-elif test -s /var/lib/unleash-persist/data/db.sqlite; then
-  grep -aFq -- "$1" /var/lib/unleash-persist/data/db.sqlite
-else
-  exit 1
-fi"""
+    inspect_persist_cmd = (
+        *prefix,
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-persist",
+        "--persist-dir",
+        "/var/lib/unleash-persist",
+        "--require-nfs",
+        "--expect-needle",
+        project,
+        "--require-needle",
+    )
     deadline = time.monotonic() + 75
     while True:
-        rc = kubectl(root, env, *prefix, "sh", "-c", probe, "check", project, check=False).returncode
-        if rc == 0:
-            break
-        if rc != 1 or time.monotonic() >= deadline:
+        probe_res = kubectl(root, env, *inspect_persist_cmd, check=False)
+        if probe_res.returncode == 0 and probe_res.stdout.strip():
+            persist_doc = json.loads(probe_res.stdout)
+            if (
+                persist_doc.get("status") == "ok"
+                and (persist_doc.get("mount") or {}).get("is_nfs") is True
+                and persist_doc.get("db_exists") is True
+                and int(persist_doc.get("db_size_bytes") or 0) > 0
+                and persist_doc.get("needle_found") is True
+            ):
+                break
+        if time.monotonic() >= deadline:
             raise RuntimeError("Missing NFS snapshot witness")
         time.sleep(2)
     if get_active_unleash_pod(root, env)["metadata"]["uid"] != uid:
@@ -972,7 +965,8 @@ def verify_api_csrf_and_persistence(
     )
 
     # Confirm non-empty SQLite database file on local FS (/var/lib/unleash/data) AND
-    # durable atomic snapshot on TrueNAS NFS (/var/lib/unleash-persist/current/COMPLETE.json).
+    # durable atomic snapshot on TrueNAS NFS (/var/lib/unleash-persist/current/COMPLETE.json)
+    # using 100% distroless native CLI (`unleash runtime inspect-runtime` & `inspect-persist`).
     db_probe = kubectl(
         homelab_dir,
         env,
@@ -983,12 +977,25 @@ def verify_api_csrf_and_persistence(
         "-c",
         "unleashd",
         "--",
-        "/bin/sh",
-        "-c",
-        "find /var/lib/unleash/data -maxdepth 3 -type f \\( -name '*.db' -o -name '*.sqlite*' \\) -size +0c",
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-runtime",
+        "--list-dir",
+        "/var/lib/unleash/data",
+        "--max-depth",
+        "3",
     )
-    db_files = [ln.strip() for ln in db_probe.stdout.splitlines() if ln.strip()]
-    assert db_files, f"[{env}] No non-empty SQLite DB file found under /var/lib/unleash/data"
+    db_rt = json.loads(db_probe.stdout)
+    data_listing = (db_rt.get("dir_listings") or {}).get("/var/lib/unleash/data") or {}
+    db_files = [
+        str(entry.get("path"))
+        for entry in (data_listing.get("entries") or [])
+        if entry.get("type") == "file"
+        and int(entry.get("size_bytes") or 0) > 0
+        and (str(entry.get("path") or "").endswith(".db") or ".sqlite" in str(entry.get("path") or ""))
+    ]
+    assert db_files, f"[{env}] No non-empty SQLite DB file found under /var/lib/unleash/data ({data_listing!r})"
 
     # Wait up to 15s for periodic hot snapshot on NFS PVC (/var/lib/unleash-persist/current).
     nfs_marker: dict[str, Any] | None = None
@@ -1004,16 +1011,27 @@ def verify_api_csrf_and_persistence(
             "-c",
             "unleashd",
             "--",
-            "/bin/sh",
-            "-c",
-            "test -L /var/lib/unleash-persist/current "
-            "&& test -s /var/lib/unleash-persist/current/unleash-authority.db "
-            "&& cat /var/lib/unleash-persist/current/COMPLETE.json",
+            "/usr/local/bin/unleash",
+            "--json",
+            "runtime",
+            "inspect-persist",
+            "--persist-dir",
+            "/var/lib/unleash-persist",
+            "--require-nfs",
+            "--require-complete",
             check=False,
         )
         if nfs_probe.returncode == 0 and nfs_probe.stdout.strip():
-            cand = json.loads(nfs_probe.stdout.strip())
-            if cand.get("db_bytes", 0) > 0 and len(cand.get("db_sha256", "")) == 64:
+            persist_doc = json.loads(nfs_probe.stdout.strip())
+            cand = persist_doc.get("complete_json")
+            if (
+                persist_doc.get("current_is_symlink") is True
+                and persist_doc.get("db_exists") is True
+                and int(persist_doc.get("db_size_bytes") or 0) > 0
+                and isinstance(cand, dict)
+                and int(cand.get("db_bytes") or 0) > 0
+                and len(str(cand.get("db_sha256") or "")) == 64
+            ):
                 nfs_marker = cand
                 break
         time.sleep(1.0)
@@ -1032,11 +1050,21 @@ def verify_api_csrf_and_persistence(
         "-c",
         "unleashd",
         "--",
-        "cat",
-        "/var/lib/unleash-persist/current/COMPLETE.json",
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-persist",
+        "--persist-dir",
+        "/var/lib/unleash-persist",
+        "--require-nfs",
+        "--require-complete",
     )
-    nfs_marker_after = json.loads(nfs_probe_after.stdout.strip())
-    assert nfs_marker_after.get("db_bytes", 0) > 0
+    persist_after = json.loads(nfs_probe_after.stdout.strip())
+    nfs_marker_after = persist_after.get("complete_json") or {}
+    assert int(nfs_marker_after.get("db_bytes") or 0) > 0
+    assert persist_after.get("db_sha256_matches") is not False, (
+        f"[{env}] AUD-UNL-019: NFS snapshot SHA-256 mismatch: {persist_after!r}"
+    )
 
     print(
         f"  [PASS] Check 07 (API/CSRF/SQLite/NFS): CSRF/Origin/SFS rejections (403), "

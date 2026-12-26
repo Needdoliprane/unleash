@@ -305,15 +305,16 @@ spec:
         # avant le démarrage d'`unleashd` (défense en profondeur en plus du `fchmod(0700)`
         # d'`ensure_private_rendezvous_dir`).
         - name: prepare-rendezvous-dir
-          # REMPLACER par une image POSIX minimale signée et son digest SHA-256 vérifié.
+          # REMPLACER par l'image Unleash distroless signée et son digest SHA-256 vérifié (M299 Lot B2, zéro /bin/sh).
           # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
-          image: registry.example.com/ovpt/busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          image: registry.example.com/ovpt/unleash@sha256:0000000000000000000000000000000000000000000000000000000000000000
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - mkdir -p /run/unleash/rdv && chmod u=rwx,go=,u-s,g-s,o-t /run/unleash/rdv
+            - /usr/local/bin/unleash
+            - runtime
+            - init-dirs
+            - --dir
+            - /run/unleash/rdv:0700
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000

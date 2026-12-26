@@ -232,9 +232,15 @@ async fn handle_daemon_conn(
                             .get("name")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("project");
+                        let settings_json = c
+                            .payload
+                            .get("workspace_slug")
+                            .and_then(serde_json::Value::as_str)
+                            .map_or_else(|| json!({}), |ws| json!({ "workspace_slug": ws }));
                         json!({
                             "project_id": pid.to_string(),
                             "name": name,
+                            "settings_json": settings_json,
                         })
                     })
                     .collect();
@@ -244,6 +250,50 @@ async fn handle_daemon_conn(
                     "snapshot_seq": snap_seq,
                     "items": created,
                     "projects": created,
+                })
+            } else if query.query_type == "ListMissions" {
+                let st = state.lock().expect("lock");
+                let missions: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        json!({
+                            "mission_id": Uuid::new_v4().to_string(),
+                            "project_id": pid.to_string(),
+                            "title": "Mission Projet",
+                        })
+                    })
+                    .collect();
+                json!({
+                    "query_type": query.query_type,
+                    "mode": "ready",
+                    "snapshot_seq": snap_seq,
+                    "missions": missions,
+                    "items": missions,
+                })
+            } else if query.query_type == "GetRun" {
+                let st = state.lock().expect("lock");
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        st.received_commands
+                            .iter()
+                            .find(|c| c.command_type == "CreateProject")
+                            .map(|c| {
+                                c.project_id
+                                    .map_or(c.aggregate_id, |p| p.as_uuid())
+                                    .to_string()
+                            })
+                    });
+                json!({
+                    "query_type": query.query_type,
+                    "run_id": Uuid::new_v4().to_string(),
+                    "project_id": target_pid,
                 })
             } else {
                 json!({

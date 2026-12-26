@@ -293,6 +293,8 @@ export function WorkflowDraftsSection({
   onCreatedDraftConsumed?: (nonce: number) => void;
 }) {
   const navigationTarget = useContext(NavigationTargetContext);
+  const { dataWorkspaceScope, remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const library = useRef<HTMLElement>(null);
   const handledNavigation = useRef<number | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -389,7 +391,7 @@ export function WorkflowDraftsSection({
           .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
           .sort((left, right) => right.version - left.version)[0];
     if (!matching?.versionId) {
-      if (navigationTarget.workflowVersionId) setSelectedVersion(null);
+      setSelectedVersion(null);
       return;
     }
     handledNavigation.current = navigationTarget.nonce;
@@ -437,7 +439,9 @@ export function WorkflowDraftsSection({
   function resetDraft() {
     setMarkdownExportFailed(false);
     setStage("goal");
-    setDraftId(newUuid());
+    const freshDraftId = newUuid();
+    latestDraftIdRef.current = freshDraftId;
+    setDraftId(freshDraftId);
     latestRevisionRef.current = 0;
     setDraftRevision(0);
     setDraftSource(DEFAULT_WORKFLOW_DRAFT_SOURCE);
@@ -475,6 +479,7 @@ export function WorkflowDraftsSection({
         throw new Error("Le brouillon relu ne correspond pas à la révision demandée.");
       }
       const source = parseWorkflowSource(row.text);
+      latestDraftIdRef.current = target;
       setDraftId(target);
       latestRevisionRef.current = latestRevision;
       setDraftRevision(latestRevision);
@@ -497,8 +502,9 @@ export function WorkflowDraftsSection({
     transport,
     (op, receipt) => {
       if (op === "DraftWorkflowFromIntent") {
-        if (receipt.aggregate_id === draftId && receipt.new_revision > 0) {
-          void loadDraft(draftId, receipt.new_revision);
+        const currentDraftId = latestDraftIdRef.current;
+        if (receipt.aggregate_id === currentDraftId && receipt.new_revision > 0) {
+          void loadDraft(currentDraftId, receipt.new_revision);
         } else {
           setDraftReadError("Le reçu ne correspond pas au brouillon demandé.");
         }
@@ -515,7 +521,7 @@ export function WorkflowDraftsSection({
         clearValidation();
         if (keepDryRun) setDryRunVisible(true);
         if (op === "NormalizeWorkflowDraft") {
-          void loadDraft(draftId, rev);
+          void loadDraft(latestDraftIdRef.current, rev);
         }
       } else if (op === "ValidateWorkflowDraft") {
         const validationEpoch = ++draftEpoch.current;
@@ -574,15 +580,18 @@ export function WorkflowDraftsSection({
           ? receipt.result_ref.slice("workflow-simulation:".length).trim()
           : "";
         setSimulationReadError(null);
-        if (activeProject && (simId || draftId)) {
+        const currentDraftId = latestDraftIdRef.current;
+        if (activeProject && (simId || currentDraftId)) {
           void transport
             .executeQuery("GetWorkflowSimulation", {
               project_id: activeProject,
-              payload: simId ? { simulation_id: simId } : { draft_id: draftId },
+              payload: simId ? { simulation_id: simId } : { draft_id: currentDraftId },
             })
             .then((resp) => {
               if (draftEpoch.current === simulationEpoch) {
-                setSimulationView(decodeWorkflowSimulationView(resp.result, simId || draftId));
+                setSimulationView(
+                  decodeWorkflowSimulationView(resp.result, simId || currentDraftId),
+                );
               }
             })
             .catch((err: unknown) => {
@@ -659,6 +668,7 @@ export function WorkflowDraftsSection({
     (!validationReport.normalizedDigest ||
       validationReport.normalizedDigest === normalizedDigest.trim());
   const canPublish =
+    !readOnlySession &&
     Boolean(activeProject) &&
     draftRevision > 0 &&
     !dirty &&
@@ -683,7 +693,12 @@ export function WorkflowDraftsSection({
     cmd.state.kind === "stale_lineage" ||
     cmd.state.kind === "retryable";
   const canCreateIntent = Boolean(
-    activeProject && intent.trim() && !draftReadBusy && !blockingCommand && draftRevision === 0,
+    !readOnlySession &&
+    activeProject &&
+    intent.trim() &&
+    !draftReadBusy &&
+    !blockingCommand &&
+    draftRevision === 0,
   );
 
   const updateSource = (source: string) => {
@@ -709,6 +724,7 @@ export function WorkflowDraftsSection({
     if (createdDraft && createdDraft.nonce !== handledCreatedNonceRef.current) {
       const source = parseWorkflowSource(createdDraft.source);
       handledCreatedNonceRef.current = createdDraft.nonce;
+      latestDraftIdRef.current = createdDraft.id;
       setDraftId(createdDraft.id);
       setDraftSource(createdDraft.source);
       setWorkflowId(readString(source ?? {}, "workflow_id", "wf.sample"));
@@ -791,6 +807,37 @@ export function WorkflowDraftsSection({
     activateDraftSource(formattedJson, { validateOnCreate: true });
   }
 
+  async function persistDraftSource(
+    targetProjectId: string,
+    options?: { readonly validateAfterSave?: boolean },
+  ) {
+    const targetDraftId = latestDraftIdRef.current;
+    const keepDryRun = Boolean(options?.validateAfterSave);
+    if (latestRevisionRef.current < 1) {
+      pendingValidateAfterSaveRef.current = keepDryRun;
+      const saved = await cmd.submit("CreateWorkflowDraft", {
+        projectId: targetProjectId,
+        aggregateId: targetDraftId,
+        expectedRevision: 0,
+        payload: { source: { kind: "text", text: draftSource } },
+      });
+      pendingValidateAfterSaveRef.current = false;
+      return saved;
+    }
+    if (dirty) {
+      pendingValidateAfterSaveRef.current = keepDryRun;
+      const saved = await cmd.submit("SaveWorkflowDraft", {
+        projectId: targetProjectId,
+        aggregateId: targetDraftId,
+        expectedRevision: latestRevisionRef.current,
+        payload: { text: draftSource },
+      });
+      pendingValidateAfterSaveRef.current = false;
+      return saved;
+    }
+    return true;
+  }
+
   async function handleDryRun() {
     if (!activeProject) {
       setDryRunMissingProjectError(
@@ -801,34 +848,14 @@ export function WorkflowDraftsSection({
     if (blockingCommand || draftReadBusy) return;
     setDryRunMissingProjectError(null);
     setDryRunVisible(true);
-    const targetDraftId = latestDraftIdRef.current;
-    if (latestRevisionRef.current < 1) {
-      pendingValidateAfterSaveRef.current = true;
-      const saved = await cmd.submit("CreateWorkflowDraft", {
-        projectId: activeProject,
-        aggregateId: targetDraftId,
-        expectedRevision: 0,
-        payload: { source: { kind: "text", text: draftSource } },
-      });
-      pendingValidateAfterSaveRef.current = false;
-      if (!saved) return;
-    } else if (dirty) {
-      pendingValidateAfterSaveRef.current = true;
-      const saved = await cmd.submit("SaveWorkflowDraft", {
-        projectId: activeProject,
-        aggregateId: targetDraftId,
-        expectedRevision: latestRevisionRef.current,
-        payload: { text: draftSource },
-      });
-      pendingValidateAfterSaveRef.current = false;
-      if (!saved) return;
-    }
+    const saved = await persistDraftSource(activeProject, { validateAfterSave: true });
+    if (!saved) return;
     await cmd.submit("ValidateWorkflowDraft", {
       projectId: activeProject,
       aggregateId: newUuid(),
       expectedRevision: 0,
       payload: {
-        draft_id: targetDraftId,
+        draft_id: latestDraftIdRef.current,
         draft_revision: latestRevisionRef.current,
         catalogue_snapshot_ref: null,
       },
@@ -886,7 +913,6 @@ export function WorkflowDraftsSection({
   }
 
   const currentModelPolicy = readOptionalString(definition ?? {}, "model_policy") ?? "forbidden";
-  const { dataWorkspaceScope } = useRuntimeContext();
   const workflowWorkspaceLabel = dataWorkspaceScope
     ? formatReadableWorkspaceLabel(dataWorkspaceScope.label, dataWorkspaceScope.slug)
     : null;
@@ -930,7 +956,9 @@ export function WorkflowDraftsSection({
           <Button
             className="control-button"
             data-testid={`workflow-draft-duplicate-${draftId}`}
-            isDisabled={!activeProject || draftReadBusy || blockingCommand || !catalogReady}
+            isDisabled={
+              readOnlySession || !activeProject || draftReadBusy || blockingCommand || !catalogReady
+            }
             onPress={duplicateCurrentDraft}
           >
             <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
@@ -952,15 +980,19 @@ export function WorkflowDraftsSection({
             currentValue={draftSource}
             modelPolicy={currentModelPolicy}
             compact
-            onApplyProposal={(nextValue) => {
-              updateSource(nextValue);
-              setStage("graph");
-            }}
+            onApplyProposal={
+              readOnlySession
+                ? undefined
+                : (nextValue) => {
+                    updateSource(nextValue);
+                    setStage("graph");
+                  }
+            }
           />
           {draftRevision > 0 || draftReadError ? (
             <Button
               className="control-button"
-              isDisabled={draftReadBusy || blockingCommand}
+              isDisabled={readOnlySession || draftReadBusy || blockingCommand}
               onPress={resetDraft}
             >
               Nouveau brouillon
@@ -1012,7 +1044,7 @@ export function WorkflowDraftsSection({
           </p>
           <Button
             className="control-button"
-            isDisabled={dirty || draftReadBusy || blockingCommand}
+            isDisabled={readOnlySession || dirty || draftReadBusy || blockingCommand}
             onPress={() => {
               resetDraft();
               setIntent(pendingIntent.text);
@@ -1028,7 +1060,7 @@ export function WorkflowDraftsSection({
         <div className="space-stack">
           <WorkflowTierGallery
             onLoadPreset={loadTierPreset}
-            disabled={draftReadBusy || blockingCommand || !catalogReady}
+            disabled={readOnlySession || draftReadBusy || blockingCommand || !catalogReady}
             activeWorkflowId={workflowId}
           />
           <form
@@ -1100,7 +1132,7 @@ export function WorkflowDraftsSection({
             <summary>Charger un autre modèle prêt à l’emploi (4 paliers)</summary>
             <WorkflowTierGallery
               onLoadPreset={loadTierPreset}
-              disabled={draftReadBusy || blockingCommand || !catalogReady}
+              disabled={readOnlySession || draftReadBusy || blockingCommand || !catalogReady}
               activeWorkflowId={workflowId}
             />
           </details>
@@ -1111,7 +1143,7 @@ export function WorkflowDraftsSection({
             transport={transport}
             projectId={activeProject}
             actionCatalogue={actionCatalogue ?? []}
-            disabled={draftReadBusy || blockingCommand || stage !== "graph"}
+            disabled={readOnlySession || draftReadBusy || blockingCommand || stage !== "graph"}
             validated={validationPassed}
             selectedPath={selectedEditorPath}
             onSelectedPathChange={setSelectedEditorPath}
@@ -1163,8 +1195,8 @@ export function WorkflowDraftsSection({
                       ? "Modifié (à revalider)"
                       : "À vérifier"
               }
-              disabled={draftReadBusy || blockingCommand || stage !== "graph"}
-              canEditProject={Boolean(activeProject)}
+              disabled={readOnlySession || draftReadBusy || blockingCommand || stage !== "graph"}
+              canEditProject={Boolean(activeProject) && !readOnlySession}
               catalogReady={catalogReady}
             />
           ) : null}
@@ -1181,7 +1213,7 @@ export function WorkflowDraftsSection({
                   <input
                     className="control-input"
                     value={definition.name}
-                    disabled={blockingCommand}
+                    disabled={readOnlySession || blockingCommand}
                     onChange={(event) => {
                       updateSource(
                         JSON.stringify({ ...definition, name: event.currentTarget.value }, null, 2),
@@ -1192,19 +1224,14 @@ export function WorkflowDraftsSection({
               ) : null}
               <Button
                 className="control-button control-button-primary"
-                isDisabled={blockingCommand || conflictedSource !== null}
+                isDisabled={
+                  blockingCommand || conflictedSource !== null || (dirty && readOnlySession)
+                }
                 onPress={() => {
                   if (dirty && activeProject) {
-                    void cmd
-                      .submit("SaveWorkflowDraft", {
-                        projectId: activeProject,
-                        aggregateId: draftId,
-                        expectedRevision: draftRevision,
-                        payload: { text: draftSource },
-                      })
-                      .then((saved) => {
-                        if (saved) setStage("review");
-                      });
+                    void persistDraftSource(activeProject).then((saved) => {
+                      if (saved) setStage("review");
+                    });
                   } else {
                     setStage("review");
                   }
@@ -1311,7 +1338,12 @@ export function WorkflowDraftsSection({
               stage === "review" ? "control-button control-button-primary" : "control-button"
             }
             isDisabled={
-              !activeProject || draftRevision < 1 || dirty || draftReadBusy || blockingCommand
+              readOnlySession ||
+              !activeProject ||
+              draftRevision < 1 ||
+              dirty ||
+              draftReadBusy ||
+              blockingCommand
             }
             onPress={() => {
               if (!activeProject || draftRevision < 1 || dirty) {
@@ -1334,6 +1366,7 @@ export function WorkflowDraftsSection({
           <Button
             className="control-button"
             isDisabled={
+              readOnlySession ||
               !activeProject ||
               blockingCommand ||
               draftReadBusy ||
@@ -1499,7 +1532,7 @@ export function WorkflowDraftsSection({
             ref={sourceEditor}
             rows={8}
             value={draftSource}
-            disabled={draftReadBusy || blockingCommand}
+            disabled={readOnlySession || draftReadBusy || blockingCommand}
             onChange={(e) => {
               updateSource(e.currentTarget.value);
             }}
@@ -1556,7 +1589,13 @@ export function WorkflowDraftsSection({
         <div className="space-actions space-mt-2">
           <Button
             className="control-button control-button-primary"
-            isDisabled={!activeProject || blockingCommand || draftReadBusy || draftRevision > 0}
+            isDisabled={
+              readOnlySession ||
+              !activeProject ||
+              blockingCommand ||
+              draftReadBusy ||
+              draftRevision > 0
+            }
             onPress={() => {
               if (!activeProject) {
                 return;
@@ -1574,6 +1613,7 @@ export function WorkflowDraftsSection({
           <Button
             className="control-button"
             isDisabled={
+              readOnlySession ||
               !activeProject ||
               draftRevision < 1 ||
               blockingCommand ||
@@ -1596,7 +1636,13 @@ export function WorkflowDraftsSection({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!activeProject || draftRevision < 1 || blockingCommand || draftReadBusy}
+            isDisabled={
+              readOnlySession ||
+              !activeProject ||
+              draftRevision < 1 ||
+              blockingCommand ||
+              draftReadBusy
+            }
             onPress={() => {
               if (!activeProject || draftRevision < 1) {
                 return;
@@ -1613,7 +1659,7 @@ export function WorkflowDraftsSection({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            isDisabled={readOnlySession || !activeProject || !selectedRun || runControlBusy}
             onPress={() => {
               if (!activeProject || !selectedRun) {
                 return;
@@ -1625,7 +1671,7 @@ export function WorkflowDraftsSection({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            isDisabled={readOnlySession || !activeProject || !selectedRun || runControlBusy}
             onPress={() => {
               if (!activeProject || !selectedRun) {
                 return;
@@ -1637,7 +1683,7 @@ export function WorkflowDraftsSection({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            isDisabled={readOnlySession || !activeProject || !selectedRun || runControlBusy}
             onPress={() => {
               if (!activeProject || !selectedRun) {
                 return;
@@ -1661,12 +1707,14 @@ export function WorkflowDraftsSection({
             <h4>Versions publiées</h4>
             {navigationTarget?.kind === "workflow" &&
             navigationTarget.projectId === activeProject &&
-            navigationTarget.workflowVersionId &&
+            Boolean(navigationTarget.workflowVersionId || navigationTarget.id) &&
             workflowsRead.state === "ready" &&
             !selectedVersion &&
-            !workflowsRead.data.some(
-              (wf) => wf.versionId === navigationTarget.workflowVersionId,
-            ) ? (
+            !(navigationTarget.workflowVersionId
+              ? workflowsRead.data.some((wf) => wf.versionId === navigationTarget.workflowVersionId)
+              : workflowsRead.data.some(
+                  (wf) => wf.versionId === navigationTarget.id || wf.id === navigationTarget.id,
+                )) ? (
               <p className="space-muted" role="status">
                 La version demandée ne figure pas dans le catalogue.
               </p>
@@ -1693,15 +1741,23 @@ export function WorkflowDraftsSection({
             emptyLabel="Aucune version publiée dans ce projet."
             onRetry={refresh}
           >
-            {(workflows) => (
-              <ul className="space-list workflow-catalog-list">
-                {workflows
-                  .filter((wf) =>
-                    `${workflowLabel(wf.id)} ${wf.id} ${String(wf.version)}`
-                      .toLocaleLowerCase()
-                      .includes(libraryFilter.trim().toLocaleLowerCase()),
-                  )
-                  .map((wf) => {
+            {(workflows) => {
+              const needle = libraryFilter.trim().toLocaleLowerCase();
+              const filtered = workflows.filter((wf) =>
+                `${workflowLabel(wf.id)} ${wf.id} ${String(wf.version)}`
+                  .toLocaleLowerCase()
+                  .includes(needle),
+              );
+              if (filtered.length === 0) {
+                return (
+                  <p className="space-muted" role="status">
+                    Aucune version publiée ne correspond à ce filtre.
+                  </p>
+                );
+              }
+              return (
+                <ul className="space-list workflow-catalog-list">
+                  {filtered.map((wf) => {
                     const isIntentRef = /^wf\.intent\./u.test(wf.id);
                     const displayTitle = isValidUuid(wf.id)
                       ? "Workflow publié"
@@ -1744,8 +1800,9 @@ export function WorkflowDraftsSection({
                       </li>
                     );
                   })}
-              </ul>
-            )}
+                </ul>
+              );
+            }}
           </QueryStateView>
           {selectedPublished && selectedVersion ? (
             <div hidden={!selectedVersion.visible}>

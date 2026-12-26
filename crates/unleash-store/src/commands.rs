@@ -2420,10 +2420,26 @@ fn apply_command_mutation(
                     command_id: Some(cmd_id),
                 });
             }
+            let settings_str = envelope
+                .payload
+                .get("workspace_slug")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || String::from("{}"),
+                    |slug| serde_json::json!({ "workspace_slug": slug }).to_string(),
+                );
             tx.execute(
-                "INSERT INTO projects (project_id, name, weight, state, revision, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'active', 1, ?4, ?4)",
-                rusqlite::params![project_id.to_string(), name, weight, now_ms.as_i64()],
+                "INSERT INTO projects (project_id, name, weight, state, settings_json, revision, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'active', ?4, 1, ?5, ?5)",
+                rusqlite::params![
+                    project_id.to_string(),
+                    name,
+                    weight,
+                    settings_str,
+                    now_ms.as_i64()
+                ],
             )
             .map_err(StoreError::from_rusqlite)?;
             Ok(Revision::new(1))

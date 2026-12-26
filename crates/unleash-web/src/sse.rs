@@ -135,8 +135,93 @@ fn parse_last_event_id_header(headers: &HeaderMap) -> Option<EventCursor> {
     ))
 }
 
+/// Clés de tableaux JSON portant des agrégats ou événements scopés par projet/workspace.
+const TENANT_SCOPED_ARRAY_KEYS: &[&str] = &[
+    "projects",
+    "items",
+    "missions",
+    "runs",
+    "agents",
+    "reports",
+    "events",
+    "goals",
+    "decisions",
+    "dependencies",
+    "alerts",
+    "assignments",
+    "conversations",
+    "invocations",
+    "processes",
+    "workflows",
+    "workflow_drafts",
+    "workflow_versions",
+    "workspaces",
+    "worktrees",
+    "results",
+    "entries",
+    "approvals",
+    "actions",
+    "automations",
+    "drafts",
+    "versions",
+    "tasks",
+    "sessions",
+    "artifacts",
+    "knowledge",
+];
+
+/// Seuls les événements système globaux strictement non-tenant peuvent traverser SSE
+/// avec `project_id == None` lorsqu'un périmètre workspace est actif (`RBH-002`).
+#[must_use]
+pub(crate) fn is_workspace_global_sse_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "DaemonReady"
+            | "DaemonStarted"
+            | "DaemonRecoveryStarted"
+            | "DaemonStopping"
+            | "DaemonStopped"
+            | "AdmissionStateChanged"
+            | "Heartbeat"
+    )
+}
+
+fn extract_uuid_project_id(value: Option<&serde_json::Value>) -> Option<ProjectId> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        .map(ProjectId::from_uuid)
+}
+
+pub(crate) fn extract_value_project_id(value: &serde_json::Value) -> Option<ProjectId> {
+    let obj = value.as_object()?;
+    extract_uuid_project_id(obj.get("project_id"))
+        .or_else(|| {
+            obj.get("envelope")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|env| extract_uuid_project_id(env.get("project_id")))
+        })
+        .or_else(|| {
+            obj.get("project")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|proj| extract_uuid_project_id(proj.get("project_id")))
+        })
+}
+
+fn extract_value_event_type(value: &serde_json::Value) -> Option<&str> {
+    let obj = value.as_object()?;
+    obj.get("event_type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            obj.get("envelope")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|env| env.get("event_type"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
 /// Périmètre d'isolation serveur par workspace appliqué aux projections et au flux SSE
-/// (`AUD-P5-UNLEASH-002`, `ovpt.workspaces.v1`).
+/// (`AUD-P5-UNLEASH-002`, `RBH-002`, `ovpt.workspaces.v1`).
 #[derive(Clone)]
 pub(crate) struct WorkspaceSseScope {
     pub(crate) active_workspace: String,
@@ -156,33 +241,60 @@ impl WorkspaceSseScope {
             .is_some_and(|owner| owner == &self.active_workspace)
     }
 
-    /// Filtre récursivement les tableaux de projets dans un résultat JSON (liste directe ou
-    /// champs `projects` / `items`) pour ne conserver que ceux du workspace actif.
-    pub(crate) fn filter_projects_value(&self, value: &mut serde_json::Value) {
-        let filter_vec = |items: &mut Vec<serde_json::Value>| {
-            items.retain(|item| {
-                let Some(raw_pid) = item
-                    .as_object()
-                    .and_then(|obj| obj.get("project_id"))
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return true;
-                };
-                Uuid::parse_str(raw_pid)
-                    .map(ProjectId::from_uuid)
-                    .is_ok_and(|pid| self.allows_project(pid))
-            });
-        };
+    /// Retourne `true` si un objet racine de résultat désigne explicitement un `project_id`
+    /// étranger au workspace actif (`RBH-002` : rejet fail-closed 403 sur `GetRun`/`GetMission`...).
+    #[must_use]
+    pub(crate) fn is_foreign_project_object(&self, value: &serde_json::Value) -> bool {
+        extract_value_project_id(value).is_some_and(|pid| !self.allows_project(pid))
+    }
 
-        match value {
-            serde_json::Value::Array(items) => filter_vec(items),
-            serde_json::Value::Object(map) => {
-                for key in ["projects", "items"] {
-                    if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
-                        filter_vec(items);
+    fn filter_tenant_array(&self, items: &mut Vec<serde_json::Value>) {
+        items.retain_mut(|item| {
+            if !item.is_object() {
+                return false;
+            }
+            if let Some(pid) = extract_value_project_id(item) {
+                if !self.allows_project(pid) {
+                    return false;
+                }
+                self.filter_nested_object(item);
+                return true;
+            }
+            // Seuls les événements système globaux explicitement autorisés passent sans project_id.
+            extract_value_event_type(item).is_some_and(is_workspace_global_sse_event)
+        });
+    }
+
+    fn filter_nested_object(&self, value: &mut serde_json::Value) {
+        if let serde_json::Value::Object(map) = value {
+            for (key, child) in map.iter_mut() {
+                if TENANT_SCOPED_ARRAY_KEYS.contains(&key.as_str()) {
+                    if let serde_json::Value::Array(items) = child {
+                        self.filter_tenant_array(items);
+                    } else if child.is_object() {
+                        self.filter_nested_object(child);
+                    }
+                } else if child.is_object() {
+                    self.filter_nested_object(child);
+                } else if let serde_json::Value::Array(items) = child {
+                    // Tout sous-tableau d'objets portant un `project_id` est aussi filtré fail-closed.
+                    let has_project_scoped_item = items
+                        .iter()
+                        .any(|el| extract_value_project_id(el).is_some());
+                    if has_project_scoped_item {
+                        self.filter_tenant_array(items);
                     }
                 }
             }
+        }
+    }
+
+    /// Filtre récursivement les tableaux et projections JSON en mode fail-closed pour ne
+    /// conserver que les ressources appartenant au workspace actif (`RBH-002`).
+    pub(crate) fn filter_projects_value(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Array(items) => self.filter_tenant_array(items),
+            serde_json::Value::Object(_) => self.filter_nested_object(value),
             _ => {}
         }
     }
@@ -214,7 +326,10 @@ impl EventStreamSink for SseEventSink {
         let filtered = if let Some(ref scope) = self.workspace_scope {
             match notification {
                 GuiStreamNotification::Events { mut events, cursor } => {
-                    events.retain(|ev| ev.project_id.is_none_or(|pid| scope.allows_project(pid)));
+                    events.retain(|ev| match ev.project_id {
+                        Some(pid) => scope.allows_project(pid),
+                        None => is_workspace_global_sse_event(&ev.event_type),
+                    });
                     if events.is_empty() {
                         return Ok(());
                     }
@@ -467,5 +582,84 @@ mod tests {
             }
             other => panic!("expected SnapshotLoaded, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rbh_002_fail_closed_sse_and_nested_tenant_arrays() {
+        let p_alpha = ProjectId::from_uuid(Uuid::new_v4());
+        let p_beta = ProjectId::from_uuid(Uuid::new_v4());
+        let owners = HashMap::from([
+            (p_alpha, String::from("ws-alpha")),
+            (p_beta, String::from("ws-beta")),
+        ]);
+        let scope = WorkspaceSseScope {
+            active_workspace: String::from("ws-alpha"),
+            project_workspaces: Arc::new(RwLock::new(owners)),
+        };
+        let (sink, mut rx) = SseEventSink::pair_scoped(Some(scope.clone()));
+        let stream_id = StreamId::from_uuid(Uuid::new_v4());
+
+        // 1. RBH-002: Events with project_id: None MUST be dropped unless system-allowlisted.
+        let mut non_tenant_event = make_test_event(stream_id, 5, None);
+        non_tenant_event.event_type = String::from("SecretRotated");
+        let mut global_ready_event = make_test_event(stream_id, 6, None);
+        global_ready_event.event_type = String::from("DaemonReady");
+        let none_batch = GuiStreamNotification::Events {
+            events: vec![non_tenant_event, global_ready_event],
+            cursor: EventCursor::new(stream_id, Sequence::new(6)),
+        };
+        assert!(sink.send(none_batch).is_ok());
+        match rx.try_recv().ok() {
+            Some(GuiStreamNotification::Events { events, .. }) => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(
+                    events.first().map(|ev| ev.event_type.as_str()),
+                    Some("DaemonReady")
+                );
+            }
+            other => panic!("expected allowlisted DaemonReady only, got {other:?}"),
+        }
+
+        // 2. RBH-002: Items missing project_id in tenant arrays MUST be dropped fail-closed,
+        //    and nested envelope.project_id arrays (SearchEvents/ListMissions/ListRuns) filtered.
+        let mut payload = json!({
+            "missions": [
+                { "mission_id": "m1", "project_id": p_alpha.to_string() },
+                { "mission_id": "m2", "project_id": p_beta.to_string() },
+                { "mission_id": "m3" }
+            ],
+            "events": [
+                { "envelope": { "event_type": "RunCreated", "project_id": p_alpha.to_string() } },
+                { "envelope": { "event_type": "RunCreated", "project_id": p_beta.to_string() } },
+                { "envelope": { "event_type": "SecretRotated" } },
+                { "envelope": { "event_type": "DaemonReady" } }
+            ]
+        });
+        scope.filter_projects_value(&mut payload);
+        let missions = payload
+            .get("missions")
+            .and_then(serde_json::Value::as_array);
+        assert_eq!(missions.map(Vec::len), Some(1));
+        assert_eq!(
+            missions
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get("mission_id")),
+            Some(&json!("m1"))
+        );
+        assert_eq!(
+            payload
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+        assert!(scope.is_foreign_project_object(&json!({
+            "run_id": "r1",
+            "project_id": p_beta.to_string()
+        })));
+        assert!(!scope.is_foreign_project_object(&json!({
+            "run_id": "r2",
+            "project_id": p_alpha.to_string()
+        })));
     }
 }

@@ -2650,7 +2650,7 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
             oidc: Some(OidcAuthConfig {
                 issuer_url: idp.issuer.clone(),
                 client_id: client_id.to_owned(),
-                client_secret_file: Some(secret_path),
+                client_secret_file: Some(secret_path.clone()),
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![
                     String::from("openid"),
@@ -2680,7 +2680,7 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         sub: String::from("user-w-oidc"),
         name: Some(String::from("Utilisateur W")),
         access_realm_roles: vec![String::from("unleash-operator")],
-        extra_id_claims: extra,
+        extra_id_claims: extra.clone(),
         ..TokenBehavior::default()
     });
 
@@ -3102,7 +3102,193 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         "ws-alpha session MUST see 0 projects from ws-rh or ws-finance"
     );
 
+    // 8. RBH-002: Global ListMissions & GetRun without project_id MUST isolate cross-workspace!
+    let missions_fin = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListMissions"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("list missions finance");
+    assert_eq!(missions_fin.status(), 200);
+    let missions_fin_json: Value =
+        serde_json::from_str(&missions_fin.text().await.expect("text")).expect("json");
+    let fin_missions = missions_fin_json["result"]["missions"]
+        .as_array()
+        .expect("missions array");
+    assert_eq!(
+        fin_missions.len(),
+        1,
+        "RBH-002: ListMissions under ws-finance MUST strip ws-rh missions"
+    );
+    assert_eq!(fin_missions[0]["project_id"], p_fin.to_string());
+
+    // GetRun without project_id returning a run owned by p_rh MUST return 403!
+    let cross_get_run = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetRun"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "target_project_id": p_rh } }),
+    )
+    .send()
+    .await
+    .expect("cross get run");
+    assert_eq!(
+        cross_get_run.status(),
+        403,
+        "RBH-002: GetRun without project_id resolving to foreign workspace MUST return 403"
+    );
+
+    // Command with project_id: null targeting p_rh via aggregate_id MUST return 403!
+    let cross_null_pid_cmd = with_json(
+        client
+            .post(format!("{web_base}/api/v1/command/ReviseProject"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({
+            "command_id": Uuid::new_v4(),
+            "aggregate_id": p_rh,
+            "project_id": null,
+            "expected_revision": 1,
+            "payload": { "name": "BypassNullProjectId" }
+        }),
+    )
+    .send()
+    .await
+    .expect("cross null pid cmd");
+    assert_eq!(
+        cross_null_pid_cmd.status(),
+        403,
+        "RBH-002: command with project_id: null targeting foreign aggregate_id MUST return 403"
+    );
+
+    // 9. RBH-001: Restart unleash-web against the SAME daemon (empty RAM workspace_projects):
+    //    workspace ownership MUST survive restart via unleashd hydration (0 false 403, 0 leak)!
     server.shutdown().await;
+
+    let cfg_after_restart = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+                workspace_claim_paths: vec![String::from("groups"), String::from("affectation")],
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let server2 = RunningWebServer::start(
+        cfg_after_restart,
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let web_base2 = format!("https://{}", server2.addr);
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("user-w-oidc"),
+        name: Some(String::from("Utilisateur W")),
+        access_realm_roles: vec![String::from("unleash-operator")],
+        extra_id_claims: extra.clone(),
+        ..TokenBehavior::default()
+    });
+    let (cb2, _, _, _) = run_oidc_login_and_callback(&client, &web_base2, &idp).await;
+    assert_eq!(cb2.status(), 302);
+    let (tok2, _) =
+        extract_set_cookie_pair(&cb2, SECURE_SESSION_COOKIE_NAME).expect("session2 cookie");
+    let st2_json: Value = serde_json::from_str(
+        &client
+            .get(format!("{web_base2}/api/v1/auth/status"))
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .send()
+            .await
+            .expect("st2")
+            .text()
+            .await
+            .expect("text"),
+    )
+    .expect("json");
+    let csrf2 = st2_json["csrf_token"].as_str().expect("csrf2").to_owned();
+
+    // Direct GetProject(p_fin) immediately after restart (cold RAM!) -> MUST succeed 200!
+    let post_restart_get_fin = with_json(
+        client
+            .post(format!("{web_base2}/api/v1/query/GetProject"))
+            .header("origin", &web_base2)
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .header("x-unleash-csrf", &csrf2)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": p_fin, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("post restart get fin");
+    assert_eq!(
+        post_restart_get_fin.status(),
+        200,
+        "RBH-001: pre-existing ws-finance project MUST remain accessible after unleash-web restart"
+    );
+
+    // Direct GetProject(p_rh) under ws-finance after restart -> STILL 403!
+    let post_restart_get_rh = with_json(
+        client
+            .post(format!("{web_base2}/api/v1/query/GetProject"))
+            .header("origin", &web_base2)
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .header("x-unleash-csrf", &csrf2)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": p_rh, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("post restart get rh");
+    assert_eq!(
+        post_restart_get_rh.status(),
+        403,
+        "RBH-001: foreign ws-rh project MUST remain forbidden after unleash-web restart"
+    );
+
+    server2.shutdown().await;
 }
 
 // M189 Phase 1 — Hot-reload OIDC client_secret_file via atomic Kubernetes `..data` symlink swap,

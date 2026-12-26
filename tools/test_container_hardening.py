@@ -118,10 +118,35 @@ class ContainerHardeningTests(unittest.TestCase):
             elif args[-3:] == ("project", "show", project):
                 data = {"result": result, "watermark": {"stream_id": state["stream_id"]}}
             else:
-                cmd_str = " ".join(args)
-                self.assertIn("/var/lib/unleash-persist/current/unleash-authority.db", cmd_str)
-                self.assertIn("/var/lib/unleash-persist/data/db.sqlite", cmd_str)
-                return subprocess.CompletedProcess(args, probe_result, "")
+                self.assertNotIn("sh", args)
+                self.assertNotIn("/bin/sh", args)
+                self.assertIn("inspect-persist", args)
+                self.assertIn("/var/lib/unleash-persist", args)
+                self.assertIn("--require-nfs", args)
+                self.assertIn("--expect-needle", args)
+                self.assertIn(project, args)
+                self.assertIn("--require-needle", args)
+                payload = (
+                    json.dumps(
+                        {
+                            "status": "ok",
+                            "persist_dir": "/var/lib/unleash-persist",
+                            "mount": {
+                                "device": "truenas:/mnt/nfs",
+                                "mountpoint": "/var/lib/unleash-persist",
+                                "fstype": "nfs4",
+                                "is_nfs": True,
+                            },
+                            "current_is_symlink": True,
+                            "db_exists": True,
+                            "db_size_bytes": 4096,
+                            "needle_found": True,
+                        }
+                    )
+                    if probe_result == 0
+                    else ""
+                )
+                return subprocess.CompletedProcess(args, probe_result, payload)
             return subprocess.CompletedProcess(args, 0, json.dumps(data))
 
         argv = ["--env", "dev", "--snapshot-project", project]

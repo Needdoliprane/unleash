@@ -35,6 +35,7 @@ services:
       - ALL
     cap_add:
       - CHOWN
+      - DAC_OVERRIDE
       - FOWNER
     volumes:
       - unleash_local_data:/var/lib/unleash

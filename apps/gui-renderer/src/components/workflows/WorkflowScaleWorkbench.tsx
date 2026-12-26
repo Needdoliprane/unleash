@@ -443,7 +443,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
       {importOpen ? (
         <div className="wf-import-panel" data-testid="workflow-import-panel">
           <label className="space-field">
-            <span>Importer une définition workflow JSON (`unleash.workflow.v1.2`)</span>
+            <span>Importer une définition workflow JSON (unleash.workflow.v1.2)</span>
             <textarea
               className="control-input mono"
               data-testid="workflow-import-textarea"

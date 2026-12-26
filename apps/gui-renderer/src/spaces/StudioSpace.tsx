@@ -319,6 +319,7 @@ export function StudioSpace({
             draftId={draftId}
             transport={transport}
             projectId={activeProject}
+            readOnlySession={readOnlySession}
             onChange={refresh}
           />
         </section>

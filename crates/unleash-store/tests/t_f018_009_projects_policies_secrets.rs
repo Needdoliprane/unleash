@@ -570,3 +570,107 @@ fn test_t_f018_009_projects_settings_policies_guard_secrets_alerts_and_corrupt_d
     assert!(matches!(corrupt_err, StoreError::StorageCorrupt(_)));
     assert_eq!(corrupt_err.reason_code(), Some(ReasonCode::StorageCorrupt));
 }
+
+#[test]
+fn t_rbh001_project_workspace_slug_persists_across_create_and_revise() {
+    let dir = local_test_dir("rbh001-ws-slug").unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let ids = Arc::new(DeterministicIdGenerator::new(0x0001_0001));
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = clock;
+    cfg.id_generator = ids.clone();
+    let store = UnleashStore::open(cfg.clone()).unwrap();
+    let auth = store.active_authority_generation().unwrap();
+    let admin = ActorId::new("oidc:ws-admin").unwrap();
+    let pid = ProjectId::from_uuid(ids.new_uuid());
+
+    let mut create_env = make_env(
+        &ids,
+        auth,
+        Some(pid),
+        pid.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+    );
+    create_env
+        .payload
+        .insert(String::from("workspace_slug"), json!("ws-finance"));
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: admin.clone(),
+            envelope: create_env,
+            target_aggregate: AggregateKind::Project,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateProject {
+                project_id: pid,
+                name: String::from("Projet Finance Persistant"),
+                weight: 2,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+
+    let created = store.get_project(pid).unwrap();
+    assert_eq!(
+        created.settings_json.get("workspace_slug"),
+        Some(&json!("ws-finance"))
+    );
+
+    // ReviseProject avec settings_json: {} NE DOIT JAMAIS effacer workspace_slug (RBH-001).
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: admin,
+            envelope: make_env(
+                &ids,
+                auth,
+                Some(pid),
+                pid.as_uuid(),
+                Revision::new(1),
+                "ReviseProject",
+            ),
+            target_aggregate: AggregateKind::Project,
+            operation_id: None,
+            receipt_state: ReceiptState::Accepted,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::ReviseProject {
+                project_id: pid,
+                name: String::from("Projet Finance Révisé"),
+                description: String::from("desc"),
+                weight: 3,
+                primary_root_path: None,
+                sources: vec![],
+                repositories: vec![],
+                settings_json: json!({}),
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+
+    let revised = store.get_project(pid).unwrap();
+    assert_eq!(revised.name, "Projet Finance Révisé");
+    assert_eq!(
+        revised.settings_json.get("workspace_slug"),
+        Some(&json!("ws-finance"))
+    );
+
+    // Reopen SQLite from disk: workspace_slug MUST survive full restart!
+    store.shutdown().unwrap();
+    let reopened = UnleashStore::open(cfg).unwrap();
+    let listed = reopened.list_projects().unwrap();
+    let found = listed.iter().find(|p| p.project_id == pid).unwrap();
+    assert_eq!(
+        found.settings_json.get("workspace_slug"),
+        Some(&json!("ws-finance"))
+    );
+    reopened.shutdown().unwrap();
+}

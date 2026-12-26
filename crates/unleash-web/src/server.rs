@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -188,8 +190,12 @@ struct WebAppState {
     assets: StaticAssets,
     core: Arc<PresentationCore>,
     secret_registry: Arc<Mutex<WebSecretImportRegistry>>,
-    /// Index serveur `project_id -> workspace_slug` pour l'isolation cross-workspace (`AUD-P5-UNLEASH-002`).
+    /// Index serveur `project_id -> workspace_slug` pour l'isolation cross-workspace (`AUD-P5-UNLEASH-002`, `RBH-001`).
     workspace_projects: Arc<RwLock<HashMap<ProjectId, String>>>,
+    /// Fichier partagé optionnel (HA multi-réplicas) dérivé du répertoire `session_revocation_file`.
+    workspace_projects_file: Option<PathBuf>,
+    /// Indique si `workspace_projects` a déjà été hydraté depuis `unleashd`/store partagé au boot.
+    workspace_projects_hydrated: Arc<AtomicBool>,
     keyring: Arc<dyn KeyringPort>,
     heartbeat_interval: Duration,
     body_read_timeout: Duration,
@@ -331,6 +337,16 @@ impl WebServer {
             .unwrap_or_else(OsNativeKeyring::detect_default);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let workspace_projects_file = validated
+            .config
+            .session_revocation_file
+            .as_ref()
+            .and_then(|p| p.parent().map(|dir| dir.join("workspace-projects.json")));
+        let initial_workspace_projects = workspace_projects_file
+            .as_deref()
+            .map(load_workspace_projects_from_file)
+            .unwrap_or_default();
+
         let state = Arc::new(WebAppState {
             config: validated.config,
             public_origin: validated.public_origin,
@@ -348,7 +364,9 @@ impl WebServer {
             assets,
             core,
             secret_registry: Arc::new(Mutex::new(WebSecretImportRegistry::default())),
-            workspace_projects: Arc::new(RwLock::new(HashMap::new())),
+            workspace_projects: Arc::new(RwLock::new(initial_workspace_projects)),
+            workspace_projects_file,
+            workspace_projects_hydrated: Arc::new(AtomicBool::new(false)),
             keyring,
             heartbeat_interval: options.heartbeat_interval,
             body_read_timeout: options.body_read_timeout.max(Duration::from_millis(50)),
@@ -1718,9 +1736,12 @@ fn verify_session_workspace_and_csrf(
                 "Accès refusé : workspace non autorisé pour cet atelier confiné.",
             ));
         }
+        if !expected.is_empty() {
+            active_workspace = Some(expected);
+        }
     }
 
-    if !snapshot.authorized_workspaces.is_empty() {
+    if active_workspace.is_none() && !snapshot.authorized_workspaces.is_empty() {
         match presented_ws {
             Some(raw_ws) => {
                 let allowed = snapshot
@@ -1775,6 +1796,224 @@ fn verify_session_workspace_and_csrf(
         }
     }
     Ok(active_workspace)
+}
+
+fn load_workspace_projects_from_file(path: &Path) -> HashMap<ProjectId, String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    raw_map
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let pid = uuid::Uuid::parse_str(k.trim())
+                .ok()
+                .map(ProjectId::from_uuid)?;
+            let slug = v.trim().to_ascii_lowercase();
+            (!slug.is_empty()).then_some((pid, slug))
+        })
+        .collect()
+}
+
+fn persist_workspace_project_to_file(path: &Path, project_id: ProjectId, ws: &str) {
+    let mut merged = load_workspace_projects_from_file(path);
+    merged.insert(project_id, ws.trim().to_ascii_lowercase());
+    let serialized_map: HashMap<String, String> = merged
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let Ok(bytes) = serde_json::to_vec(&serialized_map) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp_path = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp_path) {
+        use std::io::Write as _;
+        if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
+            drop(f);
+            let _ = std::fs::rename(&tmp_path, path);
+            return;
+        }
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn extract_workspace_owners_from_list_projects(
+    value: &serde_json::Value,
+) -> Vec<(ProjectId, String)> {
+    let mut out = Vec::new();
+    let mut collect_slice = |items: &[serde_json::Value]| {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(pid) = obj
+                .get("project_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+                .map(ProjectId::from_uuid)
+            else {
+                continue;
+            };
+            let ws_opt = obj
+                .get("settings_json")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|s| s.get("workspace_slug"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    obj.get("workspace_slug")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(ws) = ws_opt {
+                out.push((pid, ws));
+            }
+        }
+    };
+    match value {
+        serde_json::Value::Array(items) => collect_slice(items),
+        serde_json::Value::Object(map) => {
+            for key in ["items", "projects"] {
+                if let Some(serde_json::Value::Array(items)) = map.get(key) {
+                    collect_slice(items);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn merge_workspace_owners(
+    state: &WebAppState,
+    entries: impl IntoIterator<Item = (ProjectId, String)>,
+) {
+    let mut guard = state
+        .workspace_projects
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (pid, ws) in entries {
+        guard.insert(pid, ws);
+    }
+}
+
+async fn sync_workspace_projects(state: &WebAppState, force_refresh: bool) {
+    if !force_refresh && state.workspace_projects_hydrated.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(path) = state.workspace_projects_file.clone()
+        && let Ok(from_file) =
+            tokio::task::spawn_blocking(move || load_workspace_projects_from_file(&path)).await
+    {
+        merge_workspace_owners(state, from_file);
+    }
+    let query_input = GuiQueryInput {
+        project_id: None,
+        payload: serde_json::Map::new(),
+    };
+    if let Ok(resp) = state
+        .core
+        .execute_query_as_operator(OperationName::ListProjects, query_input, None)
+        .await
+    {
+        let owners = extract_workspace_owners_from_list_projects(&resp.result);
+        merge_workspace_owners(state, owners);
+        state
+            .workspace_projects_hydrated
+            .store(true, Ordering::Release);
+    }
+}
+
+/// Requêtes système globales sans données tenant/projet (RBH-002).
+#[must_use]
+const fn is_workspace_global_query(op: OperationName) -> bool {
+    matches!(
+        op,
+        OperationName::GetDaemonStatus
+            | OperationName::GetHealth
+            | OperationName::GetClientCapabilities
+            | OperationName::InspectRecovery
+            | OperationName::ReadGuardHealth
+            | OperationName::ReadPolicySummary
+            | OperationName::ReadSettings
+            | OperationName::ListProviderProfiles
+            | OperationName::GetProviderProfile
+            | OperationName::ListGuidedTemplates
+            | OperationName::ListConnectorAccounts
+            | OperationName::GetConnectorAccount
+            | OperationName::GetAccountConnection
+            | OperationName::GetSecretReferenceStatus
+            | OperationName::GetBackupManifest
+            | OperationName::SearchRoles
+            | OperationName::SearchSkills
+            | OperationName::GetRoleVersion
+            | OperationName::GetRoleDraft
+            | OperationName::GetSkillVersion
+            | OperationName::GetSkillDraft
+            | OperationName::ListVersionUsages
+            | OperationName::GetVersionDiff
+            | OperationName::GetCommandReceipt
+    )
+}
+
+/// Commandes système globales légitimes sans `project_id` (RBH-002).
+#[must_use]
+const fn is_workspace_global_command(op: OperationName) -> bool {
+    matches!(
+        op,
+        OperationName::CreateProject
+            | OperationName::SetSettings
+            | OperationName::SetPolicy
+            | OperationName::SetProviderProfile
+            | OperationName::TestProviderProfile
+            | OperationName::BeginSecretImport
+            | OperationName::SetSecretReference
+            | OperationName::RevokeSecretReference
+            | OperationName::ConnectAccount
+            | OperationName::CancelAccountConnection
+            | OperationName::DisconnectAccount
+            | OperationName::TestConnectorAccount
+            | OperationName::ConfigureGuard
+            | OperationName::SuspendSubject
+            | OperationName::ResumeSubject
+            | OperationName::RevokeSubject
+            | OperationName::RequestBackup
+            | OperationName::ValidateBackup
+            | OperationName::RestoreBackup
+            | OperationName::PurgeHistory
+            | OperationName::RebuildIndex
+            | OperationName::StopDaemon
+            | OperationName::CreateRoleDraft
+            | OperationName::SaveRoleDraft
+            | OperationName::ValidateRole
+            | OperationName::PublishRoleVersion
+            | OperationName::DeprecateRoleVersion
+            | OperationName::RevokeRoleVersion
+            | OperationName::CreateSkillDraft
+            | OperationName::SaveSkillDraft
+            | OperationName::ValidateSkill
+            | OperationName::PublishSkillVersion
+            | OperationName::DeprecateSkillVersion
+            | OperationName::RevokeSkillVersion
+            | OperationName::RequestSkillEvaluation
+            | OperationName::CreateGuidedSetupDraft
+            | OperationName::SaveGuidedSetupDraft
+            | OperationName::ValidateGuidedSetup
+            | OperationName::ApplyGuidedSetup
+    )
 }
 
 fn extract_payload_project_id(
@@ -1841,6 +2080,72 @@ fn verify_project_workspace_access(
     Ok(())
 }
 
+fn verify_command_workspace_access(
+    state: &WebAppState,
+    active_workspace: &str,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: uuid::Uuid,
+    payload: &serde_json::Map<String, serde_json::Value>,
+    actor_label: &str,
+) -> Result<(), HttpApiError> {
+    let create_target_project = (op == OperationName::CreateProject)
+        .then(|| project_id.unwrap_or_else(|| ProjectId::from_uuid(aggregate_id)));
+    verify_project_workspace_access(
+        state,
+        active_workspace,
+        project_id,
+        payload,
+        actor_label,
+        op == OperationName::CreateProject,
+        create_target_project,
+    )?;
+    if op == OperationName::CreateProject {
+        return Ok(());
+    }
+    let agg_as_project = ProjectId::from_uuid(aggregate_id);
+    let guard = state
+        .workspace_projects
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(owner) = guard.get(&agg_as_project)
+        && owner != active_workspace
+    {
+        tracing::warn!(
+            error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+            actor = %actor_label,
+            operation = op.as_str(),
+            active_workspace = %active_workspace,
+            aggregate_id = %aggregate_id,
+            "Commande refusée : aggregate_id appartient à un projet d'un autre workspace (RBH-002)"
+        );
+        return Err(HttpApiError::forbidden(
+            "Accès refusé : ressource cible hors du périmètre de votre workspace actif.",
+        ));
+    }
+    let has_explicit_project =
+        project_id.is_some() || extract_payload_project_id(payload).is_some();
+    if !has_explicit_project && !is_workspace_global_command(op) {
+        let aggregate_owned = guard
+            .get(&agg_as_project)
+            .is_some_and(|owner| owner == active_workspace);
+        if !aggregate_owned {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                operation = op.as_str(),
+                active_workspace = %active_workspace,
+                aggregate_id = %aggregate_id,
+                "Commande scopée projet sans project_id refusée en mode fail-closed (RBH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : project_id appartenant à votre workspace actif obligatoire pour cette commande.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn require_authenticated_session(
     headers: &HeaderMap,
     peer: &PeerContext,
@@ -1862,6 +2167,13 @@ async fn require_authenticated_session_with_workspace(
     let (raw_token, snapshot, confined_slug) =
         if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
+            let confined_slug = proxy_auth.config().data_workspace_slug.clone();
+            let authorized_workspaces = confined_slug
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
             (
                 String::new(),
                 SessionSnapshot {
@@ -1870,9 +2182,9 @@ async fn require_authenticated_session_with_workspace(
                     display_name: verified.display_name,
                     read_only: false,
                     csrf_token: verified.csrf_token,
-                    authorized_workspaces: Vec::new(),
+                    authorized_workspaces,
                 },
-                proxy_auth.config().data_workspace_slug.clone(),
+                confined_slug,
             )
         } else {
             let (tok, snap) = resolve_active_session(headers, peer, state)
@@ -1901,6 +2213,13 @@ async fn require_authenticated_session_for_logout(
     let (raw_token, snapshot, confined_slug) =
         if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
+            let confined_slug = proxy_auth.config().data_workspace_slug.clone();
+            let authorized_workspaces = confined_slug
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
             (
                 String::new(),
                 SessionSnapshot {
@@ -1909,9 +2228,9 @@ async fn require_authenticated_session_for_logout(
                     display_name: verified.display_name,
                     read_only: false,
                     csrf_token: verified.csrf_token,
-                    authorized_workspaces: Vec::new(),
+                    authorized_workspaces,
                 },
-                proxy_auth.config().data_workspace_slug.clone(),
+                confined_slug,
             )
         } else {
             let (tok, snap) = resolve_session_for_logout(headers, peer, state)
@@ -2601,6 +2920,152 @@ async fn handle_list_operations(
     build_json_response(StatusCode::OK, &ops, peer.is_secure, &[], false)
 }
 
+async fn authorize_query_workspace(
+    state: &WebAppState,
+    ws: &str,
+    op: OperationName,
+    input: &GuiQueryInput,
+    actor_label: &str,
+) -> Result<(), HttpApiError> {
+    let needs_refresh = matches!(
+        op,
+        OperationName::GetOverview | OperationName::GetSnapshot | OperationName::GetStateSnapshot
+    );
+    sync_workspace_projects(state, needs_refresh).await;
+    if verify_project_workspace_access(
+        state,
+        ws,
+        input.project_id,
+        &input.payload,
+        actor_label,
+        false,
+        None,
+    )
+    .is_err()
+    {
+        sync_workspace_projects(state, true).await;
+        verify_project_workspace_access(
+            state,
+            ws,
+            input.project_id,
+            &input.payload,
+            actor_label,
+            false,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn filter_query_response_for_workspace(
+    state: &WebAppState,
+    ws: String,
+    op: OperationName,
+    actor_label: &str,
+    result: &mut serde_json::Value,
+) -> Result<(), HttpApiError> {
+    if op == OperationName::ListProjects {
+        let owners = extract_workspace_owners_from_list_projects(result);
+        merge_workspace_owners(state, owners);
+        state
+            .workspace_projects_hydrated
+            .store(true, Ordering::Release);
+    }
+    let scope = WorkspaceSseScope {
+        active_workspace: ws,
+        project_workspaces: Arc::clone(&state.workspace_projects),
+    };
+    if scope.is_foreign_project_object(result) {
+        tracing::warn!(
+            error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+            actor = %actor_label,
+            operation = op.as_str(),
+            active_workspace = %scope.active_workspace,
+            "Réponse requête ciblant un projet hors workspace refusée en mode fail-closed (RBH-002)"
+        );
+        return Err(HttpApiError::forbidden(
+            "Accès refusé : ressource hors du périmètre de votre workspace actif.",
+        ));
+    }
+    if !is_workspace_global_query(op) {
+        scope.filter_projects_value(result);
+    }
+    Ok(())
+}
+
+async fn authorize_command_workspace(
+    state: &WebAppState,
+    ws: &str,
+    op: OperationName,
+    input: &mut GuiCommandInput,
+    actor_label: &str,
+) -> Result<(), HttpApiError> {
+    sync_workspace_projects(state, false).await;
+    if verify_command_workspace_access(
+        state,
+        ws,
+        op,
+        input.project_id,
+        input.aggregate_id,
+        &input.payload,
+        actor_label,
+    )
+    .is_err()
+    {
+        sync_workspace_projects(state, true).await;
+        verify_command_workspace_access(
+            state,
+            ws,
+            op,
+            input.project_id,
+            input.aggregate_id,
+            &input.payload,
+            actor_label,
+        )?;
+    }
+    if op == OperationName::CreateProject {
+        input.payload.insert(
+            String::from("workspace_slug"),
+            serde_json::Value::String(ws.to_owned()),
+        );
+    }
+    Ok(())
+}
+
+async fn authorize_sse_workspace(
+    state: &WebAppState,
+    active_ws: Option<String>,
+    project_id: Option<ProjectId>,
+    actor_label: &str,
+) -> Result<Option<WorkspaceSseScope>, HttpApiError> {
+    let Some(ws) = active_ws else {
+        return Ok(None);
+    };
+    sync_workspace_projects(state, false).await;
+    let scope = WorkspaceSseScope {
+        active_workspace: ws,
+        project_workspaces: Arc::clone(&state.workspace_projects),
+    };
+    if let Some(pid) = project_id
+        && !scope.allows_project(pid)
+    {
+        sync_workspace_projects(state, true).await;
+        if !scope.allows_project(pid) {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                active_workspace = %scope.active_workspace,
+                project_id = %pid,
+                "Abonnement SSE refusé : project_id hors du workspace actif (AUD-P5-UNLEASH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : abonnement SSE interdit pour un projet hors de votre workspace actif.",
+            ));
+        }
+    }
+    Ok(Some(scope))
+}
+
 async fn handle_query_operation(
     op_name: String,
     req: Request<Incoming>,
@@ -2653,15 +3118,8 @@ async fn handle_query_operation(
         return build_error_response(&err, peer.is_secure);
     }
     if let Some(ref ws) = active_ws
-        && let Err(err) = verify_project_workspace_access(
-            state,
-            ws,
-            input.project_id,
-            &input.payload,
-            &session.actor_label,
-            false,
-            None,
-        )
+        && let Err(err) =
+            authorize_query_workspace(state, ws, op, &input, &session.actor_label).await
     {
         return build_error_response(&err, peer.is_secure);
     }
@@ -2673,19 +3131,15 @@ async fn handle_query_operation(
     {
         Ok(mut resp) => {
             if let Some(ws) = active_ws
-                && matches!(
+                && let Err(err) = filter_query_response_for_workspace(
+                    state,
+                    ws,
                     op,
-                    OperationName::ListProjects
-                        | OperationName::GetOverview
-                        | OperationName::GetSnapshot
-                        | OperationName::GetStateSnapshot
+                    &session.actor_label,
+                    &mut resp.result,
                 )
             {
-                let scope = WorkspaceSseScope {
-                    active_workspace: ws,
-                    project_workspaces: Arc::clone(&state.workspace_projects),
-                };
-                scope.filter_projects_value(&mut resp.result);
+                return build_error_response(&err, peer.is_secure);
             }
             build_json_response(StatusCode::OK, &resp, peer.is_secure, &[], false)
         }
@@ -2719,7 +3173,7 @@ fn ipc_operator_actor_for_session(actor_label: &str) -> Option<String> {
     Some(format!("{prefix}sha256:{short_hex}"))
 }
 
-fn record_command_post_effects(
+async fn record_command_post_effects(
     state: &WebAppState,
     actor_label: &str,
     active_ws: Option<&str>,
@@ -2728,11 +3182,20 @@ fn record_command_post_effects(
     maybe_secret_meta: Option<unleash_gui_core::BeginSecretImportMeta>,
 ) {
     if let (Some(ws), Some(created_pid)) = (active_ws, create_target_project) {
-        let mut guard = state
-            .workspace_projects
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(created_pid, ws.to_owned());
+        {
+            let mut guard = state
+                .workspace_projects
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(created_pid, ws.to_owned());
+        }
+        if let Some(path) = state.workspace_projects_file.clone() {
+            let ws_owned = ws.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_workspace_project_to_file(&path, created_pid, &ws_owned);
+            })
+            .await;
+        }
     }
     if state.config.allow_web_secret_write_only
         && let Some(meta) = maybe_secret_meta
@@ -2786,7 +3249,7 @@ async fn handle_command_operation(
         Ok(b) => b,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
-    let input: GuiCommandInput = match serde_json::from_slice(&body) {
+    let mut input: GuiCommandInput = match serde_json::from_slice(&body) {
         Ok(i) => i,
         Err(err) => {
             return build_error_response(
@@ -2808,15 +3271,8 @@ async fn handle_command_operation(
             .unwrap_or_else(|| ProjectId::from_uuid(input.aggregate_id))
     });
     if let Some(ref ws) = active_ws
-        && let Err(err) = verify_project_workspace_access(
-            state,
-            ws,
-            input.project_id,
-            &input.payload,
-            &session.actor_label,
-            op == OperationName::CreateProject,
-            create_target_project,
-        )
+        && let Err(err) =
+            authorize_command_workspace(state, ws, op, &mut input, &session.actor_label).await
     {
         return build_error_response(&err, peer.is_secure);
     }
@@ -2848,7 +3304,8 @@ async fn handle_command_operation(
                 create_target_project,
                 &receipt,
                 maybe_secret_meta,
-            );
+            )
+            .await;
             build_json_response(StatusCode::OK, &receipt, peer.is_secure, &[], false)
         }
         Err(err) => build_error_response(&HttpApiError::from_presentation(&err), peer.is_secure),
@@ -2914,27 +3371,17 @@ async fn handle_sse_events(
         Ok(p) => p,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
-    let sse_scope = active_ws.map(|ws| WorkspaceSseScope {
-        active_workspace: ws,
-        project_workspaces: Arc::clone(&state.workspace_projects),
-    });
-    if let (Some(scope), Some(pid)) = (sse_scope.as_ref(), parsed.subscribe_input.project_id)
-        && !scope.allows_project(pid)
+    let sse_scope = match authorize_sse_workspace(
+        state,
+        active_ws,
+        parsed.subscribe_input.project_id,
+        &session.actor_label,
+    )
+    .await
     {
-        tracing::warn!(
-            error_code = "WORKSPACE_SCOPE_FORBIDDEN",
-            actor = %session.actor_label,
-            active_workspace = %scope.active_workspace,
-            project_id = %pid,
-            "Abonnement SSE refusé : project_id hors du workspace actif (AUD-P5-UNLEASH-002)"
-        );
-        return build_error_response(
-            &HttpApiError::forbidden(
-                "Accès refusé : abonnement SSE interdit pour un projet hors de votre workspace actif.",
-            ),
-            peer.is_secure,
-        );
-    }
+        Ok(scope) => scope,
+        Err(err) => return build_error_response(&err, peer.is_secure),
+    };
 
     let (sink, rx) = SseEventSink::pair_scoped(sse_scope);
     let (_cursor, lease) = match state

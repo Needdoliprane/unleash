@@ -195,7 +195,29 @@ async fn m56_ext_confined_proxy_v2_blocks_cross_workspace_mutations_sse_tamper_a
         stale_resp.status()
     );
 
-    // 6. Zero commands must have reached daemon after all rejected adversarial calls!
+    // 6. RBH-003: PersistentConfinedUi MUST enforce workspace_slug payload & project isolation!
+    let forged_payload_ws = with_json(
+        apply_headers(
+            http.post(format!("{origin}{base_path}/api/v1/query/GetDaemonStatus"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            ws_finance,
+            now_ts,
+            ok_sig.clone(),
+        ),
+        &json!({ "project_id": null, "payload": { "workspace_slug": "ws-rh" } }),
+    )
+    .send()
+    .await
+    .expect("forged payload ws");
+    assert_eq!(
+        forged_payload_ws.status().as_u16(),
+        403,
+        "RBH-003: PersistentConfinedUi MUST reject forged workspace_slug in JSON payload with 403"
+    );
+
+    // 7. Zero commands must have reached daemon after all rejected adversarial calls!
     assert!(
         daemon
             .state
@@ -204,6 +226,71 @@ async fn m56_ext_confined_proxy_v2_blocks_cross_workspace_mutations_sse_tamper_a
             .received_commands
             .is_empty(),
         "0 command must reach daemon on rejected confined-proxy requests"
+    );
+
+    // 8. RBH-003: Create a project inside confined ws-finance (no X-Unleash-Workspace header needed)
+    //    and verify foreign unknown project_id returns 403 while owned project succeeds 200!
+    let owned_pid = Uuid::new_v4();
+    let foreign_pid = Uuid::new_v4();
+    let create_ok = with_json(
+        apply_headers(
+            http.post(format!("{origin}{base_path}/api/v1/command/CreateProject"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            ws_finance,
+            now_ts,
+            ok_sig.clone(),
+        ),
+        &json!({
+            "command_id": Uuid::new_v4(),
+            "aggregate_id": owned_pid,
+            "project_id": owned_pid,
+            "expected_revision": 0,
+            "payload": { "name": "Projet Confiné Finance" }
+        }),
+    )
+    .send()
+    .await
+    .expect("create confined project");
+    assert_eq!(create_ok.status().as_u16(), 200);
+
+    let get_owned = with_json(
+        apply_headers(
+            http.post(format!("{origin}{base_path}/api/v1/query/GetProject"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            ws_finance,
+            now_ts,
+            ok_sig.clone(),
+        ),
+        &json!({ "project_id": owned_pid, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("get owned");
+    assert_eq!(get_owned.status().as_u16(), 200);
+
+    let get_foreign = with_json(
+        apply_headers(
+            http.post(format!("{origin}{base_path}/api/v1/query/GetProject"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            ws_finance,
+            now_ts,
+            ok_sig,
+        ),
+        &json!({ "project_id": foreign_pid, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("get foreign");
+    assert_eq!(
+        get_foreign.status().as_u16(),
+        403,
+        "RBH-003: PersistentConfinedUi MUST deny access to projects outside confined workspace"
     );
 
     srv.shutdown().await;

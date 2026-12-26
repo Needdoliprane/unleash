@@ -306,6 +306,17 @@ export function App({
   const [settingsSubView, setSettingsSubView] = useState<
     "profiles" | "guard_isolation" | "secrets" | "connectors" | "accessibility" | "maintenance"
   >("profiles");
+  const [settingsSubViewRequest, setSettingsSubViewRequest] = useState(0);
+  const navigateSettingsSubView = useCallback(
+    (
+      next:
+        "profiles" | "guard_isolation" | "secrets" | "connectors" | "accessibility" | "maintenance",
+    ) => {
+      setSettingsSubView(next);
+      setSettingsSubViewRequest((n) => n + 1);
+    },
+    [],
+  );
   const [overviewFocusReq, setOverviewFocusReq] = useState<{
     readonly target: "create_project";
     readonly nonce: number;
@@ -544,6 +555,29 @@ export function App({
     activeSpace === "agents" ||
     activeSpace === "conversations" ||
     activeSpace === "activity";
+  const inspectorDetailsRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    if (!hasInspector) return;
+    function closeInspectorOnEscape(event: KeyboardEvent) {
+      const details = inspectorDetailsRef.current;
+      if (event.key !== "Escape" || event.defaultPrevented || !details?.open) return;
+      details.open = false;
+      details.querySelector("summary")?.focus();
+    }
+    function closeInspectorOnOutsidePointerDown(event: PointerEvent) {
+      const details = inspectorDetailsRef.current;
+      if (details?.open && event.target instanceof Node && !details.contains(event.target)) {
+        details.open = false;
+      }
+    }
+    document.addEventListener("keydown", closeInspectorOnEscape);
+    document.addEventListener("pointerdown", closeInspectorOnOutsidePointerDown);
+    return () => {
+      document.removeEventListener("keydown", closeInspectorOnEscape);
+      document.removeEventListener("pointerdown", closeInspectorOnOutsidePointerDown);
+    };
+  }, [hasInspector]);
 
   useEffect(() => {
     authRequiredHandlerRef.current = () => {
@@ -894,11 +928,11 @@ export function App({
         workspace: "workspaces",
         event: "activity",
       };
-      if (target.kind === "model") setSettingsSubView("profiles");
+      if (target.kind === "model") navigateSettingsSubView("profiles");
       selectSpace(destinationsByKind[target.kind]);
       setNavigationTarget(target);
     },
-    [selectedProjectId, setGlobalProject, selectSpace],
+    [navigateSettingsSubView, selectedProjectId, setGlobalProject, selectSpace],
   );
 
   const openPalette = useCallback(() => {
@@ -1024,19 +1058,19 @@ export function App({
   const projectsError = connectedProjectsDir.projectsRead.state === "error";
 
   const openProviderSettings = useCallback(() => {
-    setSettingsSubView("profiles");
+    navigateSettingsSubView("profiles");
     selectSpace("settings");
-  }, [selectSpace]);
+  }, [navigateSettingsSubView, selectSpace]);
 
   const openProviderWizard = useCallback(() => {
     if (webAuthStatusRef.current?.read_only === true) {
       openProviderSettings();
       return;
     }
-    setSettingsSubView("profiles");
+    navigateSettingsSubView("profiles");
     selectSpace("settings");
     setProviderWizardRequest((n) => n + 1);
-  }, [openProviderSettings, selectSpace]);
+  }, [navigateSettingsSubView, openProviderSettings, selectSpace]);
 
   const openWorkflowWizard = useCallback(() => {
     if (webAuthStatusRef.current?.read_only === true) return;
@@ -1051,9 +1085,9 @@ export function App({
   }, [selectSpace]);
 
   const openSecurityGuard = useCallback(() => {
-    setSettingsSubView("guard_isolation");
+    navigateSettingsSubView("guard_isolation");
     selectSpace("settings");
-  }, [selectSpace]);
+  }, [navigateSettingsSubView, selectSpace]);
 
   const openDiffWorkspace = useCallback(() => {
     selectSpace("workspaces");
@@ -1444,7 +1478,7 @@ export function App({
                               daemonReady={daemonReady}
                               demoMode={effectiveDemoMode}
                               onConfigureModel={() => {
-                                setSettingsSubView("profiles");
+                                navigateSettingsSubView("profiles");
                                 selectSpace("settings");
                               }}
                             />
@@ -1464,11 +1498,11 @@ export function App({
                                   selectSpace(id);
                                 }}
                                 onConfigureModel={() => {
-                                  setSettingsSubView("profiles");
+                                  navigateSettingsSubView("profiles");
                                   selectSpace("settings");
                                 }}
                                 onOpenApprovals={() => {
-                                  setSettingsSubView("guard_isolation");
+                                  navigateSettingsSubView("guard_isolation");
                                   selectSpace("settings");
                                 }}
                                 focusRequest={overviewFocusReq}
@@ -1705,6 +1739,7 @@ export function App({
                               transport={transport}
                               activeProject={selectedProjectId}
                               initialSubView={settingsSubView}
+                              subViewRequest={settingsSubViewRequest}
                               {...(providerWizardRequest > 0 ? { providerWizardRequest } : {})}
                               onMutation={refreshConnectedHome}
                             />
@@ -1717,7 +1752,10 @@ export function App({
               </main>
 
               {hasInspector ? (
-                <details className="shell-inspection inspector-disclosure">
+                <details
+                  ref={inspectorDetailsRef}
+                  className="shell-inspection inspector-disclosure"
+                >
                   <summary>Inspecter la sélection</summary>
                   <InspectorPanel
                     selectedAgent={effectiveSelectedAgent}

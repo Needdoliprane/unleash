@@ -74,24 +74,21 @@ test.describe("05 — Utilisateur maladroit, résilience SSE, Back/Forward et re
   }) => {
     const { user } = await loginViaOidc(page, "unleash-operator");
 
-    // Simule UNE coupure réseau transitoire sur le premier SSE uniquement, puis laisse passer vers le vrai serveur.
-    let abortedOnce = false;
-    strictGuard.allowConsoleError(/Failed to fetch|ERR_FAILED|network/i);
+    // Simule UNE coupure réseau transitoire réelle via CDP setOffline(true/false) (0 page.route / 0 mock).
+    strictGuard.allowConsoleError(/Failed to fetch|ERR_FAILED|ERR_INTERNET_DISCONNECTED|network/i);
 
-    await page.route("**/api/v1/events*", async (route) => {
-      if (!abortedOnce) {
-        abortedOnce = true;
-        await route.abort("failed");
-        return;
-      }
-      await route.fallback();
-    });
+    await page.context().setOffline(true);
+    await expect
+      .poll(async () => page.evaluate(() => navigator.onLine), { timeout: 10_000 })
+      .toBe(false);
+    await page.context().setOffline(false);
+    await expect
+      .poll(async () => page.evaluate(() => navigator.onLine), { timeout: 10_000 })
+      .toBe(true);
 
     // Déclenche une réouverture SSE (changement vers Activité et terminaux / Journal).
     await navigateToSpace(page, "activity");
     await waitForDaemonConnected(page, 25_000);
-
-    await page.unroute("**/api/v1/events*");
 
     await strictGuard.assertSurfaceClean({
       forbiddenSub: user.id,

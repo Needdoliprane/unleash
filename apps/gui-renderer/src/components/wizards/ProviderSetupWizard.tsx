@@ -190,6 +190,7 @@ export function ProviderSetupWizard({
   const [saving, setSaving] = useState(false);
 
   const profileIdRef = useRef<string>(newUuid());
+  const presetRadioRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const probingLockRef = useRef(false);
   const savingLockRef = useRef(false);
   const savedFinalRef = useRef(false);
@@ -803,51 +804,88 @@ export function ProviderSetupWizard({
                   role="radiogroup"
                   aria-label="Choisir un fournisseur"
                 >
-                  {visiblePresets.map((item) => {
-                    const active = item.presetId === preset.presetId;
-                    const blockedByLocalOnly = runtime.localOnlyEnforced && item.family === "cloud";
-                    return (
-                      <button
-                        key={item.presetId}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={blockedByLocalOnly}
-                        className={
-                          active ? "ui-preset-card ui-preset-card-active" : "ui-preset-card"
-                        }
-                        data-testid={`provider-preset-${item.presetId}`}
-                        onClick={() => {
-                          choosePreset(item);
-                        }}
-                      >
-                        <div className="ui-preset-card-top">
-                          <span className="ui-preset-icon">
-                            {item.family === "local" ? (
-                              <HardDrive size={17} strokeWidth={1.85} aria-hidden="true" />
-                            ) : item.family === "self_hosted" ? (
-                              <Server size={17} strokeWidth={1.85} aria-hidden="true" />
-                            ) : (
-                              <Cloud size={17} strokeWidth={1.85} aria-hidden="true" />
-                            )}
-                          </span>
-                          <span className="ui-placement-badge" data-tier={item.family}>
-                            {item.family === "local"
-                              ? "Local"
-                              : item.family === "self_hosted"
-                                ? "Auto-hébergé"
-                                : "Cloud"}
-                          </span>
-                        </div>
-                        <strong>{item.name}</strong>
-                        <p>
-                          {blockedByLocalOnly
-                            ? "Désactivé par votre politique locale."
-                            : item.subtitle}
-                        </p>
-                      </button>
+                  {(() => {
+                    const enabledPresets = visiblePresets.filter(
+                      (candidate) => !(runtime.localOnlyEnforced && candidate.family === "cloud"),
                     );
-                  })}
+                    const focusablePresetId =
+                      enabledPresets.find((candidate) => candidate.presetId === preset.presetId)
+                        ?.presetId ??
+                      enabledPresets[0]?.presetId ??
+                      null;
+                    return visiblePresets.map((item) => {
+                      const active = item.presetId === preset.presetId;
+                      const blockedByLocalOnly =
+                        runtime.localOnlyEnforced && item.family === "cloud";
+                      return (
+                        <button
+                          key={item.presetId}
+                          ref={(el) => {
+                            presetRadioRefs.current[item.presetId] = el;
+                          }}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          tabIndex={item.presetId === focusablePresetId ? 0 : -1}
+                          disabled={blockedByLocalOnly}
+                          className={
+                            active ? "ui-preset-card ui-preset-card-active" : "ui-preset-card"
+                          }
+                          data-testid={`provider-preset-${item.presetId}`}
+                          onClick={() => {
+                            choosePreset(item);
+                          }}
+                          onKeyDown={(event) => {
+                            const delta =
+                              event.key === "ArrowRight" || event.key === "ArrowDown"
+                                ? 1
+                                : event.key === "ArrowLeft" || event.key === "ArrowUp"
+                                  ? -1
+                                  : 0;
+                            if (delta === 0 || enabledPresets.length === 0) return;
+                            event.preventDefault();
+                            const currentIndex = enabledPresets.findIndex(
+                              (candidate) => candidate.presetId === item.presetId,
+                            );
+                            const nextIndex =
+                              ((currentIndex >= 0 ? currentIndex : 0) +
+                                delta +
+                                enabledPresets.length) %
+                              enabledPresets.length;
+                            const nextPreset = enabledPresets[nextIndex];
+                            if (!nextPreset) return;
+                            choosePreset(nextPreset);
+                            presetRadioRefs.current[nextPreset.presetId]?.focus();
+                          }}
+                        >
+                          <div className="ui-preset-card-top">
+                            <span className="ui-preset-icon">
+                              {item.family === "local" ? (
+                                <HardDrive size={17} strokeWidth={1.85} aria-hidden="true" />
+                              ) : item.family === "self_hosted" ? (
+                                <Server size={17} strokeWidth={1.85} aria-hidden="true" />
+                              ) : (
+                                <Cloud size={17} strokeWidth={1.85} aria-hidden="true" />
+                              )}
+                            </span>
+                            <span className="ui-placement-badge" data-tier={item.family}>
+                              {item.family === "local"
+                                ? "Local"
+                                : item.family === "self_hosted"
+                                  ? "Auto-hébergé"
+                                  : "Cloud"}
+                            </span>
+                          </div>
+                          <strong>{item.name}</strong>
+                          <p>
+                            {blockedByLocalOnly
+                              ? "Désactivé par votre politique locale."
+                              : item.subtitle}
+                          </p>
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
             ) : null}
