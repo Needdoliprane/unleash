@@ -16,6 +16,8 @@ export type NavigationTarget = {
     | "event";
   projectId: string | null;
   id?: string;
+  /** Publication précise à ouvrir plutôt que la dernière version de la procédure. */
+  workflowVersionId?: string;
   filter?: "active";
   nonce: number;
 };
@@ -41,6 +43,15 @@ export function navigationTargetFromEvent(
   for (const [field, kind] of fields) {
     const id = payload[field];
     if (typeof id === "string" && id.length > 0) {
+      if (kind === "workflow" && envelope.event_type === "WorkflowVersionPublished") {
+        return {
+          kind,
+          id,
+          projectId: envelope.project_id,
+          nonce,
+          workflowVersionId: envelope.aggregate_id,
+        };
+      }
       return { kind, id, projectId: envelope.project_id, nonce };
     }
   }

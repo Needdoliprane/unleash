@@ -350,10 +350,16 @@ export function WorkflowDraftsSection({
       workflowsRead.state !== "ready"
     )
       return;
-    const matching = workflowsRead.data
-      .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
-      .sort((left, right) => right.version - left.version)[0];
-    if (!matching?.versionId || handledNavigation.current === navigationTarget.nonce) return;
+    if (handledNavigation.current === navigationTarget.nonce) return;
+    const matching = navigationTarget.workflowVersionId
+      ? workflowsRead.data.find((row) => row.versionId === navigationTarget.workflowVersionId)
+      : workflowsRead.data
+          .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
+          .sort((left, right) => right.version - left.version)[0];
+    if (!matching?.versionId) {
+      if (navigationTarget.workflowVersionId) setSelectedVersion(null);
+      return;
+    }
     handledNavigation.current = navigationTarget.nonce;
     setLibraryFilter(matching.id);
     setSelectedVersion({ id: matching.versionId, visible: true });
@@ -1604,6 +1610,18 @@ export function WorkflowDraftsSection({
         >
           <div className="panel-header">
             <h4>Versions publiées</h4>
+            {navigationTarget?.kind === "workflow" &&
+            navigationTarget.projectId === activeProject &&
+            navigationTarget.workflowVersionId &&
+            workflowsRead.state === "ready" &&
+            !selectedVersion &&
+            !workflowsRead.data.some(
+              (wf) => wf.versionId === navigationTarget.workflowVersionId,
+            ) ? (
+              <p className="space-muted" role="status">
+                La version demandée ne figure pas dans le catalogue.
+              </p>
+            ) : null}
             <Button className="control-button" onPress={refresh}>
               Actualiser workflows
             </Button>
@@ -1657,6 +1675,12 @@ export function WorkflowDraftsSection({
                               selectedVersion?.id === wf.versionId && selectedVersion.visible
                             }
                             onPress={() => {
+                              if (
+                                navigationTarget?.kind === "workflow" &&
+                                navigationTarget.projectId === activeProject
+                              ) {
+                                handledNavigation.current = navigationTarget.nonce;
+                              }
                               setSelectedVersion((current) => ({
                                 id: wf.versionId,
                                 visible: current?.id === wf.versionId ? !current.visible : true,
