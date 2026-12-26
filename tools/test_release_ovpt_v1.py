@@ -543,6 +543,278 @@ class ReleaseOvptV1Tests(unittest.TestCase):
             self.assertTrue(any("sign" in c and f"ghcr.io/ovpt-production/unleash@{digest}" in c for c in calls))
             self.assertTrue(any("verify" in c and "--certificate-oidc-issuer" in c for c in calls))
 
+    def test_m183_164_cosign_verify_retries_transient_dockerhub_propagation_then_succeeds(self) -> None:
+        helper = load_helper()
+        self.assertEqual(helper.DEFAULT_COSIGN_VERIFY_MAX_ATTEMPTS, 5)
+        self.assertEqual(helper.DEFAULT_COSIGN_VERIFY_BACKOFF_SECS, (5.0, 5.0, 10.0, 10.0))
+
+        digest = "sha256:" + ("f" * 64)
+        ghcr_ref = f"ghcr.io/ovpt-production/unleash@{digest}"
+        dockerhub_ref = f"docker.io/dolicorp/unleash@{digest}"
+        digests = {
+            "unleash-ghcr": {
+                "registry": "ghcr",
+                "repository": "ovpt-production/unleash",
+                "digest": digest,
+            },
+            "unleash-dockerhub": {
+                "registry": "dockerhub",
+                "repository": "dolicorp/unleash",
+                "digest": digest,
+            },
+        }
+        sign_counts: dict[str, int] = {}
+        verify_counts: dict[str, int] = {}
+        sleep_calls: list[float] = []
+
+        def fake_run(cmd, **_kwargs):
+            subcmd = cmd[1]
+            if subcmd == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="cosign v3.1.7\n", stderr="")
+            if subcmd == "sign":
+                ref = cmd[-1]
+                sign_counts[ref] = sign_counts.get(ref, 0) + 1
+                return subprocess.CompletedProcess(cmd, 0, stdout="Pushed signature\n", stderr="")
+            if subcmd == "verify":
+                ref = cmd[-1]
+                verify_counts[ref] = verify_counts.get(ref, 0) + 1
+                if ref == dockerhub_ref and verify_counts[ref] < 3:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr="Error: no matching signatures: manifest unknown on docker.io",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="Verification OK\n", stderr="")
+            raise AssertionError(f"unexpected cosign subcommand: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_cosign = td / "cosign"
+            fake_cosign.write_bytes(b"fake-cosign")
+            fake_cosign.chmod(0o755)
+
+            live_res = helper.sign_oci_images(
+                digests,
+                cosign_bin=fake_cosign,
+                docker_config=td,
+                dockerhub_enabled=True,
+                dry_run=False,
+                github_repository="ovpt-production/unleash",
+                verify_binary_hash=False,
+                run_fn=fake_run,
+                sleep_fn=sleep_calls.append,
+            )
+
+        self.assertEqual(live_res["status"], "PASS")
+        self.assertEqual(live_res["mode"], "keyless_oidc")
+        self.assertTrue(live_res["registry_mutated"])
+        self.assertEqual(live_res["verify_max_attempts"], 5)
+        self.assertEqual(live_res["verify_attempts"][ghcr_ref], 1)
+        self.assertEqual(live_res["verify_attempts"][dockerhub_ref], 3)
+        self.assertEqual(sleep_calls, [5.0, 5.0])
+        self.assertEqual(sign_counts, {ghcr_ref: 1, dockerhub_ref: 1})
+        self.assertEqual(verify_counts, {ghcr_ref: 1, dockerhub_ref: 3})
+
+    def test_m183_164_cosign_verify_fail_closed_after_exhausting_all_attempts(self) -> None:
+        helper = load_helper()
+        digest = "sha256:" + ("d" * 64)
+        dockerhub_ref = f"docker.io/dolicorp/unleash@{digest}"
+        digests = {
+            "unleash-dockerhub": {
+                "registry": "dockerhub",
+                "repository": "dolicorp/unleash",
+                "digest": digest,
+            },
+        }
+        verify_calls = 0
+        sleep_calls: list[float] = []
+
+        def fake_run(cmd, **_kwargs):
+            nonlocal verify_calls
+            subcmd = cmd[1]
+            if subcmd == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="cosign v3.1.7\n", stderr="")
+            if subcmd == "sign":
+                return subprocess.CompletedProcess(cmd, 0, stdout="Pushed signature\n", stderr="")
+            if subcmd == "verify":
+                verify_calls += 1
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr="Error: invalid signature: certificate identity mismatch",
+                )
+            raise AssertionError(f"unexpected cosign subcommand: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_cosign = td / "cosign"
+            fake_cosign.write_bytes(b"fake-cosign")
+            fake_cosign.chmod(0o755)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                helper.sign_oci_images(
+                    digests,
+                    cosign_bin=fake_cosign,
+                    docker_config=td,
+                    dockerhub_enabled=True,
+                    dry_run=False,
+                    github_repository="ovpt-production/unleash",
+                    verify_binary_hash=False,
+                    run_fn=fake_run,
+                    sleep_fn=sleep_calls.append,
+                )
+
+        self.assertIn(f"cosign verify failed for {dockerhub_ref} after 5 attempts", str(ctx.exception))
+        self.assertIn("invalid signature", str(ctx.exception))
+        self.assertEqual(verify_calls, 5)
+        self.assertEqual(sleep_calls, [5.0, 5.0, 10.0, 10.0])
+
+    def test_m183_164_cosign_verify_validation_empty_backoff_cli_and_workflow(self) -> None:
+        helper = load_helper()
+        digest = "sha256:" + ("c" * 64)
+        dockerhub_ref = f"docker.io/dolicorp/unleash@{digest}"
+        digests = {
+            "unleash-dockerhub": {
+                "registry": "dockerhub",
+                "repository": "dolicorp/unleash",
+                "digest": digest,
+            },
+        }
+        verify_calls = 0
+        sleep_calls: list[float] = []
+
+        def fake_run_empty_backoff(cmd, **_kwargs):
+            nonlocal verify_calls
+            if cmd[1] == "verify":
+                verify_calls += 1
+                if verify_calls == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient error")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_cosign = td / "cosign"
+            fake_cosign.write_bytes(b"fake-cosign")
+            fake_cosign.chmod(0o755)
+
+            # Empty backoff tuple falls back to 5.0s default delay.
+            res = helper.sign_oci_images(
+                digests,
+                cosign_bin=fake_cosign,
+                docker_config=td,
+                dockerhub_enabled=True,
+                dry_run=False,
+                github_repository="ovpt-production/unleash",
+                verify_binary_hash=False,
+                verify_max_attempts=3,
+                verify_backoff_secs=(),
+                run_fn=fake_run_empty_backoff,
+                sleep_fn=sleep_calls.append,
+            )
+            self.assertEqual(res["verify_attempts"][dockerhub_ref], 2)
+            self.assertEqual(res["verify_max_attempts"], 3)
+            self.assertEqual(sleep_calls, [5.0])
+
+            # Invalid parameters must fail closed with ValueError.
+            with self.assertRaises(ValueError):
+                helper.sign_oci_images(
+                    digests,
+                    cosign_bin=fake_cosign,
+                    docker_config=td,
+                    dockerhub_enabled=True,
+                    dry_run=False,
+                    github_repository="ovpt-production/unleash",
+                    verify_binary_hash=False,
+                    verify_max_attempts=0,
+                    run_fn=fake_run_empty_backoff,
+                    sleep_fn=sleep_calls.append,
+                )
+            with self.assertRaises(ValueError):
+                helper.sign_oci_images(
+                    digests,
+                    cosign_bin=fake_cosign,
+                    docker_config=td,
+                    dockerhub_enabled=True,
+                    dry_run=False,
+                    github_repository="ovpt-production/unleash",
+                    verify_binary_hash=False,
+                    verify_backoff_secs=(5.0, -1.0),
+                    run_fn=fake_run_empty_backoff,
+                    sleep_fn=sleep_calls.append,
+                )
+
+        # CLI flags & defaults on `sign-oci-images`.
+        parser = helper._build_parser()
+        parsed_default = parser.parse_args(
+            [
+                "sign-oci-images",
+                "--cosign",
+                "/tmp/cosign",
+                "--digests",
+                "/tmp/digests.json",
+                "--docker-config",
+                "/tmp/docker",
+                "--github-repository",
+                "ovpt-production/unleash",
+                "--out",
+                "/tmp/out.json",
+            ]
+        )
+        self.assertEqual(parsed_default.verify_max_attempts, 5)
+        self.assertEqual(parsed_default.verify_backoff_secs, "5,5,10,10")
+
+        parsed_custom = parser.parse_args(
+            [
+                "sign-oci-images",
+                "--cosign",
+                "/tmp/cosign",
+                "--digests",
+                "/tmp/digests.json",
+                "--docker-config",
+                "/tmp/docker",
+                "--github-repository",
+                "ovpt-production/unleash",
+                "--verify-max-attempts",
+                "7",
+                "--verify-backoff-secs",
+                "2.5,5,10",
+                "--out",
+                "/tmp/out.json",
+            ]
+        )
+        self.assertEqual(parsed_custom.verify_max_attempts, 7)
+        self.assertEqual(parsed_custom.verify_backoff_secs, "2.5,5,10")
+        self.assertEqual(helper._parse_verify_backoff_secs("5,5,10,10"), (5.0, 5.0, 10.0, 10.0))
+        self.assertEqual(helper._parse_verify_backoff_secs(""), ())
+        for bad_raw in ("5,-1", "5,,10", "abc", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                helper._parse_verify_backoff_secs(bad_raw)
+
+        # Workflow `.github/workflows/release.yml` must wire explicit flags + M183 §164 comment.
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("--verify-max-attempts 5", workflow_text)
+        self.assertIn("--verify-backoff-secs 5,5,10,10", workflow_text)
+        self.assertIn("M183 §164", workflow_text)
+        if yaml is not None:
+            parsed_wf = yaml.safe_load(workflow_text)
+            publish_steps = parsed_wf["jobs"]["publish-release"]["steps"]
+            cosign_step = next(
+                (
+                    s
+                    for s in publish_steps
+                    if str(s.get("name", ""))
+                    == "Sign and verify immutable OCI digests with Cosign keyless OIDC (COMP-041, live release only)"
+                ),
+                None,
+            )
+            self.assertIsNotNone(cosign_step)
+            step_run = str(cosign_step.get("run", ""))
+            self.assertIn("--verify-max-attempts 5", step_run)
+            self.assertIn("--verify-backoff-secs 5,5,10,10", step_run)
+            self.assertIn("M183 §164", step_run)
+
     def test_resolve_oci_digests_strict_live_and_dry_run_ancestor_fallback(self) -> None:
         helper = load_helper()
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))

@@ -995,12 +995,16 @@ jobs:
           DOCKERHUB_ENABLED: ${{ steps.oci_auth.outputs.dockerhub_enabled }}
         run: |
           set -euo pipefail
+          # M183 §164: retry/backoff (5-10s) around post-sign `cosign verify` to absorb
+          # docker.io / GHCR signature propagation latency while staying strictly fail-closed.
           python3 -B tools/release_ovpt_v1.py sign-oci-images \
             --cosign "$RUNNER_TEMP/release-tools/cosign" \
             --digests "$RUNNER_TEMP/release-work/images-digests.json" \
             --docker-config "$RUNNER_TEMP/release-docker-cfg" \
             --dockerhub-enabled "$DOCKERHUB_ENABLED" \
             --github-repository "$GITHUB_REPOSITORY" \
+            --verify-max-attempts 5 \
+            --verify-backoff-secs 5,5,10,10 \
             --out "$RUNNER_TEMP/release-reports/cosign-verification.json"
 
       - name: Generate SLSA v1 Build Provenance Attestation (live release only)
