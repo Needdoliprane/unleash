@@ -191,6 +191,7 @@ export function runKubectl(
     encoding: "utf8",
     env: kubectlEnv(),
     timeout: 60_000,
+    maxBuffer: 32 * 1024 * 1024,
   });
   const status = res.status ?? 1;
   if (!allowFail && status !== 0) {
@@ -208,7 +209,8 @@ export function getUnleashPodName(profile: CampaignProfile): string {
     "get",
     "pods",
     "-l",
-    "app.kubernetes.io/name=unleash",
+    "app.kubernetes.io/name=unleash,app.kubernetes.io/component=remote-web-ui",
+    "--field-selector=status.phase=Running",
     "-o",
     "jsonpath={.items[0].metadata.name}",
   ]);
