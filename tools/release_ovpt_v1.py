@@ -11,6 +11,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -118,6 +119,11 @@ SYNTHETIC_SARIF_RULES: frozenset[str] = frozenset({
     "none",
     "no-findings",
 })
+
+# M183 §164: bounded retry/backoff for post-sign `cosign verify` to absorb
+# docker.io / GHCR signature propagation latency while staying strictly fail-closed.
+DEFAULT_COSIGN_VERIFY_MAX_ATTEMPTS: int = 5
+DEFAULT_COSIGN_VERIFY_BACKOFF_SECS: tuple[float, ...] = (5.0, 5.0, 10.0, 10.0)
 
 UNFIXED_MARKERS: frozenset[str] = frozenset({
     "",
@@ -610,6 +616,25 @@ def retag_oci_images(
     return promoted
 
 
+def _parse_verify_backoff_secs(raw: str) -> tuple[float, ...]:
+    text = str(raw).strip()
+    if not text:
+        return ()
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(f"invalid verify_backoff_secs: {raw!r}")
+    values: list[float] = []
+    for part in parts:
+        try:
+            val = float(part)
+        except ValueError as exc:
+            raise ValueError(f"invalid verify_backoff_secs entry {part!r}: {exc}") from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"verify_backoff_secs values must be finite and >= 0.0, got {val!r}")
+        values.append(val)
+    return tuple(values)
+
+
 def sign_oci_images(
     digests: dict[str, dict[str, Any]],
     *,
@@ -620,7 +645,10 @@ def sign_oci_images(
     github_repository: str,
     sha256sums_path: Path | None = None,
     verify_binary_hash: bool = True,
+    verify_max_attempts: int = DEFAULT_COSIGN_VERIFY_MAX_ATTEMPTS,
+    verify_backoff_secs: tuple[float, ...] = DEFAULT_COSIGN_VERIFY_BACKOFF_SECS,
     run_fn: Any = subprocess.run,
+    sleep_fn: Any = time.sleep,
 ) -> dict[str, Any]:
     """Sign and verify immutable OCI image digests with Cosign (COMP-041).
 
@@ -630,8 +658,25 @@ def sign_oci_images(
       `sign-blob` + `verify-blob` round-trip over `SHA256SUMS.txt` (ephemeral key destroyed
       immediately upon TemporaryDirectory exit).
     - In `dry_run=False`: executes keyless GitHub OIDC `cosign sign --yes` followed by
-      fail-closed `cosign verify` against exact immutable `@sha256:` digests.
+      fail-closed `cosign verify` against exact immutable `@sha256:` digests with bounded
+      retry/backoff (`M183 §164`) to absorb docker.io / GHCR propagation latency.
     """
+    if (
+        isinstance(verify_max_attempts, bool)
+        or not isinstance(verify_max_attempts, int)
+        or verify_max_attempts < 1
+    ):
+        raise ValueError(f"verify_max_attempts must be >= 1, got {verify_max_attempts!r}")
+    normalized_backoff: list[float] = []
+    for delay in verify_backoff_secs:
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)):
+            raise ValueError(f"verify_backoff_secs entries must be numeric >= 0.0, got {delay!r}")
+        delay_f = float(delay)
+        if not math.isfinite(delay_f) or delay_f < 0.0:
+            raise ValueError(f"verify_backoff_secs entries must be finite and >= 0.0, got {delay!r}")
+        normalized_backoff.append(delay_f)
+    backoff_schedule = tuple(normalized_backoff)
+
     cosign_sha = (
         verify_pinned_binary("cosign", cosign_bin)
         if verify_binary_hash
@@ -788,6 +833,7 @@ def sign_oci_images(
 
     identity_regex = rf"^https://github\.com/{re.escape(github_repository)}/\.github/workflows/release\.yml@.*$"
     signed_refs: list[str] = []
+    verify_attempts: dict[str, int] = {}
     for ref in targets:
         sign_proc = run_fn(
             [str(cosign_bin), "sign", "--yes", ref],
@@ -801,25 +847,40 @@ def sign_oci_images(
             raise RuntimeError(
                 f"cosign sign failed for {ref}: {(sign_proc.stderr or sign_proc.stdout).strip()[:300]}"
             )
-        verify_proc = run_fn(
-            [
-                str(cosign_bin),
-                "verify",
-                "--certificate-oidc-issuer",
-                "https://token.actions.githubusercontent.com",
-                "--certificate-identity-regexp",
-                identity_regex,
-                ref,
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-        )
-        if verify_proc.returncode != 0:
+        verified = False
+        last_verify_err = ""
+        for attempt in range(1, verify_max_attempts + 1):
+            verify_proc = run_fn(
+                [
+                    str(cosign_bin),
+                    "verify",
+                    "--certificate-oidc-issuer",
+                    "https://token.actions.githubusercontent.com",
+                    "--certificate-identity-regexp",
+                    identity_regex,
+                    ref,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if verify_proc.returncode == 0:
+                verify_attempts[ref] = attempt
+                verified = True
+                break
+            last_verify_err = (verify_proc.stderr or verify_proc.stdout).strip()[:300]
+            if attempt < verify_max_attempts:
+                backoff_delay = (
+                    backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)]
+                    if backoff_schedule
+                    else 5.0
+                )
+                sleep_fn(backoff_delay)
+        if not verified:
             raise RuntimeError(
-                f"cosign verify failed for {ref}: {(verify_proc.stderr or verify_proc.stdout).strip()[:300]}"
+                f"cosign verify failed for {ref} after {verify_max_attempts} attempts: {last_verify_err}"
             )
         signed_refs.append(ref)
 
@@ -829,6 +890,8 @@ def sign_oci_images(
         "cosign_version": PINNED_TOOLS["cosign"]["version"],
         "cosign_sha256": cosign_sha,
         "targets": signed_refs,
+        "verify_attempts": verify_attempts,
+        "verify_max_attempts": verify_max_attempts,
         "oidc_issuer": "https://token.actions.githubusercontent.com",
         "registry_mutated": True,
     }
@@ -1443,6 +1506,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cosign.add_argument("--github-repository", required=True)
     p_cosign.add_argument("--dry-run", action="store_true")
     p_cosign.add_argument("--sha256sums", type=Path, default=None)
+    p_cosign.add_argument(
+        "--verify-max-attempts",
+        type=int,
+        default=DEFAULT_COSIGN_VERIFY_MAX_ATTEMPTS,
+    )
+    p_cosign.add_argument(
+        "--verify-backoff-secs",
+        default="5,5,10,10",
+    )
     p_cosign.add_argument("--out", type=Path, required=True)
 
     p_scan = sub.add_parser("parse-oci-scan")
@@ -1560,6 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"OCI_RETAG_VERIFIED {item}")
         elif args.command == "sign-oci-images":
             digests = json.loads(args.digests.read_text(encoding="utf-8"))
+            verify_backoff_secs = _parse_verify_backoff_secs(args.verify_backoff_secs)
             summary = sign_oci_images(
                 digests,
                 cosign_bin=args.cosign,
@@ -1568,6 +1641,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=bool(args.dry_run),
                 github_repository=args.github_repository,
                 sha256sums_path=args.sha256sums,
+                verify_max_attempts=args.verify_max_attempts,
+                verify_backoff_secs=verify_backoff_secs,
             )
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(

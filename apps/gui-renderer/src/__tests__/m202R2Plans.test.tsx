@@ -117,6 +117,12 @@ function createDraftFixture(opts?: {
   return { transport, state };
 }
 
+async function waitForWorkflowControl(id: string) {
+  await waitFor(() => {
+    expect(screen.getByTestId(id)).toBeEnabled();
+  });
+}
+
 function getSourceEditor(): HTMLTextAreaElement {
   const el = screen.getByLabelText(/^Définition du workflow/u);
   if (!(el instanceof HTMLTextAreaElement)) {
@@ -292,12 +298,14 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       />,
     );
 
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(cloneFixture.state.revision).toBe(1);
     });
     const initialDoc = JSON.parse(cloneFixture.state.source) as { workflow_id: string };
 
+    await waitForWorkflowControl("workflow-clone-button");
     fireEvent.click(screen.getByTestId("workflow-clone-button"));
     await waitFor(() => {
       expect(cloneFixture.transport.commands("CreateWorkflowDraft")).toHaveLength(2);
@@ -323,6 +331,7 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
         onNavigateRuns={() => {}}
       />,
     );
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(editFixture.state.revision).toBe(1);
@@ -356,6 +365,7 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
     await waitFor(() => {
       expect(transport.queries("ListWorkflows").length).toBeGreaterThanOrEqual(1);
     });
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(state.revision).toBe(1);
@@ -366,6 +376,7 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       workflow_id: "wf.finance",
       version: 5,
     };
+    await waitForWorkflowControl("workflow-import-json-toggle");
     fireEvent.click(screen.getByTestId("workflow-import-json-toggle"));
     fireEvent.change(screen.getByTestId("workflow-import-textarea"), {
       target: { value: JSON.stringify(v5Doc, null, 2) },
@@ -477,11 +488,13 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       />,
     );
 
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(state.revision).toBe(1);
     });
 
+    await waitForWorkflowControl("workflow-import-json-toggle");
     fireEvent.click(screen.getByTestId("workflow-import-json-toggle"));
     const panel = screen.getByTestId("workflow-import-panel");
     const fileInput = panel.querySelector("input[type=file]");
@@ -564,6 +577,7 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       />,
     );
 
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(state.revision).toBe(1);
@@ -597,11 +611,13 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       />,
     );
 
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(state.revision).toBe(1);
     });
 
+    await waitForWorkflowControl("workflow-import-json-toggle");
     fireEvent.click(screen.getByTestId("workflow-import-json-toggle"));
     const incoming = JSON.stringify({
       ...(JSON.parse(state.source) as Record<string, unknown>),
@@ -700,11 +716,13 @@ describe("M202 185-R2 qualiteweb & unleashui plans", () => {
       />,
     );
 
+    await waitForWorkflowControl("tier-preset-load-tier-1-debutant");
     fireEvent.click(screen.getByTestId("tier-preset-load-tier-1-debutant"));
     await waitFor(() => {
       expect(createCalls).toBe(1);
     });
 
+    await waitForWorkflowControl("workflow-import-json-toggle");
     fireEvent.click(screen.getByTestId("workflow-import-json-toggle"));
     const nextJson = JSON.stringify({
       ...(JSON.parse(state.source) as Record<string, unknown>),

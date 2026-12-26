@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import {
   ArrowLeft,
@@ -22,10 +22,12 @@ import { newUuid } from "../../ipc/uuid";
 import { extractErrorDetails, useProjectDirectory } from "../../spaces/shared";
 import { AiLogicAssistButton } from "../ui/AiLogicAssistModal";
 import { FilterableSelect } from "../ui/FilterableSelect";
+import { parseWorkflowSource } from "../workflows/workflowGraphModel";
 import { workflowDraftPlaceholder } from "../workflows/visualWorkflowEditorModel";
 import {
   WORKFLOW_TIER_PRESETS,
   buildWorkflowTierSource,
+  summarizeWorkflowScale,
   type WorkflowTierId,
 } from "../workflows/workflowTierPresets";
 
@@ -183,6 +185,12 @@ export function WorkflowCreationWizard({
 }) {
   const runtime = useRuntimeContext();
   const [wasOpen, setWasOpen] = useState(isOpen);
+  const pendingDraft = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    return () => {
+      pendingDraft.current = null;
+    };
+  }, [isOpen]);
   const [step, setStep] = useState<1 | 2>(1);
   const [selectedTemplateId, setSelectedTemplateId] =
     useState<WorkflowTemplateSpec["id"]>("code-review");
@@ -195,6 +203,7 @@ export function WorkflowCreationWizard({
   );
   const [customSource, setCustomSource] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [chosenProjectId, setChosenProjectId] = useState<string | null>(initialProjectId);
 
@@ -210,6 +219,7 @@ export function WorkflowCreationWizard({
       setPolicy(initialTemplate.defaultPolicy);
       setCustomSource(null);
       setSaveError(null);
+      setSavedNotice(null);
       setSaving(false);
     }
   }
@@ -221,6 +231,11 @@ export function WorkflowCreationWizard({
     () => customSource ?? buildWorkflowJson(template, name, description, policy),
     [customSource, description, name, policy, template],
   );
+
+  const actionCount = useMemo(() => {
+    const draft = parseWorkflowSource(generatedSource);
+    return draft ? summarizeWorkflowScale(draft).actionSteps : null;
+  }, [generatedSource]);
 
   if (!isOpen) return null;
 
@@ -234,7 +249,7 @@ export function WorkflowCreationWizard({
   }
 
   async function saveDraft() {
-    if (saving) return;
+    if (saving || savedNotice) return;
     if (!activeProjectId) {
       setSaveError("Créez ou sélectionnez d’abord un projet pour enregistrer ce workflow.");
       return;
@@ -242,6 +257,8 @@ export function WorkflowCreationWizard({
     setSaving(true);
     setSaveError(null);
     const draftId = newUuid();
+    pendingDraft.current = draftId;
+    const current = () => pendingDraft.current === draftId;
     try {
       const receipt = await transport.submitCommand("CreateWorkflowDraft", {
         project_id: activeProjectId,
@@ -250,14 +267,16 @@ export function WorkflowCreationWizard({
         expected_revision: 0,
         payload: { source: { kind: "text", text: generatedSource } },
       });
+      if (!current()) return;
       if (receipt.state === "blocked" || receipt.state === "rejected") {
         setSaveError("Le service a refusé ce brouillon de workflow. Vérifiez les paramètres.");
         return;
       }
+      onCreated(draftId, generatedSource, activeProjectId);
       // Validation locale immédiate uniquement quand le brouillon sans bindings est éligible (sans appel modèle)
       if (policy === "forbidden") {
         try {
-          await transport.submitCommand("ValidateWorkflowDraft", {
+          const verification = await transport.submitCommand("ValidateWorkflowDraft", {
             project_id: activeProjectId,
             aggregate_id: newUuid(),
             command_id: newUuid(),
@@ -268,21 +287,30 @@ export function WorkflowCreationWizard({
               catalogue_snapshot_ref: null,
             },
           });
+          if (!current()) return;
+          if (verification.state === "blocked" || verification.state === "rejected") {
+            setSavedNotice(
+              "Brouillon enregistré, mais la vérification automatique n’a pas abouti. Relancez-la dans le brouillon.",
+            );
+            return;
+          }
         } catch (validationErr) {
+          if (!current()) return;
           // AUD-P5-UNLEASH-022 : ne jamais avaler silencieusement un échec de validation.
-          setSaveError(
+          setSavedNotice(
             `Brouillon enregistré, mais la vérification automatique a échoué : ${extractErrorDetails(validationErr).message}`,
           );
-          onCreated(draftId, generatedSource, activeProjectId);
           return;
         }
       }
-      onCreated(draftId, generatedSource, activeProjectId);
       onClose();
     } catch (error) {
-      setSaveError(extractErrorDetails(error).message);
+      if (current()) setSaveError(extractErrorDetails(error).message);
     } finally {
-      setSaving(false);
+      if (current()) {
+        pendingDraft.current = null;
+        setSaving(false);
+      }
     }
   }
 
@@ -350,7 +378,11 @@ export function WorkflowCreationWizard({
           </nav>
 
           <div className="ui-modal-body space-stack">
-            {step === 1 ? (
+            {savedNotice ? (
+              <p className="space-error-box" role="alert">
+                {savedNotice}
+              </p>
+            ) : step === 1 ? (
               <div
                 className="ui-wizard-preset-grid"
                 role="radiogroup"
@@ -455,7 +487,7 @@ export function WorkflowCreationWizard({
                 <div className="ui-wizard-summary-box">
                   <div className="ui-wizard-summary-head">
                     <CheckCircle2 size={18} strokeWidth={2} aria-hidden="true" />
-                    <strong>Aperçu des étapes ({template.steps.length})</strong>
+                    <strong>Objectifs du modèle</strong>
                     <span className="badge">
                       {policy === "forbidden"
                         ? "Sans appel IA"
@@ -464,6 +496,16 @@ export function WorkflowCreationWizard({
                           : "IA encadrée"}
                     </span>
                   </div>
+                  <p>
+                    {actionCount === null ? (
+                      "Aperçu indisponible"
+                    ) : (
+                      <>
+                        Actions et tâches définies · {String(actionCount)} ·{" "}
+                        {actionCount === 0 ? "Brouillon à compléter" : "Tous chemins confondus"}
+                      </>
+                    )}
+                  </p>
                   <ol className="ui-struct-timeline">
                     {template.steps.map((s) => (
                       <li key={s.id} className="ui-struct-timeline-item" data-tone="success">
@@ -498,7 +540,11 @@ export function WorkflowCreationWizard({
           </div>
 
           <div className="ui-modal-footer">
-            {step > 1 ? (
+            {savedNotice ? (
+              <Button className="control-button control-button-primary" onPress={onClose}>
+                Ouvrir le brouillon enregistré
+              </Button>
+            ) : step > 1 ? (
               <Button
                 className="control-button"
                 onPress={() => {
@@ -513,7 +559,7 @@ export function WorkflowCreationWizard({
                 Annuler
               </Button>
             )}
-            {step < 2 ? (
+            {savedNotice ? null : step < 2 ? (
               <Button
                 className="control-button control-button-primary"
                 data-testid="workflow-wizard-next"

@@ -34,7 +34,7 @@ export function WorkflowTextField({
           else onChange(event.currentTarget.value);
         }}
         onBlur={(event) => {
-          if (!commitOnBlur || !draft) return;
+          if (!commitOnBlur || !draft || draft.source !== value) return;
           if (!event.currentTarget.reportValidity()) return;
           onChange(draft.value);
           setDraft(null);
