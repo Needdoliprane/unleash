@@ -529,7 +529,8 @@ export function WorkflowDraftsSection({
           }
         }
       } else if (op === "SimulateWorkflow") {
-        const simulationEpoch = draftEpoch.current;
+        const simulationEpoch = ++draftEpoch.current;
+        setSimulationView(null);
         const simId = receipt.result_ref?.startsWith("workflow-simulation:")
           ? receipt.result_ref.slice("workflow-simulation:".length).trim()
           : "";
