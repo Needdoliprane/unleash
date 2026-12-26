@@ -30,7 +30,6 @@ configMapGenerator:
     files:
       - provider-nemotron.json
       - settings-airgap.json
-      - bootstrap-airgap-provider.sh
 
 patches:
   - path: patches-dev-airgap.yaml

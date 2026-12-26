@@ -53,6 +53,11 @@ pub struct WebServeArgs {
     /// (sans ce fichier, le lien de lancement est affiché une seule fois sur `stderr`).
     #[arg(long)]
     pub launch_token_file: Option<PathBuf>,
+
+    /// Délai maximal en millisecondes pour attendre l'apparition du socket Unix daemon avant
+    /// l'écoute TCP (utile dans les conteneurs distroless sans `/bin/sh` ; `0` = immédiat).
+    #[arg(long, default_value_t = 0)]
+    pub wait_for_socket_ms: u64,
 }
 
 fn parse_auth_mode(raw: &str) -> Result<AuthMode, String> {
@@ -128,6 +133,14 @@ async fn run_serve(
             .map_err(|err| {
                 CliError::InvalidArgument(format!("Join error socket resolve: {err}"))
             })??;
+
+    if args.wait_for_socket_ms > 0 {
+        crate::k8s_init::wait_for_unix_socket(
+            &socket_path,
+            Duration::from_millis(args.wait_for_socket_ms),
+        )
+        .await?;
+    }
 
     let client_cfg = ClientConfig::new(socket_path, ClientKind::Gui, env!("CARGO_PKG_VERSION"))
         .with_timeouts(timeout, timeout);

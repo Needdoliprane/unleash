@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Skeleton } from "./Skeleton";
 import { Button, Input, Label, SearchField } from "react-aria-components";
-import { buildEventPage } from "../data/m0Fixtures";
+import { buildEventPage, demoEventWindows } from "../data/m0Fixtures";
 import {
   decodeActivitySnapshot,
   decodeSearchEventsPage,
@@ -108,8 +108,8 @@ function TimelineEventCaption({ item, compact }: { item: TimelineEventItem; comp
 
 function DemoTimelinePanel({
   compact,
-  totalEvents,
-  pageSize,
+  totalEvents: sourceCount,
+  pageSize: requestedSize,
   laggingCount,
   selectedEventId,
   onSelectEvent,
@@ -121,15 +121,24 @@ function DemoTimelinePanel({
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
 }) {
-  const [pageOffset, setPageOffset] = useState(0);
+  const [requestedOffset, setPageOffset] = useState(0);
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
   const [isComposing, setIsComposing] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const pageSize = Math.min(200, Math.max(1, requestedSize));
+  const windows = useMemo(
+    () => demoEventWindows(committedFilter, sourceCount, pageSize),
+    [committedFilter, sourceCount, pageSize],
+  );
+  const totalEvents = windows?.total ?? sourceCount;
+  const lastOffset = Math.max(0, Math.floor((totalEvents - 1) / pageSize) * pageSize);
+  const pageOffset = Math.min(lastOffset, Math.floor(requestedOffset / pageSize) * pageSize);
+  const start = windows ? (windows.starts[pageOffset / pageSize] ?? sourceCount) : pageOffset;
   const page = useMemo(
-    () => buildEventPage(pageOffset, pageSize, committedFilter, totalEvents),
-    [pageOffset, pageSize, committedFilter, totalEvents],
+    () => buildEventPage(start, pageSize, committedFilter, sourceCount),
+    [start, pageSize, committedFilter, sourceCount],
   );
 
   const virtualizer = useVirtualizer({
@@ -187,14 +196,16 @@ function DemoTimelinePanel({
                 <summary>État du journal</summary>
                 <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
                 <span className="badge">
-                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                  Fenêtre : {totalEvents ? pageOffset + 1 : 0}..
+                  {Math.min(totalEvents, pageOffset + pageSize)}
                 </span>
               </details>
             ) : (
               <>
                 <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
                 <span className="badge">
-                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                  Fenêtre : {totalEvents ? pageOffset + 1 : 0}..
+                  {Math.min(totalEvents, pageOffset + pageSize)}
                 </span>
               </>
             )}
@@ -291,7 +302,7 @@ function DemoTimelinePanel({
             className="control-button"
             isDisabled={!canPrev}
             onPress={() => {
-              setPageOffset((prev) => Math.max(0, prev - pageSize));
+              setPageOffset(Math.max(0, pageOffset - pageSize));
             }}
           >
             Page précédente
@@ -300,9 +311,7 @@ function DemoTimelinePanel({
             className="control-button"
             isDisabled={!canNext}
             onPress={() => {
-              setPageOffset((prev) =>
-                Math.min(Math.max(0, totalEvents - pageSize), prev + pageSize),
-              );
+              setPageOffset(Math.min(lastOffset, pageOffset + pageSize));
             }}
           >
             Page suivante
@@ -310,7 +319,7 @@ function DemoTimelinePanel({
           <Button
             className="control-button"
             onPress={() => {
-              setPageOffset(Math.max(0, totalEvents - pageSize));
+              setPageOffset(lastOffset);
             }}
           >
             Fin ({totalEvents.toLocaleString("fr-FR").replace(/[\u202f\u00a0]/g, " ")})
@@ -325,6 +334,8 @@ function DemoTimelinePanel({
     </section>
   );
 }
+
+type TimelinePage = { cursor: string; beforeSequence: number | undefined };
 
 function ConnectedTimelinePanel({
   compact,
@@ -353,8 +364,8 @@ function ConnectedTimelinePanel({
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
   const [isComposing, setIsComposing] = useState(false);
-  const [activeCursor, setActiveCursor] = useState<string | null>(null);
-  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>([]);
+  const [activeCursor, setActiveCursor] = useState<TimelinePage | null>(null);
+  const [cursorHistory, setCursorHistory] = useState<Array<TimelinePage | null>>([]);
   const [liveState, setLiveState] = useState<{
     key: string;
     events: TimelineEventItem[];
@@ -370,6 +381,8 @@ function ConnectedTimelinePanel({
   }));
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const [inspectedItem, setInspectedItem] = useState<TimelineEventItem | null>(null);
+  const [readRevision, setReadRevision] = useState(0);
   const effectiveAttempt = attempt + refreshSignal;
   const shouldRead = Boolean(transport && enabled && connectionStatus === "connected");
   const streamKey = `${projectId ?? "all"}:${String(effectiveAttempt)}`;
@@ -387,7 +400,10 @@ function ConnectedTimelinePanel({
       payload.query = committedFilter.trim();
     }
     if (activeCursor !== null) {
-      payload.opaque_cursor = activeCursor;
+      payload.opaque_cursor = activeCursor.cursor;
+      if (activeCursor.beforeSequence !== undefined) {
+        payload.before_sequence = activeCursor.beforeSequence;
+      }
     }
     return { project_id: projectId, payload };
   }, [activeCursor, committedFilter, pageSize, projectId, shouldRead]);
@@ -409,14 +425,14 @@ function ConnectedTimelinePanel({
     "GetActivitySnapshot",
     activityReq,
     decodeActivitySnapshot,
-    effectiveAttempt,
+    effectiveAttempt + readRevision,
   );
   const searchRead = useIpcRead(
     dummyTransport,
     "SearchEvents",
     searchReq,
     decodeSearchEventsPage,
-    effectiveAttempt,
+    effectiveAttempt + readRevision,
   );
 
   useEffect(() => {
@@ -425,6 +441,7 @@ function ConnectedTimelinePanel({
     }
     let cancelled = false;
     let subscription: StreamSubscription | null = null;
+    let lastCursor: EventCursor | null = null;
     void transport
       .subscribeEvents(
         { project_id: projectId, aggregate_id: null, batch_limit: Math.min(200, pageSize) },
@@ -433,20 +450,27 @@ function ConnectedTimelinePanel({
             return;
           }
           if (notification.kind === "snapshot_loaded") {
+            const resumes =
+              !notification.resync_reason &&
+              lastCursor?.stream_id === notification.watermark.stream_id &&
+              lastCursor.sequence <= notification.watermark.sequence;
+            if (!resumes && (lastCursor !== null || notification.resync_reason)) {
+              // Refresh the page independently, without opening another subscription.
+              setActiveCursor(null);
+              setCursorHistory([]);
+              setInspectedItem(null);
+              setReadRevision((revision) => revision + 1);
+            }
+            lastCursor = notification.watermark;
             setLiveState((prev) => ({
               key: streamKey,
-              events:
-                prev.key === streamKey &&
-                !notification.resync_reason &&
-                prev.watermark?.stream_id === notification.watermark.stream_id &&
-                prev.watermark.sequence <= notification.watermark.sequence
-                  ? prev.events
-                  : [],
+              events: prev.key === streamKey && resumes ? prev.events : [],
               watermark: notification.watermark,
               streamStatus: "live",
               disconnectReason: notification.resync_reason,
             }));
           } else if (notification.kind === "events") {
+            lastCursor = notification.cursor;
             const incoming = notification.events.flatMap((ev) => {
               const item = eventEnvelopeToTimelineItem(ev);
               return item ? [item] : [];
@@ -483,6 +507,7 @@ function ConnectedTimelinePanel({
           return;
         }
         subscription = sub;
+        lastCursor ??= sub.cursor;
         setLiveState((prev) => ({
           key: streamKey,
           events: prev.key === streamKey ? prev.events : [],
@@ -525,26 +550,31 @@ function ConnectedTimelinePanel({
       return { items: [], nextCursor: null as string | null, isLoading: false, hasError: false };
     }
     const needle = committedFilter.trim().toLowerCase();
+    // Match the fields searched by SearchEvents. JSON number spelling and integer
+    // property order may differ after decoding in JavaScript.
     const matchesNeedle = (item: TimelineEventItem): boolean =>
       !needle ||
-      item.summary.toLowerCase().includes(needle) ||
-      item.envelope.event_type.toLowerCase().includes(needle) ||
-      item.envelope.aggregate_id.toLowerCase().includes(needle) ||
-      JSON.stringify(item.envelope.payload).toLowerCase().includes(needle);
+      [item.envelope.event_type, item.envelope.actor_ref, JSON.stringify(item.envelope.payload)]
+        .join(" ")
+        .toLowerCase()
+        .includes(needle);
 
+    // Both reads are newest first. A late reply can already cover the live arrivals.
+    const mergeFirstPage = (page: TimelineEventItem[]): TimelineEventItem[] => {
+      const first = page[0]?.envelope;
+      const newer = activeLiveEvents.filter(
+        (live) =>
+          matchesNeedle(live) &&
+          (!first ||
+            live.envelope.stream_id !== first.stream_id ||
+            live.envelope.sequence > first.sequence) &&
+          !page.some((item) => item.envelope.event_id === live.envelope.event_id),
+      );
+      return [...newer, ...page];
+    };
     if (searchRead.state === "ready") {
       const serverItems = searchRead.data.items;
-      const merged =
-        activeCursor === null
-          ? [
-              ...activeLiveEvents.filter(
-                (live) =>
-                  matchesNeedle(live) &&
-                  !serverItems.some((s) => s.envelope.event_id === live.envelope.event_id),
-              ),
-              ...serverItems,
-            ]
-          : serverItems;
+      const merged = activeCursor === null ? mergeFirstPage(serverItems) : serverItems;
       return {
         items: merged,
         nextCursor: searchRead.data.nextCursor,
@@ -555,13 +585,7 @@ function ConnectedTimelinePanel({
 
     const useRecent = activeCursor === null && needle === "";
     if (useRecent && activityRead.state === "ready") {
-      const base = activityRead.data.recentEvents;
-      const merged = [
-        ...activeLiveEvents.filter(
-          (live) => !base.some((b) => b.envelope.event_id === live.envelope.event_id),
-        ),
-        ...base,
-      ].filter(matchesNeedle);
+      const merged = mergeFirstPage(activityRead.data.recentEvents);
       return {
         items: merged,
         nextCursor: null as string | null,
@@ -608,8 +632,6 @@ function ConnectedTimelinePanel({
       };
     },
   });
-
-  const [inspectedItem, setInspectedItem] = useState<TimelineEventItem | null>(null);
 
   const handleRetry = useCallback(() => {
     setAttempt((n) => n + 1);
@@ -675,13 +697,19 @@ function ConnectedTimelinePanel({
                 Flux interrompu
                 {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (service déconnecté)"}
               </span>
+            ) : connectionStatus === "connected" && activeStreamStatus === "unavailable" ? (
+              <span className="badge badge-attention" role="status">
+                Flux temps réel indisponible
+              </span>
             ) : laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
                 Flux retardé : {laggingCount} en attente
               </span>
+            ) : connectionStatus === "connected" && activeStreamStatus === "live" ? (
+              <span className="badge badge-success">Flux temps réel actif</span>
             ) : connectionStatus === "connected" ? (
-              <span className="badge badge-success">
-                {activeStreamStatus === "live" ? "Flux temps réel actif" : "Lecture synchronisée"}
+              <span className="badge" role="status">
+                Connexion au flux…
               </span>
             ) : (
               <span className="badge">
@@ -707,7 +735,7 @@ function ConnectedTimelinePanel({
             <Label className="filter-label">Filtrer</Label>
             <Input
               className="control-input"
-              placeholder="Type, agrégat, texte..."
+              placeholder="Type, acteur, contenu..."
               data-testid="timeline-filter-input"
               onCompositionStart={() => {
                 setIsComposing(true);
@@ -852,7 +880,13 @@ function ConnectedTimelinePanel({
                 return;
               }
               setCursorHistory((hist) => [...hist, activeCursor]);
-              setActiveCursor(nextCursor);
+              // Anchor the offset to the first server page, excluding newer live arrivals.
+              const beforeSequence =
+                activeCursor?.beforeSequence ??
+                (searchRead.state === "ready"
+                  ? searchRead.data.items[0]?.envelope.sequence
+                  : undefined);
+              setActiveCursor({ cursor: nextCursor, beforeSequence });
             }}
           >
             Page suivante

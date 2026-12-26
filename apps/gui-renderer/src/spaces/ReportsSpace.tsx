@@ -75,6 +75,13 @@ function ReportStatus({ status }: { status: string }) {
   );
 }
 
+function readReportPage(value: unknown) {
+  return {
+    items: decodeReportChoices(value),
+    next: Array.isArray(value) ? null : readOptionalString(asRecord(value), "next_cursor"),
+  };
+}
+
 function ReportList({
   reports,
   selectedReport,
@@ -119,7 +126,11 @@ function ReportList({
                   {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
                 </span>
               </span>
-              <ReportStatus status={item.status} />
+              <ReportStatus
+                status={
+                  selectedReport?.reportId === item.reportId ? selectedReport.status : item.status
+                }
+              />
             </Button>
           </li>
         ))}
@@ -184,24 +195,41 @@ export function ReportsSpace({
     target.nonce !== selection.nonce
       ? (target.id ?? null)
       : selection.id;
+  const [continuation, setContinuation] = useState<{
+    project: string;
+    cursor: string;
+    previous: readonly ReportChoice[];
+  } | null>(null);
+  const page = continuation?.project === activeProject ? continuation : null;
   const req = useMemo<GuiQueryInput | null>(
-    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject, daemonReady],
+    () =>
+      daemonReady && activeProject
+        ? {
+            project_id: activeProject,
+            payload: page ? { opaque_cursor: page.cursor } : {},
+          }
+        : null,
+    [activeProject, daemonReady, page],
   );
-  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportChoices, attempt);
+  const reportsRead = useIpcRead(transport, "ListReports", req, readReportPage, attempt);
   const refresh = useCallback(() => {
+    setContinuation(null);
     setAttempt((number) => number + 1);
   }, []);
   const cmd = useSpaceCommand(transport, (operation, receipt) => {
     if (operation === "CreateReportSnapshot") setSelectedReportId(receipt.aggregate_id);
     refresh();
   });
-  const reports =
-    reportsRead.state === "ready" ? reportsRead.data : (reportsRead.previousData ?? []);
-  const selectedReport = selectedReportId
+  const resultPage = reportsRead.state === "ready" ? reportsRead.data : reportsRead.previousData;
+  const reports = useMemo(() => {
+    const byId = new Map((page?.previous ?? []).map((report) => [report.reportId, report]));
+    for (const report of resultPage?.items ?? []) byId.set(report.reportId, report);
+    return [...byId.values()];
+  }, [page, resultPage]);
+  const listedReport = selectedReportId
     ? (reports.find((report) => report.reportId === selectedReportId) ?? null)
     : (reports[0] ?? null);
-  const reportId = selectedReport?.reportId ?? null;
+  const reportId = listedReport?.reportId ?? null;
 
   const snapshotReq = useMemo<GuiQueryInput | null>(
     () =>
@@ -217,12 +245,14 @@ export function ReportsSpace({
     decodeReportSnapshot,
     attempt,
   );
+  const snapshot =
+    snapshotRead.state === "ready" && snapshotRead.data.id === reportId ? snapshotRead.data : null;
+  const selectedReport =
+    listedReport && snapshot?.status ? { ...listedReport, status: snapshot.status } : listedReport;
   const automationsReq = useMemo<GuiQueryInput | null>(
     () =>
-      daemonReady && activeProject && selectedReport
-        ? { project_id: activeProject, payload: {} }
-        : null,
-    [activeProject, daemonReady, selectedReport],
+      daemonReady && activeProject && reportId ? { project_id: activeProject, payload: {} } : null,
+    [activeProject, daemonReady, reportId],
   );
   const automationsRead = useIpcRead(
     transport,
@@ -262,7 +292,6 @@ export function ReportsSpace({
       ? readOptionalString(repairVersionRead.data, "automation_version_id")
       : null;
   const noPublishedAutomation = automationsRead.state === "ready" && repairTargets.length === 0;
-  const snapshot = snapshotRead.state === "ready" ? snapshotRead.data : null;
   const outcome = snapshot?.sections.find((section) => section.key === "outcome");
   const supportingSections =
     snapshot?.sections.filter((section) => section.key !== "outcome") ?? [];
@@ -356,19 +385,37 @@ export function ReportsSpace({
           ) : (
             <QueryStateView
               reading={reportsRead}
-              emptyCheck={(items) => items.length === 0}
+              emptyCheck={() => reports.length === 0}
               emptyLabel="Aucun rapport pour ce projet."
               loadingLabel="Chargement des rapports…"
               errorLabel="Impossible de charger les rapports."
-              onRetry={refresh}
+              onRetry={() => {
+                setAttempt((n) => n + 1);
+              }}
             >
-              {(items) => (
-                <ReportList
-                  reports={items}
-                  selectedReport={selectedReport}
-                  projectName={projectName}
-                  onSelect={setSelectedReportId}
-                />
+              {({ next }) => (
+                <>
+                  <ReportList
+                    reports={reports}
+                    selectedReport={selectedReport}
+                    projectName={projectName}
+                    onSelect={setSelectedReportId}
+                  />
+                  {next && next !== page?.cursor ? (
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        setContinuation({
+                          project: activeProject,
+                          cursor: next,
+                          previous: reports,
+                        });
+                      }}
+                    >
+                      Charger les rapports suivants
+                    </Button>
+                  ) : null}
+                </>
               )}
             </QueryStateView>
           )}

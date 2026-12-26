@@ -28,7 +28,7 @@ import "./HierarchyPanel.css";
 const PAGE_SIZE = 100;
 const GRAPH_AGENTS_PER_LEVEL = 3;
 
-type Selection = HierarchyTarget | { kind: "event"; item: TimelineEventItem };
+type Selection = HierarchyTarget | { kind: "event"; item: TimelineEventItem; resetCount: number };
 
 type Props = {
   transport: TransportAdapter;
@@ -161,6 +161,7 @@ function ScopedHierarchyPanel({
 
   const event =
     selection?.kind === "event" &&
+    selection.resetCount === activity.resetCount &&
     (!activity.streamId || selection.item.envelope.stream_id === activity.streamId)
       ? selection.item
       : null;
@@ -446,7 +447,7 @@ function ScopedHierarchyPanel({
               onOpenRun={onOpenRun}
               onOpenDecision={onOpenDecision}
               onSelectEvent={(item) => {
-                activate({ kind: "event", item });
+                activate({ kind: "event", item, resetCount: activity.resetCount });
               }}
             />
           ) : null}
@@ -480,7 +481,7 @@ function ScopedHierarchyPanel({
                       data-related={agent ? eventRelatesToAgent(item, agent.node.id) : undefined}
                       aria-pressed={event?.envelope.event_id === envelope.event_id}
                       onClick={() => {
-                        activate({ kind: "event", item });
+                        activate({ kind: "event", item, resetCount: activity.resetCount });
                       }}
                     >
                       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor">

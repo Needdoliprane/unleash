@@ -149,7 +149,11 @@ function decodeSections(value: Record<string, unknown> | null) {
         if (!record || !field) return [];
         const parent = child ? asOptionalRecord(record[field]) : record;
         const number = parent ? readOptionalNumber(parent, child ?? field) : null;
-        return number === null ? [] : [{ key: path, label, value: number }];
+        if (number === null) return [];
+        // The JSON amount may already have rounded to a neighbouring integer.
+        const cost = key === "costs" && (path === "reported_micros" || path === "reserved_micros");
+        const value = cost && !Number.isSafeInteger(number) ? "Précision insuffisante" : number;
+        return [{ key: path, label, value }];
       });
       return {
         key,

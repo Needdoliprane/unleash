@@ -18,39 +18,47 @@ spec:
       # Zéro secret de tirage privé en QA (image publique docker.io/dolicorp/unleash).
       initContainers:
         - name: init-unleashd-dirs
-          # Airgap strict : CA privée OVPT uniquement (aucune racine publique WebPKI fusionnée).
+          # Airgap strict + M299 B2 (distroless zero-shell) : CA privée OVPT uniquement (aucune racine publique WebPKI fusionnée).
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /var/lib/unleash-persist/backups /run/unleash-rdv/rdv
-              /usr/local/bin/unleashd \
-                --hydrate-only \
-                --data-root /var/lib/unleash/data \
-                --persist-sync-dir /var/lib/unleash-persist
-              test -f /etc/ovtp-pki/ca.crt
-              rm -f /var/lib/unleash/config/ca-bundle.crt
-              cp -f /etc/ovtp-pki/ca.crt /var/lib/unleash/config/ca-bundle.crt
-              mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
-              chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
-              find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +
+            - /usr/local/bin/unleash
+            - runtime
+            - init-dirs
+            - --local-root
+            - /var/lib/unleash
+            - --data-root
+            - /var/lib/unleash/data
+            - --persist-sync-dir
+            - /var/lib/unleash-persist
+            - --rendezvous-dir
+            - /run/unleash-rdv/rdv
+            - --daemon-bin
+            - /usr/local/bin/unleashd
+            - --ovtp-ca
+            - /etc/ovtp-pki/ca.crt
+            - --require-ovtp-ca
+            - --ca-bundle-out
+            - /var/lib/unleash/config/ca-bundle.crt
         - name: init-unleashd-llm-tls
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-052 + ADR-28 : copie l'identité mTLS client (`ovtp-local-llm-client-tls`) dans un
-          # tmpfs RAM privé en fichiers réguliers mode `0400` (UID 1000) montés UNIQUEMENT dans `unleashd`.
+          # INV-052 + ADR-28 + M299 B2 (distroless zero-shell) : copie l'identité mTLS client
+          # (`ovtp-local-llm-client-tls`) dans un tmpfs RAM privé mode `0400` (UID 1000) monté UNIQUEMENT dans `unleashd`.
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              rm -f /run/unleashd/llm-tls/ca.crt /run/unleashd/llm-tls/tls.crt /run/unleashd/llm-tls/tls.key
-              cp -f /var/run/local-llm-tls-src/ca.crt /run/unleashd/llm-tls/ca.crt
-              cp -f /var/run/local-llm-tls-src/tls.crt /run/unleashd/llm-tls/tls.crt
-              cp -f /var/run/local-llm-tls-src/tls.key /run/unleashd/llm-tls/tls.key
-              chmod 0400 /run/unleashd/llm-tls/ca.crt /run/unleashd/llm-tls/tls.crt /run/unleashd/llm-tls/tls.key
+            - /usr/local/bin/unleash
+            - runtime
+            - stage-secrets
+            - --src-dir
+            - /var/run/local-llm-tls-src
+            - --dst-dir
+            - /run/unleashd/llm-tls
+            - --file
+            - ca.crt
+            - --file
+            - tls.crt
+            - --file
+            - tls.key
+            - --mode
+            - "0400"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -74,22 +82,31 @@ spec:
         - name: init-unleashd-dam-bridge
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-052 + INT-015 : copie l'identité mTLS + clés Ed25519 du pont DAM Airgap (`unleash-dam-bridge`)
-          # dans un tmpfs RAM privé (0400, UID 1000) monté UNIQUEMENT dans `unleashd` (jamais `unleash-web`).
+          # INV-052 + INT-015 + M299 B2 (distroless zero-shell) : copie l'identité mTLS + clés Ed25519
+          # du pont DAM Airgap (`unleash-dam-bridge`) dans un tmpfs RAM privé (0400, UID 1000) monté
+          # UNIQUEMENT dans `unleashd` (jamais `unleash-web`).
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              rm -f /run/unleashd/dam-bridge/dam-ca.crt /run/unleashd/dam-bridge/client.crt /run/unleashd/dam-bridge/client.key /run/unleashd/dam-bridge/signing.key /run/unleashd/dam-bridge/dam-response.pub
-              if [ -f /var/run/dam-bridge-src/client.key ]; then
-                for f in dam-ca.crt client.crt client.key signing.key dam-response.pub; do
-                  cp -f "/var/run/dam-bridge-src/$f" "/run/unleashd/dam-bridge/$f"
-                  chmod 0400 "/run/unleashd/dam-bridge/$f"
-                done
-              fi
-              # Note PodSecurity restricted (UID 10001, CAP_ALL dropped): /run/unleashd/dam-bridge is an emptyDir Memory mountpoint (root:10001), mounted readOnly exclusively in unleashd; each secret file is 0400 owned by 10001:10001.
+            - /usr/local/bin/unleash
+            - runtime
+            - stage-secrets
+            - --src-dir
+            - /var/run/dam-bridge-src
+            - --dst-dir
+            - /run/unleashd/dam-bridge
+            - --optional-sentinel
+            - client.key
+            - --file
+            - dam-ca.crt
+            - --file
+            - client.crt
+            - --file
+            - client.key
+            - --file
+            - signing.key
+            - --file
+            - dam-response.pub
+            - --mode
+            - "0400"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -191,8 +208,17 @@ spec:
             postStart:
               exec:
                 command:
-                  - /bin/sh
-                  - /etc/unleash-airgap/bootstrap-airgap-provider.sh
+                  - /usr/local/bin/unleash
+                  - --socket
+                  - /run/unleash-rdv/rdv/daemon.sock
+                  - runtime
+                  - bootstrap-airgap-provider
+                  - --profile-id
+                  - a17a8800-0000-4000-8000-000000000001
+                  - --provider-file
+                  - /etc/unleash-airgap/provider-nemotron.json
+                  - --settings-file
+                  - /etc/unleash-airgap/settings-airgap.json
           volumeMounts:
             - name: unleashd-llm-tls-ram
               mountPath: /run/unleashd/llm-tls

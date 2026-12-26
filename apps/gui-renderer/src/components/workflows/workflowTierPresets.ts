@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { formatUsdMicros } from "../../ipc/usdAmount";
 import {
   asOptionalRecord,
   readNumber,
@@ -8,19 +9,13 @@ import {
   readString,
 } from "../../spaces/shared";
 import {
+  canAddWorkflowBranch,
   estimateStaticStepActivations,
   moveWorkflowNode,
   remapWorkflowReferences,
   suggestedActivations,
   type WorkflowDocument,
 } from "./visualWorkflowEditorModel";
-
-const WORKFLOW_COST_USD_FORMAT = new Intl.NumberFormat("fr-FR", {
-  style: "currency",
-  currency: "USD",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 6,
-});
 
 export type WorkflowTierId = "tier-1-debutant" | "tier-2-pro" | "tier-3-avance" | "tier-4-enfer-26";
 
@@ -531,6 +526,16 @@ function humanizeStepLabel(node: WorkflowDocument, fallbackId: string): string {
   return fallbackId.replaceAll("_", " ").replaceAll(".", " ");
 }
 
+function collectionSummary(node: WorkflowDocument): string {
+  const max = readOptionalNumber(node, "max_items");
+  const size = readOptionalNumber(node, "batch_size");
+  const bound =
+    max === null
+      ? "Maximum non renseigné"
+      : String(max) + (max === 1 ? " élément au plus" : " éléments au plus");
+  return size === null ? bound : bound + " · " + String(size) + " par lot";
+}
+
 function canMoveSibling(
   path: string,
   index: number,
@@ -572,7 +577,7 @@ export function flattenWorkflowSteps(doc: WorkflowDocument | null): FlatWorkflow
           : kind === "choice"
             ? `${String(Array.isArray(node.cases) ? node.cases.length : 0)} condition(s)`
             : kind === "for_each"
-              ? `Boucle bornée (max ${String(readNumber(node, "max_items", 100))} lots)`
+              ? collectionSummary(node)
               : kind === "repeat"
                 ? `Répétition (max ${String(readNumber(node, "max_iterations", 10))})`
                 : operationId
@@ -591,7 +596,9 @@ export function flattenWorkflowSteps(doc: WorkflowDocument | null): FlatWorkflow
         maxAttempts,
         retryPolicy,
         summary,
-        canDuplicate: path !== "/body",
+        canDuplicate:
+          path !== "/body" &&
+          (!/\/branches\/\d+$/u.test(path) || canAddWorkflowBranch(siblingCount)),
         canMoveUp: canMoveSibling(path, siblingIndex, siblingCount, -1),
         canMoveDown: canMoveSibling(path, siblingIndex, siblingCount, 1),
       });
@@ -663,7 +670,7 @@ export function summarizeWorkflowScale(doc: WorkflowDocument | null): WorkflowSc
   const maxOutputTokens = budget ? readNumber(budget, "max_output_tokens", 0) : 0;
   const maxDurationSeconds = budget ? readNumber(budget, "max_duration_seconds", 60) : 60;
   const maxCostMicroUsd = budget ? readNumber(budget, "max_cost_microusd", 0) : 0;
-  const costUsd = WORKFLOW_COST_USD_FORMAT.format(Math.max(0, maxCostMicroUsd) / 1_000_000);
+  const costUsd = formatUsdMicros(Math.max(0, maxCostMicroUsd));
 
   const criticalSteps = flat.filter((s) => s.kind !== "sequence");
   const criticalPathLabels = criticalSteps.map((s) => s.label);
@@ -838,6 +845,7 @@ export function duplicateWorkflowStepAtPath(
   let updatedDoc: WorkflowDocument;
   let insertedPath: string;
   if (Array.isArray(parent)) {
+    if (parentKeys.at(-1) === "branches" && !canAddWorkflowBranch(parent.length)) return null;
     const parentItems: readonly unknown[] = parent;
     const idx = Number(lastKey);
     if (!Number.isSafeInteger(idx) || idx < 0 || idx >= parentItems.length) return null;

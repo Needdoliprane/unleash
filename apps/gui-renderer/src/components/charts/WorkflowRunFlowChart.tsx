@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Bar, BarChart, Tooltip, XAxis, YAxis } from "recharts";
 import { CheckCircle2, Circle, Clock, PauseCircle, ShieldAlert, XCircle } from "lucide-react";
+import { workflowStateLabel } from "../workflows/workflowGraphModel";
 import { ChartFrame } from "./ChartFrame";
 import {
   CHART_TOOLTIP_ITEM_STYLE,
@@ -12,7 +13,20 @@ import {
 } from "./chartHelpers";
 
 export type LiveWorkflowStepState =
-  "pending" | "running" | "awaiting_approval" | "succeeded" | "failed";
+  | "pending"
+  | "running"
+  | "awaiting_approval"
+  | "succeeded"
+  | "failed"
+  | "awaiting_decision"
+  | "waiting_evidence"
+  | "blocked"
+  | "paused"
+  | "outcome_unknown";
+
+export function isLiveStepWaiting(state: LiveWorkflowStepState): boolean {
+  return state !== "running" && state !== "succeeded" && state !== "failed" && state !== "pending";
+}
 
 export type LiveWorkflowStepProgress = {
   readonly id: string;
@@ -25,6 +39,11 @@ const LIVE_STEP_STATE_LABELS: Readonly<Record<LiveWorkflowStepState, string>> = 
   pending: "En attente",
   running: "En cours",
   awaiting_approval: "Approbation requise",
+  awaiting_decision: workflowStateLabel("awaiting_decision"),
+  waiting_evidence: workflowStateLabel("waiting_evidence"),
+  blocked: workflowStateLabel("blocked"),
+  paused: workflowStateLabel("paused"),
+  outcome_unknown: workflowStateLabel("outcome_unknown"),
   succeeded: "Terminé",
   failed: "Échec",
 };
@@ -109,7 +128,7 @@ export function WorkflowRunFlowChart({
   const totalLiveSteps = Math.max(liveSteps.length, typeof stepCount === "number" ? stepCount : 0);
   const completedLiveSteps = liveSteps.filter((step) => step.state === "succeeded").length;
   const activeLiveStep =
-    liveSteps.find((step) => step.state === "running" || step.state === "awaiting_approval") ??
+    liveSteps.find((step) => step.state === "running" || isLiveStepWaiting(step.state)) ??
     liveSteps.find((step) => step.state === "failed") ??
     null;
   const isTerminalSuccess =
@@ -228,6 +247,7 @@ export function WorkflowRunFlowChart({
           className="ui-flow-active-callout"
           data-testid="workflow-active-step-callout"
           data-step-state={activeLiveStep.state}
+          data-step-waiting={isLiveStepWaiting(activeLiveStep.state)}
           role="status"
           aria-live="polite"
         >
@@ -295,6 +315,8 @@ export function WorkflowRunFlowChart({
                 className="ui-flow-live-pill"
                 data-step-id={step.id}
                 data-step-state={step.state}
+                data-step-waiting={isLiveStepWaiting(step.state)}
+                title={LIVE_STEP_STATE_LABELS[step.state]}
                 aria-current={step.state === "running" ? "step" : undefined}
               >
                 <span className="ui-flow-live-pill-icon" aria-hidden="true">
@@ -304,6 +326,8 @@ export function WorkflowRunFlowChart({
                     <XCircle size={14} strokeWidth={2} />
                   ) : step.state === "awaiting_approval" ? (
                     <ShieldAlert size={14} strokeWidth={2} />
+                  ) : isLiveStepWaiting(step.state) ? (
+                    <PauseCircle size={14} strokeWidth={2} />
                   ) : step.state === "running" ? (
                     <Clock size={14} strokeWidth={2} />
                   ) : (

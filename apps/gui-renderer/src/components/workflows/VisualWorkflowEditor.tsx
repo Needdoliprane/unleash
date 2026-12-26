@@ -9,6 +9,7 @@ import { WorkflowGraph } from "./WorkflowGraph";
 import { buildWorkflowGraph, parseWorkflowSource, workflowLabel } from "./workflowGraphModel";
 import {
   appendWorkflowNode,
+  canAddWorkflowBranch,
   editWorkflowNode,
   isWorkflowDraftPlaceholder,
   moveWorkflowNode,
@@ -66,13 +67,13 @@ export function VisualWorkflowEditor({
   onOpenAdvanced?: () => void;
 }) {
   const document = useMemo(() => parseWorkflowSource(source), [source]);
-  const graph = useMemo(
-    () => buildWorkflowGraph(document, validated ? "valid" : "draft"),
-    [document, validated],
-  );
   const [uncontrolledPath, setUncontrolledPath] = useState<string | null>(null);
   const selectedPath =
     controlledSelectedPath !== undefined ? controlledSelectedPath : uncontrolledPath;
+  const graph = useMemo(
+    () => buildWorkflowGraph(document, validated ? "valid" : "draft", selectedPath),
+    [document, validated, selectedPath],
+  );
   const setSelectedPath = useCallback(
     (next: string | null) => {
       if (onSelectedPathChange) onSelectedPathChange(next);
@@ -151,12 +152,10 @@ export function VisualWorkflowEditor({
   const operationVersion = readNumber(currentOperation, "version", 1);
   const operationKey = `${operationId}@${String(operationVersion)}`;
   const selectedOperation = operations.find(({ value }) => value === operationKey);
-  const references =
-    graph?.nodes.flatMap((entry) =>
-      typeof entry.technical?.id === "string"
-        ? [{ value: `/results/${entry.technical.id}/outputs`, label: `Sortie de ${entry.label}` }]
-        : [],
-    ) ?? [];
+  const references = (graph?.availableResults ?? []).map((id) => ({
+    value: "/results/" + id + "/outputs",
+    label: "Sortie de " + workflowLabel(id),
+  }));
   const bindings = asOptionalRecord(document?.bindings) ?? {};
   const binding = readString(node ?? {}, "binding");
   const role = asOptionalRecord(asOptionalRecord(bindings[binding])?.role);
@@ -584,10 +583,7 @@ export function VisualWorkflowEditor({
                 <SmartField
                   label="Liste à parcourir"
                   value={readString(asOptionalRecord(node.items) ?? {}, "path")}
-                  options={[
-                    { value: "/input/items", label: "Liste fournie au lancement" },
-                    ...references,
-                  ]}
+                  options={[{ value: "/input/items", label: "Liste fournie au lancement" }]}
                   allowCustomValue
                   onValueChange={(path) => {
                     edit({ items: { ...asOptionalRecord(node.items), source: "path", path } });
@@ -649,6 +645,7 @@ export function VisualWorkflowEditor({
             ) : null}
             {node.kind === "parallel" && Array.isArray(node.branches) ? (
               <Button
+                isDisabled={disabled || !canAddWorkflowBranch(node.branches.length)}
                 className="control-button"
                 onPress={() => {
                   edit({

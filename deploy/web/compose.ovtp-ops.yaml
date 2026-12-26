@@ -53,7 +53,16 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
     healthcheck:
-      test: ["CMD", "test", "-S", "/run/unleash/rdv/daemon.sock"]
+      test:
+        [
+          "CMD",
+          "/usr/local/bin/unleash",
+          "--socket",
+          "/run/unleash/rdv/daemon.sock",
+          "--timeout-ms",
+          "2000",
+          "status",
+        ]
       interval: 2s
       timeout: 2s
       retries: 30
@@ -101,9 +110,13 @@ services:
       test:
         [
           "CMD",
-          "/bin/bash",
-          "-c",
-          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: unleash.ovpt.localhost:17432\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+          "/usr/local/bin/unleash",
+          "runtime",
+          "probe-http",
+          "--url",
+          "http://127.0.0.1:7432/api/v1/auth/status",
+          "--host",
+          "unleash.ovpt.localhost:17432",
         ]
       interval: 5s
       timeout: 5s

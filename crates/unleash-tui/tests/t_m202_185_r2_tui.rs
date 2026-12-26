@@ -802,6 +802,76 @@ fn fiab_594_csv_editor_rejects_duplicate_headers_on_load_and_submission() {
     );
 }
 
+#[test]
+fn report_linear_follows_the_selected_row_and_keeps_its_report() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = true;
+    send_update(
+        &mut s,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    send_update(&mut s, Op::GetReportSnapshot, snapshot_fixture(REP_A, 45));
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::End);
+    assert_eq!(s.spaces.reports.selected_row, 44);
+    assert_eq!(s.spaces.reports.selected, 0);
+    for (width, height) in [(80, 24), (120, 40)] {
+        let view = render_screen(&mut s, width, height);
+        assert!(
+            view.contains("> #45 Facture-45 -> [ObservedFailure]"),
+            "sélection en dehors de la lecture linéaire\n{view}"
+        );
+        assert!(view.contains(REP_A));
+        assert!(!view.contains("> #1 Facture-01"));
+    }
+    press(&mut s, &tx, KeyCode::Home);
+    assert!(render_screen(&mut s, 80, 24).contains("> #1 Facture-01"));
+    press(&mut s, &tx, KeyCode::PageDown);
+    let selected = s.spaces.reports.selected_row + 1;
+    assert!(render_screen(&mut s, 80, 24).contains(&format!("> #{selected} ")));
+}
+
+#[test]
+fn report_linear_keeps_catalog_selection_and_cost_visible_after_a_long_list() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = true;
+    let reports: Vec<_> = (1..=35)
+        .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+        .collect();
+    let mut page = reports_fixture(
+        &reports.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    );
+    page["items"][34]["cost_summary"] = json!("219 µUSD settled");
+    send_update(&mut s, Op::ListReports, page);
+    press(&mut s, &tx, KeyCode::End);
+    let view = render_screen(&mut s, 80, 24);
+    assert_eq!(s.spaces.reports.selected, 34);
+    assert!(
+        view.contains(&format!("> {}", reports[34])),
+        "dernière sélection absente\n{view}"
+    );
+    send_update(
+        &mut s,
+        Op::GetReportSnapshot,
+        snapshot_fixture(&reports[34], 45),
+    );
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::Tab);
+    let detail = render_screen(&mut s, 80, 24);
+    assert!(
+        detail.contains("219 µUSD settled"),
+        "coût de la sélection absent\n{detail}"
+    );
+    assert!(detail.contains(&reports[34]));
+    press(&mut s, &tx, KeyCode::Tab);
+    press(&mut s, &tx, KeyCode::Home);
+    assert!(render_screen(&mut s, 80, 24).contains(&format!("> {}", reports[0])));
+}
+
 /// `FIAB-595` (plan-11): le panneau `RowsAndAssertions` de `Reports` possède sa propre navigation
 /// et fenêtre permettant d'atteindre les lignes au-delà de la 20e (`Up`/`Down`/`j`/`k`/`Page`/`End`).
 #[test]
@@ -897,6 +967,95 @@ fn fiab_596_reports_complete_without_verdict_displays_complete_verdict_inconnu()
             .lines()
             .any(|l| l.contains(REP_A) && l.contains("complete | verdict inconnu"))
     );
+}
+
+#[test]
+fn report_snapshot_replaces_catalog_completeness_for_the_same_report() {
+    let (tx, _) = mpsc::channel(8);
+    let mut state = base_state();
+    state.capabilities.linear_reader_mode = true;
+    send_update(
+        &mut state,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    let mut partial = snapshot_fixture(REP_A, 0);
+    partial["status"] = json!("partial");
+    partial["missing_sources"] = json!(["source:1 (purged)", "source:2 (unavailable)"]);
+    let dto: ReportSnapshotProjection = serde_json::from_value(partial.clone()).unwrap();
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let screen = render_screen(&mut state, 150, 40);
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.contains(REP_A) && line.contains("partial")),
+        "snapshot status missing: {screen}"
+    );
+    assert!(screen.contains("Sources manquantes : 2"), "{screen}");
+    press(&mut state, &tx, KeyCode::Char('j'));
+    send_update(&mut state, Op::GetReportSnapshot, partial);
+    let next = render_screen(&mut state, 150, 40);
+    assert!(!next.contains("Sources manquantes"), "{next}");
+    assert!(
+        next.lines()
+            .any(|line| line.contains(REP_B) && line.contains("complete"))
+    );
+    press(&mut state, &tx, KeyCode::Char('k'));
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        snapshot_fixture(REP_A, 1),
+    );
+    let again = render_screen(&mut state, 150, 40);
+    assert!(
+        again
+            .lines()
+            .any(|line| line.contains(REP_A) && line.contains("complete"))
+    );
+    assert!(!again.contains("Sources manquantes"));
+}
+
+#[test]
+fn report_catalog_change_invalidates_the_previously_loaded_rows() {
+    let mut state = base_state();
+    state.capabilities.linear_reader_mode = true;
+    let mut catalog = reports_fixture(&[REP_A], None);
+    send_update(&mut state, Op::ListReports, catalog.clone());
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        snapshot_fixture(REP_A, 1),
+    );
+    let before = render_screen(&mut state, 150, 40);
+    assert!(before.contains("Facture-01"));
+    send_update(&mut state, Op::ListReports, catalog.clone());
+    assert!(render_screen(&mut state, 150, 40).contains("Facture-01"));
+    catalog["items"][0]["status"] = json!("partial");
+    let dto: ListReportsResponse = serde_json::from_value(catalog).unwrap();
+    send_update(
+        &mut state,
+        Op::ListReports,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let partial = render_screen(&mut state, 150, 40);
+    assert!(partial.contains("partial · ok"), "{partial}");
+    assert!(!partial.contains("Facture-01"), "stale snapshot: {partial}");
+    let mut detail = snapshot_fixture(REP_A, 1);
+    detail["status"] = json!("partial");
+    detail["missing_sources"] = json!(["source:1 (purged)"]);
+    let dto: ReportSnapshotProjection = serde_json::from_value(detail).unwrap();
+    send_update(
+        &mut state,
+        Op::GetReportSnapshot,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let loaded = render_screen(&mut state, 150, 40);
+    assert!(loaded.contains("Facture-01"));
+    assert!(loaded.contains("Sources manquantes : 1"), "{loaded}");
 }
 
 /// `FIAB-597` (plan-13): `Activity` réinitialise `cost_summary` et `last_observation` lorsqu'une
@@ -1245,4 +1404,117 @@ fn fiab_600_reports_catalog_tracks_next_cursor_loads_once_dedups_and_handles_ref
     );
     press(&mut s, &tx, KeyCode::Home);
     assert_eq!(s.spaces.reports.selected, 0);
+}
+
+fn report_comparison_visible(linear: bool, second: bool, entries: &Value, partial: bool) -> String {
+    use unleash_protocol::dto::CompareReportsResponse;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut s = base_state();
+    s.capabilities.linear_reader_mode = linear;
+    send_update(
+        &mut s,
+        Op::ListReports,
+        reports_fixture(&[REP_A, REP_B], None),
+    );
+    if second {
+        press(&mut s, &tx, KeyCode::Down);
+    }
+    trigger_palette(&mut s, &tx, Op::CompareReports);
+    let BackendCommand::Query {
+        operation: Op::CompareReports,
+        payload,
+        ..
+    } = rx.try_recv().expect("comparaison demandée")
+    else {
+        panic!("lecture de comparaison attendue")
+    };
+    let q: CompareReportsQuery = serde_json::from_value(Value::Object(payload)).unwrap();
+    let (left, right) = if second {
+        (REP_B, REP_A)
+    } else {
+        (REP_A, REP_B)
+    };
+    assert_eq!(
+        (q.left_report_id.as_str(), q.right_report_id.as_str()),
+        (left, right)
+    );
+    let mut value = json!({"left_report_id":left,"right_report_id":right,"entries":entries,
+        "missing_sections":[],"truncated":partial});
+    if partial {
+        value["next_cursor"] = json!("offset:1");
+        value["missing_sections"] = json!(["report:recette (absent)"]);
+    }
+    let dto: CompareReportsResponse = serde_json::from_value(value).unwrap();
+    send_update(
+        &mut s,
+        Op::CompareReports,
+        serde_json::to_value(dto).unwrap(),
+    );
+    let screen = render_screen(&mut s, 80, 24);
+    press(&mut s, &tx, KeyCode::Esc);
+    assert!(s.query_inspector.is_none());
+    assert_eq!(s.spaces.reports.selected, usize::from(second));
+    assert!(rx.try_recv().is_err());
+    screen
+}
+
+#[test]
+fn report_comparison_keeps_both_references_and_the_states_of_all_six_sections() {
+    for linear in [false, true] {
+        let screen = report_comparison_visible(
+            linear,
+            false,
+            &json!([
+                {"key":"costs","summary":"costs (modified)"},
+                {"key":"deliverables","summary":"deliverables (added)"},
+                {"key":"discovery","summary":"discovery (removed)"},
+                {"key":"evidence","summary":"evidence (unavailable)"},
+                {"key":"outcome","summary":"outcome (unchanged)"},
+                {"key":"uncertainties","summary":"uncertainties (modified)"}
+            ]),
+            false,
+        );
+        for expected in [
+            REP_A,
+            REP_B,
+            "costs : modifiée",
+            "deliverables : ajoutée",
+            "discovery : retirée",
+            "evidence : indisponible",
+            "outcome : inchangée",
+            "uncertainties : modifiée",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "section de comparaison manquante {expected} en mode linéaire {linear}\n{screen}"
+            );
+        }
+        assert!(!screen.contains("Comparaison partielle"));
+    }
+}
+
+#[test]
+fn report_comparison_maps_a_partial_page_to_the_selected_order() {
+    let screen = report_comparison_visible(
+        false,
+        true,
+        &json!([{"key":"costs","summary":"costs (removed)"}]),
+        true,
+    );
+    assert!(
+        screen.contains(&format!("Rapport ouvert : {REP_B}")),
+        "{screen}"
+    );
+    assert!(screen.contains(&format!("Second rapport : {REP_A}")));
+    assert!(screen.contains("costs : retirée"));
+    assert!(screen.contains("Comparaison partielle"));
+    assert!(screen.contains("Sources indisponibles : 1"));
+    assert!(screen.contains("report:recette (absent)"));
+}
+
+#[test]
+fn report_comparison_distinguishes_an_empty_page_from_unchanged_sections() {
+    let screen = report_comparison_visible(false, false, &json!([]), false);
+    assert!(screen.contains("Aucune section sur cette page"), "{screen}");
+    assert!(!screen.contains("inchangée"));
 }

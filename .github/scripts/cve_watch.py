@@ -299,6 +299,16 @@ def is_safe_remediation_path(rel_path: str) -> bool:
     return True
 
 
+def _calendar_version(tag: str) -> re.Match[str] | None:
+    match = CALVER_TAG_RE.fullmatch(tag)
+    if match:
+        try:
+            dt.date(2000 + int(match[1]), int(match[2]), int(match[3]))
+        except ValueError:
+            return None
+    return match
+
+
 def compute_next_tag(tags: list[str], today_utc: dt.date | None = None) -> str:
     """Compute the next aligned CalVer vYY.MM.DD.FIX tag (release-contract.md §0).
 
@@ -311,7 +321,7 @@ def compute_next_tag(tags: list[str], today_utc: dt.date | None = None) -> str:
     max_fix = -1
     for raw in tags:
         t = raw.strip()
-        cm = CALVER_TAG_RE.match(t)
+        cm = _calendar_version(t)
         if cm:
             has_base = True
             if (int(cm.group(1)), int(cm.group(2)), int(cm.group(3))) == (yy, mm, dd):
@@ -1077,6 +1087,7 @@ def dockerhub_auth_header(username: str, token: str) -> str | None:
 
 def select_best_tag(tags: list[str], prefixes: list[str]) -> str | None:
     clean = [t for t in tags if t and not ATTESTATION_TAG_RE.search(t)]
+    clean = [t for t in clean if not CALVER_TAG_RE.fullmatch(t) or _calendar_version(t)]
     if not clean:
         return None
     for pref in prefixes:

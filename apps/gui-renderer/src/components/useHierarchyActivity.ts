@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { buildEventPage } from "../data/m0Fixtures";
 import { decodeActivitySnapshot, eventEnvelopeToTimelineItem } from "../ipc/connectedProjections";
 import type {
@@ -32,13 +32,20 @@ export function useHierarchyActivity(
     agentChanges: number;
     streamId: string | null;
     streamSnapshots: number;
+    sequence: number;
+    resetCount: number;
   } | null>(null);
   const current = request && live?.request === request ? live : null;
+  const resetCount = current?.resetCount ?? 0;
+  const readSnapshot = useCallback(
+    (raw: unknown) => ({ ...decodeActivitySnapshot(raw), resetCount }),
+    [resetCount],
+  );
   const snapshot = useIpcRead(
     transport,
     "GetActivitySnapshot",
     request,
-    decodeActivitySnapshot,
+    readSnapshot,
     attempt + (current?.streamSnapshots ?? 0),
   );
 
@@ -58,6 +65,8 @@ export function useHierarchyActivity(
           agentChanges: previous?.request === currentRequest ? previous.agentChanges : 0,
           streamId: previous?.request === currentRequest ? previous.streamId : null,
           streamSnapshots: previous?.request === currentRequest ? previous.streamSnapshots : 0,
+          sequence: previous?.request === currentRequest ? previous.sequence : 0,
+          resetCount: previous?.request === currentRequest ? previous.resetCount : 0,
         }));
       }
     };
@@ -80,13 +89,17 @@ export function useHierarchyActivity(
                 scoped?.streamId !== undefined &&
                 scoped.streamId !== null &&
                 scoped.streamId !== streamId;
+              const reset =
+                changedStream ||
+                Boolean(notification.resync_reason) ||
+                notification.watermark.sequence < (scoped?.sequence ?? 0);
               return {
                 request: currentRequest,
-                events: changedStream ? [] : (scoped?.events ?? []),
+                sequence: notification.watermark.sequence,
+                resetCount: (scoped?.resetCount ?? 0) + Number(reset),
+                events: reset ? [] : (scoped?.events ?? []),
                 unavailable: false,
-                agentChanges:
-                  (scoped?.agentChanges ?? 0) +
-                  Number(changedStream || Boolean(notification.resync_reason)),
+                agentChanges: (scoped?.agentChanges ?? 0) + Number(reset),
                 streamSnapshots: (scoped?.streamSnapshots ?? 0) + 1,
                 streamId,
               };
@@ -119,6 +132,8 @@ export function useHierarchyActivity(
               unavailable: false,
               agentChanges: (scoped?.agentChanges ?? 0) + Number(agentChanged),
               streamSnapshots: scoped?.streamSnapshots ?? 0,
+              sequence: notification.cursor.sequence,
+              resetCount: scoped?.resetCount ?? 0,
               streamId,
             };
           });
@@ -139,10 +154,8 @@ export function useHierarchyActivity(
     };
   }, [attempt, projectId, request, transport]);
 
-  const snapshotEvents =
-    snapshot.state === "ready"
-      ? snapshot.data.recentEvents
-      : (snapshot.previousData?.recentEvents ?? []);
+  const lastRead = snapshot.state === "ready" ? snapshot.data : snapshot.previousData;
+  const snapshotEvents = lastRead?.resetCount === resetCount ? lastRead.recentEvents : [];
   const events = demo
     ? DEMO_EVENTS
     : request
@@ -160,6 +173,7 @@ export function useHierarchyActivity(
     events,
     state: demo || events.length > 0 ? "ready" : request ? snapshot.state : "idle",
     disconnected: current?.unavailable ?? false,
+    resetCount,
     agentChanges: current?.agentChanges ?? 0,
     streamId: current?.streamId ?? null,
   };

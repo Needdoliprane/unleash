@@ -1711,7 +1711,47 @@ pub fn apply_backend_update(state: &mut TuiState, update: BackendUpdate) {
     apply_backend_update_with_transport(state, update, None);
 }
 
+fn report_comparison_lines(result: &Value) -> Vec<String> {
+    use unleash_protocol::dto::CompareReportsResponse;
+    let Ok(page) = serde_json::from_value::<CompareReportsResponse>(result.clone()) else {
+        return vec![String::from("Comparaison de rapports illisible")];
+    };
+    let mut lines = vec![
+        format!("Rapport ouvert : {}", page.left_report_id),
+        format!("Second rapport : {}", page.right_report_id),
+    ];
+    if page.truncated || page.next_cursor.is_some() {
+        lines.push(String::from("Comparaison partielle, suite disponible"));
+    }
+    if page.entries.is_empty() {
+        lines.push(String::from("Aucune section sur cette page"));
+    }
+    for entry in page.entries {
+        let status = entry.summary.strip_prefix(&entry.key);
+        let label = match status {
+            Some(" (modified)") => "modifiée",
+            Some(" (added)") => "ajoutée",
+            Some(" (removed)") => "retirée",
+            Some(" (unchanged)") => "inchangée",
+            Some(" (unavailable)") => "indisponible",
+            _ => &entry.summary,
+        };
+        lines.push(format!("{} : {label}", entry.key));
+    }
+    if !page.missing_sections.is_empty() {
+        lines.push(format!(
+            "Sources indisponibles : {}",
+            page.missing_sections.len()
+        ));
+        lines.extend(page.missing_sections.into_iter().take(3));
+    }
+    lines
+}
+
 fn format_query_inspector_lines(op: OperationName, result: &Value) -> Vec<String> {
+    if op == OperationName::CompareReports {
+        return report_comparison_lines(result);
+    }
     if op == OperationName::GetAutomationDataRevision {
         let mut lines = vec![
             format!("Opération : {}", op.as_str()),

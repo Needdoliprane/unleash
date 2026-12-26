@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "bf91996efeaa79ebacd2e55f1a326fc35ec8896623bcc4d283e3f32b1901852c",
+  "source_tree_digest": "abc6a39cc0753587a45c98ba2ceafafefcfcabe3ee4470407985002dcd84f9cc",
   "files": [
     {
       "path": "INDEX.md",
@@ -2502,8 +2502,8 @@
     },
     {
       "path": "schemas/aifm-worker-event-request.v2.schema.json",
-      "sha256": "4998051947ff16a9872a5f831cb82ad51b17808143d6f763d0cf48d24110b09f",
-      "bytes": 2485,
+      "sha256": "217afa83727fd61f2e83e84ca5ce5401da5c8732ce89b31d5197fc22bd0319f8",
+      "bytes": 2310,
       "media_type": "application/json"
     },
     {

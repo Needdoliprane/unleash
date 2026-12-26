@@ -14,6 +14,8 @@ metadata:
     ovpt.io/ha-rpo-graceful: "0s"
     ovpt.io/ha-rpo-sigkill: "3s"
     ovpt.io/ha-rto-target: "30s"
+    ovpt.io/runtime-class-policy: "runc-exception"
+    ovpt.io/runtime-class-exception-reason: "Stateful single-writer SQLite WAL + NFSv4.1 PersistWriterLock/fsync sync loop + process-host (INV-032, REQ-CORE-001); confined Unleash workspaces & worker-v2 missions run under runtimeClassName: gvisor via ai-guard; see overlays/dev-gvisor and overlays/prod-ha."
 spec:
   replicas: 1
   strategy:
@@ -31,6 +33,8 @@ spec:
         app.kubernetes.io/component: remote-web-ui
       annotations:
         ovpt.io/ha-tier: "HA-Warm-Recovery"
+        ovpt.io/runtime-class-policy: "runc-exception"
+        ovpt.io/runtime-class-exception-reason: "Stateful single-writer SQLite WAL + NFSv4.1 PersistWriterLock/fsync sync loop + process-host (INV-032, REQ-CORE-001); confined Unleash workspaces & worker-v2 missions run under runtimeClassName: gvisor via ai-guard; see overlays/dev-gvisor and overlays/prod-ha."
     spec:
       serviceAccountName: unleash
       automountServiceAccountToken: false
@@ -47,29 +51,30 @@ spec:
         - name: init-unleashd-dirs
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # Least privilege + REQ-CORE-001 + AUD-UNL-003 (A11): prepares local disk-backed emptyDir
-          # (/var/lib/unleash, Talos XFS for SQLite WAL), runs fail-closed SQLite hydration from
-          # TrueNAS NFS PVC (/var/lib/unleash-persist via atomic `current` symlink + PRAGMA integrity_check),
-          # merges system CA roots with OVPT CA for cloud + internal TLS, and creates UID-1000
-          # rendezvous dir stripping S_ISGID (exact 0700).
+          # Least privilege + REQ-CORE-001 + AUD-UNL-003 (A11) + M299 B2 (distroless zero-shell):
+          # prepares local disk-backed emptyDir (/var/lib/unleash, Talos XFS for SQLite WAL), runs
+          # fail-closed `unleashd --hydrate-only` from TrueNAS NFS PVC (/var/lib/unleash-persist),
+          # merges system CA roots with OVPT CA for cloud + internal TLS, and strips S_ISGID (exact 0700).
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /var/lib/unleash-persist/backups /run/unleash-rdv/rdv
-              /usr/local/bin/unleashd \
-                --hydrate-only \
-                --data-root /var/lib/unleash/data \
-                --persist-sync-dir /var/lib/unleash-persist
-              if [ -f /etc/ssl/certs/ca-certificates.crt ] && [ -f /etc/ovtp-pki/ca.crt ]; then
-                cat /etc/ssl/certs/ca-certificates.crt /etc/ovtp-pki/ca.crt > /var/lib/unleash/config/ca-bundle.crt
-              elif [ -f /etc/ovtp-pki/ca.crt ]; then
-                cp /etc/ovtp-pki/ca.crt /var/lib/unleash/config/ca-bundle.crt
-              fi
-              mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
-              chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
-              find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +
+            - /usr/local/bin/unleash
+            - runtime
+            - init-dirs
+            - --local-root
+            - /var/lib/unleash
+            - --data-root
+            - /var/lib/unleash/data
+            - --persist-sync-dir
+            - /var/lib/unleash-persist
+            - --rendezvous-dir
+            - /run/unleash-rdv/rdv
+            - --daemon-bin
+            - /usr/local/bin/unleashd
+            - --system-ca
+            - /etc/ssl/certs/ca-certificates.crt
+            - --ovtp-ca
+            - /etc/ovtp-pki/ca.crt
+            - --ca-bundle-out
+            - /var/lib/unleash/config/ca-bundle.crt
           env:
             - name: UNLEASH_LOG_FORMAT
               value: json
@@ -102,15 +107,16 @@ spec:
         - name: init-unleash-web-secrets
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-052: stages OIDC client secret in private tmpfs (0400, UID 1000) without ever touching unleash-data.
+          # INV-052 + M299 B2 (distroless zero-shell): stages OIDC client secret in private tmpfs
+          # (0400, UID 1000) without ever touching unleash-data.
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              cp /var/run/oidc-secret-src/OIDC_CLIENT_SECRET /run/unleash/secrets/unleash_oidc_client_secret
-              chmod 0400 /run/unleash/secrets/unleash_oidc_client_secret
+            - /usr/local/bin/unleash
+            - runtime
+            - stage-secrets
+            - --copy
+            - /var/run/oidc-secret-src/OIDC_CLIENT_SECRET:/run/unleash/secrets/unleash_oidc_client_secret # gitleaks:allow
+            - --mode
+            - "0400"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -243,17 +249,15 @@ spec:
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              i=0
-              while [ ! -S /run/unleash-rdv/rdv/daemon.sock ] && [ "$i" -lt 250 ]; do
-                sleep 0.2
-                i=$((i + 1))
-              done
-              test -S /run/unleash-rdv/rdv/daemon.sock
-              exec /usr/local/bin/unleash --socket /run/unleash-rdv/rdv/daemon.sock web serve --config /etc/unleash-web/unleash-web.toml
+            - /usr/local/bin/unleash
+            - --socket
+            - /run/unleash-rdv/rdv/daemon.sock
+            - web
+            - serve
+            - --config
+            - /etc/unleash-web/unleash-web.toml
+            - --wait-for-socket-ms
+            - "50000"
           ports:
             - name: http
               containerPort: 7432
@@ -277,11 +281,8 @@ spec:
                 - ALL
           lifecycle:
             preStop:
-              exec:
-                command:
-                  - /bin/sh
-                  - -c
-                  - sleep 5
+              sleep:
+                seconds: 5
           startupProbe:
             httpGet:
               path: /api/v1/healthz
@@ -322,7 +323,7 @@ spec:
               memory: 512Mi
               ephemeral-storage: 256Mi
           volumeMounts:
-            # unleash-web NEVER mounts unleash-data (SQLite); only the private UDS directory.
+            # unleash-web NEVER mounts unleash-data (SQLite) nor unleash-web-tls; only the private UDS directory.
             - name: unleash-rdv
               mountPath: /run/unleash-rdv
             - name: unleash-web-config

@@ -71,14 +71,18 @@ function changedMeasures(
     const original = before.find((item) => item.key === key);
     const compared = after.find((item) => item.key === key);
     const measure = original ?? compared;
-    return measure && compared?.value !== original?.value
+    const imprecise = typeof original?.value === "string" || typeof compared?.value === "string";
+    return measure && (imprecise || compared?.value !== original?.value)
       ? [
           {
             key: measure.key,
             label: measure.label,
             before: original?.value ?? null,
             after: compared?.value ?? null,
-            delta: original && compared ? compared.value - original.value : null,
+            delta:
+              typeof original?.value === "number" && typeof compared?.value === "number"
+                ? compared.value - original.value
+                : null,
           },
         ]
       : [];

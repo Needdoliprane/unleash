@@ -141,6 +141,7 @@ export type WorkflowGraphData = {
   nodes: readonly WorkflowGraphNode[];
   edges: readonly WorkflowGraphEdge[];
   fromDefinition?: true;
+  availableResults?: readonly string[];
   truncated?: boolean;
 };
 
@@ -249,6 +250,17 @@ function resultSource(value: unknown): { producer: string; path: string } | unde
   return { producer, path };
 }
 
+function visibleProducer(
+  consumer: ResultConsumer,
+  producer: ResultProducer | null | undefined,
+): producer is ResultProducer {
+  return (
+    !!producer &&
+    producer.completedAt <= consumer.visitedAt &&
+    consumer.scope.startsWith(producer.scope)
+  );
+}
+
 function declaredDataLinks(
   consumers: readonly ResultConsumer[],
   producers: ReadonlyMap<string, ResultProducer | null>,
@@ -260,12 +272,7 @@ function declaredDataLinks(
       const source = resultSource(value);
       if (!source) continue;
       const producer = producers.get(source.producer);
-      if (
-        !producer ||
-        producer.completedAt > consumer.visitedAt ||
-        !consumer.scope.startsWith(producer.scope)
-      )
-        continue;
+      if (!visibleProducer(consumer, producer)) continue;
       const binding = { input, path: source.path };
       const bindings = byProducer.get(producer.id);
       if (bindings) bindings.push(binding);
@@ -278,7 +285,11 @@ function declaredDataLinks(
   return edges;
 }
 
-export function buildWorkflowGraph(document: unknown, state = "draft"): WorkflowGraphData | null {
+export function buildWorkflowGraph(
+  document: unknown,
+  state = "draft",
+  selectedPath?: string | null,
+): WorkflowGraphData | null {
   const definition = asOptionalRecord(document);
   const body = asOptionalRecord(definition?.body);
   if (!definition || !body) return null;
@@ -402,9 +413,17 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     for (const from of result.exits) edges.push({ from, to: "output", label: "Fin de parcours" });
     for (const from of stops) edges.push({ from, to: "output", label: "Arrêt déclaré" });
   }
+  const consumer = selectedPath ? consumers.find((entry) => entry.id === selectedPath) : null;
   return {
     nodes,
     edges: [...edges, ...declaredDataLinks(consumers, producers)],
+    ...(consumer
+      ? {
+          availableResults: [...producers].flatMap(([name, producer]) =>
+            visibleProducer(consumer, producer) ? [name] : [],
+          ),
+        }
+      : {}),
     fromDefinition: true,
     truncated: coverage.truncated,
   };
