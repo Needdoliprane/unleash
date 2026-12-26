@@ -209,6 +209,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   validationStatusLabel,
   disabled = false,
   canEditProject = true,
+  catalogReady = true,
 }: {
   readonly definition: WorkflowDocument | null;
   readonly sourceText: string;
@@ -223,6 +224,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   readonly validationStatusLabel: string;
   readonly disabled?: boolean;
   readonly canEditProject?: boolean;
+  readonly catalogReady?: boolean;
 }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [filterKind, setFilterKind] = useState<WorkflowFilterKind>("all");
@@ -342,7 +344,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   }
 
   function handleApplyImport() {
-    if (disabled || !canEditProject) return;
+    if (disabled || !canEditProject || !catalogReady) return;
     const parsed = parseImportedWorkflowJson(importText);
     if (!parsed.ok) {
       setImportError(parsed.error);
@@ -408,7 +410,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
         <Button
           className="control-button"
           data-testid="workflow-clone-button"
-          isDisabled={disabled || !canEditProject}
+          isDisabled={disabled || !canEditProject || !catalogReady}
           onPress={onCloneWorkflow}
         >
           <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
@@ -426,7 +428,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
           className="control-button"
           data-testid="workflow-import-json-toggle"
           aria-expanded={importOpen}
-          isDisabled={disabled || !canEditProject}
+          isDisabled={disabled || !canEditProject || !catalogReady}
           onPress={() => {
             importEpoch.current += 1;
             setImportOpen((open) => !open);
@@ -484,7 +486,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
             <Button
               className="control-button control-button-primary"
               data-testid="workflow-import-submit"
-              isDisabled={disabled || !canEditProject}
+              isDisabled={disabled || !canEditProject || !catalogReady}
               onPress={handleApplyImport}
             >
               Importer et valider

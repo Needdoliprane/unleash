@@ -123,6 +123,9 @@ type WorkflowSimulationView = {
   readonly simulationId: string;
   readonly resultStatus: string;
   readonly exploredPathsCount: number;
+  readonly maxPaths: number | null;
+  readonly fixtureKeys: readonly string[];
+  readonly visited: readonly string[];
   readonly unexploredBranches: readonly string[];
   readonly limitations: readonly string[];
 };
@@ -135,6 +138,37 @@ function decodeWorkflows(value: unknown): WorkflowCatalogRow[] {
     status: readString(rec, "status", "published"),
     digest: readString(rec, "digest", "—"),
   }));
+}
+
+async function workflowPages(
+  transport: TransportAdapter,
+  request: GuiQueryInput,
+  current: () => boolean,
+) {
+  const reply = await transport.executeQuery("ListWorkflows", request);
+  const first = asOptionalRecord(reply.result);
+  let cursor = readOptionalString(first ?? {}, "next_cursor");
+  if (!cursor || !current()) return reply;
+  const items = decodeRecordList(reply.result, ["workflows", "items"]);
+  const ids = new Set(items.map((item) => item.workflow_version_id));
+  const seen = new Set<string>();
+  while (cursor) {
+    if (seen.has(cursor)) throw new Error("Page de workflows répétée.");
+    seen.add(cursor);
+    const page = await transport.executeQuery("ListWorkflows", {
+      ...request,
+      payload: { ...request.payload, opaque_cursor: cursor },
+    });
+    if (!current()) return reply;
+    for (const entry of decodeRecordList(page.result, ["workflows", "items"])) {
+      const id = entry.workflow_version_id;
+      if (id && ids.has(id)) continue;
+      ids.add(id);
+      items.push(entry);
+    }
+    cursor = readOptionalString(asOptionalRecord(page.result) ?? {}, "next_cursor");
+  }
+  return { ...reply, result: { items, action_catalogue: first?.action_catalogue } };
 }
 
 function decodeDrafts(value: unknown) {
@@ -200,6 +234,17 @@ function decodeWorkflowValidationReport(
 
 function decodeWorkflowSimulationView(value: unknown, fallbackId: string): WorkflowSimulationView {
   const rec = asRecord(value);
+  const steps = asOptionalRecord(rec.trace)?.steps;
+  const visited = Array.isArray(steps)
+    ? steps.flatMap((step: unknown) => {
+        const id = readOptionalString(asOptionalRecord(step) ?? {}, "node_id");
+        return id ? [id] : [];
+      })
+    : [];
+  const keys = asOptionalRecord(rec.assumptions)?.fixture_keys;
+  const fixtureKeys = Array.isArray(keys)
+    ? keys.filter((k: unknown): k is string => typeof k === "string" && k.length > 0)
+    : [];
   const unexploredBranches = Array.isArray(rec.unexplored_branches)
     ? rec.unexplored_branches.filter((b): b is string => typeof b === "string")
     : [];
@@ -210,6 +255,9 @@ function decodeWorkflowSimulationView(value: unknown, fallbackId: string): Workf
     simulationId: readOptionalString(rec, "simulation_id") ?? fallbackId,
     resultStatus: readString(rec, "result_status", "completed"),
     exploredPathsCount: readNumber(rec, "explored_paths_count", 0),
+    maxPaths: readOptionalNumber(rec, "max_paths"),
+    fixtureKeys,
+    visited,
     unexploredBranches,
     limitations,
   };
@@ -324,6 +372,7 @@ export function WorkflowDraftsSection({
     projectReq,
     decodeWorkflows,
     attempt,
+    workflowPages,
   );
   useEffect(() => {
     if (
@@ -333,10 +382,16 @@ export function WorkflowDraftsSection({
       workflowsRead.state !== "ready"
     )
       return;
-    const matching = workflowsRead.data
-      .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
-      .sort((left, right) => right.version - left.version)[0];
-    if (!matching?.versionId || handledNavigation.current === navigationTarget.nonce) return;
+    if (handledNavigation.current === navigationTarget.nonce) return;
+    const matching = navigationTarget.workflowVersionId
+      ? workflowsRead.data.find((row) => row.versionId === navigationTarget.workflowVersionId)
+      : workflowsRead.data
+          .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
+          .sort((left, right) => right.version - left.version)[0];
+    if (!matching?.versionId) {
+      if (navigationTarget.workflowVersionId) setSelectedVersion(null);
+      return;
+    }
     handledNavigation.current = navigationTarget.nonce;
     setLibraryFilter(matching.id);
     setSelectedVersion({ id: matching.versionId, visible: true });
@@ -354,7 +409,14 @@ export function WorkflowDraftsSection({
         : null,
     [activeProject],
   );
-  const draftsRead = useIpcRead(transport, "ListWorkflows", draftsReq, decodeDrafts, attempt);
+  const draftsRead = useIpcRead(
+    transport,
+    "ListWorkflows",
+    draftsReq,
+    decodeDrafts,
+    attempt,
+    workflowPages,
+  );
   const actionCatalogue =
     draftsRead.state === "ready"
       ? draftsRead.data.actionCatalogue
@@ -506,7 +568,8 @@ export function WorkflowDraftsSection({
           }
         }
       } else if (op === "SimulateWorkflow") {
-        const simulationEpoch = draftEpoch.current;
+        const simulationEpoch = ++draftEpoch.current;
+        setSimulationView(null);
         const simId = receipt.result_ref?.startsWith("workflow-simulation:")
           ? receipt.result_ref.slice("workflow-simulation:".length).trim()
           : "";
@@ -613,6 +676,7 @@ export function WorkflowDraftsSection({
       ? draftsRead.data.workflows.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
       : [];
   const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion?.id);
+  const catalogReady = !activeProject || workflowsRead.state === "ready";
   const blockingCommand =
     cmd.state.kind === "submitting" ||
     cmd.state.kind === "outcome_unknown" ||
@@ -628,7 +692,9 @@ export function WorkflowDraftsSection({
       parsed &&
       typeof parsed.workflow_id === "string" &&
       parsed.workflow_id.length > 0 &&
-      parsed.workflow_id !== definition?.workflow_id
+      (!definition ||
+        parsed.workflow_id !== definition.workflow_id ||
+        parsed.version !== definition.version)
     ) {
       setWorkflowId(parsed.workflow_id);
       setExpectedPrevVersion(Math.max(0, readNumber(parsed, "version", 1) - 1));
@@ -798,8 +864,13 @@ export function WorkflowDraftsSection({
     let nextSource = draftSource;
     if (definition) {
       const baseName = readString(definition, "name", "Workflow");
-      const copyName = `${baseName} (copie)`;
-      const slug = sanitizeFilenameSegment(copyName, "copie").replace(/-/g, ".");
+      const suffix = " (copie)";
+      const copyName =
+        Array.from(baseName)
+          .slice(0, 256 - suffix.length)
+          .join("") + suffix;
+      const stem = sanitizeFilenameSegment(baseName, "").replace(/-+$/u, "").replace(/-/g, ".");
+      const slug = stem ? `${stem}.copie` : "copie";
       nextSource = JSON.stringify(
         {
           ...definition,
@@ -859,7 +930,7 @@ export function WorkflowDraftsSection({
           <Button
             className="control-button"
             data-testid={`workflow-draft-duplicate-${draftId}`}
-            isDisabled={!activeProject || draftReadBusy || blockingCommand}
+            isDisabled={!activeProject || draftReadBusy || blockingCommand || !catalogReady}
             onPress={duplicateCurrentDraft}
           >
             <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
@@ -957,7 +1028,7 @@ export function WorkflowDraftsSection({
         <div className="space-stack">
           <WorkflowTierGallery
             onLoadPreset={loadTierPreset}
-            disabled={draftReadBusy || blockingCommand}
+            disabled={draftReadBusy || blockingCommand || !catalogReady}
             activeWorkflowId={workflowId}
           />
           <form
@@ -1029,7 +1100,7 @@ export function WorkflowDraftsSection({
             <summary>Charger un autre modèle prêt à l’emploi (4 paliers)</summary>
             <WorkflowTierGallery
               onLoadPreset={loadTierPreset}
-              disabled={draftReadBusy || blockingCommand}
+              disabled={draftReadBusy || blockingCommand || !catalogReady}
               activeWorkflowId={workflowId}
             />
           </details>
@@ -1094,6 +1165,7 @@ export function WorkflowDraftsSection({
               }
               disabled={draftReadBusy || blockingCommand || stage !== "graph"}
               canEditProject={Boolean(activeProject)}
+              catalogReady={catalogReady}
             />
           ) : null}
           {dryRunMissingProjectError ? (
@@ -1381,9 +1453,24 @@ export function WorkflowDraftsSection({
           data-testid="workflow-simulation-summary"
         >
           <strong>
-            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
-            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
+            Simulation déterministe :{" "}
+            {simulationView.resultStatus === "bounded_partial"
+              ? "Partielle"
+              : formatEnumLabel(simulationView.resultStatus)}
           </strong>
+          <div>
+            Chemins explorés · {String(simulationView.exploredPathsCount)}
+            {simulationView.maxPaths !== null ? " sur " + String(simulationView.maxPaths) : ""}
+          </div>
+          {simulationView.fixtureKeys.length > 0 ? (
+            <div>Données de test · {simulationView.fixtureKeys.join(" · ")}</div>
+          ) : null}
+          {simulationView.visited.length > 0 ? (
+            <div>Étapes simulées · {simulationView.visited.join(" · ")}</div>
+          ) : null}
+          {simulationView.unexploredBranches.length > 0 ? (
+            <div>Branches non explorées · {simulationView.unexploredBranches.join(" · ")}</div>
+          ) : null}
           {simulationView.limitations.length > 0 ? (
             <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
           ) : null}
@@ -1422,7 +1509,10 @@ export function WorkflowDraftsSection({
         <div className="space-form-grid">
           <SmartField
             label="Identifiant workflow à publier"
-            options={workflowRows.map((wf) => ({ value: wf.id, label: wf.id }))}
+            options={Array.from(new Set(workflowRows.map((wf) => wf.id)), (id) => ({
+              value: id,
+              label: id,
+            }))}
             value={workflowId}
             onValueChange={setWorkflowId}
             allowCustomValue
@@ -1569,6 +1659,18 @@ export function WorkflowDraftsSection({
         >
           <div className="panel-header">
             <h4>Versions publiées</h4>
+            {navigationTarget?.kind === "workflow" &&
+            navigationTarget.projectId === activeProject &&
+            navigationTarget.workflowVersionId &&
+            workflowsRead.state === "ready" &&
+            !selectedVersion &&
+            !workflowsRead.data.some(
+              (wf) => wf.versionId === navigationTarget.workflowVersionId,
+            ) ? (
+              <p className="space-muted" role="status">
+                La version demandée ne figure pas dans le catalogue.
+              </p>
+            ) : null}
             <Button className="control-button" onPress={refresh}>
               Actualiser workflows
             </Button>
@@ -1622,6 +1724,12 @@ export function WorkflowDraftsSection({
                               selectedVersion?.id === wf.versionId && selectedVersion.visible
                             }
                             onPress={() => {
+                              if (
+                                navigationTarget?.kind === "workflow" &&
+                                navigationTarget.projectId === activeProject
+                              ) {
+                                handledNavigation.current = navigationTarget.nonce;
+                              }
                               setSelectedVersion((current) => ({
                                 id: wf.versionId,
                                 visible: current?.id === wf.versionId ? !current.visible : true,

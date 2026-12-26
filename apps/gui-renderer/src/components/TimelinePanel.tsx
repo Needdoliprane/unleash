@@ -638,7 +638,10 @@ function ConnectedTimelinePanel({
   }, []);
 
   const activeInspectableItem = useMemo(
-    () => items.find((entry) => entry.envelope.event_id === selectedEventId) ?? items[0] ?? null,
+    () =>
+      selectedEventId === null
+        ? (items[0] ?? null)
+        : (items.find((entry) => entry.envelope.event_id === selectedEventId) ?? null),
     [items, selectedEventId],
   );
 
@@ -763,6 +766,10 @@ function ConnectedTimelinePanel({
             >
               Inspecter
             </Button>
+          ) : selectedEventId && items.length > 0 ? (
+            <span className="space-muted" role="status">
+              Événement sélectionné hors de cette page.
+            </span>
           ) : null}
         </div>
       </div>
