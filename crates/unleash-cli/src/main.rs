@@ -1274,6 +1274,10 @@ mod tests {
         }));
         assert_exit(&executed_err, CliExit::Unknown);
         assert_eq!(cli_error_exit(&executed_err) as u8, 7);
+        let executed_display = executed_err.to_string();
+        assert!(executed_display.contains(&grant_id.to_string()));
+        assert!(!executed_display.contains("evaluation_id="));
+        assert!(!executed_display.contains("audit_ref="));
 
         let payload = error_json(&executed_err);
         assert_eq!(payload.get("error"), Some(&json!(executed_err.to_string())));
@@ -1327,6 +1331,10 @@ mod tests {
             },
         }));
         assert_exit(&guard_err, CliExit::Unknown);
+        let guard_display = guard_err.to_string();
+        assert!(guard_display.contains("eval-188"));
+        assert!(guard_display.contains("audit-188"));
+        assert!(!guard_display.contains("grant_id="));
         let guard_payload = error_json(&guard_err);
         assert_eq!(guard_payload.get("exit_code"), Some(&json!(7)));
         assert_eq!(
@@ -1400,6 +1408,7 @@ mod tests {
             ));
             assert_exit(&err, expected_exit);
             assert_eq!(cli_error_exit(&err) as u8, expected_code);
+            assert!(err.to_string().contains(&grant_id.to_string()));
 
             let payload = error_json(&err);
             assert_eq!(payload.get("error"), Some(&json!(err.to_string())));

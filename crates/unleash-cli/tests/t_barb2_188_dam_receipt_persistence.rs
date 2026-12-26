@@ -246,11 +246,19 @@ fn assert_ok_save_fail(
         "Display sans ledger_file"
     );
     assert!(
+        display.contains(&expected.grant_id.to_string()),
+        "Display double échec doit exposer grant_id : {display}"
+    );
+    assert!(
         display.to_ascii_lowercase().contains("réponse dam reçue")
             && display
                 .to_ascii_lowercase()
                 .contains("sauvegarde locale non confirmée"),
         "Display doit distinguer réponse reçue et sauvegarde non confirmée : {display}"
+    );
+    assert!(
+        display.contains(&expected.grant_id.to_string()),
+        "Display doit exposer grant_id pour l'opérateur humain : {display}"
     );
     let source_err = err
         .source()
@@ -309,6 +317,10 @@ fn assert_err_save_fail(
     assert!(
         display.contains(&expected.dest.display().to_string()),
         "Display sans ledger_file"
+    );
+    assert!(
+        display.contains(&expected.grant_id.to_string()),
+        "Display double échec doit exposer grant_id : {display}"
     );
     let source_err = err
         .source()
@@ -540,7 +552,20 @@ fn barb2_188_guard_approval_required_save_failure_preserves_inspection_refs() {
     )
     .expect_err("GuardApprovalRequired + save_fail doit retourner DamReceiptMissing");
 
-    assert_display_forbids_blind_retry(&err.to_string());
+    let guard_display = err.to_string();
+    assert_display_forbids_blind_retry(&guard_display);
+    assert!(
+        guard_display.contains(&grant_id.to_string()),
+        "Display HTTP 409 doit exposer grant_id : {guard_display}"
+    );
+    assert!(
+        guard_display.contains("eval-guard-409"),
+        "Display HTTP 409 doit exposer evaluation_id : {guard_display}"
+    );
+    assert!(
+        guard_display.contains("audit-guard-409"),
+        "Display HTTP 409 doit exposer audit_ref : {guard_display}"
+    );
     match err {
         CliError::DamReceiptMissing(detail) => {
             let DamReceiptMissingError {

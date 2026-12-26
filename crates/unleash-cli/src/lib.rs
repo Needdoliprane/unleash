@@ -64,11 +64,7 @@ static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 ///
 /// Encapsulé derrière `Box` dans [`CliError::DamReceiptMissing`] pour maintenir la taille de
 /// [`CliError`] sous le seuil `clippy::result_large_err`.
-#[derive(Debug, Error)]
-#[error(
-    "Réponse DAM reçue ({operation}, {outcome_kind}, HTTP {outcome_status}, idempotency_key={idempotency_key}, correlation_id={correlation_id}), mais sauvegarde locale non confirmée ({}) : {source}. Inspecter l'état avant toute action et ne jamais répéter aveuglément un effet distant potentiellement déjà appliqué.",
-    ledger_file.display()
-)]
+#[derive(Debug)]
 pub struct DamReceiptMissingError {
     /// Nom canonique de l'opération CLI (`execute-grant` ou `reconcile-grant`).
     pub operation: &'static str,
@@ -89,8 +85,42 @@ pub struct DamReceiptMissingError {
     /// Chemin du registre JSON local dont la persistance a échoué.
     pub ledger_file: PathBuf,
     /// Erreur locale retournée lors de la persistance atomique du registre.
-    #[source]
     pub source: unleash_connectors::ConnectorError,
+}
+
+impl std::fmt::Display for DamReceiptMissingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Réponse DAM reçue ({}, {}, HTTP {}, idempotency_key={}, correlation_id={}",
+            self.operation,
+            self.outcome_kind,
+            self.outcome_status,
+            self.idempotency_key,
+            self.correlation_id,
+        )?;
+        if let Some(grant_id) = self.grant_id {
+            write!(f, ", grant_id={grant_id}")?;
+        }
+        if let Some(evaluation_id) = &self.evaluation_id {
+            write!(f, ", evaluation_id={evaluation_id}")?;
+        }
+        if let Some(audit_ref) = &self.audit_ref {
+            write!(f, ", audit_ref={audit_ref}")?;
+        }
+        write!(
+            f,
+            "), mais sauvegarde locale non confirmée ({}) : {}. Inspecter l'état avant toute action et ne jamais répéter aveuglément un effet distant potentiellement déjà appliqué.",
+            self.ledger_file.display(),
+            self.source,
+        )
+    }
+}
+
+impl std::error::Error for DamReceiptMissingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// Détails d'une erreur métier DAM doublée d'un échec de sauvegarde locale du registre
@@ -99,11 +129,7 @@ pub struct DamReceiptMissingError {
 /// Encapsulé derrière `Box` dans [`CliError::DamOperationWithPersistenceFailure`] pour maintenir
 /// la taille de [`CliError`] sous le seuil `clippy::result_large_err` tout en exposant
 /// directement [`Self::primary`] comme `Error::source()` sans indirection supplémentaire.
-#[derive(Debug, Error)]
-#[error(
-    "{primary} (échec secondaire de sauvegarde locale pour {operation}, idempotency_key={idempotency_key}, ledger_file={} : {persistence_error} ; inspecter l'état et ne jamais répéter aveuglément)",
-    ledger_file.display()
-)]
+#[derive(Debug)]
 pub struct DamOperationWithPersistenceFailureError {
     /// Nom canonique de l'opération CLI (`execute-grant` ou `reconcile-grant`).
     pub operation: &'static str,
@@ -114,10 +140,34 @@ pub struct DamOperationWithPersistenceFailureError {
     /// Chemin du registre JSON local dont la persistance a échoué.
     pub ledger_file: PathBuf,
     /// Erreur métier primaire retournée par le connecteur DAM.
-    #[source]
     pub primary: unleash_connectors::ConnectorError,
     /// Erreur secondaire retournée lors de la persistance atomique locale.
     pub persistence_error: unleash_connectors::ConnectorError,
+}
+
+impl std::fmt::Display for DamOperationWithPersistenceFailureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (échec secondaire de sauvegarde locale pour {}, idempotency_key={}",
+            self.primary, self.operation, self.idempotency_key,
+        )?;
+        if let Some(grant_id) = self.grant_id {
+            write!(f, ", grant_id={grant_id}")?;
+        }
+        write!(
+            f,
+            ", ledger_file={} : {} ; inspecter l'état et ne jamais répéter aveuglément)",
+            self.ledger_file.display(),
+            self.persistence_error,
+        )
+    }
+}
+
+impl std::error::Error for DamOperationWithPersistenceFailureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
 }
 
 /// Erreur typée retournée par les commandes de la CLI Unleash.
