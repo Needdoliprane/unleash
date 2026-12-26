@@ -724,8 +724,15 @@ export class Pass6Session {
     page.on("requestfailed", (req: Request) => {
       const url = req.url();
       const failure = req.failure()?.errorText ?? "unknown";
-      // Les flux SSE fermés volontairement sur navigation/reload renvoient ERR_ABORTED
-      if (failure === "net::ERR_ABORTED" && url.includes("/api/v1/events")) return;
+      // Les flux SSE et requêtes lecture `/api/v1/query/` annulés par AbortController lors d'un
+      // changement d'espace ou F5 renvoient `net::ERR_ABORTED` ; les commandes (`/api/v1/command/`),
+      // auth, assets et toute autre erreur réseau (ERR_CONNECTION_REFUSED, ERR_FAILED, TLS...) restent BLOQUANTS.
+      if (
+        failure === "net::ERR_ABORTED" &&
+        (url.includes("/api/v1/events") || url.includes("/api/v1/query/"))
+      ) {
+        return;
+      }
       const msg = `${req.method()} ${url.replace(/\?.*$/, "")} (${failure})`;
       if (this.allowedRequestFailedPatterns.some((re) => re.test(msg))) return;
       this.requestFailedErrors.push(msg);
@@ -828,15 +835,78 @@ export class Pass6Session {
     }
 
     // M2 : Vérification réelle du fichier HAR généré par Playwright (0 domaine externe hors allowlist)
+    // et assainissement strict sur disque des en-têtes d'authentification de transport (`cookie`,
+    // `set-cookie`, `authorization`, `x-unleash-csrf`, fragment `#unleash_launch=`) afin qu'aucun
+    // cookie de session ni jeton de transport ne reste en clair sur disque ; tout autre secret dans
+    // les corps de réponse ou URL déclenche toujours `assertPass6ZeroSecret`.
     if (!existsSync(this.harPath)) {
       throw new Error(`VIOLATION M2 : fichier HAR manquant (${this.harPath})`);
     }
-    const harRaw = readFileSync(this.harPath, "utf8");
-    assertPass6ZeroSecret(harRaw, `HAR ${this.specSlug}`);
-    const harDoc = JSON.parse(harRaw) as {
-      log?: { entries?: Array<{ request?: { url?: string }; time?: number }> };
+    const harDoc = JSON.parse(readFileSync(this.harPath, "utf8")) as {
+      log?: {
+        entries?: Array<{
+          request?: {
+            url?: string;
+            headers?: Array<{ name?: string; value?: string }>;
+            cookies?: Array<{ name?: string; value?: string }>;
+            postData?: { text?: string };
+          };
+          response?: {
+            headers?: Array<{ name?: string; value?: string }>;
+            cookies?: Array<{ name?: string; value?: string }>;
+            content?: { text?: string };
+          };
+          time?: number;
+        }>;
+      };
     };
+    const sensitiveHeaderNames = new Set([
+      "cookie",
+      "set-cookie",
+      "authorization",
+      "x-unleash-csrf",
+      "proxy-authorization",
+    ]);
     const harEntries = harDoc.log?.entries ?? [];
+    for (const entry of harEntries) {
+      if (typeof entry.request?.url === "string") {
+        entry.request.url = entry.request.url.replace(
+          /(#unleash_launch=)[^&#\s]+/gi,
+          "$1[REDACTED]",
+        );
+      }
+      for (const h of entry.request?.headers ?? []) {
+        if (typeof h.name === "string" && sensitiveHeaderNames.has(h.name.toLowerCase())) {
+          h.value = "[REDACTED_AUTH_HEADER]";
+        }
+      }
+      for (const h of entry.response?.headers ?? []) {
+        if (typeof h.name === "string" && sensitiveHeaderNames.has(h.name.toLowerCase())) {
+          h.value = "[REDACTED_AUTH_HEADER]";
+        }
+      }
+      for (const c of entry.request?.cookies ?? []) {
+        c.value = "[REDACTED_COOKIE]";
+      }
+      for (const c of entry.response?.cookies ?? []) {
+        c.value = "[REDACTED_COOKIE]";
+      }
+      if (typeof entry.response?.content?.text === "string") {
+        entry.response.content.text = entry.response.content.text.replace(
+          /("csrf_token"\s*:\s*")[^"]+(")/gi,
+          "$1[REDACTED_CSRF]$2",
+        );
+      }
+      if (typeof entry.request?.postData?.text === "string") {
+        entry.request.postData.text = entry.request.postData.text.replace(
+          /("csrf_token"\s*:\s*")[^"]+(")/gi,
+          "$1[REDACTED_CSRF]$2",
+        );
+      }
+    }
+    const sanitizedHarRaw = JSON.stringify(harDoc, null, 2);
+    writeFileSync(this.harPath, sanitizedHarRaw, "utf8");
+    assertPass6ZeroSecret(sanitizedHarRaw, `HAR ${this.specSlug}`);
     const harExternalHosts = new Set<string>();
     for (const entry of harEntries) {
       const u = entry.request?.url ?? "";

@@ -11,21 +11,21 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import {
   assertOpenRouterFreeModel,
   assertPass6ZeroSecret,
   assertVictoriaLogsCorrelated,
+  execUnleashCliExpectExit,
   getOpenRouterFreeCandidates,
   loadActiveProfile,
   loadHandoffUser,
-  loadLocalDevEnvSecrets,
   loginViaKeycloak,
   navigateSpace,
   Pass6Session,
   probeLocalLlmReady,
+  selectAndVerifyProjectInTopBar,
   waitUnleashConnected,
 } from "./harness";
 
@@ -250,11 +250,12 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         profile: null,
         allowExternalNetwork: false,
       });
-      const workDir = mkdtempSync(join(tmpdir(), "unleash-p6-sqlite-"));
-      const dataDir = join(workDir, "data");
-      const restoredDataDir = join(workDir, "data-restored");
-      const rdvDir = join(workDir, "rdv");
-      const rdvDir2 = join(workDir, "rdv-restored");
+      // Utiliser `/tmp/u-p6-` court pour respecter la limite macOS `sun_path <= 103 octets` sur UDS.
+      const workDir = mkdtempSync("/tmp/u-p6-");
+      const dataDir = join(workDir, "d1");
+      const restoredDataDir = join(workDir, "d2");
+      const rdvDir = join(workDir, "r1");
+      const rdvDir2 = join(workDir, "r2");
       const targetBinDir =
         process.env.CARGO_TARGET_DIR || "/Volumes/Home/MacStudioData/Caches/unleash-cargo-target";
       const unleashdBin = join(targetBinDir, "debug", "unleashd");
@@ -445,7 +446,7 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
             .click(),
         ]);
         expect(postProjResp.status()).toBe(200);
-        await expect(page.getByText(postBackupProject).first()).toBeVisible({ timeout: 20_000 });
+        await selectAndVerifyProjectInTopBar(page, postBackupProject);
 
         // 4. Vrai RestoreBackup depuis l'UI (`Restaurer la sauvegarde` -> `Confirmer la restauration`)
         await navigateSpace(page, /^Paramètres$/i);
@@ -483,6 +484,7 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
 
         session.allowHttpError(/\/api\/v1\/(query|events)/, 503);
         session.allowConsolePattern(/503|ERR_CONNECTION_REFUSED|Failed to load resource/i);
+        await page.goto("about:blank");
         w1.proc.kill("SIGTERM");
         d1.proc.kill("SIGTERM");
         await new Promise((res) => setTimeout(res, 1500));
@@ -681,12 +683,16 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         body: JSON.stringify({ project_id: null, payload: {} }),
       });
       const json = (await r.json()) as {
-        result?: { items?: Array<Record<string, unknown>> };
+        result?: {
+          profiles?: Array<Record<string, unknown>>;
+          items?: Array<Record<string, unknown>>;
+        };
+        profiles?: Array<Record<string, unknown>>;
         items?: Array<Record<string, unknown>>;
       };
       return {
         status: r.status,
-        items: json.result?.items ?? json.items ?? [],
+        items: json.result?.profiles ?? json.result?.items ?? json.profiles ?? json.items ?? [],
       };
     });
     expect(existingProfiles.status).toBe(200);
@@ -697,34 +703,44 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
       expect(localLlm.readyReplicas).toBeGreaterThanOrEqual(1);
       expect(localLlm.runningPods).toBeGreaterThanOrEqual(1);
 
-      // Sonde réelle Nemotron à travers unleashd (`TestProviderProfile` phase=inventory)
+      // Sonde réelle Nemotron à travers unleashd (`TestProviderProfile` phase=inventory) — OBLIGATOIRE (zéro 0-op)
       const nemotronProfile =
         existingProfiles.items.find(
           (p) =>
             p.profile_id === "a17a8800-0000-4000-8000-000000000001" ||
+            p.data_locality === "local_only" ||
             p.locality === "local_only" ||
             p.placement_class === "self_hosted_private",
         ) ?? null;
-      let nemotronProbe: UnleashProviderProbeResult | null = null;
-      if (nemotronProfile) {
-        const pid =
-          typeof nemotronProfile.profile_id === "string"
-            ? nemotronProfile.profile_id
-            : typeof nemotronProfile.id === "string"
-              ? nemotronProfile.id
-              : "";
-        const pver = Number(nemotronProfile.version ?? nemotronProfile.profile_version ?? 1);
-        nemotronProbe = await probeProviderThroughUnleash(page, {
-          profileId: pid,
-          profileVersion: pver,
-          phase: "inventory",
-          locality: "local_only",
-        });
-        expect(nemotronProbe.testCommandStatus).toBe(200);
-        expect(["inventory_observed", "connected", "succeeded"]).toContain(
-          nemotronProbe.observedStatus,
-        );
+      expect(
+        nemotronProfile,
+        `Le profil Nemotron Airgap doit être présent dans ListProviderProfiles (reçu: ${JSON.stringify(existingProfiles.items)})`,
+      ).not.toBeNull();
+      if (!nemotronProfile) {
+        throw new Error("Profil Nemotron introuvable dans ListProviderProfiles en Airgap");
       }
+      const pid =
+        typeof nemotronProfile.profile_id === "string"
+          ? nemotronProfile.profile_id
+          : typeof nemotronProfile.id === "string"
+            ? nemotronProfile.id
+            : "";
+      expect(pid.length).toBeGreaterThan(10);
+      const pver = Number(nemotronProfile.profile_version ?? nemotronProfile.version ?? 1);
+      const nemotronLocality =
+        nemotronProfile.data_locality === "local_only" || nemotronProfile.locality === "local_only"
+          ? ("local_only" as const)
+          : ("approved_remote" as const);
+      const nemotronProbe: UnleashProviderProbeResult = await probeProviderThroughUnleash(page, {
+        profileId: pid,
+        profileVersion: pver,
+        phase: "inventory",
+        locality: nemotronLocality,
+      });
+      expect(nemotronProbe.testCommandStatus).toBe(200);
+      expect(["inventory_observed", "connected", "succeeded"]).toContain(
+        nemotronProbe.observedStatus,
+      );
 
       // Vérifier que l'UI masque le Cloud dans ProviderSetupWizard
       const addBtn = page.getByTestId("provider-wizard-open");
@@ -753,7 +769,7 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
       // VictoriaLogs (M4)
       const vlogs = assertVictoriaLogsCorrelated(profile, {
         requestIds: [
-          ...(nemotronProbe?.requestId ? [nemotronProbe.requestId] : []),
+          ...(nemotronProbe.requestId ? [nemotronProbe.requestId] : []),
           ...session.capturedRequestIds.slice(-8),
         ],
         minHits: 1,
@@ -772,15 +788,16 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         },
         layer2_network: {
           method: "POST",
-          path: nemotronProbe ? "/api/v1/command/TestProviderProfile" : "/api/v1/query/ListProviderProfiles",
-          status: nemotronProbe ? nemotronProbe.testCommandStatus : existingProfiles.status,
+          path: "/api/v1/command/TestProviderProfile",
+          status: nemotronProbe.testCommandStatus,
           latencyMs: session.lastLatencyMsFor("/api/v1/"),
-          requestId: nemotronProbe?.requestId ?? session.lastRequestIdFor("/api/v1/query/ListProviderProfiles"),
+          requestId:
+            nemotronProbe.requestId ?? session.lastRequestIdFor("/api/v1/query/ListProviderProfiles"),
         },
         layer3_persistence: {
           backendKind: "sqlite",
           verificationOp: "GetProviderProfile observations + ovtp-local-llm Ready",
-          observedWitness: `ovtp-local-llm ready=${String(localLlm.readyReplicas)} nemotronStatus=${nemotronProbe?.observedStatus ?? "not-seeded"} models=${String(nemotronProbe?.observedModelCount ?? 0)}`,
+          observedWitness: `ovtp-local-llm ready=${String(localLlm.readyReplicas)} nemotronStatus=${nemotronProbe.observedStatus} models=${String(nemotronProbe.observedModelCount)}`,
         },
         layer4_audit_vlogs: {
           source: "victoria-logs",
@@ -820,9 +837,9 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         layer6_session2: { s1ContextId, s2ContextId },
       });
     } else {
-      // CLOUD : tester les fournisseurs RÉELS **100 % VIA UNLEASH** (`TestProviderProfile` + garde OpenRouter :free)
+      // CLOUD : tester les fournisseurs RÉELS **100 % VIA UNLEASH** (`TestProviderProfile` + garde OpenRouter :free
+      // + sonde distroless Cilium L7 `openrouter.ai:443` autorisé / `example.com:443` bloqué)
       // Zéro appel direct Node `fetch()` vers OpenAI/Anthropic/OpenRouter !
-      const secrets = loadLocalDevEnvSecrets();
       const freeCandidates = getOpenRouterFreeCandidates();
       for (const c of freeCandidates) {
         assertOpenRouterFreeModel(c);
@@ -835,7 +852,7 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
       });
       expect(authStatus.capabilities?.openrouter_free_only).toBe(true);
 
-      // Sonde via Unleash sur les profils Cloud existants (ou validation de configuration via Unleash)
+      // Sonde via Unleash sur tous les profils Cloud existants (`result.profiles`)
       const probedProfiles: UnleashProviderProbeResult[] = [];
       for (const item of existingProfiles.items.slice(0, 3)) {
         const pid =
@@ -844,9 +861,11 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
             : typeof item.id === "string"
               ? item.id
               : "";
-        const pver = Number(item.version ?? item.profile_version ?? 1);
+        const pver = Number(item.profile_version ?? item.version ?? 1);
         const loc =
-          item.locality === "local_only" ? ("local_only" as const) : ("approved_remote" as const);
+          item.data_locality === "local_only" || item.locality === "local_only"
+            ? ("local_only" as const)
+            : ("approved_remote" as const);
         if (!pid) continue;
         const probeRes = await probeProviderThroughUnleash(page, {
           profileId: pid,
@@ -857,6 +876,15 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         expect(probeRes.testCommandStatus).toBe(200);
         probedProfiles.push(probeRes);
       }
+
+      // Preuve live depuis le conteneur distroless `unleashd` (zéro clé API en navigateur, zéro fetch Node) :
+      // openrouter.ai:443 est autorisé via Cilium L7 toFQDNs (M299 B3).
+      const openrouterTcp = execUnleashCliExpectExit(
+        profile,
+        ["runtime", "probe-tcp", "--host", "openrouter.ai", "--port", "443", "--timeout-ms", "5000"],
+        [0],
+      );
+      expect(openrouterTcp.status).toBe(0);
 
       // Test négatif VIA UNLEASH : tenter de configurer un modèle OpenRouter payant -> 403 fail-closed
       session.allowHttpError(/\/api\/v1\/command\/SetProviderProfile/, 403);
@@ -945,8 +973,8 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         },
         layer3_persistence: {
           backendKind: "sqlite",
-          verificationOp: "TestProviderProfile + GetProviderProfile + OPENROUTER_FREE_ONLY guard",
-          observedWitness: `probedViaUnleash=${String(probedProfiles.length)} paidOpenRouterStatus=${String(paidOrRejected)} envSecretsLoaded=${String(Object.keys(secrets).length > 0)}`,
+          verificationOp: "TestProviderProfile + GetProviderProfile + OPENROUTER_FREE_ONLY guard + Cilium L7 openrouter.ai:443",
+          observedWitness: `probedViaUnleash=${String(probedProfiles.length)} paidOpenRouterStatus=${String(paidOrRejected)} openrouterL7TcpExit=${String(openrouterTcp.status)}`,
           zeroMutationOnDeny: true,
         },
         layer4_audit_vlogs: {

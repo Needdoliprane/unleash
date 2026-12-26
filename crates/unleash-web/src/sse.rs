@@ -168,6 +168,8 @@ const TENANT_SCOPED_ARRAY_KEYS: &[&str] = &[
     "sessions",
     "artifacts",
     "knowledge",
+    "recent_events",
+    "guided_setup_drafts",
 ];
 
 /// Seuls les événements système globaux strictement non-tenant peuvent traverser SSE
@@ -196,6 +198,7 @@ fn extract_uuid_project_id(value: Option<&serde_json::Value>) -> Option<ProjectI
 pub(crate) fn extract_value_project_id(value: &serde_json::Value) -> Option<ProjectId> {
     let obj = value.as_object()?;
     extract_uuid_project_id(obj.get("project_id"))
+        .or_else(|| extract_uuid_project_id(obj.get("publication_project_id")))
         .or_else(|| {
             obj.get("envelope")
                 .and_then(serde_json::Value::as_object)
@@ -205,6 +208,11 @@ pub(crate) fn extract_value_project_id(value: &serde_json::Value) -> Option<Proj
             obj.get("project")
                 .and_then(serde_json::Value::as_object)
                 .and_then(|proj| extract_uuid_project_id(proj.get("project_id")))
+        })
+        .or_else(|| {
+            obj.get("conversation")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|conv| extract_uuid_project_id(conv.get("project_id")))
         })
 }
 
@@ -246,6 +254,56 @@ impl WorkspaceSseScope {
     #[must_use]
     pub(crate) fn is_foreign_project_object(&self, value: &serde_json::Value) -> bool {
         extract_value_project_id(value).is_some_and(|pid| !self.allows_project(pid))
+    }
+
+    /// Compte le nombre de projets appartenant au workspace actif (`RBH-002`).
+    #[must_use]
+    pub(crate) fn count_owned_projects(&self) -> u64 {
+        let guard = self
+            .project_workspaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(
+            guard
+                .values()
+                .filter(|owner| *owner == &self.active_workspace)
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Indique s'il existe au moins un projet rattaché à un autre workspace (`RBH-002`).
+    #[must_use]
+    pub(crate) fn has_foreign_projects(&self) -> bool {
+        let guard = self
+            .project_workspaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().any(|owner| owner != &self.active_workspace)
+    }
+
+    /// Défense en profondeur pour les réponses déjà scopées sur un `project_id` autorisé :
+    /// retire uniquement les éléments portant explicitement un `project_id` étranger, sans
+    /// écraser les projections projet qui ne répètent pas `project_id` sur chaque ligne
+    /// (`ListWorkflows`, `ListRuns`, `ListReports`, `GetOverview.tasks/alerts`, etc. — `RBH-002`).
+    pub(crate) fn strip_foreign_project_items(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.retain_mut(|item| {
+                    if self.is_foreign_project_object(item) {
+                        return false;
+                    }
+                    self.strip_foreign_project_items(item);
+                    true
+                });
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values_mut() {
+                    self.strip_foreign_project_items(child);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn filter_tenant_array(&self, items: &mut Vec<serde_json::Value>) {

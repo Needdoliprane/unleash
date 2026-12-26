@@ -1671,6 +1671,47 @@ fn enforce_provider_profile_web_guards(
     Ok(())
 }
 
+fn verify_value_workspace_scope(
+    value: &serde_json::Value,
+    authorized_workspaces: &[String],
+    actor_label: &str,
+) -> Result<(), HttpApiError> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "workspace" | "workspace_slug" | "data_workspace_slug"
+                ) && let Some(raw) = v
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    && !authorized_workspaces.iter().any(|ws| ws == &raw)
+                {
+                    tracing::warn!(
+                        error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                        actor = %actor_label,
+                        payload_field = %k,
+                        requested_workspace = %raw,
+                        "Accès refusé : workspace dans le corps de requête hors périmètre OIDC (AUD-P5-UNLEASH-002)"
+                    );
+                    return Err(HttpApiError::forbidden(
+                        "Accès refusé : workspace non autorisé pour votre session OIDC.",
+                    ));
+                }
+                verify_value_workspace_scope(v, authorized_workspaces, actor_label)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                verify_value_workspace_scope(item, authorized_workspaces, actor_label)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn verify_payload_workspace_scope(
     payload: &serde_json::Map<String, serde_json::Value>,
     authorized_workspaces: &[String],
@@ -1679,10 +1720,12 @@ fn verify_payload_workspace_scope(
     if authorized_workspaces.is_empty() {
         return Ok(());
     }
-    for key in ["workspace", "workspace_slug", "data_workspace_slug"] {
-        if let Some(raw) = payload
-            .get(key)
-            .and_then(serde_json::Value::as_str)
+    for (k, v) in payload {
+        if matches!(
+            k.as_str(),
+            "workspace" | "workspace_slug" | "data_workspace_slug"
+        ) && let Some(raw) = v
+            .as_str()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             && !authorized_workspaces.iter().any(|ws| ws == &raw)
@@ -1690,7 +1733,7 @@ fn verify_payload_workspace_scope(
             tracing::warn!(
                 error_code = "WORKSPACE_SCOPE_FORBIDDEN",
                 actor = %actor_label,
-                payload_field = key,
+                payload_field = %k,
                 requested_workspace = %raw,
                 "Accès refusé : workspace dans le corps de requête hors périmètre OIDC (AUD-P5-UNLEASH-002)"
             );
@@ -1698,6 +1741,7 @@ fn verify_payload_workspace_scope(
                 "Accès refusé : workspace non autorisé pour votre session OIDC.",
             ));
         }
+        verify_value_workspace_scope(v, authorized_workspaces, actor_label)?;
     }
     Ok(())
 }
@@ -1818,6 +1862,21 @@ fn load_workspace_projects_from_file(path: &Path) -> HashMap<ProjectId, String> 
 }
 
 fn persist_workspace_project_to_file(path: &Path, project_id: ProjectId, ws: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = path.with_extension("lock");
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        lock_opts.mode(0o600);
+    }
+    let _lock_guard = lock_opts.open(&lock_path).ok().and_then(|file| {
+        file.lock().ok()?;
+        Some(file)
+    });
     let mut merged = load_workspace_projects_from_file(path);
     merged.insert(project_id, ws.trim().to_ascii_lowercase());
     let serialized_map: HashMap<String, String> = merged
@@ -1827,9 +1886,6 @@ fn persist_workspace_project_to_file(path: &Path, project_id: ProjectId, ws: &st
     let Ok(bytes) = serde_json::to_vec(&serialized_map) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let tmp_path = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1965,7 +2021,42 @@ const fn is_workspace_global_query(op: OperationName) -> bool {
             | OperationName::GetSkillDraft
             | OperationName::ListVersionUsages
             | OperationName::GetVersionDiff
-            | OperationName::GetCommandReceipt
+    )
+}
+
+/// Requêtes multi-projets / listes légitimement appelables avec `project_id: None` sous
+/// session scopée par workspace, filtrées en mode fail-closed élément par élément (`RBH-002`).
+/// Toute requête de détail/lecture hors globales et hors cette liste exige un `project_id`
+/// appartenant au workspace actif (`403` fail-closed avant dispatch daemon).
+#[must_use]
+const fn is_workspace_multi_project_query(op: OperationName) -> bool {
+    matches!(
+        op,
+        OperationName::ListProjects
+            | OperationName::GetOverview
+            | OperationName::GetSnapshot
+            | OperationName::GetStateSnapshot
+            | OperationName::GetActivitySnapshot
+            | OperationName::ListMissions
+            | OperationName::ListAgents
+            | OperationName::ListGoals
+            | OperationName::ListDecisions
+            | OperationName::ListAlerts
+            | OperationName::ListConversations
+            | OperationName::SearchConversations
+            | OperationName::SearchEvents
+            | OperationName::ListDependencies
+            | OperationName::ListWorkspaces
+            | OperationName::ListWorkflows
+            | OperationName::ListRuns
+            | OperationName::ListReports
+            | OperationName::SearchKnowledge
+            | OperationName::SearchAutomations
+            | OperationName::ListInvocations
+            | OperationName::ListProcesses
+            | OperationName::DiscoverTerminals
+            | OperationName::ListWorktrees
+            | OperationName::ListAssignments
     )
 }
 
@@ -2926,7 +3017,7 @@ async fn authorize_query_workspace(
     op: OperationName,
     input: &GuiQueryInput,
     actor_label: &str,
-) -> Result<(), HttpApiError> {
+) -> Result<Option<ProjectId>, HttpApiError> {
     let needs_refresh = matches!(
         op,
         OperationName::GetOverview | OperationName::GetSnapshot | OperationName::GetStateSnapshot
@@ -2954,13 +3045,75 @@ async fn authorize_query_workspace(
             None,
         )?;
     }
-    Ok(())
+    let scoped_project_id = input
+        .project_id
+        .or_else(|| extract_payload_project_id(&input.payload));
+    if scoped_project_id.is_none()
+        && !is_workspace_global_query(op)
+        && !is_workspace_multi_project_query(op)
+    {
+        tracing::warn!(
+            error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+            actor = %actor_label,
+            operation = op.as_str(),
+            active_workspace = %ws,
+            "Requête scopée projet sans project_id refusée en mode fail-closed (RBH-002)"
+        );
+        return Err(HttpApiError::forbidden(
+            "Accès refusé : project_id appartenant à votre workspace actif obligatoire pour cette requête.",
+        ));
+    }
+    Ok(scoped_project_id)
+}
+
+fn sanitize_unscoped_workspace_counters(
+    scope: &WorkspaceSseScope,
+    op: OperationName,
+    result: &mut serde_json::Value,
+) {
+    let Some(map) = result.as_object_mut() else {
+        return;
+    };
+    let owned_projects = scope.count_owned_projects();
+    let suppress_global_counts = owned_projects == 0 || scope.has_foreign_projects();
+    match op {
+        OperationName::GetOverview => {
+            if map.contains_key("projects_count") {
+                map.insert(
+                    String::from("projects_count"),
+                    serde_json::Value::from(owned_projects),
+                );
+            }
+            if suppress_global_counts {
+                for key in [
+                    "active_goals_count",
+                    "active_missions_count",
+                    "active_runs_count",
+                ] {
+                    if map.contains_key(key) {
+                        map.insert(String::from(key), serde_json::Value::from(0_u64));
+                    }
+                }
+            }
+        }
+        OperationName::GetActivitySnapshot => {
+            if suppress_global_counts {
+                for key in ["active_runs", "active_terminals", "unknown_outcome_actions"] {
+                    if map.contains_key(key) {
+                        map.insert(String::from(key), serde_json::Value::from(0_u64));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn filter_query_response_for_workspace(
     state: &WebAppState,
     ws: String,
     op: OperationName,
+    scoped_project_id: Option<ProjectId>,
     actor_label: &str,
     result: &mut serde_json::Value,
 ) -> Result<(), HttpApiError> {
@@ -2987,8 +3140,18 @@ fn filter_query_response_for_workspace(
             "Accès refusé : ressource hors du périmètre de votre workspace actif.",
         ));
     }
-    if !is_workspace_global_query(op) {
+    if is_workspace_global_query(op) {
+        return Ok(());
+    }
+    if scoped_project_id.is_some() {
+        // Requête déjà validée sur un `project_id` appartenant au workspace actif :
+        // préserver les projections projet sans champ `project_id` par item (`ListWorkflows`,
+        // `ListRuns`, `ListReports`, `GetOverview.tasks/alerts`, etc.) tout en retirant toute
+        // référence imbriquée explicitement étrangère (`RBH-002`).
+        scope.strip_foreign_project_items(result);
+    } else {
         scope.filter_projects_value(result);
+        sanitize_unscoped_workspace_counters(&scope, op, result);
     }
     Ok(())
 }
@@ -3117,12 +3280,14 @@ async fn handle_query_operation(
     ) {
         return build_error_response(&err, peer.is_secure);
     }
-    if let Some(ref ws) = active_ws
-        && let Err(err) =
-            authorize_query_workspace(state, ws, op, &input, &session.actor_label).await
-    {
-        return build_error_response(&err, peer.is_secure);
-    }
+    let scoped_project_id = if let Some(ref ws) = active_ws {
+        match authorize_query_workspace(state, ws, op, &input, &session.actor_label).await {
+            Ok(pid) => pid,
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        }
+    } else {
+        None
+    };
     let op_actor = ipc_operator_actor_for_session(&session.actor_label);
     match state
         .core
@@ -3135,6 +3300,7 @@ async fn handle_query_operation(
                     state,
                     ws,
                     op,
+                    scoped_project_id,
                     &session.actor_label,
                     &mut resp.result,
                 )

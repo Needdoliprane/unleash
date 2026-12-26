@@ -157,6 +157,8 @@ const EVENT_TYPES = [
   "DocumentStaleDetected",
 ] as const;
 
+const EVENT_TYPES_LOWER = EVENT_TYPES.map((eventType) => eventType.toLowerCase());
+
 function eventSummary(index: number, eventType: string) {
   return `#${String(index + 1)} ${eventType} — lot-${String((index % 12) + 1)} (agent worker-${String((index % 977) + 1).padStart(4, "0")})`;
 }
@@ -165,11 +167,25 @@ function eventSummary(index: number, eventType: string) {
 export function demoEventWindows(query: string, count: number, limit: number) {
   const needle = query.trim().toLowerCase();
   if (!needle) return null;
+  const typeMatch = EVENT_TYPES_LOWER.map((lower) => lower.includes(needle));
+  // Les autres segments de eventSummary sont `#<n> `, ` — lot-<1..12> (agent worker-<0001..0977>)`.
+  // Un filtre purement alphabétique absent de `lot`/`agent`/`worker` ne peut matcher que `eventType`.
+  const canOnlyMatchType =
+    /^[a-z]+$/.test(needle) &&
+    !"lot".includes(needle) &&
+    !"agent".includes(needle) &&
+    !"worker".includes(needle);
+  const typeCount = EVENT_TYPES.length;
   const starts: number[] = [];
   let total = 0;
   for (let index = 0; index < count; index++) {
-    const type = EVENT_TYPES[index % EVENT_TYPES.length] ?? "InvocationAdmitted";
-    if (!eventSummary(index, type).toLowerCase().includes(needle)) continue;
+    const typeIdx = index % typeCount;
+    let matched = typeMatch[typeIdx] ?? false;
+    if (!matched && !canOnlyMatchType) {
+      const type = EVENT_TYPES[typeIdx] ?? "InvocationAdmitted";
+      matched = eventSummary(index, type).toLowerCase().includes(needle);
+    }
+    if (!matched) continue;
     if (total % limit === 0) starts.push(index);
     total++;
   }

@@ -588,9 +588,10 @@ pub(crate) fn tx_revise_project(
             .filter(|s| !s.trim().is_empty())
         && let Value::Object(ref mut next_map) = merged_settings
     {
-        next_map
-            .entry(String::from("workspace_slug"))
-            .or_insert_with(|| Value::String(ws_val.to_owned()));
+        next_map.insert(
+            String::from("workspace_slug"),
+            Value::String(ws_val.to_owned()),
+        );
     }
     let settings_str = serde_json::to_string(&merged_settings)?;
     let next_rev = rev.saturating_add(1);

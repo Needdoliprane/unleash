@@ -142,13 +142,16 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
       result_ref?: string;
       receipt?: { result_ref?: string; command_id?: string };
     };
-    const createdReportId = createReportJson.receipt?.result_ref ?? createReportJson.result_ref ?? "";
+    const createdReportId =
+      createReportJson.receipt?.result_ref ?? createReportJson.result_ref ?? "";
+    expect(
+      createdReportId.length,
+      `CreateReportSnapshot doit retourner un result_ref valide (${JSON.stringify(createReportJson)})`,
+    ).toBeGreaterThan(6);
     await expect(page.getByTestId("reports-command-feedback")).toBeVisible();
     const reportsSql = execUnleashOpQuery(profile, "ListReports", []);
     const reportsSqlText = JSON.stringify(reportsSql);
-    if (createdReportId.length > 6) {
-      expect(reportsSqlText).toContain(createdReportId);
-    }
+    expect(reportsSqlText).toContain(createdReportId);
 
     // 6. Atelier Compétences : Actualiser le registre (SearchSkills 200)
     const skillsTs = new Date().toISOString();
@@ -226,6 +229,12 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
     await expect(subjectInput).toBeVisible();
     await subjectInput.fill(testSubjectId);
 
+    const policyBeforeSuspendRaw = execUnleashOpQuery(profile, "ReadPolicySummary", []);
+    const policyBeforeObj = (policyBeforeSuspendRaw.result ?? policyBeforeSuspendRaw) as {
+      active_suspensions_count?: number;
+    };
+    const suspensionsBefore = policyBeforeObj.active_suspensions_count ?? 0;
+
     const suspendBtn = page.getByRole("button", { name: /^Suspendre le sujet$/i }).first();
     await expect(suspendBtn).toBeEnabled();
     const [suspendResp] = await Promise.all([
@@ -236,19 +245,26 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
     // Vérifier le retour DOM explicite (non-tautologique)
     await expect(page.locator('[role="status"], .command-feedback-box').first()).toBeVisible();
 
-    // F5 après SuspendSubject + vérification SQLite exacte
+    // F5 après SuspendSubject + vérification SQLite exacte (+1 suspension & événement SubjectSuspended)
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitUnleashConnected(page);
     const f5SuspendTs = new Date().toISOString();
     const policyAfterSuspendRaw = execUnleashOpQuery(profile, "ReadPolicySummary", []);
-    const policyAfterSuspendText = JSON.stringify(policyAfterSuspendRaw);
     const policyObj = (policyAfterSuspendRaw.result ?? policyAfterSuspendRaw) as {
       active_suspensions_count?: number;
     };
-    expect(policyObj.active_suspensions_count ?? 0).toBeGreaterThanOrEqual(1);
-    const exactSubjectInPolicy = policyAfterSuspendText.includes(testSubjectId);
+    expect(policyObj.active_suspensions_count ?? 0).toBe(suspensionsBefore + 1);
+    const suspendedEventsRaw = execUnleashOpQuery(profile, "SearchEvents", [
+      "--payload",
+      JSON.stringify({ event_type: "SubjectSuspended", limit: 25 }),
+    ]);
+    const exactSubjectInPolicy = JSON.stringify(suspendedEventsRaw).includes(testSubjectId);
+    expect(
+      exactSubjectInPolicy,
+      `SubjectSuspended event for exact subject ${testSubjectId} must exist in SQLite`,
+    ).toBe(true);
 
-    // Nettoyage propre : reprendre le sujet suspendu
+    // Nettoyage propre : reprendre le sujet suspendu et vérifier le retour exact du compteur SQLite
     const resumeStatus = await page.evaluate(async (sid: string) => {
       const st = (await (
         await fetch("/api/v1/auth/status", { credentials: "same-origin" })
@@ -268,6 +284,11 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
       return r.status;
     }, testSubjectId);
     expect(resumeStatus).toBe(200);
+    const policyAfterResumeRaw = execUnleashOpQuery(profile, "ReadPolicySummary", []);
+    const policyAfterResumeObj = (policyAfterResumeRaw.result ?? policyAfterResumeRaw) as {
+      active_suspensions_count?: number;
+    };
+    expect(policyAfterResumeObj.active_suspensions_count ?? 0).toBe(suspensionsBefore);
 
     // 11. Paramètres > Budgets & Capacité : Enregistrer la capacité (SetSettings 200)
     const budgetsTs = new Date().toISOString();

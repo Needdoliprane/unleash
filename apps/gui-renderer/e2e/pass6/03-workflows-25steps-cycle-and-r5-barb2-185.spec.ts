@@ -26,8 +26,8 @@ function buildLinear25StepWorkflow(workflowId: string, name: string, version: nu
     id: `step_${String(idx + 1).padStart(2, "0")}`,
     kind: "action",
     operation: { id: "demo.data.observe", version: 1 },
-    contract_profile: { id: "demo.contract.v1", version: 1 },
-    scope_key: "default",
+    contract_profile: { id: "demo.contract.observe", version: 1 },
+    scope_key: "implementation",
     inputs: { label: { source: "literal", value: `${note} · Étape ${String(idx + 1)}` } },
     timeout_seconds: 30,
     max_attempts: 1,
@@ -56,7 +56,7 @@ function buildLinear25StepWorkflow(workflowId: string, name: string, version: nu
       steps,
     },
     completion: {
-      success_when: { op: "exists", path: "/results/step_25" },
+      success_when: { op: "eq", path: "/results/seq_25/status", value: "succeeded" },
     },
   };
 }
@@ -93,8 +93,8 @@ function buildRealCompilerCyclicWorkflow(name: string) {
           id: "step_a",
           kind: "action",
           operation: { id: "demo.data.observe", version: 1 },
-          contract_profile: { id: "demo.contract.v1", version: 1 },
-          scope_key: "default",
+          contract_profile: { id: "demo.contract.observe", version: 1 },
+          scope_key: "implementation",
           inputs: {
             upstream: { source: "path", path: "/results/step_b" },
           },
@@ -106,8 +106,8 @@ function buildRealCompilerCyclicWorkflow(name: string) {
           id: "step_b",
           kind: "action",
           operation: { id: "demo.data.observe", version: 1 },
-          contract_profile: { id: "demo.contract.v1", version: 1 },
-          scope_key: "default",
+          contract_profile: { id: "demo.contract.observe", version: 1 },
+          scope_key: "implementation",
           inputs: {
             upstream: { source: "path", path: "/results/step_a" },
           },
@@ -382,102 +382,92 @@ test.describe("Pass 6 · 03 — Workflows 25 Étapes, Cycle Compilateur Réel & 
 
     expect(wfApi.v1.createdStatus).toBe(200);
     expect(wfApi.v2.createdStatus).toBe(200);
-    // Le cycle réel compilateur DOIT passer le décodage brouillon (200) et être rejeté par la passe sémantique !
-    const realCompilerCycleRejected =
-      (wfApi.cyclicCreateStatus === 200 &&
-        wfApi.cyclicValidationStatus === "invalid" &&
-        wfApi.cyclicDiagnosticsCount > 0) ||
-      wfApi.cyclicCreateStatus >= 400 ||
-      (wfApi.cyclicValidateStatus !== null && wfApi.cyclicValidateStatus >= 400);
+    expect(wfApi.v1.publishedStatus, `v1 validation/publish failed: ${JSON.stringify(wfApi.v1)}`).toBe(200);
+    expect(wfApi.v2.publishedStatus, `v2 validation/publish failed: ${JSON.stringify(wfApi.v2)}`).toBe(200);
+    // Le cycle réel compilateur DOIT passer le décodage brouillon (200) et être rejeté par la passe sémantique NotDominated !
+    expect(wfApi.cyclicCreateStatus).toBe(200);
+    expect(wfApi.cyclicValidationStatus).toBe("invalid");
+    expect(wfApi.cyclicDiagnosticsCount).toBeGreaterThan(0);
     expect(
-      realCompilerCycleRejected,
-      `Le cycle compilateur step_a <-> step_b doit être rejeté (preview=${wfApi.cyclicDiagnosticsPreview})`,
-    ).toBe(true);
+      wfApi.cyclicDiagnosticsPreview,
+      `Le diagnostic compilateur NotDominated est obligatoire (preview=${wfApi.cyclicDiagnosticsPreview})`,
+    ).toMatch(/NotDominated/i);
 
-    // 4. R5 BARB2-185 Service Proof (live sur le catalogue publié si v1 & v2 publiées)
+    // 4. R5 BARB2-185 Service Proof OBLIGATOIRE (zéro court-circuit silencieux !)
     const publishedV1 = wfApi.publishedForWf.find((w) => Number(w.version) === 1);
     const publishedV2 = wfApi.publishedForWf.find((w) => Number(w.version) === 2);
-    let barb2185ProofDetail = "drafts-only-catalogue-no-demo-op";
+    expect(publishedV1, "v1 doit figurer dans ListWorkflows(published)").toBeDefined();
+    expect(publishedV2, "v2 doit figurer dans ListWorkflows(published)").toBeDefined();
+    if (!publishedV1 || !publishedV2) {
+      throw new Error("R5 BARB2-185 : v1 et v2 publiées obligatoires");
+    }
     const barb2185Ts = new Date().toISOString();
 
-    if (publishedV1 && publishedV2) {
-      const v1VersionId =
-        typeof publishedV1.workflow_version_id === "string" ? publishedV1.workflow_version_id : "";
-      const v2VersionId =
-        typeof publishedV2.workflow_version_id === "string" ? publishedV2.workflow_version_id : "";
-      expect(v1VersionId.length).toBeGreaterThan(10);
-      expect(v2VersionId.length).toBeGreaterThan(10);
-      expect(v1VersionId).not.toBe(v2VersionId);
+    const v1VersionId =
+      typeof publishedV1.workflow_version_id === "string" ? publishedV1.workflow_version_id : "";
+    const v2VersionId =
+      typeof publishedV2.workflow_version_id === "string" ? publishedV2.workflow_version_id : "";
+    expect(v1VersionId.length).toBeGreaterThan(10);
+    expect(v2VersionId.length).toBeGreaterThan(10);
+    expect(v1VersionId).not.toBe(v2VersionId);
 
-      // Naviguer sur Vue d'ensemble -> Timeline (HierarchyPanel) et cliquer sur le lien WorkflowVersionPublished de v1 !
-      await navigateSpace(page, /^Vue d[’']ensemble$/i);
-      const publishedEventButtons = page.locator(
-        'button.hierarchy-open-event[aria-label*="Version du workflow publiée"]',
-      );
-      await expect(publishedEventButtons.first()).toBeVisible({ timeout: 20_000 });
-      const eventBtnCount = await publishedEventButtons.count();
-      expect(eventBtnCount).toBeGreaterThanOrEqual(2);
+    // Naviguer sur Vue d'ensemble -> Timeline (HierarchyPanel) et cliquer sur le lien WorkflowVersionPublished de v1 !
+    await navigateSpace(page, /^Vue d[’']ensemble$/i);
+    const publishedEventButtons = page.locator(
+      'button.hierarchy-open-event[aria-label*="Version du workflow publiée"]',
+    );
+    await expect(publishedEventButtons.first()).toBeVisible({ timeout: 20_000 });
+    const eventBtnCount = await publishedEventButtons.count();
+    expect(eventBtnCount).toBeGreaterThanOrEqual(2);
 
-      // Les événements sont triés du plus récent (v2, index 0) au plus ancien (v1, index 1) :
-      // cliquer sur v1 (index 1) et capturer l'appel GetWorkflowVersion réel !
-      const [getWfVerResp] = await Promise.all([
-        page.waitForResponse(
-          (res) =>
-            res.url().includes("/api/v1/query/GetWorkflowVersion") && res.status() === 200,
-          { timeout: 20_000 },
-        ),
-        publishedEventButtons.nth(1).click(),
-      ]);
-      const getWfReqBody = getWfVerResp.request().postDataJSON() as {
-        payload?: { workflow_version_id?: string };
-      };
-      // GARANTIE R5 BARB2-185 : l'événement v1 ouvre STRICTEMENT v1VersionId, JAMAIS substitué par v2VersionId !
-      expect(getWfReqBody.payload?.workflow_version_id).toBe(v1VersionId);
-      expect(getWfReqBody.payload?.workflow_version_id).not.toBe(v2VersionId);
+    // Les événements sont triés du plus récent (v2, index 0) au plus ancien (v1, index 1) :
+    // cliquer sur v1 (index 1) et capturer l'appel GetWorkflowVersion réel !
+    const [getWfVerResp] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/v1/query/GetWorkflowVersion") && res.status() === 200,
+        { timeout: 20_000 },
+      ),
+      publishedEventButtons.nth(1).click(),
+    ]);
+    const getWfReqBody = getWfVerResp.request().postDataJSON() as {
+      payload?: { workflow_version_id?: string };
+    };
+    // GARANTIE R5 BARB2-185 : l'événement v1 ouvre STRICTEMENT v1VersionId, JAMAIS substitué par v2VersionId !
+    expect(getWfReqBody.payload?.workflow_version_id).toBe(v1VersionId);
+    expect(getWfReqBody.payload?.workflow_version_id).not.toBe(v2VersionId);
 
-      const catalog = page.getByRole("region", { name: "Versions publiées" });
-      await expect(catalog).toBeVisible();
-      const v1Row = catalog.locator("li.space-list-row", { hasText: /· v1\b/ }).first();
-      const v2Row = catalog.locator("li.space-list-row", { hasText: /· v2\b/ }).first();
-      await expect(v1Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      await expect(v2Row.getByRole("button", { name: "Voir le graphe" })).toHaveAttribute(
-        "aria-pressed",
-        "false",
-      );
+    const catalog = page.getByRole("region", { name: "Versions publiées" });
+    await expect(catalog).toBeVisible();
+    const v1Row = catalog.locator("li.space-list-row", { hasText: /· v1\b/ }).first();
+    const v2Row = catalog.locator("li.space-list-row", { hasText: /· v2\b/ }).first();
+    await expect(v1Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(v2Row.getByRole("button", { name: "Voir le graphe" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
 
-      // Sélectionner v2 manuellement, puis cliquer "Actualiser workflows" -> v2 reste actif (anti-régression workflowLinkRefresh)
-      await v2Row.getByRole("button", { name: "Voir le graphe" }).click();
-      await expect(v2Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      const refreshWfBtn = page.getByRole("button", { name: "Actualiser workflows" });
-      await expect(refreshWfBtn).toBeVisible();
-      const [refreshListResp] = await Promise.all([
-        page.waitForResponse((res) => res.url().includes("/api/v1/query/ListWorkflows")),
-        refreshWfBtn.click(),
-      ]);
-      expect(refreshListResp.status()).toBe(200);
-      await expect(v2Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      barb2185ProofDetail = `v1=${v1VersionId} opened strictly without v2=${v2VersionId} substitution; manual v2 preserved on Actualiser workflows`;
-    } else {
-      // Si l'opération de catalogue démo n'est pas enregistrée dans ce daemon, vérifier au moins le bouton Actualiser workflows
-      await navigateSpace(page, /^Workflows$/i);
-      const refreshWfBtn = page.getByRole("button", { name: "Actualiser workflows" });
-      await expect(refreshWfBtn).toBeVisible();
-      const [refreshListResp] = await Promise.all([
-        page.waitForResponse((res) => res.url().includes("/api/v1/query/ListWorkflows")),
-        refreshWfBtn.click(),
-      ]);
-      expect(refreshListResp.status()).toBe(200);
-      barb2185ProofDetail = `Actualiser workflows HTTP 200; drafts created=${String(wfApi.v1.createdStatus)}/${String(wfApi.v2.createdStatus)}`;
-    }
+    // Sélectionner v2 manuellement, puis cliquer "Actualiser workflows" -> v2 reste actif (anti-régression workflowLinkRefresh)
+    await v2Row.getByRole("button", { name: "Voir le graphe" }).click();
+    await expect(v2Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const refreshWfBtn = page.getByRole("button", { name: "Actualiser workflows" });
+    await expect(refreshWfBtn).toBeVisible();
+    const [refreshListResp] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/v1/query/ListWorkflows")),
+      refreshWfBtn.click(),
+    ]);
+    expect(refreshListResp.status()).toBe(200);
+    await expect(v2Row.getByRole("button", { name: "Masquer le graphe" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const barb2185ProofDetail = `v1=${v1VersionId} opened strictly without v2=${v2VersionId} substitution; manual v2 preserved on Actualiser workflows`;
 
     // 5. Torture F5 + Back/Forward + concurrence 3 onglets (ouverture + fermeture brutale onglet 2)
     await page.reload({ waitUntil: "domcontentloaded" });
