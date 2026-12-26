@@ -336,7 +336,7 @@ export function VisualWorkflowEditor({
               Fermer la configuration
             </Button>
           </div>
-          <fieldset disabled={disabled} className="visual-workflow-fields">
+          <fieldset key={selectedPath} disabled={disabled} className="visual-workflow-fields">
             <WorkflowTextField
               label="Identifiant de l’étape"
               commitOnBlur
@@ -518,6 +518,7 @@ export function VisualWorkflowEditor({
                   />
                 </div>
                 <WorkflowInputFields
+                  key={`${node.kind}:${readString(node, "id")}`}
                   value={node.inputs}
                   action={node.kind === "action"}
                   suggestions={references}
