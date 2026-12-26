@@ -11,14 +11,14 @@ use std::sync::Arc;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use unleash_connectors::{
-    DamActorContext, DamAuthzTuple, DamGrantExecuteInput, DamGrantExecutionLedger,
-    DamGrantOperation, DamGrantProposal, DamMandatedGrant, OvptDamConfig, OvptDamConnector,
-    SystemConnectorClock,
+    ConnectorError, DamActorContext, DamAuthzTuple, DamGrantExecuteInput, DamGrantExecutionLedger,
+    DamGrantExecutionOutcome, DamGrantOperation, DamGrantProposal, DamMandatedGrant, OvptDamConfig,
+    OvptDamConnector, SystemConnectorClock,
 };
 use unleash_domain::{ClockPort as _, TimestampMs};
 use uuid::Uuid;
 
-use crate::CliError;
+use crate::{CliError, DamOperationWithPersistenceFailureError, DamReceiptMissingError};
 
 /// Sous-commandes du connecteur natif mandaté `OVPT-DAM` (`INT-015` / `INT-T11`).
 #[derive(Debug, Subcommand)]
@@ -193,10 +193,93 @@ pub struct DamReconcileGrantArgs {
     pub idempotency_key: String,
 }
 
+/// Contexte d'inspection pour finaliser la persistance locale d'une commande `unleash dam`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamReceiptInspectionContext {
+    /// Nom canonique de la sous-commande DAM (`execute-grant` ou `reconcile-grant`).
+    pub operation: &'static str,
+    /// Clé d'idempotence transmise lors de l'opération DAM.
+    pub idempotency_key: String,
+    /// Identifiant du mandat DAM concerné lorsqu'il est connu.
+    pub grant_id: Option<Uuid>,
+    /// Chemin du registre JSON local où la persistance atomique est tentée.
+    pub ledger_file: PathBuf,
+}
+
+/// Persiste atomiquement le registre DAM local puis finalise le résultat CLI (`BARB2-188`).
+///
+/// # Errors
+/// Retourne [`CliError::DamReceiptMissing`], [`CliError::Connector`] ou
+/// [`CliError::DamOperationWithPersistenceFailure`] selon l'issue distante et la persistance locale.
+pub fn finalize_dam_grant_command(
+    ledger: &DamGrantExecutionLedger,
+    ctx: DamReceiptInspectionContext,
+    res: Result<DamGrantExecutionOutcome, ConnectorError>,
+) -> Result<Value, CliError> {
+    let saved = ledger.save_atomic(&ctx.ledger_file);
+    match (res, saved) {
+        (Ok(outcome), Ok(())) => Ok(json!({
+            "outcome": outcome,
+            "audit_entries": ledger.audit_log().len(),
+        })),
+        (Ok(outcome), Err(source)) => {
+            let (correlation_id, outcome_kind, outcome_status, evaluation_id, audit_ref) =
+                match outcome {
+                    DamGrantExecutionOutcome::Executed {
+                        status,
+                        correlation_id,
+                        ..
+                    } => (correlation_id, "executed", status, None, None),
+                    DamGrantExecutionOutcome::GuardApprovalRequired {
+                        correlation_id,
+                        evaluation_id,
+                        audit_ref,
+                        ..
+                    } => (
+                        correlation_id,
+                        "guard_approval_required",
+                        409,
+                        Some(evaluation_id),
+                        Some(audit_ref),
+                    ),
+                };
+            Err(CliError::DamReceiptMissing(Box::new(
+                DamReceiptMissingError {
+                    operation: ctx.operation,
+                    idempotency_key: ctx.idempotency_key,
+                    grant_id: ctx.grant_id,
+                    correlation_id,
+                    outcome_kind,
+                    outcome_status,
+                    evaluation_id,
+                    audit_ref,
+                    ledger_file: ctx.ledger_file,
+                    source,
+                },
+            )))
+        }
+        (Err(primary), Ok(())) => Err(CliError::Connector(primary)),
+        (Err(primary), Err(persistence_error)) => {
+            Err(CliError::DamOperationWithPersistenceFailure(Box::new(
+                DamOperationWithPersistenceFailureError {
+                    operation: ctx.operation,
+                    idempotency_key: ctx.idempotency_key,
+                    grant_id: ctx.grant_id,
+                    ledger_file: ctx.ledger_file,
+                    primary,
+                    persistence_error,
+                },
+            )))
+        }
+    }
+}
+
 /// Exécute une sous-commande `unleash dam` (mTLS + RFC 9421 Ed25519).
 ///
 /// # Errors
-/// Retourne [`CliError::Connector`] ou [`CliError::InvalidArgument`] en mode fail-closed.
+/// Retourne [`CliError::Connector`], [`CliError::DamReceiptMissing`],
+/// [`CliError::DamOperationWithPersistenceFailure`] ou [`CliError::InvalidArgument`] en mode
+/// fail-closed.
 pub async fn run_dam_command(action: &DamCommand) -> Result<Value, CliError> {
     let clock = Arc::new(SystemConnectorClock);
     match action {
@@ -243,12 +326,19 @@ pub async fn run_dam_command(action: &DamCommand) -> Result<Value, CliError> {
             let res = connector
                 .reconcile_mandated_grant(&mut ledger, &actor, &args.idempotency_key)
                 .await;
-            let _ = ledger.save_atomic(&args.ledger_file);
-            let outcome = res?;
-            Ok(json!({
-                "outcome": outcome,
-                "audit_entries": ledger.audit_log().len(),
-            }))
+            let grant_id = ledger
+                .execution(&args.idempotency_key)
+                .map(|r| r.input.grant_id);
+            finalize_dam_grant_command(
+                &ledger,
+                DamReceiptInspectionContext {
+                    operation: "reconcile-grant",
+                    idempotency_key: args.idempotency_key.clone(),
+                    grant_id,
+                    ledger_file: args.ledger_file.clone(),
+                },
+                res,
+            )
         }
     }
 }
@@ -334,10 +424,14 @@ async fn run_execute_grant(
     let res = connector
         .execute_mandated_grant(&mut ledger, &actor, &input)
         .await;
-    let _ = ledger.save_atomic(&args.ledger_file);
-    let outcome = res?;
-    Ok(json!({
-        "outcome": outcome,
-        "audit_entries": ledger.audit_log().len(),
-    }))
+    finalize_dam_grant_command(
+        &ledger,
+        DamReceiptInspectionContext {
+            operation: "execute-grant",
+            idempotency_key: args.idempotency_key.clone(),
+            grant_id: Some(args.grant_id),
+            ledger_file: args.ledger_file.clone(),
+        },
+        res,
+    )
 }

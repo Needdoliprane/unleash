@@ -11,7 +11,10 @@ use clap::{CommandFactory, FromArgMatches};
 use serde_json::{Value, json};
 use unleash_aifm_bootstrap::BootstrapError;
 use unleash_cli::dev_seed::DevSeedError;
-use unleash_cli::{Cli, CliError, Commands, run_cli};
+use unleash_cli::{
+    Cli, CliError, Commands, DamOperationWithPersistenceFailureError, DamReceiptMissingError,
+    run_cli,
+};
 use unleash_client::ClientError;
 use unleash_connectors::ConnectorError;
 use unleash_platform::PlatformError;
@@ -286,12 +289,105 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         CliError::Update(source) => update_error_exit(source),
         CliError::Bootstrap(source) => bootstrap_error_exit(source),
         CliError::Web(source) => web_error_exit(source),
+        CliError::DamReceiptMissing(_) => CliExit::Unknown,
+        CliError::DamOperationWithPersistenceFailure(detail) => {
+            connector_error_exit(&detail.primary)
+        }
         CliError::Connector(source) => connector_error_exit(source),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
         // `CliError::Json`, `TerminalLifecycleError::Io` ou variante future.
         _ => CliExit::Busy,
+    }
+}
+
+fn dam_receipt_missing_json(error: &CliError, detail: &DamReceiptMissingError) -> Value {
+    let DamReceiptMissingError {
+        operation,
+        idempotency_key,
+        grant_id,
+        correlation_id,
+        outcome_kind,
+        outcome_status,
+        evaluation_id,
+        audit_ref,
+        ledger_file,
+        ..
+    } = detail;
+    let mut obj = json!({
+        "error": error.to_string(),
+        "code": "DamReceiptPersistenceFailed",
+        "exit_code": CliExit::Unknown as u8,
+        "retry_class": "never",
+        "inspection_required": true,
+        "remote_response_received": true,
+        "local_persistence_confirmed": false,
+        "operation": operation,
+        "idempotency_key": idempotency_key,
+        "grant_id": grant_id,
+        "correlation_id": correlation_id,
+        "outcome_kind": outcome_kind,
+        "outcome_status": outcome_status,
+        "ledger_file": ledger_file,
+        "inspection_hint": format!(
+            "Inspecter le registre local ({}) et l'état DAM via idempotency_key={idempotency_key} et correlation_id={correlation_id} ; ne jamais répéter aveuglément une commande dont l'effet distant a pu être appliqué.",
+            ledger_file.display()
+        ),
+    });
+    if let Some(fields) = obj.as_object_mut() {
+        if let Some(eval_id) = evaluation_id {
+            fields.insert("evaluation_id".into(), json!(eval_id));
+        }
+        if let Some(ref_id) = audit_ref {
+            fields.insert("audit_ref".into(), json!(ref_id));
+        }
+    }
+    obj
+}
+
+fn dam_double_failure_json(
+    error: &CliError,
+    detail: &DamOperationWithPersistenceFailureError,
+) -> Value {
+    let DamOperationWithPersistenceFailureError {
+        operation,
+        idempotency_key,
+        grant_id,
+        ledger_file,
+        primary,
+        persistence_error,
+    } = detail;
+    json!({
+        "error": error.to_string(),
+        "code": "DamOperationAndPersistenceFailed",
+        "exit_code": connector_error_exit(primary) as u8,
+        "retry_class": "never",
+        "inspection_required": true,
+        "local_persistence_confirmed": false,
+        "primary_error": primary.to_string(),
+        "local_persistence_error": persistence_error.to_string(),
+        "operation": operation,
+        "idempotency_key": idempotency_key,
+        "grant_id": grant_id,
+        "ledger_file": ledger_file,
+        "inspection_hint": format!(
+            "Inspecter le registre local ({}) et l'état DAM via idempotency_key={idempotency_key} après l'erreur primaire ; ne jamais répéter aveuglément sans réconciliation préalable.",
+            ledger_file.display()
+        ),
+    })
+}
+
+fn extract_client_error(error: &CliError) -> Option<&ClientError> {
+    match error {
+        CliError::Client(source) | CliError::Bootstrap(BootstrapError::Client(source)) => {
+            Some(source)
+        }
+        CliError::DevSeed(dev_seed) => dev_seed.client_error(),
+        CliError::BackupReceiptMissing { source, .. }
+        | CliError::TerminalReceiptMissing { source, .. }
+        | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),
+        _ => None,
     }
 }
 
@@ -376,20 +472,14 @@ fn error_json(error: &CliError) -> Value {
             "stage": stage,
             "reason": reason,
         }),
+        CliError::DamReceiptMissing(detail) => dam_receipt_missing_json(error, detail),
+        CliError::DamOperationWithPersistenceFailure(detail) => {
+            dam_double_failure_json(error, detail)
+        }
         _ => json!({ "error": error.to_string() }),
     };
-    let client_error = match error {
-        CliError::Client(source) | CliError::Bootstrap(BootstrapError::Client(source)) => {
-            Some(source)
-        }
-        CliError::DevSeed(dev_seed) => dev_seed.client_error(),
-        CliError::BackupReceiptMissing { source, .. }
-        | CliError::TerminalReceiptMissing { source, .. }
-        | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),
-        _ => None,
-    };
     if let (Some(ClientError::Remote(remote)), Some(fields)) =
-        (client_error, payload.as_object_mut())
+        (extract_client_error(error), payload.as_object_mut())
     {
         fields.insert("code".into(), json!(remote.code));
         fields.insert("reason_code".into(), json!(remote.reason_code));
@@ -1161,6 +1251,190 @@ mod tests {
         for (err, expected) in cases {
             assert_ne!(expected as u8, 1);
             assert_exit(&CliError::Web(err), expected);
+        }
+    }
+
+    #[test]
+    fn barb2_188_dam_receipt_missing_maps_to_exit_7_and_structured_json() {
+        let grant_id = Uuid::from_u128(0x1881);
+        let ledger_file = std::path::PathBuf::from("/var/lib/unleash/dam-ledger.json");
+        let executed_err = CliError::DamReceiptMissing(Box::new(DamReceiptMissingError {
+            operation: "execute-grant",
+            idempotency_key: "idem-01".to_owned(),
+            grant_id: Some(grant_id),
+            correlation_id: "corr-barb2-188-exec".to_owned(),
+            outcome_kind: "executed",
+            outcome_status: 201,
+            evaluation_id: None,
+            audit_ref: None,
+            ledger_file: ledger_file.clone(),
+            source: ConnectorError::InvalidConfiguration {
+                reason: "échec de remplacement atomique du registre DAM".to_owned(),
+            },
+        }));
+        assert_exit(&executed_err, CliExit::Unknown);
+        assert_eq!(cli_error_exit(&executed_err) as u8, 7);
+
+        let payload = error_json(&executed_err);
+        assert_eq!(payload.get("error"), Some(&json!(executed_err.to_string())));
+        assert_eq!(
+            payload.get("code"),
+            Some(&json!("DamReceiptPersistenceFailed"))
+        );
+        assert_eq!(payload.get("exit_code"), Some(&json!(7)));
+        assert_eq!(payload.get("retry_class"), Some(&json!("never")));
+        assert_eq!(payload.get("inspection_required"), Some(&json!(true)));
+        assert_eq!(payload.get("remote_response_received"), Some(&json!(true)));
+        assert_eq!(
+            payload.get("local_persistence_confirmed"),
+            Some(&json!(false))
+        );
+        assert_eq!(payload.get("operation"), Some(&json!("execute-grant")));
+        assert_eq!(payload.get("idempotency_key"), Some(&json!("idem-01")));
+        assert_eq!(payload.get("grant_id"), Some(&json!(grant_id)));
+        assert_eq!(
+            payload.get("correlation_id"),
+            Some(&json!("corr-barb2-188-exec"))
+        );
+        assert_eq!(payload.get("outcome_kind"), Some(&json!("executed")));
+        assert_eq!(payload.get("outcome_status"), Some(&json!(201)));
+        assert!(payload.get("evaluation_id").is_none());
+        assert!(payload.get("audit_ref").is_none());
+        assert_eq!(payload.get("ledger_file"), Some(&json!(ledger_file)));
+        let hint = payload
+            .get("inspection_hint")
+            .and_then(Value::as_str)
+            .expect("inspection_hint présent");
+        assert!(hint.contains("idem-01"));
+        assert!(hint.contains("corr-barb2-188-exec"));
+        assert!(
+            hint.to_ascii_lowercase()
+                .contains("ne jamais répéter aveuglément")
+        );
+
+        let guard_err = CliError::DamReceiptMissing(Box::new(DamReceiptMissingError {
+            operation: "reconcile-grant",
+            idempotency_key: "idem-02".to_owned(),
+            grant_id: None,
+            correlation_id: "corr-barb2-188-409".to_owned(),
+            outcome_kind: "guard_approval_required",
+            outcome_status: 409,
+            evaluation_id: Some("eval-188".to_owned()),
+            audit_ref: Some("audit-188".to_owned()),
+            ledger_file: ledger_file.clone(),
+            source: ConnectorError::InvalidConfiguration {
+                reason: "échec de création du fichier temporaire de registre DAM".to_owned(),
+            },
+        }));
+        assert_exit(&guard_err, CliExit::Unknown);
+        let guard_payload = error_json(&guard_err);
+        assert_eq!(guard_payload.get("exit_code"), Some(&json!(7)));
+        assert_eq!(
+            guard_payload.get("outcome_kind"),
+            Some(&json!("guard_approval_required"))
+        );
+        assert_eq!(guard_payload.get("outcome_status"), Some(&json!(409)));
+        assert_eq!(guard_payload.get("evaluation_id"), Some(&json!("eval-188")));
+        assert_eq!(guard_payload.get("audit_ref"), Some(&json!("audit-188")));
+        assert_eq!(guard_payload.get("grant_id"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn barb2_188_dam_double_failure_preserves_primary_exit_code_and_structured_json() {
+        let grant_id = Uuid::from_u128(0x1882);
+        let ledger_file = std::path::PathBuf::from("/var/lib/unleash/dam-ledger.json");
+        let cases: Vec<(ConnectorError, CliExit, u8)> = vec![
+            (
+                ConnectorError::ScopeDenied {
+                    reason: "hors périmètre".to_owned(),
+                },
+                CliExit::Denied,
+                3,
+            ),
+            (
+                ConnectorError::ContractViolation {
+                    reason: "signature invalide".to_owned(),
+                },
+                CliExit::BusinessFailure,
+                6,
+            ),
+            (
+                ConnectorError::OutcomeUnknown {
+                    operation: "execute-grant".to_owned(),
+                    reason: "timeout réseau".to_owned(),
+                },
+                CliExit::Unknown,
+                7,
+            ),
+            (
+                ConnectorError::TransportUnavailable {
+                    reason: "connect refused".to_owned(),
+                },
+                CliExit::Unavailable,
+                5,
+            ),
+            (
+                ConnectorError::NotFound {
+                    resource: "asset-42".to_owned(),
+                },
+                CliExit::Usage,
+                2,
+            ),
+        ];
+
+        for (primary, expected_exit, expected_code) in cases {
+            let persistence_error = ConnectorError::InvalidConfiguration {
+                reason: "échec de création du fichier temporaire de registre DAM".to_owned(),
+            };
+            let primary_str = primary.to_string();
+            let persistence_str = persistence_error.to_string();
+            let err = CliError::DamOperationWithPersistenceFailure(Box::new(
+                DamOperationWithPersistenceFailureError {
+                    operation: "execute-grant",
+                    idempotency_key: "idem-double-fail".to_owned(),
+                    grant_id: Some(grant_id),
+                    ledger_file: ledger_file.clone(),
+                    primary,
+                    persistence_error,
+                },
+            ));
+            assert_exit(&err, expected_exit);
+            assert_eq!(cli_error_exit(&err) as u8, expected_code);
+
+            let payload = error_json(&err);
+            assert_eq!(payload.get("error"), Some(&json!(err.to_string())));
+            assert_eq!(
+                payload.get("code"),
+                Some(&json!("DamOperationAndPersistenceFailed"))
+            );
+            assert_eq!(payload.get("exit_code"), Some(&json!(expected_code)));
+            assert_eq!(payload.get("retry_class"), Some(&json!("never")));
+            assert_eq!(payload.get("inspection_required"), Some(&json!(true)));
+            assert_eq!(
+                payload.get("local_persistence_confirmed"),
+                Some(&json!(false))
+            );
+            assert_eq!(payload.get("primary_error"), Some(&json!(primary_str)));
+            assert_eq!(
+                payload.get("local_persistence_error"),
+                Some(&json!(persistence_str))
+            );
+            assert_eq!(payload.get("operation"), Some(&json!("execute-grant")));
+            assert_eq!(
+                payload.get("idempotency_key"),
+                Some(&json!("idem-double-fail"))
+            );
+            assert_eq!(payload.get("grant_id"), Some(&json!(grant_id)));
+            assert_eq!(payload.get("ledger_file"), Some(&json!(ledger_file)));
+            let hint = payload
+                .get("inspection_hint")
+                .and_then(Value::as_str)
+                .expect("inspection_hint présent");
+            assert!(hint.contains("idem-double-fail"));
+            assert!(
+                hint.to_ascii_lowercase()
+                    .contains("ne jamais répéter aveuglément")
+            );
         }
     }
 }

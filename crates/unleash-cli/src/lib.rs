@@ -59,6 +59,67 @@ use worker_bootstrap::{
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Détails d'inspection d'une réponse DAM reçue dont la sauvegarde locale n'est pas confirmée
+/// (`BARB2-188`).
+///
+/// Encapsulé derrière `Box` dans [`CliError::DamReceiptMissing`] pour maintenir la taille de
+/// [`CliError`] sous le seuil `clippy::result_large_err`.
+#[derive(Debug, Error)]
+#[error(
+    "Réponse DAM reçue ({operation}, {outcome_kind}, HTTP {outcome_status}, idempotency_key={idempotency_key}, correlation_id={correlation_id}), mais sauvegarde locale non confirmée ({}) : {source}. Inspecter l'état avant toute action et ne jamais répéter aveuglément un effet distant potentiellement déjà appliqué.",
+    ledger_file.display()
+)]
+pub struct DamReceiptMissingError {
+    /// Nom canonique de l'opération CLI (`execute-grant` ou `reconcile-grant`).
+    pub operation: &'static str,
+    /// Clé d'idempotence de l'exécution DAM à inspecter.
+    pub idempotency_key: String,
+    /// Identifiant du mandat DAM lorsqu'il est connu.
+    pub grant_id: Option<Uuid>,
+    /// Identifiant de corrélation `x-ovpt-correlation-id` retourné par le DAM.
+    pub correlation_id: String,
+    /// Nature de l'issue distante reçue (`executed` ou `guard_approval_required`).
+    pub outcome_kind: &'static str,
+    /// Statut HTTP vérifié de la réponse distante (`200`, `201` ou `409`).
+    pub outcome_status: u16,
+    /// Identifiant d'évaluation `AI-Guard` lorsque `outcome_kind == "guard_approval_required"`.
+    pub evaluation_id: Option<String>,
+    /// Référence d'audit `AI-Guard` lorsque `outcome_kind == "guard_approval_required"`.
+    pub audit_ref: Option<String>,
+    /// Chemin du registre JSON local dont la persistance a échoué.
+    pub ledger_file: PathBuf,
+    /// Erreur locale retournée lors de la persistance atomique du registre.
+    #[source]
+    pub source: unleash_connectors::ConnectorError,
+}
+
+/// Détails d'une erreur métier DAM doublée d'un échec de sauvegarde locale du registre
+/// (`BARB2-188`).
+///
+/// Encapsulé derrière `Box` dans [`CliError::DamOperationWithPersistenceFailure`] pour maintenir
+/// la taille de [`CliError`] sous le seuil `clippy::result_large_err` tout en exposant
+/// directement [`Self::primary`] comme `Error::source()` sans indirection supplémentaire.
+#[derive(Debug, Error)]
+#[error(
+    "{primary} (échec secondaire de sauvegarde locale pour {operation}, idempotency_key={idempotency_key}, ledger_file={} : {persistence_error} ; inspecter l'état et ne jamais répéter aveuglément)",
+    ledger_file.display()
+)]
+pub struct DamOperationWithPersistenceFailureError {
+    /// Nom canonique de l'opération CLI (`execute-grant` ou `reconcile-grant`).
+    pub operation: &'static str,
+    /// Clé d'idempotence de l'exécution DAM à inspecter.
+    pub idempotency_key: String,
+    /// Identifiant du mandat DAM lorsqu'il est connu.
+    pub grant_id: Option<Uuid>,
+    /// Chemin du registre JSON local dont la persistance a échoué.
+    pub ledger_file: PathBuf,
+    /// Erreur métier primaire retournée par le connecteur DAM.
+    #[source]
+    pub primary: unleash_connectors::ConnectorError,
+    /// Erreur secondaire retournée lors de la persistance atomique locale.
+    pub persistence_error: unleash_connectors::ConnectorError,
+}
+
 /// Erreur typée retournée par les commandes de la CLI Unleash.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -153,6 +214,14 @@ pub enum CliError {
     /// Erreur du connecteur natif mandaté (`unleash dam`, `INT-015` / `INT-T11`).
     #[error("Erreur connecteur DAM : {0}")]
     Connector(#[from] unleash_connectors::ConnectorError),
+
+    /// Réponse DAM reçue mais mise à jour atomique du registre local non confirmée (`BARB2-188`).
+    #[error(transparent)]
+    DamReceiptMissing(#[from] Box<DamReceiptMissingError>),
+
+    /// Erreur métier DAM doublée d'un échec de sauvegarde locale du registre (`BARB2-188`).
+    #[error(transparent)]
+    DamOperationWithPersistenceFailure(#[from] Box<DamOperationWithPersistenceFailureError>),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
