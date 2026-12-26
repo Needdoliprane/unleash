@@ -123,6 +123,9 @@ type WorkflowSimulationView = {
   readonly simulationId: string;
   readonly resultStatus: string;
   readonly exploredPathsCount: number;
+  readonly maxPaths: number | null;
+  readonly fixtureKeys: readonly string[];
+  readonly visited: readonly string[];
   readonly unexploredBranches: readonly string[];
   readonly limitations: readonly string[];
 };
@@ -200,6 +203,17 @@ function decodeWorkflowValidationReport(
 
 function decodeWorkflowSimulationView(value: unknown, fallbackId: string): WorkflowSimulationView {
   const rec = asRecord(value);
+  const steps = asOptionalRecord(rec.trace)?.steps;
+  const visited = Array.isArray(steps)
+    ? steps.flatMap((step: unknown) => {
+        const id = readOptionalString(asOptionalRecord(step) ?? {}, "node_id");
+        return id ? [id] : [];
+      })
+    : [];
+  const keys = asOptionalRecord(rec.assumptions)?.fixture_keys;
+  const fixtureKeys = Array.isArray(keys)
+    ? keys.filter((k: unknown): k is string => typeof k === "string" && k.length > 0)
+    : [];
   const unexploredBranches = Array.isArray(rec.unexplored_branches)
     ? rec.unexplored_branches.filter((b): b is string => typeof b === "string")
     : [];
@@ -210,6 +224,9 @@ function decodeWorkflowSimulationView(value: unknown, fallbackId: string): Workf
     simulationId: readOptionalString(rec, "simulation_id") ?? fallbackId,
     resultStatus: readString(rec, "result_status", "completed"),
     exploredPathsCount: readNumber(rec, "explored_paths_count", 0),
+    maxPaths: readOptionalNumber(rec, "max_paths"),
+    fixtureKeys,
+    visited,
     unexploredBranches,
     limitations,
   };
@@ -1381,9 +1398,24 @@ export function WorkflowDraftsSection({
           data-testid="workflow-simulation-summary"
         >
           <strong>
-            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
-            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
+            Simulation déterministe :{" "}
+            {simulationView.resultStatus === "bounded_partial"
+              ? "Partielle"
+              : formatEnumLabel(simulationView.resultStatus)}
           </strong>
+          <div>
+            Chemins explorés · {String(simulationView.exploredPathsCount)}
+            {simulationView.maxPaths !== null ? " sur " + String(simulationView.maxPaths) : ""}
+          </div>
+          {simulationView.fixtureKeys.length > 0 ? (
+            <div>Données de test · {simulationView.fixtureKeys.join(" · ")}</div>
+          ) : null}
+          {simulationView.visited.length > 0 ? (
+            <div>Étapes simulées · {simulationView.visited.join(" · ")}</div>
+          ) : null}
+          {simulationView.unexploredBranches.length > 0 ? (
+            <div>Branches non explorées · {simulationView.unexploredBranches.join(" · ")}</div>
+          ) : null}
           {simulationView.limitations.length > 0 ? (
             <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
           ) : null}
