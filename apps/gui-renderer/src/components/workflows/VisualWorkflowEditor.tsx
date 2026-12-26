@@ -173,6 +173,7 @@ export function VisualWorkflowEditor({
       </p>
     );
   const definition: WorkflowDocument = document;
+  const versionOne = definition.schema_version === "unleash.workflow.v1";
 
   function write(updated: WorkflowDocument) {
     onSourceChange(JSON.stringify(updated, null, 2));
@@ -290,12 +291,17 @@ export function VisualWorkflowEditor({
               Fermer les types d’étapes
             </Button>
           </div>
+          {versionOne ? (
+            <p className="space-muted">
+              Le format v1 ne permet ni les actions ni le parcours d’une liste.
+            </p>
+          ) : null}
           <div className="visual-workflow-categories">
             {categories.map(([kind, label, description]) => (
               <Button
                 key={kind}
                 className="visual-workflow-category"
-                isDisabled={disabled}
+                isDisabled={disabled || (versionOne && (kind === "action" || kind === "for_each"))}
                 onPress={() => {
                   add(kind);
                 }}

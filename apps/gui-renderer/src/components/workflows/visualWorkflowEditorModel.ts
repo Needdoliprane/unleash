@@ -237,7 +237,9 @@ function ensureBudgetForAddedNode(updated: WorkflowDocument, addedKind: string):
     budget: {
       ...budget,
       max_step_activations: nextActivations,
-      max_concurrent_action_executions: nextConcurrent,
+      ...(updated.schema_version === "unleash.workflow.v1"
+        ? {}
+        : { max_concurrent_action_executions: nextConcurrent }),
     },
   };
 }
