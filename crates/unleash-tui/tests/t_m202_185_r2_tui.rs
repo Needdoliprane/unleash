@@ -825,7 +825,6 @@ fn report_linear_follows_the_selected_row_and_keeps_its_report() {
         );
         assert!(view.contains(REP_A));
         assert!(!view.contains("> #1 Facture-01"));
-        println!("Fin de lecture {width}×{height}\n{view}");
     }
     press(&mut s, &tx, KeyCode::Home);
     assert!(render_screen(&mut s, 80, 24).contains("> #1 Facture-01"));
@@ -1407,7 +1406,7 @@ fn fiab_600_reports_catalog_tracks_next_cursor_loads_once_dedups_and_handles_ref
     assert_eq!(s.spaces.reports.selected, 0);
 }
 
-fn report_comparison_visible(linear: bool, second: bool, entries: Value, partial: bool) -> String {
+fn report_comparison_visible(linear: bool, second: bool, entries: &Value, partial: bool) -> String {
     use unleash_protocol::dto::CompareReportsResponse;
     let (tx, mut rx) = mpsc::channel(8);
     let mut s = base_state();
@@ -1465,7 +1464,7 @@ fn report_comparison_keeps_both_references_and_the_states_of_all_six_sections() 
         let screen = report_comparison_visible(
             linear,
             false,
-            json!([
+            &json!([
                 {"key":"costs","summary":"costs (modified)"},
                 {"key":"deliverables","summary":"deliverables (added)"},
                 {"key":"discovery","summary":"discovery (removed)"},
@@ -1491,7 +1490,6 @@ fn report_comparison_keeps_both_references_and_the_states_of_all_six_sections() 
             );
         }
         assert!(!screen.contains("Comparaison partielle"));
-        println!("Comparaison 80×24, linéaire={linear}\n{screen}");
     }
 }
 
@@ -1500,7 +1498,7 @@ fn report_comparison_maps_a_partial_page_to_the_selected_order() {
     let screen = report_comparison_visible(
         false,
         true,
-        json!([{"key":"costs","summary":"costs (removed)"}]),
+        &json!([{"key":"costs","summary":"costs (removed)"}]),
         true,
     );
     assert!(
@@ -1516,7 +1514,7 @@ fn report_comparison_maps_a_partial_page_to_the_selected_order() {
 
 #[test]
 fn report_comparison_distinguishes_an_empty_page_from_unchanged_sections() {
-    let screen = report_comparison_visible(false, false, json!([]), false);
+    let screen = report_comparison_visible(false, false, &json!([]), false);
     assert!(screen.contains("Aucune section sur cette page"), "{screen}");
     assert!(!screen.contains("inchangée"));
 }

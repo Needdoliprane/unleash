@@ -978,9 +978,6 @@ fn workflow_run_pairs_long_nodes_with_their_own_action_and_output() {
             assert!(success.contains("observed_success"));
             assert_eq!(success.matches("Mutations observées : 0").count(), 1);
             assert_eq!(text.matches("Mutations observées").count(), 1);
-            if size == 128 && width == 80 {
-                println!("Actions, 80×24\n{view}");
-            }
         }
     }
 }
@@ -992,7 +989,7 @@ fn workflow_run_keeps_long_step_coordinates_and_result_in_the_same_block() {
         let name = format!("{}z", "n".repeat(size - 1));
         let step: WorkflowStepProjection = serde_json::from_value(json!({
             "step_id":ID_C,"definition_node_id":name,"step_attempt":12,
-            "iteration_id":ID_D,"iteration_vector":[4,17,999999],"revision":913,
+            "iteration_id":ID_D,"iteration_vector":[4,17,999_999],"revision":913,
             "state":"failed","duration_ms":0,"failure_code":"SOURCE_UNAVAILABLE"
         }))
         .unwrap();
@@ -1019,9 +1016,6 @@ fn workflow_run_keeps_long_step_coordinates_and_result_in_the_same_block() {
                     text.contains(expected),
                     "lecture incomplète {expected} à {width} colonnes\n{view}"
                 );
-            }
-            if size == 128 && width == 80 {
-                println!("Étape, 80×24\n{view}");
             }
         }
     }
@@ -1126,7 +1120,7 @@ fn fiab_769_guided_draft_full_read_clears_removed_budget_when_key_omitted() {
     );
 }
 
-fn observed_csv_screen(summary: Value, width: u16) -> String {
+fn observed_csv_screen(summary: &Value, width: u16) -> String {
     let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
     ui.send(
         Op::GetRun,
@@ -1176,7 +1170,7 @@ fn csv_summary() -> Value {
 #[test]
 fn workflow_run_csv_renders_flat_reconciliation_counts() {
     for width in [120, 80] {
-        let view = observed_csv_screen(csv_summary(), width);
+        let view = observed_csv_screen(&csv_summary(), width);
         for expected in [
             "Lignes à gauche : 4",
             "Lignes à droite : 3",
@@ -1196,7 +1190,7 @@ fn workflow_run_csv_renders_flat_reconciliation_counts() {
 
 #[test]
 fn workflow_run_csv_preserves_exact_minor_units_per_column() {
-    let view = observed_csv_screen(csv_summary(), 80);
+    let view = observed_csv_screen(&csv_summary(), 80);
     for expected in [
         "net · Total à gauche : 9007199254740993",
         "net · Total à droite : 9007199254741000",
@@ -1213,7 +1207,7 @@ fn workflow_run_csv_preserves_exact_minor_units_per_column() {
 #[test]
 fn workflow_run_csv_keeps_prior_maps_without_inventing_missing_counts() {
     let view = observed_csv_screen(
-        json!({
+        &json!({
             "counts":{"matched":7}, "amount_totals":{"left":"-9007199254740993"}
         }),
         80,
@@ -1233,7 +1227,7 @@ fn workflow_run_csv_keeps_exact_values_below_long_column_names() {
         summary["amount_totals"][0]["column"] = json!(first);
         summary["amount_totals"][1]["column"] = json!(second);
         for width in [80, 120] {
-            let view = observed_csv_screen(summary.clone(), width);
+            let view = observed_csv_screen(&summary, width);
             assert!(
                 view.contains("9007199254740993"),
                 "montant gauche perdu pour {size} caractères à {width} colonnes\n{view}"
@@ -1256,9 +1250,6 @@ fn workflow_run_csv_keeps_exact_values_below_long_column_names() {
             assert!(right.contains("Écart observé : 0"));
             assert!(!right.contains("9007199254740993"));
             assert!(!left.contains("Écart observé : 0"));
-            if size == 128 && width == 80 {
-                println!("Colonnes distinctes, 80×48\n{view}");
-            }
         }
     }
 }
@@ -1297,9 +1288,6 @@ fn workflow_run_csv_keeps_signed_totals_after_scrolling_to_the_last_column() {
         assert_eq!(end.matches("9007199254740993").count(), 1);
         assert!(end.contains("Total à droite : 9007199254741000"));
         assert!(end.contains("Écart observé : -7"));
-        if width == 80 {
-            println!("Fin du rapport, 80×24\n{end}");
-        }
         ui.key(KeyCode::Home);
         assert_eq!(beginning, ui.screen(width, 24));
     }

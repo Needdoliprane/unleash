@@ -32,7 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
 import release_bundle  # noqa: E402
 
 CANONICAL_RENDERER_REL = Path(".github/scripts/render_release_notes.py")
-CANONICAL_RENDERER_SHA256 = "b98a4ecc8f7f988f8518567659f5ac7db85cf8b1cddeb4e0b8c82fdefdd4095a"
+CANONICAL_RENDERER_SHA256 = "6f49355502f1aee1b78258b54df946017b3abf365033e658e98c335ba7bbdda2"
 
 CALVER_TAG_RE = re.compile(
     r"^v[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"

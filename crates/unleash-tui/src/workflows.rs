@@ -912,46 +912,7 @@ fn run_step_lines(result: &Value) -> Vec<String> {
         }
     }
     if let Some(actions) = result.get("replay_actions").and_then(Value::as_array) {
-        for action in actions {
-            let local_observation =
-                action.get("action_type").and_then(Value::as_str) == Some("demo.data.observe");
-            let outputs = action.get("outputs");
-            if let Some(node) = action.get("definition_node_id").and_then(Value::as_str) {
-                let state = action
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("état non fourni");
-                lines.push(sanitize_single_line(&format!(
-                    "Action {}",
-                    action
-                        .get("action_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                )));
-                let caption = sanitize_single_line(&format!("  nœud {node} · {state}"));
-                if caption.width() <= RUN_DETAIL_CELLS {
-                    lines.push(caption);
-                } else {
-                    push_run_field(&mut lines, &format!("  nœud {node}"));
-                    lines.push(sanitize_single_line(&format!("  état {state}")));
-                }
-                if let Some(duration) = action.get("duration_ms").and_then(Value::as_u64) {
-                    lines.push(format!("  Durée observée {duration} ms"));
-                }
-                if local_observation
-                    && state == "observed_success"
-                    && outputs.and_then(Value::as_object).is_some_and(|object| {
-                        object.len() == 1
-                            && object.get("mutation_count").and_then(Value::as_u64) == Some(0)
-                    })
-                {
-                    lines.push("  Mutations observées : 0".to_owned());
-                }
-            }
-            if !local_observation && let Some(outputs) = outputs {
-                lines.extend(csv_report_output_lines(outputs));
-            }
-        }
+        append_replay_action_lines(&mut lines, actions);
     }
     if let Some(terminal) = result.get("terminal_observation").filter(|v| v.is_object()) {
         lines.push(sanitize_single_line(&format!(
@@ -968,6 +929,49 @@ fn run_step_lines(result: &Value) -> Vec<String> {
         )));
     }
     lines
+}
+
+fn append_replay_action_lines(lines: &mut Vec<String>, actions: &[Value]) {
+    for action in actions {
+        let local_observation =
+            action.get("action_type").and_then(Value::as_str) == Some("demo.data.observe");
+        let outputs = action.get("outputs");
+        if let Some(node) = action.get("definition_node_id").and_then(Value::as_str) {
+            let state = action
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("état non fourni");
+            lines.push(sanitize_single_line(&format!(
+                "Action {}",
+                action
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            )));
+            let caption = sanitize_single_line(&format!("  nœud {node} · {state}"));
+            if caption.width() <= RUN_DETAIL_CELLS {
+                lines.push(caption);
+            } else {
+                push_run_field(lines, &format!("  nœud {node}"));
+                lines.push(sanitize_single_line(&format!("  état {state}")));
+            }
+            if let Some(duration) = action.get("duration_ms").and_then(Value::as_u64) {
+                lines.push(format!("  Durée observée {duration} ms"));
+            }
+            if local_observation
+                && state == "observed_success"
+                && outputs.and_then(Value::as_object).is_some_and(|object| {
+                    object.len() == 1
+                        && object.get("mutation_count").and_then(Value::as_u64) == Some(0)
+                })
+            {
+                lines.push("  Mutations observées : 0".to_owned());
+            }
+        }
+        if !local_observation && let Some(outputs) = outputs {
+            lines.extend(csv_report_output_lines(outputs));
+        }
+    }
 }
 
 fn append_csv_totals(lines: &mut Vec<String>, column: &Value) {

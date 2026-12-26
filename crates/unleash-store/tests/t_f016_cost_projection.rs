@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The ListReports cost label must retain an explicitly measured zero.
+//! The `ListReports` cost label must retain an explicitly measured zero.
 use serde_json::json;
 use unleash_store::reports::summarize_report_costs_value;
 

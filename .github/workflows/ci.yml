@@ -24,7 +24,7 @@ env:
 jobs:
   secret-scan:
     if: "!github.event.deleted"
-    uses: ovpt-production/.github/.github/workflows/secret-scan.yml@383a72ac7a4a9e5215230b1d634231962feed30f # main
+    uses: ovpt-production/.github/.github/workflows/secret-scan.yml@76298a69a52578c6bc808f1e486e0495989f5cc6 # main
     with:
       is_public: true
       commit_window: 10
@@ -45,6 +45,7 @@ jobs:
           python -m pip install --quiet --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r .github/requirements-design-package.txt
       - run: python -B -m unittest discover -s tools/design-package
       - run: python -B -m unittest discover -s tools
+      - run: python -B -m unittest discover -s .github/scripts -t .github/scripts -v
       - run: python -B tools/generate_sbom.py --check
       - run: python -B tools/design-package/current_state.py --check .
       - run: python -B tools/design-package/validate.py .
