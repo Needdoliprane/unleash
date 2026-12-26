@@ -3,11 +3,12 @@
 """Prepare the reproducible local Unleash Docker stack connected to ovtp-ops.
 
 - Builds `ovpt/unleash-runtime:local` from the hardened multi-stage
-  `deploy/k8s/Dockerfile` (default `--build-mode k8s-dockerfile`, Debian 13
-  Trixie slim pinned by digest, non-root uid/gid 1000, zero secrets baked in,
-  zero `git`/WebKit2GTK) or from pre-built Linux ARM64 binaries in the shared
-  Docker bench (`--build-mode bench`) onto the same hardened Debian 13 Trixie
-  slim base. Never uses `unleash-qualif-v1-nativegui` as a runtime base.
+  `deploy/k8s/Dockerfile` (default `--build-mode k8s-dockerfile`, Distroless
+  Debian 13 `gcr.io/distroless/cc-debian13:nonroot` pinned by digest, non-root
+  uid/gid 1000, zero secrets baked in, zero shell/`git`/WebKit2GTK) or from
+  pre-built Linux ARM64 binaries in the shared Docker bench (`--build-mode
+  bench`) onto the same hardened Distroless Debian 13 (`cc-debian13:nonroot`)
+  base. Never uses `unleash-qualif-v1-nativegui` as a runtime base.
 - Stages strict POSIX Docker volumes (`0400` secrets, `0700` rendezvous/data,
   zero SMB bind-mounts in runtime containers).
 - Validates `docker compose config --quiet` and native `nginx -t`.
@@ -29,11 +30,11 @@ from pathlib import Path
 
 PROJECT_NAME = "unleash-ovtp-ops"
 BENCH_CONTAINER = os.environ.get("UNLEASH_DOCKER_BENCH", "unleash-bench-m4b-20261125")
-# Pinned Debian 13 (Trixie) slim multi-arch digest shared with deploy/k8s/Dockerfile.
+# Pinned Distroless Debian 13 (cc-debian13:nonroot) multi-arch digest shared with deploy/k8s/Dockerfile (M299 Lot B2).
 # Strictly forbids GUI/WebKit2GTK test images (e.g. unleash-qualif-v1-nativegui).
 RUNTIME_BASE_IMAGE = (
-    "debian:trixie-slim@sha256:"
-    "8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    "gcr.io/distroless/cc-debian13:nonroot@sha256:"
+    "147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd"
 )
 FORBIDDEN_BASE_IMAGE_TOKENS = ("nativegui", "webkit2gtk")
 RUNTIME_IMAGE = "ovpt/unleash-runtime:local"
@@ -119,7 +120,7 @@ def stage_volume_files(
             "0:0",
             "--entrypoint",
             "/bin/sh",
-            RUNTIME_IMAGE,
+            NGINX_IMAGE,
             "-c",
             "\n".join(script_lines),
         ],
@@ -133,7 +134,7 @@ def _assert_allowed_base_image(image: str) -> None:
         if token in lowered:
             raise SystemExit(
                 f"Refus fail-closed : l'image de base {image!r} contient le jeton interdit "
-                f"{token!r}. Utiliser deploy/k8s/Dockerfile (debian:trixie-slim)."
+                f"{token!r}. Utiliser deploy/k8s/Dockerfile (gcr.io/distroless/cc-debian13:nonroot)."
             )
 
 
@@ -214,23 +215,41 @@ def build_runtime_image_from_bench(dist_dir: Path, profile: str = "debug") -> No
             (bins_dir / binary).chmod(0o755)
 
         shutil.copytree(dist_dir, ctx / "dist")
+        for root_dir, sub_dirs, sub_files in os.walk(ctx / "dist"):
+            Path(root_dir).chmod(0o755)
+            for dname in sub_dirs:
+                (Path(root_dir) / dname).chmod(0o755)
+            for fname in sub_files:
+                (Path(root_dir) / fname).chmod(0o644)
+        etc_dir = ctx / "etc"
+        etc_dir.mkdir(parents=True)
+        (etc_dir / "passwd").write_text(
+            "root:x:0:0:root:/root:/sbin/nologin\n"
+            "unleash:x:1000:1000:OVPT Unleash:/var/lib/unleash/home:/sbin/nologin\n"
+            "nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin\n"
+            "nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        (etc_dir / "group").write_text(
+            "root:x:0:\n"
+            "tty:x:5:\n"
+            "staff:x:50:\n"
+            "unleash:x:1000:\n"
+            "nonroot:x:65532:\n"
+            "nobody:x:65534:\n",
+            encoding="utf-8",
+        )
+        (etc_dir / "passwd").chmod(0o644)
+        (etc_dir / "group").chmod(0o644)
         (ctx / "Dockerfile").write_text(
             f"""FROM {RUNTIME_BASE_IMAGE}
-RUN DEBIAN_FRONTEND=noninteractive apt-get update \\
- && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \\
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \\
- && rm -rf /var/lib/apt/lists/* \\
- && groupadd -g 1000 unleash 2>/dev/null || true \\
- && id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin unleash \\
- && install -d -m 0755 /usr/local/bin /usr/share/unleash-web
-COPY bin/unleashd /usr/local/bin/unleashd
-COPY bin/unleash /usr/local/bin/unleash
-COPY bin/unleash-process-host /usr/local/bin/unleash-process-host
-COPY bin/unleash-agent-worker /usr/local/bin/unleash-agent-worker
-COPY dist /usr/share/unleash-web/dist
-RUN chmod 0755 /usr/local/bin/unleashd /usr/local/bin/unleash /usr/local/bin/unleash-process-host /usr/local/bin/unleash-agent-worker \\
- && find /usr/share/unleash-web/dist -type d -exec chmod 0755 {{}} + \\
- && find /usr/share/unleash-web/dist -type f -exec chmod 0644 {{}} +
+COPY --chown=0:0 etc/passwd /etc/passwd
+COPY --chown=0:0 etc/group /etc/group
+COPY --chown=0:0 bin/unleashd /usr/local/bin/unleashd
+COPY --chown=0:0 bin/unleash /usr/local/bin/unleash
+COPY --chown=0:0 bin/unleash-process-host /usr/local/bin/unleash-process-host
+COPY --chown=0:0 bin/unleash-agent-worker /usr/local/bin/unleash-agent-worker
+COPY --chown=0:0 dist /usr/share/unleash-web/dist
 USER 1000:1000
 WORKDIR /tmp
 ENTRYPOINT ["/usr/local/bin/unleash"]
@@ -261,7 +280,7 @@ def main() -> int:
         "--build-mode",
         choices=("k8s-dockerfile", "bench"),
         default="k8s-dockerfile",
-        help="Image build source: 'k8s-dockerfile' (default, deploy/k8s/Dockerfile) or 'bench' (Debian 13 Trixie slim + binaries from shared Docker bench).",
+        help="Image build source: 'k8s-dockerfile' (default, deploy/k8s/Dockerfile) or 'bench' (Distroless Debian 13 cc-debian13:nonroot + binaries from shared Docker bench).",
     )
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     parser.add_argument("--export-proxy-cert", type=Path, default=None)

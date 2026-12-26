@@ -39,6 +39,7 @@ pub mod configuration;
 pub mod conversation;
 pub mod dam;
 pub mod dev_seed;
+pub mod k8s_init;
 pub mod persistent_ui;
 pub mod provider;
 pub mod terminal;
@@ -291,6 +292,13 @@ pub enum Commands {
     /// Point d'entrée OCI interne : bascule vers `worker persistent-ui` si `UNLEASH_MODE=persistent_confined_ui`.
     #[command(hide = true)]
     AutoEntrypoint,
+    /// Utilitaires d'initialisation et sondes natives pour conteneurs distroless (`M299` Lot B2).
+    #[command(hide = true)]
+    Runtime {
+        /// Action d'exécution distroless (`init-dirs`, `stage-secrets`, `bootstrap-airgap-provider`, `probe-http`, `init-compose-local`).
+        #[command(subcommand)]
+        action: k8s_init::RuntimeCommand,
+    },
 }
 
 /// Sous-commandes `unleash worker`.
@@ -504,6 +512,14 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
             }
             return Ok(json!({ "status": "help_requested" }));
         }
+        Commands::Runtime { action } => {
+            return Box::pin(k8s_init::run_runtime_command(
+                action,
+                cli.socket.as_deref(),
+                timeout,
+            ))
+            .await;
+        }
         Commands::Provider {
             action: ProviderCommand::Presets,
         } => {
@@ -661,7 +677,8 @@ async fn dispatch_connected_command(
         | Commands::Worker { .. }
         | Commands::Web { .. }
         | Commands::Dam { .. }
-        | Commands::AutoEntrypoint => Err(CliError::InvalidArgument(String::from(
+        | Commands::AutoEntrypoint
+        | Commands::Runtime { .. } => Err(CliError::InvalidArgument(String::from(
             "sous-commande hors ligne inattendue",
         ))),
     }

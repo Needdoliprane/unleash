@@ -34,8 +34,10 @@ spec:
       annotations:
         ovpt.io/ha-tier: "HA-Stateless"
     spec:
+      runtimeClassName: gvisor
       serviceAccountName: unleash-web
       automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 60
       topologySpreadConstraints:
         - maxSkew: 1
@@ -56,14 +58,15 @@ spec:
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              cp /var/run/oidc-secret-src/OIDC_CLIENT_SECRET /run/unleash/secrets/unleash_oidc_client_secret
-              cp /var/run/session-key-src/SESSION_SIGNING_KEY_HEX /run/unleash/secrets/session_signing_key.hex
-              chmod 0400 /run/unleash/secrets/unleash_oidc_client_secret /run/unleash/secrets/session_signing_key.hex
+            - /usr/local/bin/unleash
+            - runtime
+            - stage-secrets
+            - --copy
+            - /var/run/oidc-secret-src/OIDC_CLIENT_SECRET:/run/unleash/secrets/unleash_oidc_client_secret # gitleaks:allow
+            - --copy
+            - /var/run/session-key-src/SESSION_SIGNING_KEY_HEX:/run/unleash/secrets/session_signing_key.hex
+            - --mode
+            - "0400"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -77,6 +80,7 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           volumeMounts:
             - name: oidc-secret-src
               mountPath: /var/run/oidc-secret-src
@@ -130,11 +134,8 @@ spec:
                 - ALL
           lifecycle:
             preStop:
-              exec:
-                command:
-                  - /bin/sh
-                  - -c
-                  - sleep 5
+              sleep:
+                seconds: 5
           startupProbe:
             exec:
               command:
@@ -179,6 +180,7 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+              ephemeral-storage: 512Mi
           volumeMounts:
             - name: unleash-local
               mountPath: /var/lib/unleash
@@ -190,17 +192,15 @@ spec:
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              i=0
-              while [ ! -S /run/unleash-rdv/rdv/daemon.sock ] && [ "$i" -lt 250 ]; do
-                sleep 0.2
-                i=$((i + 1))
-              done
-              test -S /run/unleash-rdv/rdv/daemon.sock
-              exec /usr/local/bin/unleash --socket /run/unleash-rdv/rdv/daemon.sock web serve --config /etc/unleash-web/unleash-web.toml
+            - /usr/local/bin/unleash
+            - --socket
+            - /run/unleash-rdv/rdv/daemon.sock
+            - web
+            - serve
+            - --config
+            - /etc/unleash-web/unleash-web.toml
+            - --wait-for-socket-ms
+            - "50000"
           ports:
             - name: http
               containerPort: 7432
@@ -224,11 +224,8 @@ spec:
                 - ALL
           lifecycle:
             preStop:
-              exec:
-                command:
-                  - /bin/sh
-                  - -c
-                  - sleep 5
+              sleep:
+                seconds: 5
           startupProbe:
             httpGet:
               path: /api/v1/healthz
@@ -267,6 +264,7 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+              ephemeral-storage: 256Mi
           volumeMounts:
             # unleash-web ne monte jamais unleash-local (SQLite) ; seulement le répertoire UDS privé.
             - name: unleash-rdv

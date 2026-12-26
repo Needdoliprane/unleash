@@ -557,6 +557,75 @@ class OciPromoteAstra120Tests(unittest.TestCase):
             with self.assertRaises(mod.StagingVerificationError):
                 mod.resolve_oci_layout_index_digest(oci_dir)
 
+    def test_distroless_zero_shell_gate_passes_clean_layers_and_rejects_shells_or_tools(self) -> None:
+        import gzip
+        import hashlib
+        import io
+        import json
+        import tarfile
+
+        def make_layer(entries: list[tuple[str, bytes]]) -> tuple[bytes, str]:
+            buf = io.BytesIO()
+            with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w") as tf:
+                    for name, data in entries:
+                        ti = tarfile.TarInfo(name=name)
+                        ti.size = len(data)
+                        ti.mode = 0o755
+                        tf.addfile(ti, io.BytesIO(data))
+            raw = buf.getvalue()
+            return raw, "sha256:" + hashlib.sha256(raw).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            oci_dir = Path(tmp) / "oci"
+            blobs = oci_dir / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+
+            def write_manifest(layer_specs: list[tuple[bytes, str]]) -> str:
+                layers = []
+                for raw, dig in layer_specs:
+                    (blobs / dig.split(":", 1)[1]).write_bytes(raw)
+                    layers.append(
+                        {
+                            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                            "digest": dig,
+                            "size": len(raw),
+                        }
+                    )
+                m_raw = json.dumps({"schemaVersion": 2, "layers": layers}).encode("utf-8")
+                m_dig = "sha256:" + hashlib.sha256(m_raw).hexdigest()
+                (blobs / m_dig.split(":", 1)[1]).write_bytes(m_raw)
+                return m_dig
+
+            clean_layer = make_layer(
+                [
+                    ("usr/local/bin/unleash", b"\x7fELF"),
+                    ("usr/local/bin/unleashd", b"\x7fELF"),
+                    ("etc/ssl/certs/ca-certificates.crt", b"-----BEGIN CERTIFICATE-----\n"),
+                    ("etc/passwd", b"unleash:x:1000:1000::/var/lib/unleash/home:/sbin/nologin\n"),
+                ]
+            )
+            clean_m = write_manifest([clean_layer])
+            report = mod.assert_distroless_zero_shell(oci_dir, clean_m)
+            self.assertEqual(report["inspected_layers"], 1)
+            self.assertEqual(report["forbidden_binaries_found"], 0)
+
+            for bad_path in ("bin/sh", "usr/bin/bash", "usr/bin/curl", "usr/bin/python3", "usr/bin/psql", "usr/bin/apt-get"):
+                with self.subTest(bad_path=bad_path):
+                    bad_layer = make_layer([(bad_path, b"\x7fELF")])
+                    bad_m = write_manifest([clean_layer, bad_layer])
+                    with self.assertRaisesRegex(mod.StagingVerificationError, "zero-shell violation"):
+                        mod.assert_distroless_zero_shell(oci_dir, bad_m)
+
+            # Whiteout layer removing a forbidden binary in a later layer is honored accurately.
+            sh_layer = make_layer([("bin/sh", b"\x7fELF")])
+            wh_layer = make_layer([("bin/.wh.sh", b"")])
+            cleaned_m = write_manifest([clean_layer, sh_layer, wh_layer])
+            self.assertEqual(
+                mod.assert_distroless_zero_shell(oci_dir, cleaned_m)["forbidden_binaries_found"],
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

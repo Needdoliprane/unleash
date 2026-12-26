@@ -24,9 +24,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -35,6 +36,31 @@ SPDX_PREDICATE_TYPE = "https://spdx.dev/Document"
 SLSA_PREDICATE_PREFIX = "https://slsa.dev/provenance/"
 NOT_FOUND_RE = re.compile(r"not found|manifest unknown|NAME_UNKNOWN|404", re.IGNORECASE)
 ALLOWED_SCANNERS = frozenset({"docker-scout", "trivy"})
+FORBIDDEN_DISTROLESS_BINARIES = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "ksh",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "netcat",
+        "apt",
+        "apt-get",
+        "dpkg",
+        "apk",
+        "python",
+        "python3",
+        "psql",
+        "perl",
+        "busybox",
+    }
+)
+EXECUTABLE_DIR_SEGMENTS = frozenset({"bin", "sbin"})
 
 
 class OciPromotionError(RuntimeError):
@@ -776,6 +802,88 @@ class CliCveScanner:
         raise CveGateError(f"Unsupported scanner {scanner!r}")
 
 
+def _is_forbidden_distroless_entry(entry_name: str) -> str | None:
+    """Return the forbidden binary name if `entry_name` places a shell/tooling binary in the image."""
+    normalized = entry_name.lstrip("./")
+    if not normalized:
+        return None
+    path = PurePosixPath(normalized)
+    base = path.name
+    if base.startswith(".wh."):
+        return None
+    if base not in FORBIDDEN_DISTROLESS_BINARIES:
+        return None
+    parts = set(path.parts[:-1])
+    if parts & EXECUTABLE_DIR_SEGMENTS or len(path.parts) == 1:
+        return base
+    return None
+
+
+def assert_distroless_zero_shell(oci_dir: Path, manifest_digest: str) -> dict[str, Any]:
+    """M299 Lot B2 gate: inspect all OCI tar layers of manifest M and fail closed if any shell or
+    forbidden package/network/scripting binary is present in the final runtime filesystem.
+    """
+    _require_digest(manifest_digest, "linux/amd64 manifest")
+    blobs_dir = oci_dir.resolve() / "blobs" / "sha256"
+    manifest_blob = blobs_dir / manifest_digest.split(":", 1)[1]
+    if not manifest_blob.is_file():
+        raise StagingVerificationError(f"Missing manifest blob {manifest_digest} in {oci_dir}")
+    try:
+        manifest_doc = json.loads(manifest_blob.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise StagingVerificationError(f"Invalid manifest JSON {manifest_digest}") from exc
+
+    layers = manifest_doc.get("layers")
+    if not isinstance(layers, list):
+        raise StagingVerificationError(f"Manifest {manifest_digest} has no layers list")
+
+    active_entries: set[str] = set()
+    inspected_layers = 0
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        layer_digest = _require_digest(str(layer.get("digest", "")), "image layer")
+        layer_path = blobs_dir / layer_digest.split(":", 1)[1]
+        if not layer_path.is_file():
+            raise StagingVerificationError(f"Missing layer blob {layer_digest} in {oci_dir}")
+        inspected_layers += 1
+        try:
+            with tarfile.open(layer_path, mode="r:*") as tf:
+                for member in tf.getmembers():
+                    norm = member.name.lstrip("./")
+                    if not norm:
+                        continue
+                    p = PurePosixPath(norm)
+                    if p.name == ".wh..wh..opq":
+                        prefix = str(p.parent) + "/" if str(p.parent) != "." else ""
+                        active_entries = {e for e in active_entries if not e.startswith(prefix)}
+                        continue
+                    if p.name.startswith(".wh."):
+                        target_name = p.name.removeprefix(".wh.")
+                        target = str(p.parent / target_name) if str(p.parent) != "." else target_name
+                        active_entries.discard(target)
+                        continue
+                    active_entries.add(norm)
+        except (tarfile.TarError, OSError) as exc:
+            raise StagingVerificationError(
+                f"Unable to inspect OCI layer {layer_digest} for distroless zero-shell check: {exc}"
+            ) from exc
+
+    violations = sorted(
+        entry for entry in active_entries if _is_forbidden_distroless_entry(entry) is not None
+    )
+    if violations:
+        raise StagingVerificationError(
+            "M299 B2 distroless zero-shell violation in manifest "
+            f"{manifest_digest}: forbidden binaries found: {violations}"
+        )
+    return {
+        "manifest_digest": manifest_digest,
+        "inspected_layers": inspected_layers,
+        "forbidden_binaries_found": 0,
+    }
+
+
 def resolve_oci_layout_index_digest(oci_dir: Path) -> str:
     """Resolve and SHA-256-verify the single OCI image index digest F in a local OCI layout."""
     index_path = oci_dir / "index.json"
@@ -1101,6 +1209,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.source_sha,
                 expected_repo=args.expected_repo,
             )
+            if oci_layout_path is not None:
+                assert_distroless_zero_shell(oci_layout_path, staged.manifest_digest)
             scanner: ScannerPort = (
                 OciLayoutCveScanner(oci_layout_path, trivy_bin=args.trivy_bin)
                 if oci_layout_path is not None

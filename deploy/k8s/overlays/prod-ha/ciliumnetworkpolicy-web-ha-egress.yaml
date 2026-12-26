@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+# M299 Lot B3: Role-scoped L3/L4/L7 CiliumNetworkPolicy for Unleash prod-ha (`unleash-web`).
+# - Replaces wildcard 0.0.0.0/0:443 egress with explicit L7 `toFQDNs` allowlist + Cilium DNS proxy.
+# - Role-to-role micro-segmentation only (zero empty `endpointSelector` / `podSelector: {}`).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: unleash-web-ha-egress-cnp
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+    ovtp.io/security-control: m299-b3
+spec:
+  description: "M299 B3: Role-scoped L7 FQDN egress + Traefik OIDC + NATS + K8s Lease API egress for prod-ha"
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-web
+      app.kubernetes.io/component: remote-web-ui
+  egress:
+    # 1. Cilium L7 DNS proxy (required for toFQDNs resolution and IP-cache binding).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    # 2. Explicit Cloud LLM provider FQDNs (TCP 443 only; zero 0.0.0.0/0 CIDR).
+    - toFQDNs:
+        - matchName: "openrouter.ai"
+        - matchName: "api.anthropic.com"
+        - matchName: "api.openai.com"
+        - matchName: "generativelanguage.googleapis.com"
+        - matchPattern: "*-aiplatform.googleapis.com"
+        - matchName: "api.mistral.ai"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    # 3. Internal Traefik ingress (OIDC issuer parity).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: traefik
+            k8s:app.kubernetes.io/name: traefik
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP
+    # 4. NATS JetStream (ADR-26 target).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ovpt-aifm
+            k8s:app.kubernetes.io/name: nats-jetstream
+      toPorts:
+        - ports:
+            - port: "4222"
+              protocol: TCP
+    # 5. Kubernetes API server (scoped coordination.k8s.io Lease target).
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP

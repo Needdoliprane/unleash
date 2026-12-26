@@ -159,7 +159,7 @@ class ContainerHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "init"):
                 verifier.main(after)
 
-    def test_k8s_dockerfile_pinned_debian_trixie_minimal_runtime(self) -> None:
+    def test_k8s_dockerfile_pinned_distroless_cc_debian13_zero_shell(self) -> None:
         text = DOCKERFILE_PATH.read_text(encoding="utf-8")
         from_lines = [
             line.strip()
@@ -169,25 +169,31 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertEqual(len(from_lines), 3, f"Expected 3 stages, got: {from_lines}")
         for line in from_lines:
             self.assertRegex(line, DIGEST_RE, f"FROM stage not pinned by @sha256: {line}")
-            self.assertNotIn("bookworm", line.lower())
             self.assertNotIn("nativegui", line.lower())
             self.assertNotIn("webkit2gtk", line.lower())
+            # Never regress to Debian 12 bookworm / cc-debian12 (fixable HIGH CVEs + glibc 2.36/2.41 mismatch).
+            self.assertNotIn("bookworm", line.lower())
+            self.assertNotIn("debian12", line.lower())
         self.assertIn("node:22-trixie-slim@sha256:", from_lines[0])
         self.assertIn("rust:1.94.1-trixie@sha256:", from_lines[1])
-        self.assertIn("debian:trixie-slim@sha256:", from_lines[2])
+        self.assertIn("gcr.io/distroless/cc-debian13:nonroot@sha256:", from_lines[2])
 
         runtime_stage = text.split("AS runtime", 1)[1]
-        self.assertIn("apt-get upgrade -y", runtime_stage)
-        self.assertIn("ca-certificates", runtime_stage)
-        self.assertIn("USER 1000:1000", runtime_stage)
-        self.assertNotIn(".claude", runtime_stage)
-        # Ensure git/python3/curl are not installed in the runtime apt-get install line.
-        install_match = re.search(
-            r"apt-get install -y --no-install-recommends ([^\n\\]+)", runtime_stage
+        runtime_code = [
+            line.strip()
+            for line in runtime_stage.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        # Distroless runtime has no shell: zero RUN instructions allowed in final stage.
+        self.assertFalse(
+            any(line.upper().startswith("RUN ") for line in runtime_code),
+            f"Distroless runtime stage must not contain RUN instructions: {runtime_code}",
         )
-        self.assertIsNotNone(install_match)
-        installed_pkgs = install_match.group(1).split()
-        self.assertEqual(installed_pkgs, ["ca-certificates"])
+        self.assertIn("USER 1000:1000", runtime_stage)
+        self.assertIn("/etc/passwd", runtime_stage)
+        self.assertIn("/etc/group", runtime_stage)
+        self.assertNotIn(".claude", runtime_stage)
+        self.assertNotIn("apt-get", runtime_stage)
 
     def test_container_workflow_supply_chain_and_cve_gate_before_push(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -251,9 +257,11 @@ class ContainerHardeningTests(unittest.TestCase):
         stage = _load_module("stage_ovtp_ops_stack", STAGE_SCRIPT_PATH)
         dockerfile_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
 
-        m_debian = re.search(r"(debian:trixie-slim@sha256:[0-9a-f]{64})", dockerfile_text)
-        self.assertIsNotNone(m_debian)
-        self.assertEqual(stage.RUNTIME_BASE_IMAGE, m_debian.group(1))
+        m_distroless = re.search(
+            r"(gcr\.io/distroless/cc-debian13:nonroot@sha256:[0-9a-f]{64})", dockerfile_text
+        )
+        self.assertIsNotNone(m_distroless)
+        self.assertEqual(stage.RUNTIME_BASE_IMAGE, m_distroless.group(1))
 
         # Allowed Dockerfile & comments mentioning nativegui must pass.
         stage._assert_allowed_dockerfile(dockerfile_text)
@@ -726,9 +734,12 @@ class ContainerHardeningTests(unittest.TestCase):
 
             patch_text = (odir / f"patches-{env_name}-airgap.yaml").read_text(encoding="utf-8")
             self.assertNotIn("ca-certificates.crt", patch_text)
+            self.assertNotIn("/bin/sh", patch_text)
             self.assertIn("ovtp-local-llm-client-tls", patch_text)
             self.assertIn("UNLEASH_C14_RELAY_URL", patch_text)
-            self.assertIn("chmod 0400 /run/unleashd/llm-tls/ca.crt", patch_text)
+            self.assertIn("stage-secrets", patch_text)
+            self.assertIn("bootstrap-airgap-provider", patch_text)
+            self.assertIn("--require-ovtp-ca", patch_text)
             self.assertIn("medium: Memory", patch_text)
             self.assertRegex(patch_text, r"name:\s*AIFM_ALLOW_EXTERNAL\s+value:\s*[\"']false[\"']")
             if yaml is not None:
@@ -769,12 +780,16 @@ class ContainerHardeningTests(unittest.TestCase):
                     "oidc-secret-src",
                 ):
                     self.assertNotIn(forbidden, web_block)
-            for fname in ("provider-nemotron.json", "settings-airgap.json", "bootstrap-airgap-provider.sh", "networkpolicy-airgap.yaml"):
+            for fname in ("provider-nemotron.json", "settings-airgap.json", "networkpolicy-airgap.yaml"):
                 self.assertEqual(
                     (dev_dir / fname).read_bytes(),
                     (qa_dir / fname).read_bytes(),
                     f"Airgap DEV/QA drift detected in {fname}",
                 )
+            self.assertFalse(
+                (odir / "bootstrap-airgap-provider.sh").exists(),
+                f"Obsolete shell script still present in {odir}",
+            )
 
     def test_dockerignore_hygiene(self) -> None:
         text = DOCKERIGNORE_PATH.read_text(encoding="utf-8")
@@ -832,7 +847,8 @@ class ContainerHardeningTests(unittest.TestCase):
             self.assertIn("init-unleashd-dam-bridge", patch_text)
             self.assertIn("unleash-dam-bridge-config", patch_text)
             self.assertIn("unleashd-dam-bridge-ram", patch_text)
-            self.assertIn("chmod 0400", patch_text)
+            self.assertIn("stage-secrets", patch_text)
+            self.assertNotIn("/bin/sh", patch_text)
             self.assertIn("OPENROUTER_FREE_ONLY", patch_text)
             if yaml is not None:
                 docs = [d for d in yaml.safe_load_all(patch_text) if isinstance(d, dict)]
@@ -1014,6 +1030,108 @@ class ContainerHardeningTests(unittest.TestCase):
                         vols["ovtp-ca"]["configMap"]["name"],
                         "ovtp-demo-identity-config",
                     )
+
+    def test_m299_lot_b_b1_to_b5_k8s_and_compose_hardening(self) -> None:
+        """M299 Lot B (B1..B5): TLS isolation, zero-shell distroless manifests, CiliumNetworkPolicy L7,
+        gVisor/runc annotations, and VAP ovpt-pod-runtime-hardening across all K8s overlays.
+        """
+        # B2: ZERO /bin/sh or /bin/bash in any deploy/k8s YAML manifest or deploy/web compose unleash services.
+        for yaml_path in sorted((REPO_ROOT / "deploy" / "k8s").rglob("*.yaml")):
+            code_lines = [
+                ln for ln in yaml_path.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")
+            ]
+            code = "\n".join(code_lines)
+            self.assertNotIn("/bin/sh", code, f"B2 violation: /bin/sh found in {yaml_path}")
+            self.assertNotIn("/bin/bash", code, f"B2 violation: /bin/bash found in {yaml_path}")
+
+        for compose_name in ("compose.local.yaml", "compose.ovtp-ops.yaml", "compose.ovtp-ops.tenants.yaml"):
+            compose_text = (REPO_ROOT / "deploy" / "web" / compose_name).read_text(encoding="utf-8")
+            self.assertNotIn("/bin/bash", compose_text, f"B2 violation: /bin/bash in {compose_name}")
+            self.assertNotIn('["CMD", "test", "-S"', compose_text, f"B2 violation: shell test -S in {compose_name}")
+
+        # B3: Cloud & prod-ha overlays define role-scoped CiliumNetworkPolicy with DNS proxy + L7 toFQDNs,
+        # zero 0.0.0.0/0 CIDR and zero empty podSelector/endpointSelector.
+        for rel_cnp, expected_name in (
+            ("deploy/k8s/overlays/dev/ciliumnetworkpolicy-cloud-egress.yaml", "unleash-cloud-egress-cnp"),
+            ("deploy/k8s/overlays/qa/ciliumnetworkpolicy-cloud-egress.yaml", "unleash-cloud-egress-cnp"),
+            ("deploy/k8s/overlays/prod-ha/ciliumnetworkpolicy-web-ha-egress.yaml", "unleash-web-ha-egress-cnp"),
+        ):
+            cnp_path = REPO_ROOT / rel_cnp
+            self.assertTrue(cnp_path.is_file(), f"Missing B3 CNP: {rel_cnp}")
+            cnp_raw = cnp_path.read_text(encoding="utf-8")
+            cnp_code = "\n".join(ln for ln in cnp_raw.splitlines() if not ln.lstrip().startswith("#"))
+            self.assertNotIn("0.0.0.0/0", cnp_code)
+            self.assertNotIn("ipBlock", cnp_code)
+            self.assertIn("apiVersion: cilium.io/v2", cnp_code)
+            self.assertIn("kind: CiliumNetworkPolicy", cnp_code)
+            self.assertIn(f"name: {expected_name}", cnp_code)
+            self.assertIn("toFQDNs:", cnp_code)
+            self.assertIn('matchPattern: "*"', cnp_code)
+            self.assertIn("kube-dns", cnp_code)
+            if yaml is not None:
+                doc = yaml.safe_load(cnp_raw)
+                sel = doc["spec"]["endpointSelector"].get("matchLabels", {})
+                self.assertTrue(sel, f"B3 forbids empty endpointSelector in {rel_cnp}")
+                self.assertEqual(sel.get("app.kubernetes.io/component"), "remote-web-ui")
+
+        # B1 + B4 + B5 across all Deployment manifests (base, prod-ha, dev-gvisor).
+        if yaml is not None:
+            for rel_dep, expect_gvisor in (
+                ("deploy/k8s/base/deployment.yaml", False),
+                ("deploy/k8s/overlays/prod-ha/deployment-web-ha.yaml", True),
+            ):
+                docs = [
+                    d
+                    for d in yaml.safe_load_all((REPO_ROOT / rel_dep).read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                dep = next(d for d in docs if d.get("kind") == "Deployment")
+                pod_meta = dep["spec"]["template"]["metadata"]
+                ps = dep["spec"]["template"]["spec"]
+
+                # B5: VAP ovpt-pod-runtime-hardening (incl. initContainers)
+                self.assertIs(ps.get("enableServiceLinks"), False, f"{rel_dep}: enableServiceLinks must be false")
+                self.assertIs(ps.get("automountServiceAccountToken"), False, f"{rel_dep}: automountServiceAccountToken")
+                self.assertIs(ps["securityContext"].get("runAsNonRoot"), True)
+                self.assertEqual(ps["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
+                for v in ps.get("volumes", []):
+                    if "emptyDir" in v:
+                        self.assertIn("sizeLimit", v["emptyDir"], f"{rel_dep}: emptyDir {v['name']} missing sizeLimit")
+                    # B1: NO server TLS secret ever referenced as pod volume; ovtp-ca must be ConfigMap ca.crt only.
+                    if "secret" in v:
+                        sname = v["secret"].get("secretName", "")
+                        self.assertNotIn("unleash-web-tls", sname, f"B1 violation in {rel_dep}: {sname}")
+                        self.assertNotIn("unleash-web-demo-tls", sname, f"B1 violation in {rel_dep}: {sname}")
+                    if v.get("name") == "ovtp-ca":
+                        self.assertIn("configMap", v)
+                        self.assertEqual(v["configMap"]["items"], [{"key": "ca.crt", "path": "ca.crt"}])
+                for c in [*ps.get("initContainers", []), *ps.get("containers", [])]:
+                    sc = c["securityContext"]
+                    self.assertIs(sc.get("readOnlyRootFilesystem"), True, f"{rel_dep}/{c['name']}")
+                    self.assertIs(sc.get("allowPrivilegeEscalation"), False, f"{rel_dep}/{c['name']}")
+                    self.assertEqual(sc["capabilities"]["drop"], ["ALL"], f"{rel_dep}/{c['name']}")
+                    self.assertIn(
+                        "ephemeral-storage",
+                        c["resources"]["limits"],
+                        f"{rel_dep}/{c['name']} missing resources.limits.ephemeral-storage",
+                    )
+
+                # B4: gVisor on prod-ha, documented runc-exception annotation on base
+                if expect_gvisor:
+                    self.assertEqual(ps.get("runtimeClassName"), "gvisor", f"{rel_dep} must set runtimeClassName: gvisor")
+                else:
+                    self.assertEqual(
+                        pod_meta.get("annotations", {}).get("ovpt.io/runtime-class-policy"),
+                        "runc-exception",
+                    )
+
+            # B4: opt-in dev-gvisor overlay sets runtimeClassName: gvisor
+            gvisor_patch = yaml.safe_load(
+                (REPO_ROOT / "deploy" / "k8s" / "overlays" / "dev-gvisor" / "patch-gvisor.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(gvisor_patch["spec"]["template"]["spec"]["runtimeClassName"], "gvisor")
 
 
 if __name__ == "__main__":

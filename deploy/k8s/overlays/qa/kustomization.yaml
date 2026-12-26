@@ -6,6 +6,7 @@ namespace: unleash
 
 resources:
   - ../../base
+  - ciliumnetworkpolicy-cloud-egress.yaml
 
 labels:
   - pairs:

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# M299 Lot B3: Role-scoped L3/L4/L7 CiliumNetworkPolicy for Unleash Cloud (`namespace: unleash`).
+# - Replaces wildcard 0.0.0.0/0:443 egress with explicit L7 `toFQDNs` allowlist for Cloud LLM providers.
+# - Enables Cilium DNS L7 proxy (`rules.dns: [{matchPattern: "*"}]` to `kube-system/kube-dns:53`) so
+#   Cilium populates its FQDN-to-IP cache for `toFQDNs`.
+# - Role-to-role micro-segmentation only (zero empty `endpointSelector` / `podSelector: {}`).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: unleash-cloud-egress-cnp
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash
+    app.kubernetes.io/component: remote-web-ui
+    ovtp.io/security-control: m299-b3
+spec:
+  description: "M299 B3: Role-scoped L7 FQDN egress + internal OIDC/DAM/OpenBao egress for Unleash Cloud"
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: unleash
+      app.kubernetes.io/component: remote-web-ui
+  egress:
+    # 1. Cilium L7 DNS proxy (required for toFQDNs resolution and IP-cache binding).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    # 2. Explicit Cloud LLM provider FQDNs (TCP 443 only; zero 0.0.0.0/0 CIDR).
+    - toFQDNs:
+        - matchName: "openrouter.ai"
+        - matchName: "api.anthropic.com"
+        - matchName: "api.openai.com"
+        - matchName: "generativelanguage.googleapis.com"
+        - matchPattern: "*-aiplatform.googleapis.com"
+        - matchName: "api.mistral.ai"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    # 3. Internal Traefik ingress (OIDC issuer parity sso.<env>.k8s.home.arpa & sso.demo.ovpt.ai).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: traefik
+            k8s:app.kubernetes.io/name: traefik
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP
+    # 4. OVPT DAM bridge API (mTLS + Ed25519).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ovpt-dam
+            k8s:app.kubernetes.io/component: api
+      toPorts:
+        - ports:
+            - port: "3443"
+              protocol: TCP
+    # 5. OpenBao Transit KMS (strictly opt-in, TLS 8200).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ovtp-secrets
+            k8s:app.kubernetes.io/name: openbao
+      toPorts:
+        - ports:
+            - port: "8200"
+              protocol: TCP
