@@ -2,6 +2,7 @@
 
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import {
@@ -109,6 +110,8 @@ function WorkflowExportGraph({
   title: string;
   visibility: string;
 }) {
+  const { remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const command = useSpaceCommand(transport);
   const reference = readWorkflowExportRef(command.state);
   const [read, setRead] = useState<ExportRead | null>(null);
@@ -173,12 +176,14 @@ function WorkflowExportGraph({
       {canCreate ? (
         <>
           <p>
-            La source de la révision validée est indisponible. Le daemon peut enregistrer un export
-            local expurgé de cette version pour en afficher les étapes.
+            {readOnlySession
+              ? "La source de la révision validée est indisponible. L’export local est désactivé en session lecture seule."
+              : "La source de la révision validée est indisponible. Le daemon peut enregistrer un export local expurgé de cette version pour en afficher les étapes."}
           </p>
           <div className="space-actions">
             <Button
               className="control-button"
+              isDisabled={readOnlySession}
               isPending={command.state.kind === "submitting"}
               onPress={() => {
                 void command.submit("ExportBundle", {

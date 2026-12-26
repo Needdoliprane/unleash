@@ -39,6 +39,7 @@ import {
   type GuidedDraftFormSnapshot,
   type GuidedPolicyModeChoice,
 } from "../ipc/guidedSetupSession";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { CommandReceipt, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -140,6 +141,8 @@ export function AutomationsSpace({
   onNavigateWorkflows?: () => void;
   onDescribeWorkflow?: () => void;
 }) {
+  const { remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const headingId = useId();
   const internalHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const headingElRef = externalHeadingRef ?? internalHeadingRef;
@@ -1215,14 +1218,20 @@ export function AutomationsSpace({
     cmd.state.kind === "stale_lineage" ||
     cmd.state.kind === "retryable";
   const canSaveDraft =
-    draftState === "draft" && setupDraftRevision > 0 && !formValidationError && !commandBusy;
+    !readOnlySession &&
+    draftState === "draft" &&
+    setupDraftRevision > 0 &&
+    !formValidationError &&
+    !commandBusy;
   const canValidate =
+    !readOnlySession &&
     draftState === "draft" &&
     setupDraftRevision > 0 &&
     !hasUnsavedEdits &&
     !formValidationError &&
     !commandBusy;
   const canApply =
+    !readOnlySession &&
     draftState === "draft" &&
     setupDraftRevision > 0 &&
     !hasUnsavedEdits &&
@@ -1416,7 +1425,7 @@ export function AutomationsSpace({
           {draftState !== "uncreated" ? (
             <Button
               className="control-button"
-              isDisabled={recovering || commandBusy}
+              isDisabled={readOnlySession || recovering || commandBusy}
               onPress={handleResetNewDraft}
             >
               Nouvelle préparation
@@ -1514,7 +1523,7 @@ export function AutomationsSpace({
             <div className="space-actions space-mt-3">
               <Button
                 className="control-button control-button-primary"
-                isDisabled={Boolean(formValidationError) || !selectedTemplateRow}
+                isDisabled={readOnlySession || Boolean(formValidationError) || !selectedTemplateRow}
                 onPress={() => {
                   void handleStepSaveAndContinue(2);
                 }}
@@ -1601,7 +1610,7 @@ export function AutomationsSpace({
               </Button>
               <Button
                 className="control-button control-button-primary"
-                isDisabled={Boolean(formValidationError)}
+                isDisabled={readOnlySession || Boolean(formValidationError)}
                 onPress={() => {
                   void handleStepSaveAndContinue(3);
                 }}
@@ -1884,7 +1893,7 @@ export function AutomationsSpace({
             </div>
             <Button
               className="control-button control-button-primary"
-              isDisabled={recovering || draftState === "uncreated"}
+              isDisabled={readOnlySession || recovering || draftState === "uncreated"}
               onPress={() => {
                 void handleRecoverStaleSetup();
               }}

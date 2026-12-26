@@ -289,8 +289,8 @@
   .connection-popover summary {
     display: grid;
     place-items: center;
-    min-width: 24px;
-    min-height: 38px;
+    min-width: 44px;
+    min-height: 44px;
   }
   .connection-popover summary .badge {
     border: 0;
@@ -355,8 +355,9 @@
 
 @media (max-width: 380px) {
   .shell-context .smart-field-button {
-    min-inline-size: 24px;
-    padding: 2px;
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    padding: 4px;
   }
   .shell-context .smart-field-input {
     padding-inline: 5px;
@@ -535,14 +536,15 @@
   overflow: visible;
   font-size: 1rem;
 }
-@media (max-width: 480px) {
+@media (max-width: 640px) {
   .app-shell[data-compact-nav="true"] .project-topbar {
-    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     row-gap: 6px;
   }
   .app-shell[data-compact-nav="true"] .project-topbar .shell-tools {
     grid-column: 1 / -1;
-    justify-content: flex-end;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     max-inline-size: 100%;
   }
   .app-shell[data-compact-nav="true"]

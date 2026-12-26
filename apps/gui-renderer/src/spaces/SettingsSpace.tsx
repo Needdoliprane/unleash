@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Suspense, useContext, useId, useState } from "react";
+import { Suspense, useContext, useEffect, useId, useRef, useState } from "react";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
@@ -43,36 +43,68 @@ type SettingsView =
   | (typeof securitySections)[number]["id"]
   | (typeof systemSections)[number]["id"];
 
+function resolveSettingsView(view: SettingsView): {
+  category: "models" | "security" | "capacity" | "system";
+  security?: (typeof securitySections)[number]["id"];
+  system?: (typeof systemSections)[number]["id"];
+} {
+  const securityMatch = securitySections.find(({ id }) => id === view);
+  if (securityMatch) return { category: "security", security: securityMatch.id };
+  const systemMatch = systemSections.find(({ id }) => id === view);
+  if (systemMatch) return { category: "system", system: systemMatch.id };
+  if (view === "budgets") return { category: "capacity" };
+  return { category: "models" };
+}
+
 export function SettingsSpace({
   transport,
   activeProject = null,
   initialSubView = "profiles",
+  subViewRequest,
   providerWizardRequest,
   onMutation,
 }: {
   transport: TransportAdapter;
   activeProject?: string | null;
   initialSubView?: SettingsView;
+  subViewRequest?: number;
   providerWizardRequest?: number;
   onMutation?: () => void;
 }) {
   const titleId = useId();
   const target = useContext(NavigationTargetContext);
-  const securityStart = securitySections.find(({ id }) => id === initialSubView);
-  const systemStart = systemSections.find(({ id }) => id === initialSubView);
-  const [security, setSecurity] = useState(securityStart?.id ?? "guard_isolation");
-  const [system, setSystem] = useState(systemStart?.id ?? "backups");
-  const startCategory = securityStart
-    ? "security"
-    : systemStart
-      ? "system"
-      : initialSubView === "budgets"
-        ? "capacity"
-        : "models";
+  const initialResolved = resolveSettingsView(initialSubView);
+  const [security, setSecurity] = useState<(typeof securitySections)[number]["id"]>(
+    initialResolved.security ?? "guard_isolation",
+  );
+  const [system, setSystem] = useState<(typeof systemSections)[number]["id"]>(
+    initialResolved.system ?? "backups",
+  );
   const [category, setCategory] = useState<{ id: string; nonce: number | null }>({
-    id: startCategory,
+    id: initialResolved.category,
     nonce: null,
   });
+  const targetNonceRef = useRef(target?.nonce ?? null);
+  targetNonceRef.current = target?.nonce ?? null;
+  const lastSyncedRef = useRef<{
+    initialSubView: SettingsView;
+    subViewRequest: number | undefined;
+  }>({ initialSubView, subViewRequest });
+
+  useEffect(() => {
+    if (
+      lastSyncedRef.current.initialSubView === initialSubView &&
+      lastSyncedRef.current.subViewRequest === subViewRequest
+    ) {
+      return;
+    }
+    lastSyncedRef.current = { initialSubView, subViewRequest };
+    const resolved = resolveSettingsView(initialSubView);
+    if (resolved.security) setSecurity(resolved.security);
+    if (resolved.system) setSystem(resolved.system);
+    setCategory({ id: resolved.category, nonce: targetNonceRef.current });
+  }, [initialSubView, subViewRequest]);
+
   const selectedCategory =
     target?.kind === "model" && target.nonce !== category.nonce ? "models" : category.id;
 

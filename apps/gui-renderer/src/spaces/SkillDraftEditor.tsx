@@ -3,6 +3,7 @@
 import { useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { CatalogDetails, CatalogSteps, dateLabel } from "./catalogPresentation";
@@ -54,13 +55,17 @@ export function SkillDraftEditor({
   draftId,
   transport,
   projectId,
+  readOnlySession,
   onChange,
 }: {
   draftId: string;
   transport: TransportAdapter;
   projectId: string | null;
+  readOnlySession?: boolean;
   onChange: () => void;
 }) {
+  const { remoteSession } = useRuntimeContext();
+  const isReadOnly = readOnlySession ?? remoteSession?.read_only === true;
   const [name, setName] = useState("skill.relecture");
   const [content, setContent] = useState(initialContent);
   const [revision, setRevision] = useState(0);
@@ -106,7 +111,7 @@ export function SkillDraftEditor({
         allowCustomValue
         value={name}
         onValueChange={setName}
-        disabled={busy}
+        disabled={isReadOnly || busy}
       />
       <label className="space-field">
         <span>Consignes</span>
@@ -114,7 +119,7 @@ export function SkillDraftEditor({
           className="control-input"
           rows={6}
           value={content}
-          disabled={busy}
+          disabled={isReadOnly || busy}
           onChange={(event) => {
             setContent(event.currentTarget.value);
           }}
@@ -123,7 +128,7 @@ export function SkillDraftEditor({
       <div className="space-actions">
         <Button
           className="control-button control-button-primary"
-          isDisabled={busy || !name.trim() || !content.trim()}
+          isDisabled={isReadOnly || busy || !name.trim() || !content.trim()}
           onPress={() => {
             saving.current = { name, content };
             void command.submit(revision > 0 ? "SaveSkillDraft" : "CreateSkillDraft", {
@@ -139,7 +144,7 @@ export function SkillDraftEditor({
         {revision > 0 ? (
           <Button
             className="control-button"
-            isDisabled={busy || dirty}
+            isDisabled={isReadOnly || busy || dirty}
             onPress={() => {
               void command.submit("ValidateSkill", {
                 projectId,
@@ -182,7 +187,7 @@ export function SkillDraftEditor({
           <div className="space-actions">
             <Button
               className="control-button"
-              isDisabled={busy || dirty || !selectedDiscovery}
+              isDisabled={isReadOnly || busy || dirty || !selectedDiscovery}
               onPress={() => {
                 if (!selectedDiscovery) return;
                 void command.submit("PublishSkillVersion", {

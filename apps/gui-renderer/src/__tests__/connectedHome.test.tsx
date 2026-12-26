@@ -390,7 +390,8 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(entry).not.toHaveTextContent("RunCreated");
     await user.click(entry);
     await user.click(screen.getByText("Inspecter la sélection", { selector: "summary" }));
-    expect(await screen.findByText("Type : RunCreated")).toBeVisible();
+    expect(await screen.findByText("Type : Exécution préparée")).toBeVisible();
+    expect(screen.getByText("Sensibilité : Projet")).toBeVisible();
     expect(screen.getByText("Séquence : 11")).toBeVisible();
   });
 

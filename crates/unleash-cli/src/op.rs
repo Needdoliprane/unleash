@@ -727,26 +727,38 @@ async fn run(
     }
 }
 
-/// Lit `@fichier` : objet JSON strict. Aucune valeur littérale n'est acceptée sur la ligne de
-/// commande, où un secret serait visible.
+/// Lit `@fichier` (ou `@-` depuis `stdin`) : objet JSON strict. Aucune valeur littérale n'est
+/// acceptée sur la ligne de commande, où un secret serait visible.
 async fn read_payload(argument: Option<&str>) -> Result<Map<String, Value>, OpError> {
     let Some(argument) = argument else {
         return Ok(Map::new());
     };
     let path = argument.strip_prefix('@').ok_or_else(|| {
         OpError::Argument(String::from(
-            "--payload exige @<fichier> ; aucune valeur littérale n'est acceptée",
+            "--payload exige @<fichier> ou @- ; aucune valeur littérale n'est acceptée",
         ))
     })?;
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| OpError::Argument(format!("charge utile {path:?} illisible : {error}")))?;
     let limit = u64::try_from(MAX_FRAME_BYTES + 1).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|error| OpError::Argument(format!("charge utile {path:?} illisible : {error}")))?;
+    if path == "-" {
+        tokio::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| {
+                OpError::Argument(format!("charge utile stdin illisible : {error}"))
+            })?;
+    } else {
+        let file = tokio::fs::File::open(path).await.map_err(|error| {
+            OpError::Argument(format!("charge utile {path:?} illisible : {error}"))
+        })?;
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| {
+                OpError::Argument(format!("charge utile {path:?} illisible : {error}"))
+            })?;
+    }
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(OpError::Argument(format!(
             "charge utile {path:?} au-delà du plafond de {MAX_FRAME_BYTES} octets"

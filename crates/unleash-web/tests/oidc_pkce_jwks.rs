@@ -2650,7 +2650,7 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
             oidc: Some(OidcAuthConfig {
                 issuer_url: idp.issuer.clone(),
                 client_id: client_id.to_owned(),
-                client_secret_file: Some(secret_path),
+                client_secret_file: Some(secret_path.clone()),
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![
                     String::from("openid"),
@@ -2680,7 +2680,7 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         sub: String::from("user-w-oidc"),
         name: Some(String::from("Utilisateur W")),
         access_realm_roles: vec![String::from("unleash-operator")],
-        extra_id_claims: extra,
+        extra_id_claims: extra.clone(),
         ..TokenBehavior::default()
     });
 
@@ -3102,7 +3102,551 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         "ws-alpha session MUST see 0 projects from ws-rh or ws-finance"
     );
 
+    // 8. RBH-002: Global ListMissions & GetRun without project_id MUST isolate cross-workspace!
+    let missions_fin = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListMissions"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("list missions finance");
+    assert_eq!(missions_fin.status(), 200);
+    let missions_fin_json: Value =
+        serde_json::from_str(&missions_fin.text().await.expect("text")).expect("json");
+    let fin_missions = missions_fin_json["result"]["missions"]
+        .as_array()
+        .expect("missions array");
+    assert_eq!(
+        fin_missions.len(),
+        1,
+        "RBH-002: ListMissions under ws-finance MUST strip ws-rh missions"
+    );
+    assert_eq!(fin_missions[0]["project_id"], p_fin.to_string());
+
+    // GetRun without project_id returning a run owned by p_rh MUST return 403!
+    let cross_get_run = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetRun"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "target_project_id": p_rh } }),
+    )
+    .send()
+    .await
+    .expect("cross get run");
+    assert_eq!(
+        cross_get_run.status(),
+        403,
+        "RBH-002: GetRun without project_id resolving to foreign workspace MUST return 403"
+    );
+
+    // RBH-002 anti-regression: project-scoped ListWorkflows, ListReports & GetOverview for owned `p_fin`
+    // MUST preserve items that do not repeat `project_id` per row (NOT wiped to `[]`!).
+    for (op_name, array_key) in [
+        ("ListWorkflows", "items"),
+        ("ListReports", "items"),
+        ("GetOverview", "tasks"),
+    ] {
+        let scoped_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/{op_name}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({ "project_id": p_fin, "payload": {} }),
+        )
+        .send()
+        .await
+        .expect("scoped query");
+        assert_eq!(
+            scoped_resp.status(),
+            200,
+            "RBH-002: {op_name} scoped to owned p_fin MUST return 200"
+        );
+        let body: Value =
+            serde_json::from_str(&scoped_resp.text().await.expect("text")).expect("json");
+        let arr = body["result"][array_key]
+            .as_array()
+            .expect("scoped result array");
+        assert!(
+            !arr.is_empty(),
+            "RBH-002: {op_name}(project_id=p_fin).{array_key} MUST NOT be wiped to [] for owned workspace project"
+        );
+    }
+
+    // RBH-002 residual leak closures: unscoped detail/evidence/receipt/diff/snapshot queries MUST return 403!
+    for op_name in [
+        "GetConversation",
+        "GetWorkflowVersion",
+        "ReadEvidence",
+        "CompareReports",
+        "GetCommandReceipt",
+        "GetVersionDiff",
+        "GetSnapshot",
+    ] {
+        let unscoped_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/{op_name}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({ "project_id": null, "payload": { "target_project_id": p_rh } }),
+        )
+        .send()
+        .await
+        .expect("unscoped detail query");
+        assert_eq!(
+            unscoped_resp.status(),
+            403,
+            "RBH-002: {op_name} with project_id=null MUST fail-closed with 403 under workspace scope"
+        );
+    }
+
+    // RBH-002 BLOCKER-1: ListVersionUsages MUST filter foreign ws-rh usages!
+    let usages_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListVersionUsages"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("list usages");
+    assert_eq!(usages_resp.status(), 200);
+    let usages_json: Value =
+        serde_json::from_str(&usages_resp.text().await.expect("text")).expect("json");
+    let usage_items = usages_json["result"]["items"]
+        .as_array()
+        .expect("usage items");
+    assert_eq!(usage_items.len(), 1);
+    assert_eq!(usage_items[0]["project_id"], json!(p_fin.to_string()));
+
+    // RBH-002 BLOCKER-1: Mixed-scope GetSecretReferenceStatus & SearchRoles preserve global/user + owned p_fin,
+    // strip foreign p_rh + non-global repository entries, and reject foreign scope_id / foreign GetRoleDraft with 403!
+    let sec_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetSecretReferenceStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("secret status");
+    assert_eq!(sec_resp.status(), 200);
+    let sec_json: Value =
+        serde_json::from_str(&sec_resp.text().await.expect("text")).expect("json");
+    let sec_ids: Vec<&str> = sec_json["result"]["items"]
+        .as_array()
+        .expect("sec items")
+        .iter()
+        .filter_map(|it| it["secret_ref_id"].as_str())
+        .collect();
+    assert!(sec_ids.contains(&"sec-user-global"));
+    assert!(sec_ids.contains(&format!("sec-{p_fin}").as_str()));
+    assert!(!sec_ids.contains(&format!("sec-{p_rh}").as_str()));
+
+    let roles_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/SearchRoles"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("search roles");
+    assert_eq!(roles_resp.status(), 200);
+    let roles_json: Value =
+        serde_json::from_str(&roles_resp.text().await.expect("text")).expect("json");
+    let role_ids: Vec<&str> = roles_json["result"]["items"]
+        .as_array()
+        .expect("role items")
+        .iter()
+        .filter_map(|it| it["id"].as_str())
+        .collect();
+    assert!(role_ids.contains(&"role.builtin.reader"));
+    assert!(role_ids.contains(&format!("role.proj.{p_fin}").as_str()));
+    assert!(!role_ids.contains(&format!("role.proj.{p_rh}").as_str()));
+    assert!(!role_ids.contains(&"role.repo.foreign"));
+
+    for (op_name, payload) in [
+        (
+            "GetSecretReferenceStatus",
+            json!({ "scope_kind": "project", "scope_id": p_rh }),
+        ),
+        (
+            "GetClientCapabilities",
+            json!({ "scope_kind": "project", "scope_id": p_rh }),
+        ),
+        ("GetRoleDraft", json!({ "target_project_id": p_rh })),
+    ] {
+        let denied = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/{op_name}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({ "project_id": null, "payload": payload }),
+        )
+        .send()
+        .await
+        .expect("mixed scope denied");
+        assert_eq!(
+            denied.status(),
+            403,
+            "RBH-002 BLOCKER-1: {op_name} targeting foreign project MUST return 403"
+        );
+    }
+
+    // RBH-002 BLOCKER-1: Studio & GuidedSetup mutations without owned project_id MUST return 403!
+    for cmd_op in [
+        "CreateRoleDraft",
+        "SaveRoleDraft",
+        "PublishRoleVersion",
+        "CreateSkillDraft",
+        "CreateGuidedSetupDraft",
+        "ApplyGuidedSetup",
+    ] {
+        let denied_cmd = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/{cmd_op}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({
+                "command_id": Uuid::new_v4(),
+                "aggregate_id": Uuid::new_v4(),
+                "project_id": null,
+                "expected_revision": 0,
+                "payload": { "scope_kind": "project", "scope_owner_key": p_rh }
+            }),
+        )
+        .send()
+        .await
+        .expect("studio/guided cmd");
+        assert_eq!(
+            denied_cmd.status(),
+            403,
+            "RBH-002 BLOCKER-1: {cmd_op} with project_id=null MUST return 403 under workspace scope"
+        );
+    }
+
+    // Active workspace strictness: even though session is authorized for BOTH ws-finance and ws-rh,
+    // sending workspace_slug="ws-rh" in payload while active header is ws-finance MUST return 403!
+    let cross_active_ws = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "workspace_slug": "ws-rh" } }),
+    )
+    .send()
+    .await
+    .expect("cross active ws");
+    assert_eq!(
+        cross_active_ws.status(),
+        403,
+        "RBH-002: payload workspace_slug differing from active X-Unleash-Workspace MUST return 403"
+    );
+
+    // Even if caller supplies owned `p_fin` in envelope, foreign `conversation.project_id` or
+    // `publication_project_id` in response MUST be rejected with 403!
+    for op_name in ["GetConversation", "GetWorkflowVersion"] {
+        let spoofed_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/{op_name}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({ "project_id": p_fin, "payload": { "target_project_id": p_rh } }),
+        )
+        .send()
+        .await
+        .expect("spoofed detail query");
+        assert_eq!(
+            spoofed_resp.status(),
+            403,
+            "RBH-002: {op_name} returning foreign project ownership MUST fail-closed with 403"
+        );
+    }
+
+    // Unscoped GetOverview & GetActivitySnapshot under ws-finance MUST strip foreign recent_events
+    // and sanitize cross-workspace counters (projects_count == 1, global active counters == 0).
+    let overview_unscoped = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetOverview"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("overview unscoped");
+    assert_eq!(overview_unscoped.status(), 200);
+    let ov_json: Value =
+        serde_json::from_str(&overview_unscoped.text().await.expect("text")).expect("json");
+    assert_eq!(ov_json["result"]["projects_count"], json!(1));
+    assert_eq!(ov_json["result"]["active_runs_count"], json!(0));
+    assert_eq!(
+        ov_json["result"]["tasks"].as_array().expect("tasks").len(),
+        0
+    );
+
+    let act_unscoped = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetActivitySnapshot"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("activity unscoped");
+    assert_eq!(act_unscoped.status(), 200);
+    let act_json: Value =
+        serde_json::from_str(&act_unscoped.text().await.expect("text")).expect("json");
+    let recent = act_json["result"]["recent_events"]
+        .as_array()
+        .expect("recent_events");
+    assert_eq!(
+        recent.len(),
+        1,
+        "RBH-002: GetActivitySnapshot recent_events MUST strip foreign ws-rh events"
+    );
+    assert_eq!(recent[0]["project_id"], json!(p_fin.to_string()));
+    assert_eq!(act_json["result"]["active_runs"], json!(0));
+
+    // Nested workspace_slug inside JSON payload MUST also be rejected with 403!
+    let nested_ws_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "filter": { "workspace_slug": "ws-rd" } } }),
+    )
+    .send()
+    .await
+    .expect("nested ws payload");
+    assert_eq!(nested_ws_resp.status(), 403);
+
+    // Command with project_id: null targeting p_rh via aggregate_id MUST return 403!
+    let cross_null_pid_cmd = with_json(
+        client
+            .post(format!("{web_base}/api/v1/command/ReviseProject"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({
+            "command_id": Uuid::new_v4(),
+            "aggregate_id": p_rh,
+            "project_id": null,
+            "expected_revision": 1,
+            "payload": { "name": "BypassNullProjectId" }
+        }),
+    )
+    .send()
+    .await
+    .expect("cross null pid cmd");
+    assert_eq!(
+        cross_null_pid_cmd.status(),
+        403,
+        "RBH-002: command with project_id: null targeting foreign aggregate_id MUST return 403"
+    );
+
+    // 9. RBH-001: Restart unleash-web against the SAME daemon (empty RAM workspace_projects):
+    //    workspace ownership MUST survive restart via unleashd hydration (0 false 403, 0 leak)!
     server.shutdown().await;
+
+    let cfg_after_restart = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+                workspace_claim_paths: vec![String::from("groups"), String::from("affectation")],
+                ..OidcAuthConfig::default()
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let server2 = RunningWebServer::start(
+        cfg_after_restart,
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let web_base2 = format!("https://{}", server2.addr);
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("user-w-oidc"),
+        name: Some(String::from("Utilisateur W")),
+        access_realm_roles: vec![String::from("unleash-operator")],
+        extra_id_claims: extra.clone(),
+        ..TokenBehavior::default()
+    });
+    let (cb2, _, _, _) = run_oidc_login_and_callback(&client, &web_base2, &idp).await;
+    assert_eq!(cb2.status(), 302);
+    let (tok2, _) =
+        extract_set_cookie_pair(&cb2, SECURE_SESSION_COOKIE_NAME).expect("session2 cookie");
+    let st2_json: Value = serde_json::from_str(
+        &client
+            .get(format!("{web_base2}/api/v1/auth/status"))
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .send()
+            .await
+            .expect("st2")
+            .text()
+            .await
+            .expect("text"),
+    )
+    .expect("json");
+    let csrf2 = st2_json["csrf_token"].as_str().expect("csrf2").to_owned();
+
+    // Direct GetProject(p_fin) immediately after restart (cold RAM!) -> MUST succeed 200!
+    let post_restart_get_fin = with_json(
+        client
+            .post(format!("{web_base2}/api/v1/query/GetProject"))
+            .header("origin", &web_base2)
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .header("x-unleash-csrf", &csrf2)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": p_fin, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("post restart get fin");
+    assert_eq!(
+        post_restart_get_fin.status(),
+        200,
+        "RBH-001: pre-existing ws-finance project MUST remain accessible after unleash-web restart"
+    );
+
+    // Direct GetProject(p_rh) under ws-finance after restart -> STILL 403!
+    let post_restart_get_rh = with_json(
+        client
+            .post(format!("{web_base2}/api/v1/query/GetProject"))
+            .header("origin", &web_base2)
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={tok2}"))
+            .header("x-unleash-csrf", &csrf2)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": p_rh, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("post restart get rh");
+    assert_eq!(
+        post_restart_get_rh.status(),
+        403,
+        "RBH-001: foreign ws-rh project MUST remain forbidden after unleash-web restart"
+    );
+
+    server2.shutdown().await;
 }
 
 // M189 Phase 1 — Hot-reload OIDC client_secret_file via atomic Kubernetes `..data` symlink swap,

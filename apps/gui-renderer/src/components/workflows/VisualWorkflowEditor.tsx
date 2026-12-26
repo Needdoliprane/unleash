@@ -317,6 +317,7 @@ export function VisualWorkflowEditor({
         <aside
           className="visual-workflow-inspector"
           role="dialog"
+          aria-modal="false"
           aria-label="Configurer l’étape"
           tabIndex={-1}
           ref={panel}

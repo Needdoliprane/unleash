@@ -6,6 +6,10 @@ import { SmartField, type SmartFieldOption } from "../SmartField";
 import { asOptionalRecord, readString } from "../../spaces/shared";
 import type { WorkflowDocument } from "./visualWorkflowEditorModel";
 
+const STEP_ID_PATTERN = "[a-z0-9]+([._\\-][a-z0-9]+)*";
+const STEP_ID_FORMAT_HINT =
+  "Lettres minuscules, chiffres et séparateurs . _ - uniquement (ex. : etape.1)";
+
 export function WorkflowTextField({
   label,
   value,
@@ -20,6 +24,12 @@ export function WorkflowTextField({
   commitOnBlur?: boolean;
 }) {
   const [draft, setDraft] = useState<{ source: string | number; value: string } | null>(null);
+  function commitDraft(input: HTMLInputElement) {
+    if (!commitOnBlur || !draft || draft.source !== value) return;
+    if (!input.reportValidity()) return;
+    onChange(draft.value);
+    setDraft(null);
+  }
   return (
     <label className="space-field">
       <span>{label}</span>
@@ -28,16 +38,19 @@ export function WorkflowTextField({
         type={type}
         value={draft?.source === value ? draft.value : value}
         required={commitOnBlur}
-        pattern={commitOnBlur ? "[a-z0-9]+([._\\-][a-z0-9]+)*" : undefined}
+        pattern={commitOnBlur ? STEP_ID_PATTERN : undefined}
+        title={commitOnBlur ? STEP_ID_FORMAT_HINT : undefined}
         onChange={(event) => {
           if (commitOnBlur) setDraft({ source: value, value: event.currentTarget.value });
           else onChange(event.currentTarget.value);
         }}
+        onKeyDown={(event) => {
+          if (!commitOnBlur || event.key !== "Enter" || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          commitDraft(event.currentTarget);
+        }}
         onBlur={(event) => {
-          if (!commitOnBlur || !draft || draft.source !== value) return;
-          if (!event.currentTarget.reportValidity()) return;
-          onChange(draft.value);
-          setDraft(null);
+          commitDraft(event.currentTarget);
         }}
       />
     </label>
@@ -246,6 +259,8 @@ export function WorkflowInputFields({
 }) {
   const inputs = asOptionalRecord(value) ?? {};
   const [newKey, setNewKey] = useState("");
+  const trimmedNewKey = newKey.trim();
+  const duplicateNewKey = trimmedNewKey.length > 0 && Object.hasOwn(inputs, trimmedNewKey);
   return (
     <fieldset className="visual-workflow-group">
       <legend>Entrées de l’étape</legend>
@@ -329,11 +344,11 @@ export function WorkflowInputFields({
         <WorkflowTextField label="Nom de la nouvelle entrée" value={newKey} onChange={setNewKey} />
         <Button
           className="control-button"
-          isDisabled={!newKey.trim() || Object.hasOwn(inputs, newKey.trim())}
+          isDisabled={!trimmedNewKey || duplicateNewKey}
           onPress={() => {
             onChange({
               ...inputs,
-              [newKey.trim()]: action ? { source: "literal", value: "" } : "",
+              [trimmedNewKey]: action ? { source: "literal", value: "" } : "",
             });
             setNewKey("");
           }}
@@ -341,6 +356,11 @@ export function WorkflowInputFields({
           Ajouter l’entrée
         </Button>
       </div>
+      {duplicateNewKey ? (
+        <p className="space-muted" role="status">
+          Une entrée nommée « {trimmedNewKey} » existe déjà.
+        </p>
+      ) : null}
     </fieldset>
   );
 }

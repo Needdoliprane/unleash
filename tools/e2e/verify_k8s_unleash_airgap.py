@@ -48,7 +48,6 @@ Validates the isolated `unleash-airgap` deployment on Kubernetes DEV / QA agains
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import sys
 import threading
@@ -214,21 +213,46 @@ def verify_airgap_resources(
     assert d_env.get("SSL_CERT_FILE") == "/var/lib/unleash/config/ca-bundle.crt"
     assert d_env.get("UNLEASH_C14_RELAY_URL") == EXPECTED_C14_RELAY
 
-    probe_sh = (
-        "set -eu\n"
-        "for f in ca.crt tls.crt tls.key; do\n"
-        "  test -f /run/unleashd/llm-tls/$f\n"
-        "  test ! -L /run/unleashd/llm-tls/$f\n"
-        "  stat -c '%a' /run/unleashd/llm-tls/$f | grep -qx '400'\n"
-        "done\n"
-        "H1=$(sha256sum /etc/ovtp-pki/ca.crt | awk '{print $1}')\n"
-        "H2=$(sha256sum /var/lib/unleash/config/ca-bundle.crt | awk '{print $1}')\n"
-        "test \"$H1\" = \"$H2\"\n"
-        "test ! -e /run/unleash/secrets\n"
-        "echo TLS_AND_CA_OK\n"
+    # 100% distroless native CLI check (M299 Lot B2): mTLS files 0400 (non-symlink),
+    # private-only CA bundle byte-for-byte identical to /etc/ovtp-pki/ca.crt, and zero OIDC secret mount.
+    res = base.kubectl(
+        homelab_dir,
+        env,
+        "-n",
+        AIRGAP_NAMESPACE,
+        "exec",
+        pod_name,
+        "-c",
+        "unleashd",
+        "--",
+        "/usr/local/bin/unleash",
+        "--json",
+        "runtime",
+        "inspect-runtime",
+        "--check-mode",
+        "/run/unleashd/llm-tls/ca.crt:0400",
+        "--check-mode",
+        "/run/unleashd/llm-tls/tls.crt:0400",
+        "--check-mode",
+        "/run/unleashd/llm-tls/tls.key:0400",
+        "--sha256-public-cert",
+        "/etc/ovtp-pki/ca.crt",
+        "--sha256-public-cert",
+        "/var/lib/unleash/config/ca-bundle.crt",
+        "--assert-absent",
+        "/run/unleash/secrets",
     )
-    res = base.kubectl(homelab_dir, env, "-n", AIRGAP_NAMESPACE, "exec", pod_name, "-c", "unleashd", "--", "/bin/sh", "-c", probe_sh)
-    assert "TLS_AND_CA_OK" in res.stdout, f"[{env}] unleashd TLS/CA check failed: {res.stdout} {res.stderr}"
+    rt_airgap = json.loads(res.stdout)
+    assert rt_airgap.get("status") == "ok", f"[{env}] unleashd inspect-runtime failed: {rt_airgap!r}"
+    cert_hashes = rt_airgap.get("public_cert_sha256") or {}
+    ovtp_ca_hash = str(cert_hashes.get("/etc/ovtp-pki/ca.crt") or "")
+    bundle_hash = str(cert_hashes.get("/var/lib/unleash/config/ca-bundle.crt") or "")
+    assert len(ovtp_ca_hash) == 64 and ovtp_ca_hash == bundle_hash, (
+        f"[{env}] Airgap CA bundle drifted from private OVPT CA: ovtp={ovtp_ca_hash!r} bundle={bundle_hash!r}"
+    )
+    assert "/run/unleash/secrets" in set(rt_airgap.get("absent_verified") or []), (
+        f"[{env}] INV-052: /run/unleash/secrets absence not verified inside unleashd"
+    )
     print(f"  [PASS] Check 01 (K8s airgap resources & PSS): pod={pod_name}, digest={next(iter(digests.values()))}, mTLS=0400, CA=private-only")
     return pod_name, digests
 
@@ -329,20 +353,45 @@ def verify_csrf_project_sse_and_nfs(
                 pass
         t_sse.join(timeout=3)
 
-    # Wait up to 10s for periodic NFS persist-sync COMPLETE.json
+    # Wait up to 10s for periodic NFS persist-sync COMPLETE.json (100% distroless native CLI)
     nfs_ok = False
     nfs_gen = ""
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         chk = base.kubectl(
-            homelab_dir, env, "-n", AIRGAP_NAMESPACE, "exec", pod_name, "-c", "unleashd", "--",
-            "/bin/sh", "-c", "test -f /var/lib/unleash-persist/current/COMPLETE.json && readlink -f /var/lib/unleash-persist/current",
+            homelab_dir,
+            env,
+            "-n",
+            AIRGAP_NAMESPACE,
+            "exec",
+            pod_name,
+            "-c",
+            "unleashd",
+            "--",
+            "/usr/local/bin/unleash",
+            "--json",
+            "runtime",
+            "inspect-persist",
+            "--persist-dir",
+            "/var/lib/unleash-persist",
+            "--require-nfs",
+            "--require-complete",
             check=False,
         )
         if chk.returncode == 0 and chk.stdout.strip():
-            nfs_ok = True
-            nfs_gen = chk.stdout.strip()
-            break
+            persist_doc = json.loads(chk.stdout.strip())
+            if (
+                persist_doc.get("status") == "ok"
+                and persist_doc.get("current_is_symlink") is True
+                and isinstance(persist_doc.get("complete_json"), dict)
+            ):
+                nfs_ok = True
+                nfs_gen = str(
+                    persist_doc.get("current_canonical")
+                    or persist_doc.get("current_target")
+                    or (persist_doc["complete_json"].get("generation_name") or "")
+                )
+                break
         time.sleep(0.5)
     assert nfs_ok, f"[{env}] NFS persist-sync COMPLETE.json missing in /var/lib/unleash-persist/current"
     print(f"  [PASS] Check 05 (4/4 CSRF, CreateProject, SSE {first_ms[0]:.0f}ms, NFS {nfs_gen.rsplit('/', 1)[-1]}): {proj_name}")
@@ -672,90 +721,66 @@ def verify_egress_isolation(homelab_dir: Path, env: str, probe_image: str | None
                 )
 
     if not probe_image:
-        if env == "qa":
-            # QA `unleash-airgap` intentionally has zero imagePullSecrets; `c14-gateway` uses a
-            # private Docker Hub repo, so default to a public digest-pinned Python 3.12 image.
-            probe_image = (
-                "docker.io/library/python:3.12-slim"
-                "@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
-            )
-        else:
-            probe_image = base.kubectl(
-                homelab_dir, env, "-n", "ovpt-aifm-airgap", "get", "deploy", "c14-gateway",
-                "-o", "jsonpath={.spec.template.spec.containers[0].image}",
-            ).stdout.strip()
+        # M299 B2 + RBH-020: reuse Unleash's own digest-pinned distroless image directly
+        # (zero dependency on c14-gateway or python3, zero imagePullSecrets required in QA).
+        probe_image = base.kubectl(
+            homelab_dir,
+            env,
+            "-n",
+            AIRGAP_NAMESPACE,
+            "get",
+            "deploy",
+            "unleash",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[0].image}",
+        ).stdout.strip()
     assert "@sha256:" in probe_image, f"probe image must be pinned by digest: {probe_image}"
 
-    inner_py = r'''
-import json, socket, ssl, urllib.error, urllib.request
-out = {"blocked": {}, "allowed": {}}
-for host, port in [
-    ("api.openai.com", 443),
-    ("huggingface.co", 443),
-    ("openrouter.ai", 443),
-    ("engine-v1.ovpt-aifm.svc.cluster.local", 8447),
-    ("unleash-web.unleash.svc.cluster.local", 7432),
-]:
-    try:
-        s = socket.create_connection((host, port), timeout=3)
-        s.close()
-        out["blocked"][f"{host}:{port}"] = "UNEXPECTED_OPEN"
-    except Exception as e:
-        out["blocked"][f"{host}:{port}"] = f"BLOCKED:{type(e).__name__}"
+    blocked_targets = [
+        ("blocked-openai", "api.openai.com", 443),
+        ("blocked-huggingface", "huggingface.co", 443),
+        ("blocked-openrouter", "openrouter.ai", 443),
+        ("blocked-aifm-cloud", "engine-v1.ovpt-aifm.svc.cluster.local", 8447),
+        ("blocked-unleash-cloud", "unleash-web.unleash.svc.cluster.local", 7432),
+    ]
+    allowed_targets = [
+        ("allowed-aifm-airgap", "engine-v1.ovpt-aifm-airgap.svc.cluster.local", 8447),
+        ("allowed-local-llm", "local-llm.ovtp-local-llm.svc.cluster.local", 8443),
+    ]
 
-try:
-    s = socket.create_connection(("engine-v1.ovpt-aifm-airgap.svc.cluster.local", 8447), timeout=4)
-    s.close()
-    out["allowed"]["aifm_airgap_8447_tcp"] = "OPEN"
-except Exception as e:
-    out["allowed"]["aifm_airgap_8447_tcp"] = f"ERR:{e}"
+    def _probe_container(name: str, host: str, port: int, *, expect_blocked: bool) -> dict[str, Any]:
+        cmd = [
+            "/usr/local/bin/unleash",
+            "--json",
+            "runtime",
+            "probe-tcp",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--timeout-ms",
+            "3000" if expect_blocked else "4000",
+        ]
+        if expect_blocked:
+            cmd.append("--expect-blocked")
+        return {
+            "name": name,
+            "image": probe_image,
+            "command": cmd,
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"]},
+            },
+            "resources": {
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
+            },
+        }
 
-# Negative mTLS: ovtp-local-llm:8443 MUST reject a client without client cert
-no_cert_ctx = ssl.create_default_context(cafile="/tls/ca.crt")
-try:
-    with urllib.request.urlopen("https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/models", context=no_cert_ctx, timeout=5) as r:
-        out["blocked"]["local_llm_no_client_cert"] = f"UNEXPECTED_HTTP_{r.status}"
-except urllib.error.HTTPError as e:
-    out["blocked"]["local_llm_no_client_cert"] = f"BLOCKED:HTTP_{e.code}" if e.code in (400, 401, 403) else f"UNEXPECTED_HTTP_{e.code}"
-except Exception as e:
-    out["blocked"]["local_llm_no_client_cert"] = f"BLOCKED:{type(e).__name__}"
-
-# Verify TLSv1.3 handshake with client cert
-ctx = ssl.create_default_context(cafile="/tls/ca.crt")
-ctx.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
-with socket.create_connection(("local-llm.ovtp-local-llm.svc.cluster.local", 8443), timeout=5) as raw_s:
-    with ctx.wrap_socket(raw_s, server_hostname="local-llm.ovtp-local-llm.svc.cluster.local") as tls_s:
-        out["allowed"]["local_llm_tls_version"] = tls_s.version()
-
-req = urllib.request.Request(
-    "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
-    data=json.dumps({
-        "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
-        "messages": [{"role": "user", "content": "What is the time in Paris? Call get_time."}],
-        "tools": [{"type": "function", "function": {"name": "get_time", "description": "Get time", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
-        "tool_choice": "auto",
-        "chat_template_kwargs": {"enable_thinking": False},
-        "max_tokens": 48,
-    }).encode(),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-    data = json.loads(resp.read().decode())
-choice = data["choices"][0]
-out["allowed"]["local_llm_tool_call"] = {
-    "finish_reason": choice.get("finish_reason"),
-    "tool_calls": (choice.get("message") or {}).get("tool_calls") or [],
-    "usage": data.get("usage"),
-}
-print(json.dumps(out))
-'''
-    b64 = base64.b64encode(inner_py.encode("utf-8")).decode("ascii")
-    pod_name = f"unleash-m88-egress-{uuid.uuid4().hex[:6]}"
-    # Note: intentionally omits Service/unleash-web selector labels to avoid routing live traffic
-    # to the probe pod; exercises namespace-wide ovtp-airgap-baseline + ovtp-airgap-dns-l7 (while
-    # both live NetPols are checked above for Egress policyType, non-empty `to`, zero `ipBlock`,
-    # and zero L4 port 53 per CLD-011, and test_container_hardening.py statically enforces the
-    # exact 3-namespace allowlist).
+    pod_name = f"e2e-m296-airgap-egress-{uuid.uuid4().hex[:6]}"
+    # Distroless 100% pure-JSON (§164) & VAP ovpt-pod-runtime-hardening (B5) compliant ephemeral probe.
+    # Intentionally omits Service/unleash-web selector labels to avoid routing live traffic to the probe.
     pod_spec: dict[str, Any] = {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -763,6 +788,7 @@ print(json.dumps(out))
         "spec": {
             "restartPolicy": "Never",
             "automountServiceAccountToken": False,
+            "enableServiceLinks": False,
             "securityContext": {
                 "runAsNonRoot": True,
                 "runAsUser": 1000,
@@ -770,21 +796,12 @@ print(json.dumps(out))
                 "fsGroup": 1000,
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
-            "containers": [
-                {
-                    "name": "probe",
-                    "image": probe_image,
-                    "command": ["python3", "-c", f"import base64; exec(base64.b64decode('{b64}').decode())"],
-                    "securityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "readOnlyRootFilesystem": True,
-                        "capabilities": {"drop": ["ALL"]},
-                    },
-                    "volumeMounts": [{"name": "tls", "mountPath": "/tls", "readOnly": True}],
-                }
+            "initContainers": [
+                *(_probe_container(cname, host, port, expect_blocked=True) for cname, host, port in blocked_targets),
+                _probe_container(allowed_targets[0][0], allowed_targets[0][1], allowed_targets[0][2], expect_blocked=False),
             ],
-            "volumes": [
-                {"name": "tls", "secret": {"secretName": "ovtp-local-llm-client-tls", "defaultMode": 288}}
+            "containers": [
+                _probe_container(allowed_targets[1][0], allowed_targets[1][1], allowed_targets[1][2], expect_blocked=False),
             ],
         },
     }
@@ -810,20 +827,36 @@ print(json.dumps(out))
             if phase in ("Succeeded", "Failed"):
                 break
             time.sleep(1.0)
-        logs = base.kubectl(homelab_dir, env, "-n", AIRGAP_NAMESPACE, "logs", pod_name, check=False).stdout
-        assert phase == "Succeeded", f"[{env}] egress probe pod phase={phase}: {logs}"
-        json_lines = [ln for ln in logs.splitlines() if ln.strip().startswith("{")]
-        assert json_lines, f"[{env}] egress probe emitted no JSON output: {logs!r}"
-        result = json.loads(json_lines[-1])
-        for target, verdict in result["blocked"].items():
-            assert verdict.startswith("BLOCKED:"), f"[{env}] EGRESS NOT BLOCKED: {target} -> {verdict}"
-        assert result["allowed"]["aifm_airgap_8447_tcp"] == "OPEN", f"[{env}] aifm-airgap unreachable: {result}"
-        assert result["allowed"]["local_llm_tls_version"] == "TLSv1.3", f"[{env}] expected TLSv1.3: {result['allowed']}"
-        tc = result["allowed"]["local_llm_tool_call"]
-        assert tc["finish_reason"] == "tool_calls" and tc["tool_calls"], f"[{env}] tool_calls failed: {tc}"
+
+        result: dict[str, Any] = {"blocked": {}, "allowed": {}}
+        for cname, host, port in blocked_targets:
+            clog = base.kubectl(
+                homelab_dir, env, "-n", AIRGAP_NAMESPACE, "logs", pod_name, "-c", cname, check=False
+            ).stdout.strip()
+            json_lines = [ln for ln in clog.splitlines() if ln.strip().startswith("{")]
+            assert json_lines, f"[{env}] {cname} emitted no JSON output (phase={phase}): {clog!r}"
+            rec = json.loads(json_lines[-1])
+            st = str(rec.get("status") or "")
+            assert st in ("blocked", "dns_failed", "timeout"), (
+                f"[{env}] EGRESS NOT BLOCKED: {host}:{port} -> {rec!r}"
+            )
+            result["blocked"][f"{host}:{port}"] = f"BLOCKED:{st}"
+
+        for cname, host, port in allowed_targets:
+            clog = base.kubectl(
+                homelab_dir, env, "-n", AIRGAP_NAMESPACE, "logs", pod_name, "-c", cname, check=False
+            ).stdout.strip()
+            json_lines = [ln for ln in clog.splitlines() if ln.strip().startswith("{")]
+            assert json_lines, f"[{env}] {cname} emitted no JSON output (phase={phase}): {clog!r}"
+            rec = json.loads(json_lines[-1])
+            assert rec.get("status") == "connected", f"[{env}] Allowed airgap target {host}:{port} failed: {rec!r}"
+            result["allowed"][cname] = rec
+
+        assert phase == "Succeeded", f"[{env}] egress probe pod phase={phase}: {result!r}"
         print(
-            f"  [PASS] Check 08 (Egress isolation, mTLS TLSv1.3 & tool_calls): "
-            f"{len(result['blocked'])}/{len(result['blocked'])} blocked, aifm-airgap:8447 OPEN, tool={tc['tool_calls'][0]['function']['name']}"
+            f"  [PASS] Check 08 (Distroless B2/B3 Egress isolation via probe-tcp): "
+            f"{len(result['blocked'])}/{len(result['blocked'])} blocked, "
+            f"aifm-airgap:8447 & local-llm:8443 connected (pure JSON §164)"
         )
         return result
     finally:

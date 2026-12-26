@@ -9,7 +9,6 @@ import { InspectorPanel } from "../components/InspectorPanel";
 import { PersistentWorkspaceBanner } from "../components/PersistentWorkspaceBanner";
 import { RemoteAuthGate } from "../components/RemoteAuthGate";
 import { TopBar } from "../components/TopBar";
-import { Drawer } from "../components/ui/Drawer";
 import { GlobalHealthPill } from "../components/ui/GlobalHealthPill";
 import { ToastProvider } from "../components/ui/ToastProvider";
 import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWizard";
@@ -598,10 +597,9 @@ describe("M183 Audit Remediations (RED -> GREEN)", () => {
     expect(screen.getByRole("button", { name: "Annuler" })).toBeTruthy();
   });
 
-  it("AUD-P5-UNLEASH-013: HomeDiagnosticsContents retry button and ui/Drawer close button invoke real callbacks", () => {
+  it("AUD-P5-UNLEASH-013: HomeDiagnosticsContents retry button invokes real callback", () => {
     const { transport } = makeStubTransport();
     const onRefresh = vi.fn();
-    const onCloseDrawer = vi.fn();
 
     render(
       <RuntimeContext.Provider value={makeRuntime()}>
@@ -626,16 +624,6 @@ describe("M183 Audit Remediations (RED -> GREEN)", () => {
     const retryBtn = screen.getByRole("button", { name: "Réessayer" });
     fireEvent.click(retryBtn);
     expect(onRefresh).toHaveBeenCalledTimes(1);
-
     cleanup();
-    render(
-      <Drawer isOpen onClose={onCloseDrawer} title="Inspection" subtitle="Sous-titre test">
-        <p>Contenu du panneau</p>
-      </Drawer>,
-    );
-
-    const closeBtn = screen.getByRole("button", { name: "Fermer le panneau" });
-    fireEvent.click(closeBtn);
-    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
   });
 });

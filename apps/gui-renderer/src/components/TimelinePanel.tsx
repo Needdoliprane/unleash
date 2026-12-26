@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Skeleton } from "./Skeleton";
 import { Button, Input, Label, SearchField } from "react-aria-components";
@@ -22,6 +22,7 @@ import { ScrollText } from "lucide-react";
 import { EmptyState } from "./ui/EmptyState";
 import { StructuredDetailModal } from "./ui/StructuredDetailModal";
 import { eventLabel as sharedEventLabel } from "./hierarchyData";
+import { formatEnumLabel } from "../spaces/shared";
 import "./VirtualRows.css";
 
 type ConnectionStatusLabel = "connected" | "daemon non prêt" | "disconnected" | "connecting";
@@ -73,7 +74,7 @@ function TimelineEventCaption({ item, compact }: { item: TimelineEventItem; comp
     return (
       <>
         <span className="workflow-timeline-caption">{item.summary}</span>
-        <span className={`badge ${badgeClass}`}>{item.envelope.sensitivity}</span>
+        <span className={`badge ${badgeClass}`}>{formatEnumLabel(item.envelope.sensitivity)}</span>
       </>
     );
   }
@@ -121,6 +122,7 @@ function DemoTimelinePanel({
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
 }) {
+  const titleId = useId();
   const [requestedOffset, setPageOffset] = useState(0);
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
@@ -181,11 +183,11 @@ function DemoTimelinePanel({
       className={
         compact ? "panel-card workflow-timeline readable-timeline" : "panel-card readable-timeline"
       }
-      aria-labelledby="timeline-panel-title"
+      aria-labelledby={titleId}
     >
       <div className="panel-header">
         <div>
-          <h2 id="timeline-panel-title" className="panel-title">
+          <h2 id={titleId} className="panel-title">
             {compact
               ? "Journal du projet"
               : `Timeline des événements (${totalEvents.toLocaleString("fr-FR")} total, page de ${String(page.items.length)})`}
@@ -360,6 +362,7 @@ function ConnectedTimelinePanel({
   onSelectEvent: (item: TimelineEventItem) => void;
   refreshSignal: number;
 }) {
+  const titleId = useId();
   const [attempt, setAttempt] = useState(0);
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
@@ -665,7 +668,7 @@ function ConnectedTimelinePanel({
       </span>
       {activityRead.state === "ready" ? (
         <span className="badge mono">
-          Runs : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
+          Exécutions : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
           {String(activityRead.data.activeTerminals)} · Issues inconnues :{" "}
           {String(activityRead.data.unknownOutcomeActions)}
         </span>
@@ -678,11 +681,11 @@ function ConnectedTimelinePanel({
       className={
         compact ? "panel-card workflow-timeline readable-timeline" : "panel-card readable-timeline"
       }
-      aria-labelledby="timeline-panel-title"
+      aria-labelledby={titleId}
     >
       <div className="panel-header">
         <div>
-          <h2 id="timeline-panel-title" className="panel-title">
+          <h2 id={titleId} className="panel-title">
             {compact ? "Journal du projet" : `Timeline des événements (${countLabel})`}
           </h2>
           <div className="header-meta panel-meta-offset">
@@ -930,13 +933,19 @@ function ConnectedTimelinePanel({
                     ? "attention"
                     : "info",
             },
-            { label: `Sensibilité : ${inspectedItem.envelope.sensitivity}`, tone: "default" },
+            {
+              label: `Sensibilité : ${formatEnumLabel(inspectedItem.envelope.sensitivity)}`,
+              tone: "default",
+            },
           ]}
           fields={[
             { label: "Séquence", value: `#${String(inspectedItem.envelope.sequence)}` },
             { label: "Horodatage", value: null, timestamp: inspectedItem.envelope.occurred_at },
             { label: "Résumé", value: inspectedItem.summary },
-            { label: "Type d’événement", value: inspectedItem.envelope.event_type },
+            {
+              label: "Type d’événement",
+              value: formatEnumLabel(inspectedItem.envelope.event_type),
+            },
           ]}
           rawData={inspectedItem.envelope}
         />

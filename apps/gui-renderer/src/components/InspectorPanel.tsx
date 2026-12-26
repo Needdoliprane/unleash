@@ -73,6 +73,7 @@ export function InspectorPanel({ selectedAgent, selectedEvent }: InspectorPanelP
             title="Détails techniques"
             entries={[
               { label: "Événement", value: selectedEvent.envelope.event_id, copyable: true },
+              { label: "Type technique", value: selectedEvent.envelope.event_type },
               { label: "Stream", value: selectedEvent.envelope.stream_id, copyable: true },
               {
                 label: "Causalité",

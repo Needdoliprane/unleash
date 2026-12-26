@@ -54,6 +54,46 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        - name: init-unleashd-dirs
+          image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/unleash
+            - runtime
+            - init-dirs
+            - --local-root
+            - /var/lib/unleash
+            - --data-root
+            - /var/lib/unleash/data
+            - --persist-sync-dir
+            - /var/lib/unleash/persist
+            - --rendezvous-dir
+            - /run/unleash-rdv/rdv
+            - --skip-hydrate
+          env:
+            - name: UNLEASH_LOG_FORMAT
+              value: json
+            - name: UNLEASH_LOG_SERVICE
+              value: init-unleashd-dirs
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+          volumeMounts:
+            - name: unleash-local
+              mountPath: /var/lib/unleash
+            - name: unleash-rdv
+              mountPath: /run/unleash-rdv
         - name: init-unleash-web-secrets
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
@@ -102,6 +142,16 @@ spec:
             - /run/unleash-rdv/rdv
             - --foreground
           env:
+            - name: HOME
+              value: /var/lib/unleash/home
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/unleash/config
+            - name: XDG_DATA_HOME
+              value: /var/lib/unleash/data
+            - name: XDG_STATE_HOME
+              value: /var/lib/unleash/state
+            - name: XDG_CACHE_HOME
+              value: /tmp/unleash-cache
             - name: UNLEASH_HA_MODE
               value: active_lease
             - name: UNLEASH_HA_LEASE_NAME

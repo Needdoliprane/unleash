@@ -315,7 +315,7 @@
 }
 
 .wf-dry-run-invalid {
-  border-inline-start: 3px solid var(--color-danger-border, #b42318);
+  border-inline-start: 3px solid var(--color-danger);
 }
 
 .wf-dry-run-header {

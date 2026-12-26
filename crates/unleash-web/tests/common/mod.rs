@@ -232,9 +232,15 @@ async fn handle_daemon_conn(
                             .get("name")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("project");
+                        let settings_json = c
+                            .payload
+                            .get("workspace_slug")
+                            .and_then(serde_json::Value::as_str)
+                            .map_or_else(|| json!({}), |ws| json!({ "workspace_slug": ws }));
                         json!({
                             "project_id": pid.to_string(),
                             "name": name,
+                            "settings_json": settings_json,
                         })
                     })
                     .collect();
@@ -244,6 +250,253 @@ async fn handle_daemon_conn(
                     "snapshot_seq": snap_seq,
                     "items": created,
                     "projects": created,
+                })
+            } else if query.query_type == "ListMissions" {
+                let st = state.lock().expect("lock");
+                let missions: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        json!({
+                            "mission_id": Uuid::new_v4().to_string(),
+                            "project_id": pid.to_string(),
+                            "title": "Mission Projet",
+                        })
+                    })
+                    .collect();
+                json!({
+                    "query_type": query.query_type,
+                    "mode": "ready",
+                    "snapshot_seq": snap_seq,
+                    "missions": missions,
+                    "items": missions,
+                })
+            } else if query.query_type == "ListWorkflows" {
+                // Real DTO WorkflowListItem has NO `project_id` field per item (RBH-002 regression fixture).
+                json!({
+                    "query_type": query.query_type,
+                    "items": [
+                        {
+                            "workflow_version_id": Uuid::new_v4().to_string(),
+                            "workflow_id": "wf.scoped.demo",
+                            "version": 1,
+                            "visibility": "published"
+                        }
+                    ],
+                    "next_cursor": null
+                })
+            } else if query.query_type == "ListReports" {
+                // Real DTO ReportSummaryItem has NO `project_id` field per item (RBH-002 regression fixture).
+                json!({
+                    "query_type": query.query_type,
+                    "items": [
+                        {
+                            "report_id": "rep-scoped-01",
+                            "title": "Rapport Scoped",
+                            "scope": "project",
+                            "status": "ready"
+                        }
+                    ],
+                    "next_cursor": null
+                })
+            } else if query.query_type == "GetOverview" {
+                json!({
+                    "query_type": query.query_type,
+                    "mode": "ready",
+                    "effective_isolation_mode": "standard",
+                    "projects_count": 99,
+                    "active_goals_count": 7,
+                    "active_missions_count": 5,
+                    "active_runs_count": 3,
+                    "active_slots": 0,
+                    "configured_limit": 5,
+                    "hard_max_limit": 50,
+                    "tasks": [
+                        { "task_id": "t-1", "title": "Tâche du projet", "status": "open" }
+                    ],
+                    "alerts": [
+                        { "alert_id": "a-1", "severity": "info", "message": "Alerte du projet" }
+                    ],
+                    "guided_setup_drafts": []
+                })
+            } else if query.query_type == "GetActivitySnapshot" {
+                let st = state.lock().expect("lock");
+                let recent_events: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        json!({
+                            "event_type": "ProjectCreated",
+                            "project_id": pid.to_string(),
+                            "sequence": 1
+                        })
+                    })
+                    .collect();
+                json!({
+                    "query_type": query.query_type,
+                    "stream_id": cur_stream.to_string(),
+                    "sequence": snap_seq,
+                    "active_runs": 4,
+                    "active_terminals": 2,
+                    "unknown_outcome_actions": 1,
+                    "recent_events": recent_events
+                })
+            } else if query.query_type == "GetConversation" {
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str);
+                json!({
+                    "query_type": query.query_type,
+                    "conversation": {
+                        "conversation_id": "conv-01",
+                        "project_id": target_pid,
+                        "subject_kind": "project",
+                        "subject_id": target_pid.unwrap_or("none"),
+                        "title": "Fil confidentiel"
+                    },
+                    "messages": [{ "message_id": "m-1", "body": "confidentiel" }],
+                    "assistant_turns": []
+                })
+            } else if query.query_type == "GetWorkflowVersion" {
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str);
+                json!({
+                    "query_type": query.query_type,
+                    "workflow_version_id": "wv-01",
+                    "workflow_id": "wf.secret",
+                    "version": 1,
+                    "publication_project_id": target_pid
+                })
+            } else if query.query_type == "ListVersionUsages" {
+                let st = state.lock().expect("lock");
+                let items: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        json!({
+                            "project_id": pid.to_string(),
+                            "run_id": Uuid::new_v4().to_string(),
+                            "version_id": "ver-01"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "GetSecretReferenceStatus" {
+                let st = state.lock().expect("lock");
+                let mut items = vec![json!({
+                    "secret_ref_id": "sec-user-global",
+                    "namespace": "providers",
+                    "scope_kind": "user",
+                    "scope_id": "default",
+                    "status": "configured"
+                })];
+                for c in st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                {
+                    let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                    items.push(json!({
+                        "secret_ref_id": format!("sec-{pid}"),
+                        "namespace": "providers",
+                        "scope_kind": "project",
+                        "scope_id": pid.to_string(),
+                        "status": "configured"
+                    }));
+                }
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "SearchRoles" {
+                let st = state.lock().expect("lock");
+                let mut items = vec![
+                    json!({
+                        "id": "role.builtin.reader",
+                        "version": 1,
+                        "namespace": "global",
+                        "status": "published",
+                        "revision": 1
+                    }),
+                    json!({
+                        "id": "role.repo.foreign",
+                        "version": 1,
+                        "namespace": "/srv/foreign-repo",
+                        "status": "published",
+                        "revision": 1
+                    }),
+                ];
+                for c in st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                {
+                    let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                    items.push(json!({
+                        "id": format!("role.proj.{pid}"),
+                        "version": 1,
+                        "namespace": pid.to_string(),
+                        "status": "published",
+                        "revision": 1
+                    }));
+                }
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "GetRoleDraft" {
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("global");
+                let scope_kind = if target_pid == "global" {
+                    "global"
+                } else {
+                    "project"
+                };
+                json!({
+                    "query_type": query.query_type,
+                    "draft_id": "draft-role-01",
+                    "entry_kind": "role",
+                    "scope_kind": scope_kind,
+                    "namespace": target_pid,
+                    "entry_id": "role.secret",
+                    "revision": 1
+                })
+            } else if query.query_type == "GetRun" {
+                let st = state.lock().expect("lock");
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        st.received_commands
+                            .iter()
+                            .find(|c| c.command_type == "CreateProject")
+                            .map(|c| {
+                                c.project_id
+                                    .map_or(c.aggregate_id, |p| p.as_uuid())
+                                    .to_string()
+                            })
+                    });
+                json!({
+                    "query_type": query.query_type,
+                    "run_id": Uuid::new_v4().to_string(),
+                    "project_id": target_pid,
                 })
             } else {
                 json!({

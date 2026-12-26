@@ -11,6 +11,7 @@ import {
   serializeCsvTable,
   validateCsvTable,
 } from "../../ipc/csvEditor";
+import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { newUuid } from "../../ipc/uuid";
@@ -143,6 +144,8 @@ export function AutomationDataTools({
   parameters: Record<string, unknown>;
   modelPolicy: string | null;
 }) {
+  const { remoteSession } = useRuntimeContext();
+  const readOnlySession = remoteSession?.read_only === true;
   const publishing = useRef<{ entry: string; version: number } | null>(null);
   const [sealedRevisionRef, setSealedRevisionRef] = useState("");
   const [restoredData, setRestoredData] = useState<{ context: string; revision: string } | null>(
@@ -974,7 +977,7 @@ export function AutomationDataTools({
               </Button>
               <Button
                 className="control-button control-button-primary"
-                isDisabled={!canImportInlineCsv || commandBusy}
+                isDisabled={readOnlySession || !canImportInlineCsv || commandBusy}
                 onPress={() => {
                   if (!projectId || !canImportInlineCsv) {
                     return;
@@ -1187,7 +1190,7 @@ export function AutomationDataTools({
       <div className="space-actions space-mt-3">
         <Button
           className="control-button"
-          isDisabled={!projectId || !csvPath.trim() || commandBusy}
+          isDisabled={readOnlySession || !projectId || !csvPath.trim() || commandBusy}
           onPress={() => {
             if (!projectId) {
               return;
@@ -1209,7 +1212,7 @@ export function AutomationDataTools({
         </Button>
         <Button
           className="control-button"
-          isDisabled={!canValidateCsvRevision || commandBusy}
+          isDisabled={readOnlySession || !canValidateCsvRevision || commandBusy}
           onPress={() => {
             const targetVer = targetVersionId;
             if (!projectId || !dataRevisionId.trim() || !targetVer) {
@@ -1240,6 +1243,7 @@ export function AutomationDataTools({
         <Button
           className="control-button"
           isDisabled={
+            readOnlySession ||
             !projectId ||
             !canEvaluateDraft ||
             commandBusy ||
@@ -1420,7 +1424,7 @@ export function AutomationDataTools({
         <div className="space-actions space-mt-3">
           <Button
             className="control-button"
-            isDisabled={!projectId || !automationEntryId.trim() || commandBusy}
+            isDisabled={readOnlySession || !projectId || !automationEntryId.trim() || commandBusy}
             onPress={() => {
               if (!projectId || !automationEntryId.trim()) {
                 return;
@@ -1466,7 +1470,7 @@ export function AutomationDataTools({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!projectId || !canEvaluateDraft || commandBusy}
+            isDisabled={readOnlySession || !projectId || !canEvaluateDraft || commandBusy}
             onPress={() => {
               if (projectId && canEvaluateDraft)
                 void cmd.submit("ValidateAutomationDraft", {
@@ -1481,7 +1485,7 @@ export function AutomationDataTools({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!projectId || !evalId || !evalRevision || commandBusy}
+            isDisabled={readOnlySession || !projectId || !evalId || !evalRevision || commandBusy}
             onPress={() => {
               if (!projectId || !evalId || !evalRevision) return;
               const entry = readString(evalDraft ?? {}, "entry_id");
@@ -1502,7 +1506,7 @@ export function AutomationDataTools({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!projectId || !hasStep || commandBusy}
+            isDisabled={readOnlySession || !projectId || !hasStep || commandBusy}
             onPress={() => {
               if (!projectId || !hasStep) return;
               void cmd.submit("AcceptStep", {

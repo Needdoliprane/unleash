@@ -2,7 +2,7 @@
 //! Tests d'intégration des sous-commandes natives `unleash runtime` et `--wait-for-socket-ms`
 //! (`M299` Lot B2 : élimination de 100 % des `/bin/sh` dans l'image distroless).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::fs;
 #[cfg(unix)]
@@ -441,4 +441,356 @@ fn t_m299_b2_bootstrap_airgap_provider_cli_parsing() {
             action: unleash_cli::k8s_init::RuntimeCommand::BootstrapAirgapProvider(_)
         }
     ));
+}
+
+#[tokio::test]
+async fn t_m299_rbh008_system_ca_missing_or_empty_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_root = tmp.path().join("local");
+    let data_root = local_root.join("data");
+    let persist_dir = tmp.path().join("persist");
+    let rdv_dir = tmp.path().join("rdv/rdv");
+    let ca_bundle = local_root.join("config/ca-bundle.crt");
+
+    let missing_sys = tmp.path().join("missing-ca-certificates.crt");
+    let res_missing = run_init_dirs_case(
+        &local_root,
+        &data_root,
+        &persist_dir,
+        &rdv_dir,
+        &ca_bundle,
+        &["--system-ca", missing_sys.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        res_missing.is_err(),
+        "RBH-008: missing --system-ca MUST fail closed"
+    );
+
+    let empty_sys = tmp.path().join("empty-ca.crt");
+    fs::write(&empty_sys, b"   \n").unwrap();
+    let res_empty = run_init_dirs_case(
+        &local_root,
+        &data_root,
+        &persist_dir,
+        &rdv_dir,
+        &ca_bundle,
+        &["--system-ca", empty_sys.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        res_empty.is_err(),
+        "RBH-008: empty --system-ca MUST fail closed"
+    );
+}
+
+#[tokio::test]
+async fn t_m299_rbh010_init_dirs_minimal_dir_mode_strips_sgid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("rdv-only");
+    fs::create_dir_all(&target).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o2775)).unwrap();
+
+    let spec = format!("{}:0700", target.display());
+    let cli = Cli::try_parse_from(["unleash", "runtime", "init-dirs", "--dir", &spec]).unwrap();
+    let out = run_cli(&cli).await.unwrap();
+    assert_eq!(out.get("status"), Some(&json!("ok")));
+    assert_eq!(out.get("dirs_prepared"), Some(&json!(1)));
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+}
+
+#[tokio::test]
+async fn t_m299_b2_inspect_runtime_distroless_zero_secret_and_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert = tmp.path().join("ca.crt");
+    let key = tmp.path().join("tls.key");
+    let subdir = tmp.path().join("data");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(
+        &cert,
+        b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    fs::write(&key, b"PRIVATE-KEY-CANARY-NEVER-HASH").unwrap();
+    fs::write(subdir.join("db.sqlite"), b"sqlite-placeholder").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let missing_path = tmp.path().join("must-not-exist");
+    let check_cert = format!("{}:0400", cert.display());
+    let cli = Cli::try_parse_from([
+        "unleash",
+        "--json",
+        "runtime",
+        "inspect-runtime",
+        "--env-keys-only",
+        "--stat",
+        cert.to_str().unwrap(),
+        "--check-mode",
+        &check_cert,
+        "--assert-absent",
+        missing_path.to_str().unwrap(),
+        "--list-dir",
+        subdir.to_str().unwrap(),
+        "--max-depth",
+        "2",
+        "--sha256-public-cert",
+        cert.to_str().unwrap(),
+    ])
+    .unwrap();
+    let out = run_cli(&cli).await.unwrap();
+    assert_eq!(out.get("status"), Some(&json!("ok")));
+    assert_eq!(out.get("env_keys_only"), Some(&json!(true)));
+    assert!(out["env_keys"].as_array().is_some());
+    assert_eq!(out["stats"][cert.to_str().unwrap()]["exists"], json!(true));
+    assert_eq!(
+        out["dir_listings"][subdir.to_str().unwrap()]["exists"],
+        json!(true)
+    );
+    assert_eq!(
+        out["public_cert_sha256"][cert.to_str().unwrap()]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+
+    // INV-052: hashing a key/secret file MUST fail closed.
+    let bad_hash = Cli::try_parse_from([
+        "unleash",
+        "runtime",
+        "inspect-runtime",
+        "--sha256-public-cert",
+        key.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(run_cli(&bad_hash).await.is_err());
+
+    // --assert-absent on an existing path MUST fail closed.
+    let bad_absent = Cli::try_parse_from([
+        "unleash",
+        "runtime",
+        "inspect-runtime",
+        "--assert-absent",
+        cert.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(run_cli(&bad_absent).await.is_err());
+
+    // --check-mode mismatch MUST fail closed.
+    #[cfg(unix)]
+    {
+        let wrong_mode = format!("{}:0600", cert.display());
+        let bad_mode = Cli::try_parse_from([
+            "unleash",
+            "runtime",
+            "inspect-runtime",
+            "--check-mode",
+            &wrong_mode,
+        ])
+        .unwrap();
+        assert!(run_cli(&bad_mode).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn t_m299_b2_inspect_persist_verifies_symlink_sha256_and_witness_needle() {
+    use sha2::{Digest as _, Sha256};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let persist = tmp.path().join("persist");
+    let gen_dir = persist.join("gen-0001");
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::create_dir_all(persist.join("backups")).unwrap();
+
+    let witness_uuid = "11112222-3333-4444-8555-666677778888";
+    let mut db_bytes = vec![0_u8; 70_000];
+    db_bytes.extend_from_slice(witness_uuid.as_bytes());
+    db_bytes.extend_from_slice(b"\x00trailing");
+    let db_path = gen_dir.join("unleash-authority.db");
+    fs::write(&db_path, &db_bytes).unwrap();
+
+    let digest = hex::encode(Sha256::digest(&db_bytes));
+    fs::write(
+        gen_dir.join("COMPLETE.json"),
+        serde_json::to_vec(&json!({
+            "generation": 1,
+            "db_sha256": digest,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("gen-0001", persist.join("current")).unwrap();
+
+    #[cfg(unix)]
+    {
+        let cli = Cli::try_parse_from([
+            "unleash",
+            "--json",
+            "runtime",
+            "inspect-persist",
+            "--persist-dir",
+            persist.to_str().unwrap(),
+            "--require-complete",
+            "--expect-needle",
+            witness_uuid,
+            "--require-needle",
+        ])
+        .unwrap();
+        let out = run_cli(&cli).await.unwrap();
+        assert_eq!(out["status"], json!("ok"));
+        assert_eq!(out["current_is_symlink"], json!(true));
+        assert_eq!(out["db_exists"], json!(true));
+        assert_eq!(out["db_sha256_matches"], json!(true));
+        assert_eq!(out["backups_dir_exists"], json!(true));
+        assert_eq!(out["needle_found"], json!(true));
+
+        // Missing needle with --require-needle MUST fail closed.
+        let miss_cli = Cli::try_parse_from([
+            "unleash",
+            "runtime",
+            "inspect-persist",
+            "--persist-dir",
+            persist.to_str().unwrap(),
+            "--expect-needle",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "--require-needle",
+        ])
+        .unwrap();
+        assert!(run_cli(&miss_cli).await.is_err());
+
+        // Corrupted db_sha256 with --require-complete MUST fail closed.
+        fs::write(
+            gen_dir.join("COMPLETE.json"),
+            serde_json::to_vec(&json!({
+                "generation": 1,
+                "db_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let corrupt_cli = Cli::try_parse_from([
+            "unleash",
+            "runtime",
+            "inspect-persist",
+            "--persist-dir",
+            persist.to_str().unwrap(),
+            "--require-complete",
+        ])
+        .unwrap();
+        assert!(run_cli(&corrupt_cli).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn t_m299_b3_probe_tcp_positive_and_expect_blocked() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let _ = listener.accept().await;
+        }
+    });
+
+    // Positive probe against listening loopback socket succeeds.
+    let port_str = open_port.to_string();
+    let ok_cli = Cli::try_parse_from([
+        "unleash",
+        "--json",
+        "runtime",
+        "probe-tcp",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port_str,
+        "--timeout-ms",
+        "1500",
+    ])
+    .unwrap();
+    let ok_out = run_cli(&ok_cli).await.unwrap();
+    assert_eq!(ok_out["status"], json!("connected"));
+
+    // --expect-blocked against open port MUST fail closed.
+    let unexpected_open = Cli::try_parse_from([
+        "unleash",
+        "--json",
+        "runtime",
+        "probe-tcp",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port_str,
+        "--timeout-ms",
+        "1500",
+        "--expect-blocked",
+    ])
+    .unwrap();
+    assert!(run_cli(&unexpected_open).await.is_err());
+    accept_task.await.unwrap();
+
+    // Closed port: grab ephemeral port and drop immediately.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let closed_str = closed_port.to_string();
+    let blocked_cli = Cli::try_parse_from([
+        "unleash",
+        "--json",
+        "runtime",
+        "probe-tcp",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &closed_str,
+        "--timeout-ms",
+        "1500",
+        "--expect-blocked",
+    ])
+    .unwrap();
+    let blocked_out = run_cli(&blocked_cli).await.unwrap();
+    assert_eq!(blocked_out["status"], json!("blocked"));
+}
+
+#[test]
+fn t_m299_rbh011_runtime_subcommand_emits_single_line_ndjson_under_k8s_log_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("rdv-ndjson");
+    let spec = format!("{}:0700", target.display());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .env("UNLEASH_LOG_FORMAT", "json")
+        .env("UNLEASH_LOG_SERVICE", "init-unleashd-dirs")
+        .args(["runtime", "init-dirs", "--dir", &spec])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert!(
+        !lines.is_empty(),
+        "init-unleashd-dirs must emit at least one NDJSON line on stdout"
+    );
+    for line in lines {
+        let parsed: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("RBH-011 invalid NDJSON line {line:?}: {e}"));
+        assert_eq!(parsed["service"], json!("init-unleashd-dirs"));
+        assert!(parsed.get("timestamp").and_then(Value::as_str).is_some());
+        assert!(parsed.get("level").and_then(Value::as_str).is_some());
+        assert!(parsed.get("message").and_then(Value::as_str).is_some());
+    }
 }

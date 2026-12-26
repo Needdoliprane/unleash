@@ -1197,11 +1197,28 @@ fn prepare_revise_project(
 struct CreateProjectPayload {
     name: Option<String>,
     weight: Option<i64>,
+    #[serde(default)]
+    workspace_slug: Option<String>,
+}
+
+fn validate_project_workspace_slug(raw: &str) -> Result<String, &'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 128 {
+        return Err("CreateProject : workspace_slug doit contenir entre 1 et 128 caractères");
+    }
+    if normalized.contains("..")
+        || !normalized.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+    {
+        return Err("CreateProject : workspace_slug contient des caractères interdits");
+    }
+    Ok(normalized)
 }
 
 pub(super) fn prepare_create_project(
     session: &AuthenticatedSession,
-    cmd: CommandEnvelope,
+    mut cmd: CommandEnvelope,
 ) -> Result<PreparedCommand, IpcError> {
     let cid = cmd.command_id;
     let correlation_id = cmd.request_id.as_uuid();
@@ -1222,6 +1239,14 @@ pub(super) fn prepare_create_project(
     };
     let payload: CreateProjectPayload =
         decode_command_payload(&cmd, "Payload CreateProject invalide")?;
+    if let Some(ref raw_ws) = payload.workspace_slug {
+        let normalized_ws = validate_project_workspace_slug(raw_ws).map_err(|msg| {
+            IpcError::new(ErrorCode::InvalidArgument, None, msg, RetryClass::Never)
+                .with_command_id(cid)
+        })?;
+        cmd.payload
+            .insert(String::from("workspace_slug"), Value::String(normalized_ws));
+    }
     let name = payload
         .name
         .unwrap_or_else(|| format!("project-{project_id}"));
