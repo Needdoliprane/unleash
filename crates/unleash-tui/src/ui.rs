@@ -274,9 +274,10 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     } else if state.fixture {
         lines.extend(shell::linear_lines(state));
     } else if state.mode == InputMode::Navigation
-        && state.active_space == Space::Agents
-        && let Some((unleash_protocol::OperationName::DiscoverTerminals, inspector)) =
-            &state.query_inspector
+        && let Some((op, inspector)) = &state.query_inspector
+        && (*op == unleash_protocol::OperationName::CompareReports
+            || (*op == unleash_protocol::OperationName::DiscoverTerminals
+                && state.active_space == Space::Agents))
     {
         lines.extend(inspector.iter().cloned().map(Line::from));
         lines.push(Line::from("Esc : fermer"));

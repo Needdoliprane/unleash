@@ -221,23 +221,28 @@ pub(crate) fn write_atomic_with(
     set_dir_permissions_0700(parent)?;
 
     let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("blob");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{seq}.tmp"));
-
-    {
-        let mut tmp_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        set_file_permissions(&tmp_file, mode)?;
-        if let Err(err) = write(&mut tmp_file).and_then(|()| Ok(tmp_file.sync_all()?)) {
-            drop(tmp_file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+    // Une tentative interrompue peut déjà posséder ce nom après redémarrage.
+    let mut retries = 32;
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{file_name}.{seq}.tmp"));
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                retries -= 1;
+            }
+            Err(err) => return Err(err.into()),
         }
-    }
+    };
 
-    fs::rename(&tmp_path, dest)?;
+    let staged = set_file_permissions(&tmp_file, mode)
+        .and_then(|()| write(&mut tmp_file))
+        .and_then(|()| Ok(tmp_file.sync_all()?));
+    drop(tmp_file);
+    if let Err(err) = staged.and_then(|()| Ok(fs::rename(&tmp_path, dest)?)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     sync_dir(parent)?;
     Ok(())
 }

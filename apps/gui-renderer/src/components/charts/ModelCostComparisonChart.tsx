@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
-import type { ProviderProfileRow } from "../../ipc/providerProfileViews";
+import { placementBadgeLabel, type ProviderProfileRow } from "../../ipc/providerProfileViews";
 import { useRuntimeContext } from "../../ipc/runtimeContext";
 import { estimateModelUsdPerMillion } from "../ui/modelCatalog";
 import { resolveSovereigntyTier } from "../ui/PlacementBadge";
@@ -15,6 +15,8 @@ import {
 
 type CostRow = {
   readonly model: string;
+  readonly fullName?: string;
+  readonly placement?: string;
   readonly inputUsd: number;
   readonly outputUsd: number;
   readonly tier: "local" | "self_hosted" | "cloud";
@@ -57,6 +59,8 @@ export function ModelCostComparisonChart({
     const shortName = compactModelChartLabel(profile.model);
     return {
       model: shortName,
+      fullName: profile.model,
+      placement: placementBadgeLabel(profile.placementClass, profile.dataLocality) ?? "Non précisé",
       inputUsd: est.input,
       outputUsd: est.output,
       tier,
@@ -65,15 +69,21 @@ export function ModelCostComparisonChart({
 
   const allLocalZero =
     profileRows.length > 0 && profileRows.every((r) => r.inputUsd === 0 && r.outputUsd === 0);
+  const withReferences = allLocalZero && !localOnly;
   const rows: CostRow[] =
     profileRows.length === 0
       ? localOnly
         ? [{ model: "Modèle local", inputUsd: 0, outputUsd: 0, tier: "local" }]
         : [...REFERENCE_COMPARISON]
-      : allLocalZero && !localOnly
+      : withReferences
         ? [...profileRows.slice(0, 3), ...CLOUD_REFERENCE_BARS]
         : profileRows.slice(0, 6);
 
+  const needsKey = new Set(rows.map((row) => row.model)).size !== rows.length;
+  const chartRows = rows.map((row, index) => ({
+    ...row,
+    tick: needsKey ? "M" + String(index + 1) : row.model,
+  }));
   const freeCount = profileRows.filter((r) => r.inputUsd === 0 && r.outputUsd === 0).length;
 
   return (
@@ -105,8 +115,12 @@ export function ModelCostComparisonChart({
           </div>
         </div>
         <span className="ui-chart-pill">Entrée vs Sortie</span>
-        {profileRows.length > 6 && !allLocalZero ? (
-          <span className="ui-chart-caption">Graphique limité aux six premiers profils.</span>
+        {profileRows.length > rows.length - (withReferences ? CLOUD_REFERENCE_BARS.length : 0) ? (
+          <span className="ui-chart-caption">
+            {withReferences
+              ? "Graphique limité aux trois premiers profils."
+              : "Graphique limité aux six premiers profils."}
+          </span>
         ) : null}
       </div>
 
@@ -115,12 +129,12 @@ export function ModelCostComparisonChart({
           <BarChart
             width={width}
             height={height}
-            data={rows}
+            data={chartRows}
             margin={{ top: 10, right: 12, left: 6, bottom: 14 }}
           >
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-border)" />
             <XAxis
-              dataKey="model"
+              dataKey="tick"
               interval={0}
               padding={{ left: 8, right: 8 }}
               tickMargin={6}
@@ -161,6 +175,33 @@ export function ModelCostComparisonChart({
         )}
       </ChartFrame>
 
+      {needsKey ? (
+        <div style={{ overflowX: "auto" }}>
+          <table>
+            <caption>Tarifs indicatifs en USD / 1M jetons</caption>
+            <thead>
+              <tr>
+                <th scope="col">Repère</th>
+                <th scope="col">Modèle</th>
+                <th scope="col">Placement</th>
+                <th scope="col">Entrée</th>
+                <th scope="col">Sortie</th>
+              </tr>
+            </thead>
+            <tbody>
+              {chartRows.map((row) => (
+                <tr key={row.tick}>
+                  <th scope="row">{row.tick}</th>
+                  <td style={{ overflowWrap: "anywhere" }}>{row.fullName ?? row.model}</td>
+                  <td>{row.placement ?? "Référence"}</td>
+                  <td>{row.inputUsd.toLocaleString("fr-FR", { maximumFractionDigits: 8 })}</td>
+                  <td>{row.outputUsd.toLocaleString("fr-FR", { maximumFractionDigits: 8 })}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
       <figcaption className="ui-chart-legend">
         <span className="ui-chart-legend-item">
           <span className="ui-chart-dot ui-chart-dot-indigo" aria-hidden="true" />

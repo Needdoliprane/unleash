@@ -154,6 +154,7 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
                 &mut retained_case_bytes,
                 pkg,
                 test_name,
+                ev.action == "run",
             ) else {
                 return bad_report(
                     report_sha256,
@@ -386,9 +387,11 @@ fn ensure_test(
     retained_case_bytes: &mut usize,
     pkg: &str,
     name: &str,
+    new_run: bool,
 ) -> Option<usize> {
     let key = (pkg.to_owned(), name.to_owned());
-    if let Some(&idx) = test_index.get(&key) {
+    // go test -count=N réutilise le même nom à chaque exécution.
+    if !new_run && let Some(&idx) = test_index.get(&key) {
         return Some(idx);
     }
     if tests.len() >= MAX_PARSED_CASES {

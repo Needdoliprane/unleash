@@ -35,6 +35,12 @@ export function CapacityGaugeChart({
       ? Math.min(100, Math.round((safeActive / safeConfigured) * 100))
       : null;
 
+  const activeColor =
+    activePct !== null && activePct >= 85
+      ? "var(--color-danger)"
+      : activePct !== null && activePct >= 65
+        ? "var(--color-attention)"
+        : "var(--color-success)";
   const gaugeData = [
     {
       name: "Limite configurée",
@@ -46,12 +52,7 @@ export function CapacityGaugeChart({
           {
             name: "Exécutions actives",
             value: Math.round((safeActive / safeHardMax) * 100),
-            fill:
-              activePct !== null && activePct >= 85
-                ? "var(--color-danger)"
-                : activePct !== null && activePct >= 65
-                  ? "var(--color-attention)"
-                  : "var(--color-success)",
+            fill: activeColor,
           },
         ]
       : []),
@@ -129,7 +130,11 @@ export function CapacityGaugeChart({
         </span>
         {safeActive !== null ? (
           <span className="ui-chart-legend-item">
-            <span className="ui-chart-dot ui-chart-dot-success" aria-hidden="true" />
+            <span
+              className="ui-chart-dot"
+              style={{ backgroundColor: activeColor }}
+              aria-hidden="true"
+            />
             En cours : {safeActive}
           </span>
         ) : null}

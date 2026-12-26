@@ -134,6 +134,27 @@ pub const MAX_EVENT_REQUEST_BYTES: usize = 16 * 1024;
 /// Nombre maximal de compteurs numériques autorisés sur `POST /events`.
 pub const MAX_EVENT_COUNTERS: usize = 8;
 
+/// Borne supérieure canonique de `sequence` pour `POST /internal/v1/worker-missions/events`
+/// (`i32::MAX = 2_147_483_647`), alignée sur la colonne SQL `INTEGER` côté AIFM `C12` (`M298 C7`).
+pub const MAX_EVENT_SEQUENCE: u64 = i32::MAX as u64;
+
+/// Calcule strictement la séquence suivante (`previous + 1`) dans le domaine fermé
+/// `1..=MAX_EVENT_SEQUENCE` (`1..=2_147_483_647`) aligné avec AIFM `C12`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si `previous >= MAX_EVENT_SEQUENCE`
+/// (empêchant toute émission de `sequence > i32::MAX` ou de saturation silencieuse).
+pub fn checked_next_event_sequence(previous: u64) -> Result<u64, BootstrapError> {
+    if previous >= MAX_EVENT_SEQUENCE {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "sequence event hors domaine AIFM C12 : previous={previous} >= MAX_EVENT_SEQUENCE ({MAX_EVENT_SEQUENCE})"
+            ),
+        });
+    }
+    Ok(previous + 1)
+}
+
 /// Plafond strict en octets bruts pour le blob d'un checkpoint suspendu (`256 KiB`, `OpenAPI` v2).
 pub const MAX_CHECKPOINT_BLOB_BYTES: usize = 256 * 1024;
 
@@ -461,8 +482,8 @@ pub struct WorkerEventRequest {
     /// UUID canonique de la tentative.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// Numéro de séquence monotone (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_u64")]
+    /// Numéro de séquence monotone (`1..=MAX_EVENT_SEQUENCE`, soit `1..=i32::MAX`).
+    #[serde(deserialize_with = "deserialize_event_sequence")]
     pub sequence: u64,
     /// Type d'événement fermé (`STEP_STARTED`, `STEP_PROGRESS`, etc.).
     pub event_kind: WorkerEventKind,
@@ -538,9 +559,12 @@ impl WorkerEventRequest {
         }
         require_canonical_uuid(&self.mission_id, "mission_id")?;
         require_canonical_uuid(&self.attempt_id, "attempt_id")?;
-        if self.sequence == 0 || i64::try_from(self.sequence).is_err() {
+        if self.sequence == 0 || self.sequence > MAX_EVENT_SEQUENCE {
             return Err(BootstrapError::IntegrityViolation {
-                reason: String::from("sequence event doit être compris entre 1 et i64::MAX"),
+                reason: format!(
+                    "sequence event ({}) doit être compris entre 1 et MAX_EVENT_SEQUENCE ({MAX_EVENT_SEQUENCE}, i32::MAX)",
+                    self.sequence
+                ),
             });
         }
         validate_step_identifier(&self.step_id, "step_id")?;
@@ -578,6 +602,33 @@ impl WorkerEventRequest {
         let _ = encode_bounded_utf8_request_with_limit(self, MAX_EVENT_REQUEST_BYTES)?;
         Ok(())
     }
+
+    /// Calcule l'empreinte canonique `sha256:<64hex>` (`RFC 8785` UTF-8) couvrant l'intégralité
+    /// du contrat de l'événement, y compris la carte `counters` (`M298 C7`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si la requête viole le contrat fermé.
+    pub fn canonical_digest_sha256(&self) -> Result<String, BootstrapError> {
+        self.validate()?;
+        let canonical = encode_bounded_utf8_request_with_limit(self, MAX_EVENT_REQUEST_BYTES)?;
+        Ok(prefixed_sha256(&canonical))
+    }
+
+    /// Vérifie l'identité sémantique complète de deux requêtes `/events` en vue d'un rejeu
+    /// idempotent (`M298 C7`) : toute divergence sur les champs ou sur `counters` retourne `false`.
+    #[must_use]
+    pub fn same_semantic_event(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.mission_id == other.mission_id
+            && self.attempt_id == other.attempt_id
+            && self.sequence == other.sequence
+            && self.event_kind == other.event_kind
+            && self.step_id == other.step_id
+            && self.status == other.status
+            && self.progress_percent == other.progress_percent
+            && self.approval_request_id == other.approval_request_id
+            && self.counters == other.counters
+    }
 }
 
 /// Reçu retourné par `POST /internal/v1/worker-missions/events` (`aifm.worker.event.v2`).
@@ -592,8 +643,8 @@ pub struct WorkerEventReceipt {
     /// UUID attribué à l'événement enregistré.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub event_id: String,
-    /// Numéro de séquence confirmé (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_u64")]
+    /// Numéro de séquence confirmé (`1..=MAX_EVENT_SEQUENCE`, soit `1..=i32::MAX`).
+    #[serde(deserialize_with = "deserialize_event_sequence")]
     pub sequence: u64,
     /// Toujours `true`.
     pub accepted: bool,
@@ -1634,6 +1685,14 @@ pub fn decode_event_receipt_strict(raw_bytes: &[u8]) -> Result<WorkerEventReceip
         });
     }
     let _ = require_non_nil_canonical_uuid(&receipt.correlation_id, "correlation_id")?;
+    if receipt.sequence == 0 || receipt.sequence > MAX_EVENT_SEQUENCE {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "reçu /events avec sequence ({}) hors domaine 1..={MAX_EVENT_SEQUENCE}",
+                receipt.sequence
+            ),
+        });
+    }
     if !receipt.accepted {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("reçu /events avec accepted=false interdit par OpenAPI v2"),
@@ -2313,13 +2372,15 @@ where
     Ok(val)
 }
 
-fn deserialize_positive_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+fn deserialize_event_sequence<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
     let val = u64::deserialize(deserializer)?;
-    if val == 0 {
-        return Err(de::Error::custom("entier positif attendu (>= 1)"));
+    if val == 0 || val > MAX_EVENT_SEQUENCE {
+        return Err(de::Error::custom(format!(
+            "sequence event hors bornes : attendu 1..={MAX_EVENT_SEQUENCE} (i32::MAX), reçu {val}"
+        )));
     }
     Ok(val)
 }

@@ -8,6 +8,7 @@ import type {
   InvocationState,
   LogicalAgentState,
   MarkdownBlockNode,
+  MarkdownInlineNode,
   MarkdownDocumentAst,
   MissionCostSummary,
   Sensitivity,
@@ -726,6 +727,16 @@ export function decodeReportSummaryList(value: unknown): ReportSummaryProjection
   });
 }
 
+// Les deux projections locales utilisent titres, paragraphes, listes, citations et fragments en ligne.
+function reportNodeCount(nodes: readonly (MarkdownBlockNode | MarkdownInlineNode)[]): number {
+  return nodes.reduce((count, node) => {
+    if ("children" in node) return count + 1 + reportNodeCount(node.children);
+    if (node.kind === "list")
+      return count + 1 + node.items.reduce((sum, item) => sum + reportNodeCount(item), 0);
+    return count + 1;
+  }, 0);
+}
+
 export function reportSnapshotToMarkdownAst(value: unknown): MarkdownDocumentAst {
   const rec = asRecord(value);
   const title = readStr(rec, "title", "Rapport d'exécution");
@@ -791,7 +802,7 @@ export function reportSnapshotToMarkdownAst(value: unknown): MarkdownDocumentAst
 
   return {
     truncated: false,
-    total_nodes: blocks.length,
+    total_nodes: reportNodeCount(blocks),
     blocked_raw_html_count: 0,
     blocked_url_count: 0,
     blocks,
@@ -819,7 +830,7 @@ export function reportSummaryToMarkdownAst(summary: ReportSummaryProjection): Ma
   }
   return {
     truncated: false,
-    total_nodes: blocks.length,
+    total_nodes: reportNodeCount(blocks),
     blocked_raw_html_count: 0,
     blocked_url_count: 0,
     blocks,

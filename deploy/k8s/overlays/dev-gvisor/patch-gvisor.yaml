@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash
+  annotations:
+    ovpt.io/runtime-class-policy: "gvisor-qualification"
+    ovpt.io/runtime-class-exception-reason: "none"
+spec:
+  template:
+    metadata:
+      annotations:
+        ovpt.io/runtime-class-policy: "gvisor-qualification"
+        ovpt.io/runtime-class-exception-reason: "none"
+    spec:
+      runtimeClassName: gvisor

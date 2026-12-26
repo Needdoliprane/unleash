@@ -10,6 +10,7 @@ resources:
   - deployment-web-ha.yaml
   - pdb.yaml
   - networkpolicy-web-ha.yaml
+  - ciliumnetworkpolicy-web-ha-egress.yaml
   - traefik-routing-ha.yaml
   - certificate-ha.yaml
 

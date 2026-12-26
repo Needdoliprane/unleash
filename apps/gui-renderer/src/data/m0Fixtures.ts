@@ -157,6 +157,25 @@ const EVENT_TYPES = [
   "DocumentStaleDetected",
 ] as const;
 
+function eventSummary(index: number, eventType: string) {
+  return `#${String(index + 1)} ${eventType} — lot-${String((index % 12) + 1)} (agent worker-${String((index % 977) + 1).padStart(4, "0")})`;
+}
+
+// Ne retenir que le départ des pages, sans matérialiser les enveloppes.
+export function demoEventWindows(query: string, count: number, limit: number) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return null;
+  const starts: number[] = [];
+  let total = 0;
+  for (let index = 0; index < count; index++) {
+    const type = EVENT_TYPES[index % EVENT_TYPES.length] ?? "InvocationAdmitted";
+    if (!eventSummary(index, type).toLowerCase().includes(needle)) continue;
+    if (total % limit === 0) starts.push(index);
+    total++;
+  }
+  return { starts, total };
+}
+
 /**
  * Retourne une page bornée (ex: 200 entrées) d'un journal de 100 000 événements,
  * sans jamais matérialiser les 100 000 enveloppes en mémoire simultanément.
@@ -173,10 +192,8 @@ export function buildEventPage(
 
   const items: TimelineEventItem[] = [];
   let index = safeOffset;
-  let scanned = 0;
-  const maxScan = safeLimit * 10;
 
-  while (items.length < safeLimit && index < totalCount && scanned < maxScan) {
+  while (items.length < safeLimit && index < totalCount) {
     const seq = index + 1;
     const eventType = EVENT_TYPES[index % EVENT_TYPES.length] ?? "InvocationAdmitted";
     const severity: "info" | "attention" | "danger" =
@@ -185,7 +202,7 @@ export function buildEventPage(
         : eventType === "DocumentStaleDetected"
           ? "attention"
           : "info";
-    const summary = `#${String(seq)} ${eventType} — lot-${String((index % 12) + 1)} (agent worker-${String((index % 977) + 1).padStart(4, "0")})`;
+    const summary = eventSummary(index, eventType);
 
     if (!needle || summary.toLowerCase().includes(needle)) {
       items.push({
@@ -220,7 +237,6 @@ export function buildEventPage(
       });
     }
     index += 1;
-    scanned += 1;
   }
 
   return {

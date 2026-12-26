@@ -23,22 +23,31 @@ spec:
         - name: init-unleashd-dam-bridge
           image: ghcr.io/ovpt-production/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-052 + INT-015 : copie l'identité mTLS + clés Ed25519 du pont DAM (`unleash-dam-bridge`)
-          # dans un tmpfs RAM privé (0400, UID 1000) monté UNIQUEMENT dans `unleashd` (jamais `unleash-web`).
+          # INV-052 + INT-015 + M299 B2 (distroless zero-shell) : copie l'identité mTLS + clés Ed25519
+          # du pont DAM (`unleash-dam-bridge`) dans un tmpfs RAM privé (0400, UID 1000) monté
+          # UNIQUEMENT dans `unleashd` (jamais `unleash-web`).
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              rm -f /run/unleashd/dam-bridge/dam-ca.crt /run/unleashd/dam-bridge/client.crt /run/unleashd/dam-bridge/client.key /run/unleashd/dam-bridge/signing.key /run/unleashd/dam-bridge/dam-response.pub
-              if [ -f /var/run/dam-bridge-src/client.key ]; then
-                for f in dam-ca.crt client.crt client.key signing.key dam-response.pub; do
-                  cp -f "/var/run/dam-bridge-src/$f" "/run/unleashd/dam-bridge/$f"
-                  chmod 0400 "/run/unleashd/dam-bridge/$f"
-                done
-              fi
-              # Note PodSecurity restricted (UID 10001, CAP_ALL dropped): /run/unleashd/dam-bridge is an emptyDir Memory mountpoint (root:10001), mounted readOnly exclusively in unleashd; each secret file is 0400 owned by 10001:10001.
+            - /usr/local/bin/unleash
+            - runtime
+            - stage-secrets
+            - --src-dir
+            - /var/run/dam-bridge-src
+            - --dst-dir
+            - /run/unleashd/dam-bridge
+            - --optional-sentinel
+            - client.key
+            - --file
+            - dam-ca.crt
+            - --file
+            - client.crt
+            - --file
+            - client.key
+            - --file
+            - signing.key
+            - --file
+            - dam-response.pub
+            - --mode
+            - "0400"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -11,3 +11,23 @@ export function usdToMicros(input: string): number | null {
   const value = whole * 1_000_000 + fraction;
   return Number.isSafeInteger(value) ? value : null;
 }
+
+const usd = new Intl.NumberFormat("fr-FR", {
+  style: "currency",
+  currency: "USD",
+});
+
+/** Keep the original integer through the 70 %, 90 % and 100 % preview. */
+export function formatUsdMicros(micros: number, tenths: 7 | 9 | 10 = 10): string {
+  if (!Number.isSafeInteger(micros) || micros < 0)
+    return usd.format((micros * tenths) / 10_000_000);
+  const scaled = BigInt(micros) * BigInt(tenths);
+  const fraction = String(scaled % 10_000_000n)
+    .padStart(7, "0")
+    .replace(/0+$/u, "")
+    .padEnd(2, "0");
+  return usd
+    .formatToParts(scaled / 10_000_000n)
+    .map((part) => (part.type === "fraction" ? fraction : part.value))
+    .join("");
+}

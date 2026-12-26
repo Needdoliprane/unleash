@@ -171,7 +171,11 @@ def _collect_commits(
             entry = f"- {prefix}{desc if prefix else _list_label(desc)} (`{short_sha}`)"
             if is_breaking:
                 buckets["breaking"].append(entry)
-            if ctype in ("sec", "security") or (scope and "sec" in scope.lower()) or "CVE-" in subject or "CLD-" in subject:
+            security_scope = re.search(
+                r"(?<![a-z0-9])(?:sec|security|secure|secrets?|secnumcloud|secops|appsec|infosec|devsecops)(?![a-z0-9])",
+                scope or "", re.IGNORECASE,
+            )
+            if ctype in ("sec", "security") or security_scope or "CVE-" in subject or "CLD-" in subject:
                 buckets["security"].append(entry)
             elif ctype == "feat":
                 buckets["feat"].append(entry)
@@ -343,9 +347,12 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             if stamp.tzinfo is None:
                 raise ValueError("fuseau horaire manquant")
             utc = stamp.astimezone(timezone.utc)
-            # datetime stores microseconds. Whole-minute offsets preserve the
-            # original fraction exactly, including digits beyond microseconds.
-            fraction = re.search(r"\d\d:?\d\d:?\d\d[.,]([0-9]{7,})(?:Z|[+-]\d\d(?::?\d\d)?)$", value)
+            # An integral offset preserves the original fraction, including
+            # digits beyond microseconds, even when seconds are explicit.
+            fraction = re.search(
+                r"\d\d:?\d\d:?\d\d[.,]([0-9]{7,})(?:Z|[+-]\d\d(?::?\d\d(?::?\d\d(?:[.,]0+)?)?)?)$",
+                value,
+            )
             if fraction:
                 released_at = utc.isoformat(timespec="seconds").removesuffix("+00:00") + "." + fraction[1] + "Z"
             else:
@@ -489,7 +496,8 @@ def render(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             continue
         if binary.get("size_bytes") is None:
             binary["size_bytes"] = asset["size_bytes"]
-        if ("size_bytes" in binary and str(binary["size_bytes"]) != str(asset["size_bytes"])) or (
+        measured = str(binary["size_bytes"]).strip().lstrip("0") or "0"
+        if measured != str(asset["size_bytes"]) or (
             "sha256" in binary and str(binary["sha256"]).lower() != asset["sha256"]
         ):
             raise SystemExit(f"Binaire différent du fichier joint : {asset['name']}")

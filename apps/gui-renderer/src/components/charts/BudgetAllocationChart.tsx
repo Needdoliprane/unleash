@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
+import { formatUsdMicros } from "../../ipc/usdAmount";
 import { ChartFrame } from "./ChartFrame";
 import {
   CHART_TOOLTIP_ITEM_STYLE,
@@ -8,15 +9,6 @@ import {
   CHART_TOOLTIP_STYLE,
   prefersReducedMotion,
 } from "./chartHelpers";
-
-function formatUsd(amount: number): string {
-  return new Intl.NumberFormat("fr-FR", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(amount);
-}
 
 type CategoryTickProps = {
   readonly x?: string | number;
@@ -35,30 +27,42 @@ function SingleLineYAxisTick({ x = 0, y = 0, payload }: CategoryTickProps) {
 }
 
 export function BudgetAllocationChart({
-  previewLimitUsd,
+  previewLimitUsd = null,
+  previewLimitMicros = null,
   modelPolicyCount,
 }: {
-  readonly previewLimitUsd: number | null;
+  readonly previewLimitUsd?: number | null;
+  readonly previewLimitMicros?: number | null;
   readonly modelPolicyCount: number;
 }) {
   const animate = !prefersReducedMotion();
-  const baseLimit = previewLimitUsd !== null && previewLimitUsd >= 0 ? previewLimitUsd : 10;
-  const isPreview = previewLimitUsd !== null && previewLimitUsd >= 0;
+  const requested =
+    previewLimitMicros ??
+    (previewLimitUsd !== null && previewLimitUsd >= 0
+      ? Math.round(previewLimitUsd * 1_000_000)
+      : null);
+  const isPreview = requested !== null && requested >= 0 && Number.isSafeInteger(requested);
+  const micros = isPreview ? requested : 10_000_000;
+  const baseLimit = micros / 1_000_000;
+  const display = formatUsdMicros(micros);
 
   const data = [
     {
       label: "Alerte (70 %)",
-      usd: Number((baseLimit * 0.7).toFixed(2)),
+      usd: baseLimit * 0.7,
+      display: formatUsdMicros(micros, 7),
       fill: "var(--color-success)",
     },
     {
       label: "Critique (90 %)",
-      usd: Number((baseLimit * 0.9).toFixed(2)),
+      usd: baseLimit * 0.9,
+      display: formatUsdMicros(micros, 9),
       fill: "var(--color-attention)",
     },
     {
       label: "Plafond",
-      usd: Number(baseLimit.toFixed(2)),
+      usd: baseLimit,
+      display,
       fill: "var(--chart-series-primary)",
     },
   ];
@@ -67,7 +71,8 @@ export function BudgetAllocationChart({
     <figure
       className="ui-chart-card ui-chart-card-compact"
       data-testid="budget-allocation-chart"
-      aria-label={`Paliers budgétaires sur la base de ${formatUsd(baseLimit)}`}
+      aria-description={data.map((row) => row.label + " " + row.display).join(" · ")}
+      aria-label={`Paliers budgétaires sur la base de ${display}`}
     >
       <div className="ui-chart-header">
         <div>
@@ -77,7 +82,7 @@ export function BudgetAllocationChart({
               : "Modèle de paliers budgétaires (réf. 10 $)"}
           </span>
           <div className="ui-chart-metric-row">
-            <strong className="ui-chart-metric-value">{formatUsd(baseLimit)}</strong>
+            <strong className="ui-chart-metric-value">{display}</strong>
             <span className="ui-chart-metric-unit">plafond global USD</span>
           </div>
         </div>
@@ -115,7 +120,10 @@ export function BudgetAllocationChart({
             />
             <Tooltip
               cursor={{ fill: "var(--color-surface-subtle)", opacity: 0.6 }}
-              formatter={(val) => [formatUsd(Number(val ?? 0)), "Montant"]}
+              formatter={(val) => [
+                data.find((row) => row.usd === Number(val))?.display ?? "",
+                "Montant",
+              ]}
               contentStyle={CHART_TOOLTIP_STYLE}
               labelStyle={CHART_TOOLTIP_LABEL_STYLE}
               itemStyle={CHART_TOOLTIP_ITEM_STYLE}

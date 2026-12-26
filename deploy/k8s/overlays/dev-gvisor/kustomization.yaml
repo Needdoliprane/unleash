@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# M299 Lot B4: Opt-in DEV qualification overlay enabling `runtimeClassName: gvisor` (`runsc`)
+# on `Deployment/unleash` to qualify SQLite WAL + NFSv4.1 PersistWriterLock/fsync + UDS SO_PEERCRED
+# under gVisor in Phase 2 before any promotion to `base/deployment.yaml` or QA.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - ../dev
+
+patches:
+  - path: patch-gvisor.yaml

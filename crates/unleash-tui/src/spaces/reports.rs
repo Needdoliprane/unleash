@@ -121,6 +121,8 @@ pub struct ReportsState {
     pub selected_row: usize,
     /// Preuves et statuts de fraîcheur.
     pub evidence_notes: Vec<String>,
+    /// Sources manquantes déclarées par le dernier instantané sélectionné.
+    missing_source_count: usize,
     /// Curseur opaque de page suivante retourné par `ListReports`.
     pub next_cursor: Option<String>,
     /// Clé `(project_id, report_id)` actuellement reflétée par `rows` / `evidence_notes`.
@@ -164,6 +166,7 @@ impl ReportsState {
         self.rows.clear();
         self.selected_row = 0;
         self.evidence_notes.clear();
+        self.missing_source_count = 0;
         self.loaded_report_key = None;
     }
 
@@ -374,7 +377,9 @@ impl ReportsState {
             .map(sanitize_single_line);
         let is_append = self.pending_page_cursor.take().is_some()
             && self.catalog_scope.project_id == effective_project;
-        let previous_id = self.reports.get(self.selected).map(|r| r.report_id.clone());
+        let previous = self.reports.get(self.selected);
+        let previous_id = previous.map(|r| r.report_id.clone());
+        let previous_status = previous.map(|r| r.status.clone());
         let incoming: Vec<ReportSummary> = arr
             .iter()
             .enumerate()
@@ -416,7 +421,9 @@ impl ReportsState {
             .reports
             .get(self.selected)
             .map(|r| r.report_id.as_str());
+        let current_status = self.reports.get(self.selected).map(|r| r.status.as_str());
         let detail_matches = current_id == previous_id.as_deref()
+            && current_status == previous_status.as_deref()
             && self.loaded_report_key.as_ref().is_none_or(|(pid, id)| {
                 *pid == effective_project && Some(id.as_str()) == current_id
             });
@@ -442,6 +449,14 @@ impl ReportsState {
         else {
             return;
         };
+        // Les sources disponibles ont pu changer depuis la lecture du catalogue.
+        if let Some(selected) = self.reports.get_mut(self.selected) {
+            selected.status = report_status(result);
+        }
+        self.missing_source_count = result
+            .get("missing_sources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         self.selected_row = 0;
         self.rows = arr
             .iter()
@@ -467,13 +482,16 @@ impl ReportsState {
     }
 }
 
-fn parse_report_summary(i: usize, item: &Value) -> ReportSummary {
-    let status = item
-        .get("status")
+fn report_status(item: &Value) -> String {
+    item.get("status")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| String::from("unknown"), sanitize_single_line);
+        .map_or_else(|| String::from("unknown"), sanitize_single_line)
+}
+
+fn parse_report_summary(i: usize, item: &Value) -> ReportSummary {
+    let status = report_status(item);
     let verdict = item
         .get("verdict")
         .and_then(Value::as_str)
@@ -842,6 +860,12 @@ fn evidence_lines(rep: &ReportsState, ascii: bool) -> Vec<Line<'static>> {
         )));
         lines.push(Line::from(format!("{cost_lbl} : {}", r.cost_summary)));
     }
+    if rep.missing_source_count > 0 {
+        lines.push(Line::from(format!(
+            "Sources manquantes : {}",
+            rep.missing_source_count
+        )));
+    }
     lines.push(Line::from(format!(
         "Preuves lues : {}",
         rep.evidence_notes.len()
@@ -878,7 +902,21 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         )),
         Line::from(count_line),
     ];
-    for (idx, r) in rep.reports.iter().enumerate() {
+    // Put the focused pane and its selected item before rows outside the viewport.
+    if rep.pane == ReportsPane::RowsAndAssertions {
+        if let Some(report) = rep.reports.get(rep.selected) {
+            lines.push(Line::from(format!("Rapport : {}", report.report_id)));
+        }
+        lines.extend(
+            assertion_lines(rep, None, ascii)
+                .into_iter()
+                .skip(rep.selected_row),
+        );
+    }
+    if rep.pane == ReportsPane::EvidenceAndRepair {
+        lines.extend(evidence_lines(rep, ascii));
+    }
+    for (idx, r) in rep.reports.iter().enumerate().skip(rep.selected) {
         let mark = if idx == rep.selected { "> " } else { "  " };
         lines.push(Line::from(format!(
             "{mark}{} [{}] {}",
@@ -887,7 +925,11 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             r.title
         )));
     }
-    lines.extend(assertion_lines(rep, None, ascii));
-    lines.extend(evidence_lines(rep, ascii));
+    if rep.pane != ReportsPane::RowsAndAssertions {
+        lines.extend(assertion_lines(rep, None, ascii));
+    }
+    if rep.pane != ReportsPane::EvidenceAndRepair {
+        lines.extend(evidence_lines(rep, ascii));
+    }
     lines
 }

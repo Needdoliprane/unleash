@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { downloadJsonFile, sanitizeFilenameSegment } from "../../utils/markdownExport";
 import { readString } from "../../spaces/shared";
-import { type WorkflowDocument } from "./visualWorkflowEditorModel";
+import { workflowNodeAt, type WorkflowDocument } from "./visualWorkflowEditorModel";
 import {
   duplicateWorkflowStepAtPath,
   flattenWorkflowSteps,
@@ -227,7 +227,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   const [searchTerm, setSearchTerm] = useState("");
   const [filterKind, setFilterKind] = useState<WorkflowFilterKind>("all");
   const [defaultExpanded, setDefaultExpanded] = useState(false);
-  const [manualExpanded, setManualExpanded] = useState<Readonly<Record<string, boolean>>>({});
+  const [manualExpanded, setManualExpanded] = useState<ReadonlyMap<string, boolean>>(new Map());
   const importEpoch = useRef(0);
   useEffect(() => {
     return () => {
@@ -241,6 +241,19 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
 
   const summary = useMemo(() => summarizeWorkflowScale(definition), [definition]);
   const allSteps = useMemo(() => flattenWorkflowSteps(definition), [definition]);
+
+  // L’emplacement change au déplacement. Un brouillon à identifiants ambigus garde ses clés de position.
+  const keyByPath = useMemo(() => {
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const entry of allSteps) {
+      if (seen.has(entry.id)) repeated.add(entry.id);
+      seen.add(entry.id);
+    }
+    return new Map(
+      allSteps.map((step) => [step.path, repeated.has(step.id) ? step.path : step.id]),
+    );
+  }, [allSteps]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<WorkflowFilterKind, number> = {
@@ -277,18 +290,18 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
   const allVisibleExpanded = useMemo(
     () =>
       filteredSteps.length > 0 &&
-      filteredSteps.every((step) => manualExpanded[step.path] ?? defaultExpanded),
-    [defaultExpanded, filteredSteps, manualExpanded],
+      filteredSteps.every(
+        (step) => manualExpanded.get(keyByPath.get(step.path) ?? step.path) ?? defaultExpanded,
+      ),
+    [defaultExpanded, filteredSteps, manualExpanded, keyByPath],
   );
 
   const handleToggleStep = useCallback(
     (path: string) => {
-      setManualExpanded((prev) => ({
-        ...prev,
-        [path]: !(prev[path] ?? defaultExpanded),
-      }));
+      const id = keyByPath.get(path) ?? path;
+      setManualExpanded((prev) => new Map(prev).set(id, !(prev.get(id) ?? defaultExpanded)));
     },
-    [defaultExpanded],
+    [defaultExpanded, keyByPath],
   );
 
   const handleDuplicateStep = useCallback(
@@ -298,7 +311,9 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
       if (!result) return;
       onUpdateDocument(result.document, "Étape dupliquée dans le brouillon.");
       setStepNotice("Étape dupliquée. Enregistrez ou lancez un Dry-Run pour revalider.");
-      setManualExpanded((prev) => ({ ...prev, [result.insertedPath]: true }));
+      const copy = workflowNodeAt(result.document, result.insertedPath);
+      const id = readString(copy ?? {}, "id", result.insertedPath);
+      setManualExpanded((prev) => new Map(prev).set(id, true));
     },
     [definition, onUpdateDocument],
   );
@@ -606,7 +621,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
               isDisabled={filteredSteps.length === 0}
               onPress={() => {
                 setDefaultExpanded(false);
-                setManualExpanded({});
+                setManualExpanded(new Map());
               }}
             >
               Tout replier
@@ -618,7 +633,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
               isDisabled={filteredSteps.length === 0}
               onPress={() => {
                 setDefaultExpanded(true);
-                setManualExpanded({});
+                setManualExpanded(new Map());
               }}
             >
               Tout déplier
@@ -638,10 +653,12 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
           <ul className="wf-workbench-step-list" data-testid="workflow-step-list">
             {filteredSteps.map((step, idx) => (
               <StepWorkbenchRow
-                key={step.path}
+                key={keyByPath.get(step.path) ?? step.path}
                 step={step}
                 index={idx}
-                expanded={manualExpanded[step.path] ?? defaultExpanded}
+                expanded={
+                  manualExpanded.get(keyByPath.get(step.path) ?? step.path) ?? defaultExpanded
+                }
                 disabled={disabled}
                 onToggle={handleToggleStep}
                 onDuplicate={handleDuplicateStep}

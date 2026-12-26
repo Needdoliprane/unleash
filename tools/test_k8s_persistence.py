@@ -55,8 +55,9 @@ def _find_unleashd_binary() -> Path | None:
 class K8sPersistenceAndProbesTests(unittest.TestCase):
     def test_k8s_deployment_uses_atomic_persist_and_real_rpc_probes(self) -> None:
         text = DEPLOYMENT_YAML.read_text(encoding="utf-8")
-        # AUD-UNL-003: no fragile shell mv swap; uses built-in fail-closed hydrate & periodic sync.
-        self.assertIn("--hydrate-only", text)
+        # AUD-UNL-003 + M299 B2: no shell mv swap; uses native Rust `unleash runtime init-dirs`
+        # (invoking `unleashd --hydrate-only` + recursive S_ISGID 0700 strip) & periodic sync.
+        self.assertIn("init-dirs", text)
         self.assertIn("--persist-sync-dir", text)
         self.assertIn("--persist-sync-interval-secs", text)
         self.assertIn("--backups-dir", text)
@@ -64,17 +65,17 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         self.assertIn("--backup-max-manual-bytes", text)
         self.assertNotIn("sync_to_persist()", text)
         self.assertNotIn("mv /var/lib/unleash-persist/data", text)
+        self.assertNotIn("/bin/sh", text)
 
-        # BUG-M91-01: under fsGroup=1000 (S_ISGID on emptyDir), hydrated/created subdirs under
-        # /var/lib/unleash/data (artifacts, maintenance) must be stripped to exact 0700 to satisfy
-        # unleash-store fs_sync.rs (mode & 0o7777 == 0o700) on restart.
-        expected_strip = "find /var/lib/unleash/data -type d -exec chmod a-s,u=rwx,go= {} +"
-        self.assertIn(expected_strip, text)
+        # BUG-M91-01 + M299 B2: native `unleash runtime init-dirs` replaces shell `find ... chmod`
+        # and strips S_ISGID to exact 0700 under `/var/lib/unleash/data` in base & Airgap overlays.
         for rel in (
             "deploy/k8s/overlays/homelab-dev-airgap/patches-dev-airgap.yaml",
             "deploy/k8s/overlays/homelab-qa-airgap/patches-qa-airgap.yaml",
         ):
-            self.assertIn(expected_strip, (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
+            patch_text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("init-dirs", patch_text, rel)
+            self.assertNotIn("/bin/sh", patch_text, rel)
 
         # AUD-UNL-020: unleashd probes run real RPC status, unleash-web probes hit /api/v1/healthz.
         self.assertIn("/usr/local/bin/unleash", text)
@@ -88,10 +89,11 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         # Piste 12: merged CA bundle preserves system CAs alongside OVPT CA.
         self.assertIn("ca-bundle.crt", text)
 
-        # Mandat 23 HA-Warm-Recovery hardening: explicit exemption annotations, selector label, preStop drain.
+        # Mandat 23 HA-Warm-Recovery + M299 B2 native preStop.sleep hardening.
         self.assertIn("app: unleash", text)
         self.assertIn('ovpt.io/ha-tier: "HA-Warm-Recovery"', text)
         self.assertIn("preStop:", text)
+        self.assertIn("seconds: 5", text)
         self.assertIn("terminationGracePeriodSeconds: 60", text)
 
     def test_prod_ha_overlay_declares_active_web_and_lease_coordinator(self) -> None:
@@ -105,6 +107,10 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         self.assertIn("maxUnavailable: 0", web_yaml)
         self.assertIn("topologySpreadConstraints:", web_yaml)
         self.assertIn("preStop:", web_yaml)
+        self.assertIn("runtimeClassName: gvisor", web_yaml)
+        self.assertIn("enableServiceLinks: false", web_yaml)
+        self.assertIn("ephemeral-storage:", web_yaml)
+        self.assertNotIn("/bin/sh", web_yaml)
         self.assertIn("session_signing_key_file", web_toml)
         self.assertIn("session_revocation_file", web_toml)
 

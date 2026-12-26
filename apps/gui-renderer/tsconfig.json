@@ -20,5 +20,5 @@
     "noUnusedParameters": true,
     "types": ["vitest/globals", "@testing-library/jest-dom", "node"]
   },
-  "include": ["src", "e2e", "playwright.config.ts", "playwright.demos.config.ts"]
+  "include": ["src", "tests", "e2e", "playwright.config.ts", "playwright.demos.config.ts"]
 }

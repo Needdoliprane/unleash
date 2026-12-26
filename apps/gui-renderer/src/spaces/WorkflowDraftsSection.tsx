@@ -249,6 +249,7 @@ export function WorkflowDraftsSection({
   const handledNavigation = useRef<number | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [draftSource, setDraftSource] = useState(DEFAULT_WORKFLOW_DRAFT_SOURCE);
+  const [markdownExportFailed, setMarkdownExportFailed] = useState(false);
   const [intent, setIntent] = useState("");
   const [intentSource, setIntentSource] = useState<string | null>(null);
   const [pendingIntent, setPendingIntent] = useState<{
@@ -372,6 +373,7 @@ export function WorkflowDraftsSection({
   };
 
   function resetDraft() {
+    setMarkdownExportFailed(false);
     setStage("goal");
     setDraftId(newUuid());
     latestRevisionRef.current = 0;
@@ -784,7 +786,11 @@ export function WorkflowDraftsSection({
       steps,
       sourceJson: draftSource,
     });
-    downloadMarkdownFile(`unleash-workflow-${sanitizeFilenameSegment(title, "brouillon")}.md`, md);
+    const started = downloadMarkdownFile(
+      `unleash-workflow-${sanitizeFilenameSegment(title, "brouillon")}.md`,
+      md,
+    );
+    setMarkdownExportFailed(!started);
   }
 
   function duplicateCurrentDraft() {
@@ -891,6 +897,11 @@ export function WorkflowDraftsSection({
           ) : null}
         </div>
       </div>
+      {markdownExportFailed ? (
+        <p className="space-error-box" role="alert">
+          Le dernier téléchargement Markdown a échoué. Réessayez.
+        </p>
+      ) : null}
       <ol className="workflow-stages" aria-label="Étapes de création">
         {(
           [

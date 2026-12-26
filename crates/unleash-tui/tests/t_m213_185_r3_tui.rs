@@ -869,6 +869,158 @@ fn fiab_768_workflow_run_detail_fits_wide_headers_so_last_duration_visible_at_80
     }
 }
 
+#[test]
+fn workflow_run_keeps_step_coordinates_visible_at_standard_widths() {
+    use unleash_protocol::workflow_step::WorkflowStepProjection;
+
+    let step: WorkflowStepProjection = serde_json::from_value(json!({
+        "step_id": ID_C, "definition_node_id": "consolidation-des-montants",
+        "iteration_id": ID_X, "iteration_vector": [4, 17], "step_attempt": 3,
+        "state": "failed", "revision": 29, "duration_ms": 0, "failure_code": "SOURCE_UNAVAILABLE"
+    }))
+    .unwrap();
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(
+        Op::GetRun,
+        json!({
+            "run_id": ID_A, "mission_id": ID_B, "state": "failed",
+            "steps_coverage": {"status":"complete"}, "steps": [step]
+        }),
+    );
+    for (width, height) in [(160, 40), (120, 40), (80, 24)] {
+        for key in [KeyCode::Home, KeyCode::End] {
+            ui.key(key);
+            let screen = ui.screen(width, height);
+            for item in [
+                ID_C,
+                "consolidation-des-montants",
+                "tentative 3",
+                "rév 29",
+                "[4,17]",
+                "Durée observée 0 ms",
+                "SOURCE_UNAVAILABLE",
+            ] {
+                assert!(
+                    screen.contains(item),
+                    "missing {item} at {width}x{height}: {screen}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_run_keeps_the_outcome_of_a_replay_action_readable() {
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(Op::GetRun, json!({
+        "run_id": ID_A, "mission_id": ID_B, "state": "blocked",
+        "replay_actions": [{
+            "action_id": ID_C, "step_id":ID_X, "replay_worker_id": ID_D,
+            "definition_node_id":"consolidation-des-montants",
+            "action_type":"demo.data.observe", "state":"outcome_unknown", "fence": 3, "revision": 7
+        }]
+    }));
+    for width in [120, 80] {
+        ui.key(KeyCode::End);
+        let screen = ui.screen(width, 24);
+        assert!(screen.contains(ID_C) && screen.contains("consolidation-des-montants"));
+        assert!(
+            screen.contains("outcome_unknown"),
+            "missing action outcome: {screen}"
+        );
+        assert!(!screen.contains("Durée observée"));
+    }
+}
+
+fn workflow_cells(view: &str) -> String {
+    view.lines()
+        .filter_map(|line| {
+            line.strip_prefix('│')
+                .and_then(|row| row.strip_suffix('│'))
+                .map(str::trim)
+        })
+        .collect()
+}
+
+#[test]
+fn workflow_run_pairs_long_nodes_with_their_own_action_and_output() {
+    for size in [60_usize, 80, 128] {
+        let prefix = "n".repeat(size - 1);
+        let pending = format!("{prefix}p");
+        let done = format!("{prefix}d");
+        let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+        ui.send(
+            Op::GetRun,
+            json!({
+                "run_id":ID_A,"mission_id":ID_B,"state":"blocked",
+                "replay_actions":[
+                  {"action_id":ID_C,"step_id":ID_X,"replay_worker_id":ID_D,
+                   "definition_node_id":pending,"action_type":"demo.data.observe",
+                   "state":"outcome_unknown","revision":2,"fence":1,"outputs":{"mutation_count":0}},
+                  {"action_id":ID_D,"step_id":ID_B,"replay_worker_id":ID_X,
+                   "definition_node_id":done,"action_type":"demo.data.observe",
+                   "state":"observed_success","revision":2,"fence":1,"outputs":{"mutation_count":0}}
+                ]
+            }),
+        );
+        for width in [80, 120, 160] {
+            let view = ui.screen(width, 24);
+            let text = workflow_cells(&view);
+            let before = text.split_once(ID_C).expect("première action visible").1;
+            let (unknown, success) = before.split_once(ID_D).expect("seconde action visible");
+            assert!(
+                unknown.contains("outcome_unknown"),
+                "état incertain perdu, nœud de {size} à {width} colonnes\n{view}"
+            );
+            assert!(unknown.contains(&pending) && !unknown.contains(&done));
+            assert!(!unknown.contains("Mutations observées"));
+            assert!(success.contains(&done) && !success.contains(&pending));
+            assert!(success.contains("observed_success"));
+            assert_eq!(success.matches("Mutations observées : 0").count(), 1);
+            assert_eq!(text.matches("Mutations observées").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn workflow_run_keeps_long_step_coordinates_and_result_in_the_same_block() {
+    use unleash_protocol::workflow_step::WorkflowStepProjection;
+    for size in [60_usize, 80, 128] {
+        let name = format!("{}z", "n".repeat(size - 1));
+        let step: WorkflowStepProjection = serde_json::from_value(json!({
+            "step_id":ID_C,"definition_node_id":name,"step_attempt":12,
+            "iteration_id":ID_D,"iteration_vector":[4,17,999_999],"revision":913,
+            "state":"failed","duration_ms":0,"failure_code":"SOURCE_UNAVAILABLE"
+        }))
+        .unwrap();
+        let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+        ui.send(
+            Op::GetRun,
+            json!({"run_id":ID_A,"mission_id":ID_B,"state":"failed",
+           "steps_coverage":{"status":"complete"},"steps":[step]}),
+        );
+        for width in [80, 120] {
+            let view = ui.screen(width, 24);
+            let text = workflow_cells(&view);
+            for expected in [
+                ID_C,
+                name.as_str(),
+                "failed",
+                "tentative 12",
+                "rév 913",
+                "[4,17,999999]",
+                "Durée observée 0 ms",
+                "SOURCE_UNAVAILABLE",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "lecture incomplète {expected} à {width} colonnes\n{view}"
+                );
+            }
+        }
+    }
+}
+
 /// `FIAB-769` (plan 12): une lecture complète `GetGuidedSetupDraft` omettant `budget_micros`
 /// réinitialise le plafond local à `None` au lieu de conserver l'ancien plafond, sans écraser
 /// des modifications locales non sauvegardées (`dirty`).
@@ -966,4 +1118,177 @@ fn fiab_769_guided_draft_full_read_clears_removed_budget_when_key_omitted() {
         conflict.budget_micros, None,
         "FIAB-769: le cliché serveur en conflit doit refléter le budget retiré"
     );
+}
+
+fn observed_csv_screen(summary: &Value, width: u16) -> String {
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    ui.send(
+        Op::GetRun,
+        json!({
+            "run_id": ID_A, "mission_id": ID_B, "state": "succeeded",
+            "replay_actions": [{
+                "action_id": ID_C, "step_id": ID_X, "replay_worker_id": ID_D,
+                "definition_node_id": "compare", "action_type": "demo.data.reconcile",
+                "state": "observed_success", "revision": 2, "fence": 1,
+                "outputs": {
+                    "report_complete": true, "all_matched": false, "mutation_count": 0,
+                    "summary": summary
+                }
+            }]
+        }),
+    );
+    ui.screen(width, 48)
+}
+
+fn csv_summary() -> Value {
+    // ReconciliationSummary serializes exact signed i128 totals as decimal strings.
+    json!({
+        "amount_totals": [
+            {
+                "column": "net",
+                "delta_minor": "-7",
+                "left_total_minor": "9007199254740993",
+                "right_total_minor": "9007199254741000"
+            },
+            {
+                "column": "taxe",
+                "delta_minor": "0",
+                "left_total_minor": "-22",
+                "right_total_minor": "-22"
+            }
+        ],
+        "duplicate_count": 0,
+        "left_row_count": 4,
+        "matched_count": 2,
+        "mismatch_count": 1,
+        "missing_left_count": 0,
+        "missing_right_count": 1,
+        "right_row_count": 3
+    })
+}
+
+#[test]
+fn workflow_run_csv_renders_flat_reconciliation_counts() {
+    for width in [120, 80] {
+        let view = observed_csv_screen(&csv_summary(), width);
+        for expected in [
+            "Lignes à gauche : 4",
+            "Lignes à droite : 3",
+            "Lignes concordantes : 2",
+            "Absentes à gauche : 0",
+            "Absentes à droite : 1",
+            "Écarts de colonnes ou de montants : 1",
+            "Groupes de clés en doublon : 0",
+        ] {
+            assert!(
+                view.contains(expected),
+                "compteur absent {expected} à {width} colonnes\n{view}"
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_run_csv_preserves_exact_minor_units_per_column() {
+    let view = observed_csv_screen(&csv_summary(), 80);
+    for expected in [
+        "net · Total à gauche : 9007199254740993",
+        "net · Total à droite : 9007199254741000",
+        "net · Écart observé : -7",
+        "taxe · Total à gauche : -22",
+        "taxe · Total à droite : -22",
+        "taxe · Écart observé : 0",
+    ] {
+        assert!(view.contains(expected), "total absent {expected}\n{view}");
+    }
+    assert!(!view.contains("montants exacts : ["));
+}
+
+#[test]
+fn workflow_run_csv_keeps_prior_maps_without_inventing_missing_counts() {
+    let view = observed_csv_screen(
+        &json!({
+            "counts":{"matched":7}, "amount_totals":{"left":"-9007199254740993"}
+        }),
+        80,
+    );
+    assert!(view.contains("décomptes · matched : 7"));
+    assert!(view.contains("montants exacts · left : -9007199254740993"));
+    assert!(!view.contains("Lignes à gauche"));
+}
+
+#[test]
+fn workflow_run_csv_keeps_exact_values_below_long_column_names() {
+    for size in 45_usize..=128 {
+        let prefix = "q".repeat(size - 1);
+        let first = format!("{prefix}a");
+        let second = format!("{prefix}b");
+        let mut summary = csv_summary();
+        summary["amount_totals"][0]["column"] = json!(first);
+        summary["amount_totals"][1]["column"] = json!(second);
+        for width in [80, 120] {
+            let view = observed_csv_screen(&summary, width);
+            assert!(
+                view.contains("9007199254740993"),
+                "montant gauche perdu pour {size} caractères à {width} colonnes\n{view}"
+            );
+            let text: String = view
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix('│')
+                        .and_then(|row| row.strip_suffix('│'))
+                        .map(str::trim)
+                })
+                .collect();
+            let after_first = text.split_once(&first).expect("premier nom entier").1;
+            let (left, right) = after_first.split_once(&second).expect("second nom entier");
+            assert!(left.contains("Total à gauche : 9007199254740993"));
+            assert!(left.contains("Total à droite : 9007199254741000"));
+            assert!(left.contains("Écart observé : -7"));
+            assert!(right.contains("Total à gauche : -22"));
+            assert!(right.contains("Total à droite : -22"));
+            assert!(right.contains("Écart observé : 0"));
+            assert!(!right.contains("9007199254740993"));
+            assert!(!left.contains("Écart observé : 0"));
+        }
+    }
+}
+
+#[test]
+fn workflow_run_csv_keeps_signed_totals_after_scrolling_to_the_last_column() {
+    let name = "e\u{301}".repeat(128);
+    let mut ui = TuiHarness::open_workflow_detail("rapprochement@1");
+    let mut summary = csv_summary();
+    summary["amount_totals"][0] = json!({
+        "column":"taxe","left_total_minor":"-22",
+        "right_total_minor":"-22","delta_minor":"0"
+    });
+    summary["amount_totals"][1] = json!({
+        "column":name,"left_total_minor":"9007199254740993",
+        "right_total_minor":"9007199254741000","delta_minor":"-7"
+    });
+    ui.send(Op::GetRun,json!({
+        "run_id":ID_A,"mission_id":ID_B,"state":"succeeded",
+        "replay_actions":[{
+           "action_id":ID_C,"action_type":"demo.data.reconcile","definition_node_id":"compare",
+           "step_id":ID_X,"replay_worker_id":ID_D,"revision":2,"fence":1,"state":"observed_success",
+           "outputs":{"report_complete":true,"all_matched":false,"mutation_count":0,"summary":summary}
+        }]
+    }));
+    for width in [80, 120] {
+        ui.key(KeyCode::Home);
+        let beginning = ui.screen(width, 24);
+        assert!(beginning.contains("Lignes à gauche : 4"));
+        ui.key(KeyCode::End);
+        let end = ui.screen(width, 24);
+        assert!(
+            end.contains("Total à gauche : 9007199254740993"),
+            "fin du rapport tronquée\n{end}"
+        );
+        assert_eq!(end.matches("9007199254740993").count(), 1);
+        assert!(end.contains("Total à droite : 9007199254741000"));
+        assert!(end.contains("Écart observé : -7"));
+        ui.key(KeyCode::Home);
+        assert_eq!(beginning, ui.screen(width, 24));
+    }
 }

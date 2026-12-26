@@ -1214,7 +1214,7 @@ pub fn summarize_report_costs_value(costs_val: &Value) -> Option<String> {
         parts.push(format!("{micros} µUSD settled"));
     }
     if let Some(micros) = reserved
-        && micros > 0
+        && micros >= 0
     {
         parts.push(format!("{micros} µUSD reserved"));
     }

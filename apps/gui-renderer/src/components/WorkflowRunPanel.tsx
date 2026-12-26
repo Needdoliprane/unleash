@@ -71,11 +71,19 @@ function formatAutomationMode(raw: string): string {
 }
 
 type ForEachCursorView = {
+  readonly key: string;
+  readonly loopId: string;
   readonly stepId: string;
   readonly nextIndex: number;
   readonly itemCount: number;
   readonly phase: string;
 };
+
+function focusedBatch(cursors: readonly ForEachCursorView[]) {
+  if (cursors.length === 1) return cursors[0];
+  const pending = cursors.filter((c) => c.phase === "after_batch" || c.nextIndex < c.itemCount);
+  return pending.length === 1 ? pending[0] : undefined;
+}
 
 function normalizeLiveStepState(raw: string, approvalRequired = false): LiveWorkflowStepState {
   if (approvalRequired) return "awaiting_approval";
@@ -99,24 +107,37 @@ function normalizeLiveStepState(raw: string, approvalRequired = false): LiveWork
   if (
     value === "approval_required" ||
     value === "awaiting_approval" ||
-    value === "approval_pending" ||
-    value === "awaiting_decision" ||
-    value === "paused" ||
-    value === "blocked"
+    value === "approval_pending"
   ) {
     return "awaiting_approval";
+  }
+  if (
+    value === "awaiting_decision" ||
+    value === "waiting_evidence" ||
+    value === "blocked" ||
+    value === "paused" ||
+    value === "outcome_unknown"
+  ) {
+    return value;
   }
   if (
     value === "running" ||
     value === "dispatching" ||
     value === "dispatched" ||
     value === "in_flight" ||
-    value === "awaiting_observation" ||
-    value === "waiting_evidence"
+    value === "awaiting_observation"
   ) {
     return "running";
   }
   return "pending";
+}
+
+// Active work takes precedence. A node is complete only when all its iterations succeeded.
+function iterationPriority(state: LiveWorkflowStepState): number {
+  if (state === "succeeded") return 0;
+  if (state === "pending") return 1;
+  if (state === "failed") return 2;
+  return 3;
 }
 
 function extractLiveSteps(
@@ -150,7 +171,7 @@ function extractLiveSteps(
       rec.approval_required === true,
     );
     const prev = byId.get(nodeId);
-    if (!prev || prev.state === "pending" || state === "running" || state === "awaiting_approval") {
+    if (!prev || iterationPriority(state) >= iterationPriority(prev.state)) {
       byId.set(nodeId, {
         id: nodeId,
         label: isValidUuid(nodeId) ? "Étape d’exécution" : workflowLabel(nodeId),
@@ -179,10 +200,20 @@ function extractLiveSteps(
   const runTerminalSucceeded =
     readString(fields, "state").toLowerCase() === "succeeded" ||
     readString(fields, "state").toLowerCase() === "completed";
+  const byOwner = new Map<string, ForEachCursorView[]>();
   for (const cursor of forEachCursors) {
-    const resolvedKey = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
+    const owner = stepIdToNodeId.get(cursor.stepId) ?? cursor.stepId;
+    const group = byOwner.get(owner) ?? [];
+    group.push(cursor);
+    byOwner.set(owner, group);
+  }
+  for (const [resolvedKey, group] of byOwner) {
+    const cursor = focusedBatch(group);
+    if (!cursor) continue;
     const existing = byId.get(resolvedKey);
-    const detail = `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`;
+    const detail = [cursor.loopId, `${String(cursor.nextIndex)} / ${String(cursor.itemCount)}`]
+      .filter(Boolean)
+      .join(" · ");
     // next_index only counts consumed items. The final after_batch work
     // can still be active or have failed at this exact position.
     const cursorDone =
@@ -220,9 +251,13 @@ function runDetails(value: unknown, target: RunTarget | null) {
           return [];
         }
         const cur = entry as Record<string, unknown>;
+        const stepId = typeof cur.step_id === "string" ? cur.step_id : "étape";
+        const loopId = typeof cur.loop_id === "string" ? cur.loop_id : "";
         return [
           {
-            stepId: typeof cur.step_id === "string" ? cur.step_id : "étape",
+            stepId,
+            loopId,
+            key: JSON.stringify([target.runId, stepId, loopId]),
             nextIndex: typeof cur.next_index === "number" ? cur.next_index : 0,
             itemCount: typeof cur.item_count === "number" ? cur.item_count : 0,
             phase: typeof cur.phase === "string" ? cur.phase : "running",
@@ -404,6 +439,7 @@ function RunDetail({
   const [feedback, setFeedback] = useState<StartFeedback | null>(null);
   const [controlStatus, setControlStatus] = useState<RunControlFeedbackState | null>(null);
   const [controlling, setControlling] = useState(false);
+  const [batchKey, setBatchKey] = useState("");
   const controlLockRef = useRef(false);
   const [inspectingRun, setInspectingRun] = useState(false);
   const [plannedSteps, setPlannedSteps] = useState<{
@@ -627,6 +663,13 @@ function RunDetail({
   }
 
   if (detail === null && feedback === null) return null;
+  const batches = detail?.forEachCursors ?? [];
+  const sameName = new Set(batches.map((c) => c.loopId)).size !== batches.length;
+  const batchLabel = (c: ForEachCursorView) =>
+    sameName && c.loopId ? c.loopId + " · " + c.stepId : c.loopId || c.stepId;
+  const automatic = focusedBatch(batches);
+  const selected = batches.find((c) => c.key === batchKey);
+  const batch = selected ?? automatic;
   const startingAction = canStart || submitting;
   const label = waiting
     ? "Relire le résultat du démarrage"
@@ -647,6 +690,26 @@ function RunDetail({
         ) : null}
         {detail && !verified ? <span className="space-muted">Dernière observation</span> : null}
       </div>
+      {batches.length > 1 ? (
+        <label>
+          Lot du diagramme
+          <select
+            value={selected?.key ?? ""}
+            onChange={(event) => {
+              setBatchKey(event.currentTarget.value);
+            }}
+          >
+            <option value="">
+              {automatic ? "Automatique · " + batchLabel(automatic) : "Choisir un lot"}
+            </option>
+            {batches.map((c) => (
+              <option key={c.key} value={c.key}>
+                {batchLabel(c)}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
       {detail !== null ? (
         <WorkflowRunFlowChart
           runId={detail.runId}
@@ -659,10 +722,10 @@ function RunDetail({
             detail.forEachCursors.length,
           )}
           liveSteps={detail.liveSteps}
-          {...(detail.forEachCursors[0]
+          {...(batch
             ? {
-                batchCompleted: detail.forEachCursors[0].nextIndex,
-                batchTotal: detail.forEachCursors[0].itemCount,
+                batchCompleted: batch.nextIndex,
+                batchTotal: batch.itemCount,
               }
             : {})}
         />
@@ -700,9 +763,13 @@ function RunDetail({
                 <dt>Progression par élément</dt>
                 <dd data-testid="run-foreach-progress">
                   {detail.forEachCursors.map((c) => (
-                    <div key={c.stepId}>
-                      <code>{c.stepId}</code> : {String(c.nextIndex)} / {String(c.itemCount)} (
-                      {formatEnumLabel(c.phase)})
+                    <div key={c.key} aria-current={c === batch ? "true" : undefined}>
+                      {batches.length > 1 && c === batch ? (
+                        <strong>Lot sélectionné · </strong>
+                      ) : null}
+                      <code>{c.stepId}</code>
+                      {c.loopId ? " · " + c.loopId : ""} : {String(c.nextIndex)} /{" "}
+                      {String(c.itemCount)} ({formatEnumLabel(c.phase)})
                     </div>
                   ))}
                 </dd>
