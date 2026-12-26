@@ -692,7 +692,9 @@ export function WorkflowDraftsSection({
       parsed &&
       typeof parsed.workflow_id === "string" &&
       parsed.workflow_id.length > 0 &&
-      parsed.workflow_id !== definition?.workflow_id
+      (!definition ||
+        parsed.workflow_id !== definition.workflow_id ||
+        parsed.version !== definition.version)
     ) {
       setWorkflowId(parsed.workflow_id);
       setExpectedPrevVersion(Math.max(0, readNumber(parsed, "version", 1) - 1));
