@@ -22,10 +22,12 @@ import { newUuid } from "../../ipc/uuid";
 import { extractErrorDetails, useProjectDirectory } from "../../spaces/shared";
 import { AiLogicAssistButton } from "../ui/AiLogicAssistModal";
 import { FilterableSelect } from "../ui/FilterableSelect";
+import { parseWorkflowSource } from "../workflows/workflowGraphModel";
 import { workflowDraftPlaceholder } from "../workflows/visualWorkflowEditorModel";
 import {
   WORKFLOW_TIER_PRESETS,
   buildWorkflowTierSource,
+  summarizeWorkflowScale,
   type WorkflowTierId,
 } from "../workflows/workflowTierPresets";
 
@@ -221,6 +223,11 @@ export function WorkflowCreationWizard({
     () => customSource ?? buildWorkflowJson(template, name, description, policy),
     [customSource, description, name, policy, template],
   );
+
+  const actionCount = useMemo(() => {
+    const draft = parseWorkflowSource(generatedSource);
+    return draft ? summarizeWorkflowScale(draft).actionSteps : null;
+  }, [generatedSource]);
 
   if (!isOpen) return null;
 
@@ -455,7 +462,7 @@ export function WorkflowCreationWizard({
                 <div className="ui-wizard-summary-box">
                   <div className="ui-wizard-summary-head">
                     <CheckCircle2 size={18} strokeWidth={2} aria-hidden="true" />
-                    <strong>Aperçu des étapes ({template.steps.length})</strong>
+                    <strong>Objectifs du modèle</strong>
                     <span className="badge">
                       {policy === "forbidden"
                         ? "Sans appel IA"
@@ -464,6 +471,16 @@ export function WorkflowCreationWizard({
                           : "IA encadrée"}
                     </span>
                   </div>
+                  <p>
+                    {actionCount === null ? (
+                      "Aperçu indisponible"
+                    ) : (
+                      <>
+                        Actions et tâches définies · {String(actionCount)} ·{" "}
+                        {actionCount === 0 ? "Brouillon à compléter" : "Tous chemins confondus"}
+                      </>
+                    )}
+                  </p>
                   <ol className="ui-struct-timeline">
                     {template.steps.map((s) => (
                       <li key={s.id} className="ui-struct-timeline-item" data-tone="success">
