@@ -222,7 +222,7 @@ export function MissionDependencies({
               ) : null}
               <Button
                 className="control-button"
-                isDisabled={loading || !(fromData?.nextCursor || toData?.nextCursor)}
+                isDisabled={loading || failed || !(fromData?.nextCursor || toData?.nextCursor)}
                 onPress={() => {
                   setSelectedId("");
                   setCursors((previous) => ({
