@@ -1454,7 +1454,10 @@ export function WorkflowDraftsSection({
         <div className="space-form-grid">
           <SmartField
             label="Identifiant workflow à publier"
-            options={workflowRows.map((wf) => ({ value: wf.id, label: wf.id }))}
+            options={Array.from(new Set(workflowRows.map((wf) => wf.id)), (id) => ({
+              value: id,
+              label: id,
+            }))}
             value={workflowId}
             onValueChange={setWorkflowId}
             allowCustomValue
