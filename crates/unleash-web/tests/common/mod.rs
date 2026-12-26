@@ -374,6 +374,108 @@ async fn handle_daemon_conn(
                     "version": 1,
                     "publication_project_id": target_pid
                 })
+            } else if query.query_type == "ListVersionUsages" {
+                let st = state.lock().expect("lock");
+                let items: Vec<serde_json::Value> = st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                    .map(|c| {
+                        let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                        json!({
+                            "project_id": pid.to_string(),
+                            "run_id": Uuid::new_v4().to_string(),
+                            "version_id": "ver-01"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "GetSecretReferenceStatus" {
+                let st = state.lock().expect("lock");
+                let mut items = vec![json!({
+                    "secret_ref_id": "sec-user-global",
+                    "namespace": "providers",
+                    "scope_kind": "user",
+                    "scope_id": "default",
+                    "status": "configured"
+                })];
+                for c in st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                {
+                    let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                    items.push(json!({
+                        "secret_ref_id": format!("sec-{pid}"),
+                        "namespace": "providers",
+                        "scope_kind": "project",
+                        "scope_id": pid.to_string(),
+                        "status": "configured"
+                    }));
+                }
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "SearchRoles" {
+                let st = state.lock().expect("lock");
+                let mut items = vec![
+                    json!({
+                        "id": "role.builtin.reader",
+                        "version": 1,
+                        "namespace": "global",
+                        "status": "published",
+                        "revision": 1
+                    }),
+                    json!({
+                        "id": "role.repo.foreign",
+                        "version": 1,
+                        "namespace": "/srv/foreign-repo",
+                        "status": "published",
+                        "revision": 1
+                    }),
+                ];
+                for c in st
+                    .received_commands
+                    .iter()
+                    .filter(|c| c.command_type == "CreateProject")
+                {
+                    let pid = c.project_id.map_or(c.aggregate_id, |p| p.as_uuid());
+                    items.push(json!({
+                        "id": format!("role.proj.{pid}"),
+                        "version": 1,
+                        "namespace": pid.to_string(),
+                        "status": "published",
+                        "revision": 1
+                    }));
+                }
+                json!({
+                    "query_type": query.query_type,
+                    "items": items
+                })
+            } else if query.query_type == "GetRoleDraft" {
+                let target_pid = query
+                    .payload
+                    .get("target_project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("global");
+                let scope_kind = if target_pid == "global" {
+                    "global"
+                } else {
+                    "project"
+                };
+                json!({
+                    "query_type": query.query_type,
+                    "draft_id": "draft-role-01",
+                    "entry_kind": "role",
+                    "scope_kind": scope_kind,
+                    "namespace": target_pid,
+                    "entry_id": "role.secret",
+                    "revision": 1
+                })
             } else if query.query_type == "GetRun" {
                 let st = state.lock().expect("lock");
                 let target_pid = query

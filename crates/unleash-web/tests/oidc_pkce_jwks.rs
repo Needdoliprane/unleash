@@ -3194,13 +3194,15 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
         );
     }
 
-    // RBH-002 residual leak closures: unscoped detail/evidence/receipt queries MUST return 403!
+    // RBH-002 residual leak closures: unscoped detail/evidence/receipt/diff/snapshot queries MUST return 403!
     for op_name in [
         "GetConversation",
         "GetWorkflowVersion",
         "ReadEvidence",
         "CompareReports",
         "GetCommandReceipt",
+        "GetVersionDiff",
+        "GetSnapshot",
     ] {
         let unscoped_resp = with_json(
             client
@@ -3224,6 +3226,189 @@ async fn m55_oidc_standalone_resolves_affectation_and_blocks_unauthorized_worksp
             "RBH-002: {op_name} with project_id=null MUST fail-closed with 403 under workspace scope"
         );
     }
+
+    // RBH-002 BLOCKER-1: ListVersionUsages MUST filter foreign ws-rh usages!
+    let usages_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListVersionUsages"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("list usages");
+    assert_eq!(usages_resp.status(), 200);
+    let usages_json: Value =
+        serde_json::from_str(&usages_resp.text().await.expect("text")).expect("json");
+    let usage_items = usages_json["result"]["items"]
+        .as_array()
+        .expect("usage items");
+    assert_eq!(usage_items.len(), 1);
+    assert_eq!(usage_items[0]["project_id"], json!(p_fin.to_string()));
+
+    // RBH-002 BLOCKER-1: Mixed-scope GetSecretReferenceStatus & SearchRoles preserve global/user + owned p_fin,
+    // strip foreign p_rh + non-global repository entries, and reject foreign scope_id / foreign GetRoleDraft with 403!
+    let sec_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetSecretReferenceStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("secret status");
+    assert_eq!(sec_resp.status(), 200);
+    let sec_json: Value =
+        serde_json::from_str(&sec_resp.text().await.expect("text")).expect("json");
+    let sec_ids: Vec<&str> = sec_json["result"]["items"]
+        .as_array()
+        .expect("sec items")
+        .iter()
+        .filter_map(|it| it["secret_ref_id"].as_str())
+        .collect();
+    assert!(sec_ids.contains(&"sec-user-global"));
+    assert!(sec_ids.contains(&format!("sec-{p_fin}").as_str()));
+    assert!(!sec_ids.contains(&format!("sec-{p_rh}").as_str()));
+
+    let roles_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/SearchRoles"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("search roles");
+    assert_eq!(roles_resp.status(), 200);
+    let roles_json: Value =
+        serde_json::from_str(&roles_resp.text().await.expect("text")).expect("json");
+    let role_ids: Vec<&str> = roles_json["result"]["items"]
+        .as_array()
+        .expect("role items")
+        .iter()
+        .filter_map(|it| it["id"].as_str())
+        .collect();
+    assert!(role_ids.contains(&"role.builtin.reader"));
+    assert!(role_ids.contains(&format!("role.proj.{p_fin}").as_str()));
+    assert!(!role_ids.contains(&format!("role.proj.{p_rh}").as_str()));
+    assert!(!role_ids.contains(&"role.repo.foreign"));
+
+    for (op_name, payload) in [
+        (
+            "GetSecretReferenceStatus",
+            json!({ "scope_kind": "project", "scope_id": p_rh }),
+        ),
+        (
+            "GetClientCapabilities",
+            json!({ "scope_kind": "project", "scope_id": p_rh }),
+        ),
+        ("GetRoleDraft", json!({ "target_project_id": p_rh })),
+    ] {
+        let denied = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/{op_name}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({ "project_id": null, "payload": payload }),
+        )
+        .send()
+        .await
+        .expect("mixed scope denied");
+        assert_eq!(
+            denied.status(),
+            403,
+            "RBH-002 BLOCKER-1: {op_name} targeting foreign project MUST return 403"
+        );
+    }
+
+    // RBH-002 BLOCKER-1: Studio & GuidedSetup mutations without owned project_id MUST return 403!
+    for cmd_op in [
+        "CreateRoleDraft",
+        "SaveRoleDraft",
+        "PublishRoleVersion",
+        "CreateSkillDraft",
+        "CreateGuidedSetupDraft",
+        "ApplyGuidedSetup",
+    ] {
+        let denied_cmd = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/{cmd_op}"))
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf)
+                .header("x-unleash-workspace", "ws-finance"),
+            &json!({
+                "command_id": Uuid::new_v4(),
+                "aggregate_id": Uuid::new_v4(),
+                "project_id": null,
+                "expected_revision": 0,
+                "payload": { "scope_kind": "project", "scope_owner_key": p_rh }
+            }),
+        )
+        .send()
+        .await
+        .expect("studio/guided cmd");
+        assert_eq!(
+            denied_cmd.status(),
+            403,
+            "RBH-002 BLOCKER-1: {cmd_op} with project_id=null MUST return 403 under workspace scope"
+        );
+    }
+
+    // Active workspace strictness: even though session is authorized for BOTH ws-finance and ws-rh,
+    // sending workspace_slug="ws-rh" in payload while active header is ws-finance MUST return 403!
+    let cross_active_ws = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .header("x-unleash-workspace", "ws-finance"),
+        &json!({ "project_id": null, "payload": { "workspace_slug": "ws-rh" } }),
+    )
+    .send()
+    .await
+    .expect("cross active ws");
+    assert_eq!(
+        cross_active_ws.status(),
+        403,
+        "RBH-002: payload workspace_slug differing from active X-Unleash-Workspace MUST return 403"
+    );
 
     // Even if caller supplies owned `p_fin` in envelope, foreign `conversation.project_id` or
     // `publication_project_id` in response MUST be rejected with 403!

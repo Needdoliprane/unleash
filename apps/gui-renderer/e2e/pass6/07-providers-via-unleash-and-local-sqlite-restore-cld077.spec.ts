@@ -874,17 +874,37 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
           locality: loc,
         });
         expect(probeRes.testCommandStatus).toBe(200);
+        expect(["inventory_observed", "connected", "succeeded"]).toContain(
+          probeRes.observedStatus,
+        );
         probedProfiles.push(probeRes);
       }
 
-      // Preuve live depuis le conteneur distroless `unleashd` (zéro clé API en navigateur, zéro fetch Node) :
-      // openrouter.ai:443 est autorisé via Cilium L7 toFQDNs (M299 B3).
+      // Preuves live depuis le conteneur distroless `unleashd` (zéro clé API en navigateur, zéro fetch Node) :
+      // 1) Positif Cilium L7 toFQDNs : `openrouter.ai:443` autorisé (exit 0)
+      // 2) Négatif Cilium L7 toFQDNs : `example.com:443` BLOQUÉ (`--expect-blocked` exit 0) !
       const openrouterTcp = execUnleashCliExpectExit(
         profile,
         ["runtime", "probe-tcp", "--host", "openrouter.ai", "--port", "443", "--timeout-ms", "5000"],
         [0],
       );
       expect(openrouterTcp.status).toBe(0);
+      const blockedDomainTcp = execUnleashCliExpectExit(
+        profile,
+        [
+          "runtime",
+          "probe-tcp",
+          "--host",
+          "example.com",
+          "--port",
+          "443",
+          "--timeout-ms",
+          "4000",
+          "--expect-blocked",
+        ],
+        [0],
+      );
+      expect(blockedDomainTcp.status).toBe(0);
 
       // Test négatif VIA UNLEASH : tenter de configurer un modèle OpenRouter payant -> 403 fail-closed
       session.allowHttpError(/\/api\/v1\/command\/SetProviderProfile/, 403);
@@ -973,8 +993,8 @@ test.describe("Pass 6 · 07 — Providers via Unleash (0 fetch direct) & Local S
         },
         layer3_persistence: {
           backendKind: "sqlite",
-          verificationOp: "TestProviderProfile + GetProviderProfile + OPENROUTER_FREE_ONLY guard + Cilium L7 openrouter.ai:443",
-          observedWitness: `probedViaUnleash=${String(probedProfiles.length)} paidOpenRouterStatus=${String(paidOrRejected)} openrouterL7TcpExit=${String(openrouterTcp.status)}`,
+          verificationOp: "TestProviderProfile + GetProviderProfile + OPENROUTER_FREE_ONLY guard + Cilium L7 openrouter.ai allow / example.com block",
+          observedWitness: `probedViaUnleash=${String(probedProfiles.length)} paidOpenRouterStatus=${String(paidOrRejected)} openrouterL7TcpExit=${String(openrouterTcp.status)} exampleComBlockedExit=${String(blockedDomainTcp.status)}`,
           zeroMutationOnDeny: true,
         },
         layer4_audit_vlogs: {

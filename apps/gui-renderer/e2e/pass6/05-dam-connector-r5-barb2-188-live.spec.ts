@@ -167,7 +167,7 @@ test.describe("Pass 6 · 05 — Connecteur Natif Unleash <-> DAM (INT-015, INT-T
         barb2188IdemKey,
         "--ttl-secs=-10",
       ],
-      [2, 3, 4, 5, 6, 7, 8, 9],
+      [2, 3, 7],
     );
     const barb2188Raw = (barb2188Res.stdout.trim() || barb2188Res.stderr.trim()).trim();
     assertPass6ZeroSecret(barb2188Raw, "BARB2-188 execute-grant output");

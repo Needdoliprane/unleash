@@ -182,21 +182,25 @@ async function openAifmActorSession(
   profile: CampaignProfile,
   username: string,
   workspaceIndex = 0,
-  primarySession?: Pass6Session,
+  session?: Pass6Session,
+  isPrimary = false,
 ): Promise<AifmActorSession> {
   const user = loadHandoffUser(profile, "aifm", username);
-  const { context, page } = primarySession
-    ? await primarySession.openBrowserContext(browser)
-    : await (async () => {
-        const ctx = await browser.newContext({
-          viewport: { width: 1440, height: 900 },
-          locale: "fr-FR",
-          timezoneId: "Europe/Paris",
-          ignoreHTTPSErrors: true,
-        });
-        const pg = await ctx.newPage();
-        return { context: ctx, page: pg };
-      })();
+  const { context, page } =
+    session && isPrimary
+      ? await session.openBrowserContext(browser)
+      : session
+        ? await session.openSecondaryContext(browser, `aifm-${username}`)
+        : await (async () => {
+            const ctx = await browser.newContext({
+              viewport: { width: 1440, height: 900 },
+              locale: "fr-FR",
+              timezoneId: "Europe/Paris",
+              ignoreHTTPSErrors: false,
+            });
+            const pg = await ctx.newPage();
+            return { context: ctx, page: pg };
+          })();
 
   await loginViaKeycloak(page, profile.aifmUrl, user);
   const authSession = await page.evaluate(async () => {
@@ -379,15 +383,12 @@ test.describe("Pass 6 · 06 — Pop Dynamique AI-Guard + Unleash (Burst 3 & Assi
 
     session.allowHttpError(/\/api\/v1\/auth\/session/, 401);
     session.allowHttpError(/\/ui-session$/, 409);
-    for (const code of [401, 403, 410, 502, 503]) {
-      session.allowHttpError(/\/ui-proxy\/workspaces\//, code);
-    }
 
-    const persistentActor = await openAifmActorSession(browser, profile, "admin", 3, session);
+    const persistentActor = await openAifmActorSession(browser, profile, "admin", 3, session, true);
     const [u1, u2, u3] = await Promise.all([
-      openAifmActorSession(browser, profile, "alice", 0),
-      openAifmActorSession(browser, profile, "admin-a", 1),
-      openAifmActorSession(browser, profile, "admin-entreprise-a", 2),
+      openAifmActorSession(browser, profile, "alice", 0, session, false),
+      openAifmActorSession(browser, profile, "admin-a", 1, session, false),
+      openAifmActorSession(browser, profile, "admin-entreprise-a", 2, session, false),
     ]);
     const burstActors: [AifmActorSession, AifmActorSession, AifmActorSession] = [u1, u2, u3];
 
@@ -498,7 +499,11 @@ test.describe("Pass 6 · 06 — Pop Dynamique AI-Guard + Unleash (Burst 3 & Assi
         openConfinedUiPage(b1.actor, b1.actor.context, b1.wsId),
       ]);
 
-      // Kill-Switch CHIRURGICAL sur #2 UNIQUEMENT
+      // Kill-Switch CHIRURGICAL sur #2 UNIQUEMENT : tolérer la coupure proxy strictement sur wsId #2
+      const ws2ProxyPattern = new RegExp(`/ui-proxy/workspaces/${b1.wsId}`);
+      for (const code of [401, 403, 410, 502, 503]) {
+        session.allowHttpError(ws2ProxyPattern, code);
+      }
       const kill2Status = await killWorkspaceViaActor(
         profile,
         b1.actor,
@@ -508,6 +513,10 @@ test.describe("Pass 6 · 06 — Pop Dynamique AI-Guard + Unleash (Burst 3 & Assi
       expect(kill2Status).toBe(200);
       await expect(ui2.page.getByTestId("remote-auth-gate")).toBeVisible({ timeout: 25_000 });
       await ui2.page.close();
+      // Retirer immédiatement toute tolérance proxy avant contrôle des pairs vivants et Partie B !
+      session.clearAllowedHttpErrors();
+      session.allowHttpError(/\/api\/v1\/auth\/session/, 401);
+      session.allowHttpError(/\/ui-session$/, 409);
 
       // Vérifier que #1 et #3 restent 100 % vivants et répondent 200
       const alive1 = await ui1.page.evaluate(async (basePath: string) => {

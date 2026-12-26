@@ -196,6 +196,9 @@ struct WebAppState {
     workspace_projects_file: Option<PathBuf>,
     /// Indique si `workspace_projects` a déjà été hydraté depuis `unleashd`/store partagé au boot.
     workspace_projects_hydrated: Arc<AtomicBool>,
+    /// Indique si au moins un projet `SQLite` n'a pas de `workspace_slug` (CLI/seed/legacy) afin
+    /// de supprimer les compteurs globaux non-scopés en mode fail-closed (`RBH-002` IMPORTANT-2).
+    has_untagged_projects: Arc<AtomicBool>,
     keyring: Arc<dyn KeyringPort>,
     heartbeat_interval: Duration,
     body_read_timeout: Duration,
@@ -367,6 +370,7 @@ impl WebServer {
             workspace_projects: Arc::new(RwLock::new(initial_workspace_projects)),
             workspace_projects_file,
             workspace_projects_hydrated: Arc::new(AtomicBool::new(false)),
+            has_untagged_projects: Arc::new(AtomicBool::new(false)),
             keyring,
             heartbeat_interval: options.heartbeat_interval,
             body_read_timeout: options.body_read_timeout.max(Duration::from_millis(50)),
@@ -1415,6 +1419,19 @@ fn humanize_workspace_slug(slug: &str) -> String {
     }
 }
 
+fn persistent_confined_workspace_key(
+    cfg: &crate::config::PersistentConfinedUiConfig,
+) -> Option<String> {
+    cfg.data_workspace_slug
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg.data_workspace_id
+                .map(|id| id.hyphenated().to_string().to_ascii_lowercase())
+        })
+}
+
 fn build_data_workspace_scope_status(
     state: &WebAppState,
     authenticated: bool,
@@ -1426,11 +1443,7 @@ fn build_data_workspace_scope_status(
     }
     if let AuthRuntime::PersistentConfinedUi(ref proxy_auth) = state.auth {
         let cfg = proxy_auth.config();
-        if cfg.data_workspace_id.is_some() || cfg.data_workspace_slug.is_some() {
-            let slug = cfg
-                .data_workspace_slug
-                .clone()
-                .unwrap_or_else(|| String::from("workspace"));
+        if let Some(slug) = persistent_confined_workspace_key(cfg) {
             let label = cfg
                 .data_workspace_label
                 .as_deref()
@@ -1908,8 +1921,9 @@ fn persist_workspace_project_to_file(path: &Path, project_id: ProjectId, ws: &st
 
 fn extract_workspace_owners_from_list_projects(
     value: &serde_json::Value,
-) -> Vec<(ProjectId, String)> {
+) -> (Vec<(ProjectId, String)>, bool) {
     let mut out = Vec::new();
+    let mut has_untagged = false;
     let mut collect_slice = |items: &[serde_json::Value]| {
         for item in items {
             let Some(obj) = item.as_object() else {
@@ -1936,6 +1950,8 @@ fn extract_workspace_owners_from_list_projects(
                 .filter(|s| !s.is_empty());
             if let Some(ws) = ws_opt {
                 out.push((pid, ws));
+            } else {
+                has_untagged = true;
             }
         }
     };
@@ -1950,7 +1966,7 @@ fn extract_workspace_owners_from_list_projects(
         }
         _ => {}
     }
-    out
+    (out, has_untagged)
 }
 
 fn merge_workspace_owners(
@@ -1985,8 +2001,11 @@ async fn sync_workspace_projects(state: &WebAppState, force_refresh: bool) {
         .execute_query_as_operator(OperationName::ListProjects, query_input, None)
         .await
     {
-        let owners = extract_workspace_owners_from_list_projects(&resp.result);
+        let (owners, has_untagged) = extract_workspace_owners_from_list_projects(&resp.result);
         merge_workspace_owners(state, owners);
+        state
+            .has_untagged_projects
+            .store(has_untagged, Ordering::Release);
         state
             .workspace_projects_hydrated
             .store(true, Ordering::Release);
@@ -2011,22 +2030,29 @@ const fn is_workspace_global_query(op: OperationName) -> bool {
             | OperationName::ListConnectorAccounts
             | OperationName::GetConnectorAccount
             | OperationName::GetAccountConnection
-            | OperationName::GetSecretReferenceStatus
             | OperationName::GetBackupManifest
+    )
+}
+
+/// Requêtes de registre mixtes (entrées globales/utilisateur/builtin + entrées scopées projet/dépôt)
+/// filtrées par [`WorkspaceSseScope::filter_mixed_scope_value`] (`RBH-002` BLOCKER-1).
+#[must_use]
+const fn is_workspace_mixed_scope_query(op: OperationName) -> bool {
+    matches!(
+        op,
+        OperationName::GetSecretReferenceStatus
             | OperationName::SearchRoles
             | OperationName::SearchSkills
             | OperationName::GetRoleVersion
             | OperationName::GetRoleDraft
             | OperationName::GetSkillVersion
             | OperationName::GetSkillDraft
-            | OperationName::ListVersionUsages
-            | OperationName::GetVersionDiff
     )
 }
 
 /// Requêtes multi-projets / listes légitimement appelables avec `project_id: None` sous
 /// session scopée par workspace, filtrées en mode fail-closed élément par élément (`RBH-002`).
-/// Toute requête de détail/lecture hors globales et hors cette liste exige un `project_id`
+/// Toute requête de détail/lecture hors globales, mixtes et hors cette liste exige un `project_id`
 /// appartenant au workspace actif (`403` fail-closed avant dispatch daemon).
 #[must_use]
 const fn is_workspace_multi_project_query(op: OperationName) -> bool {
@@ -2034,7 +2060,6 @@ const fn is_workspace_multi_project_query(op: OperationName) -> bool {
         op,
         OperationName::ListProjects
             | OperationName::GetOverview
-            | OperationName::GetSnapshot
             | OperationName::GetStateSnapshot
             | OperationName::GetActivitySnapshot
             | OperationName::ListMissions
@@ -2057,6 +2082,7 @@ const fn is_workspace_multi_project_query(op: OperationName) -> bool {
             | OperationName::DiscoverTerminals
             | OperationName::ListWorktrees
             | OperationName::ListAssignments
+            | OperationName::ListVersionUsages
     )
 }
 
@@ -2087,34 +2113,22 @@ const fn is_workspace_global_command(op: OperationName) -> bool {
             | OperationName::PurgeHistory
             | OperationName::RebuildIndex
             | OperationName::StopDaemon
-            | OperationName::CreateRoleDraft
-            | OperationName::SaveRoleDraft
-            | OperationName::ValidateRole
-            | OperationName::PublishRoleVersion
-            | OperationName::DeprecateRoleVersion
-            | OperationName::RevokeRoleVersion
-            | OperationName::CreateSkillDraft
-            | OperationName::SaveSkillDraft
-            | OperationName::ValidateSkill
-            | OperationName::PublishSkillVersion
-            | OperationName::DeprecateSkillVersion
-            | OperationName::RevokeSkillVersion
-            | OperationName::RequestSkillEvaluation
-            | OperationName::CreateGuidedSetupDraft
-            | OperationName::SaveGuidedSetupDraft
-            | OperationName::ValidateGuidedSetup
-            | OperationName::ApplyGuidedSetup
     )
 }
 
-fn extract_payload_project_id(
+fn extract_payload_scoped_project_ids(
     payload: &serde_json::Map<String, serde_json::Value>,
-) -> Option<ProjectId> {
-    payload
-        .get("project_id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
-        .map(ProjectId::from_uuid)
+) -> Vec<ProjectId> {
+    ["project_id", "scope_id", "scope_owner_key"]
+        .into_iter()
+        .filter_map(|key| {
+            payload
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+                .map(ProjectId::from_uuid)
+        })
+        .collect()
 }
 
 fn verify_project_workspace_access(
@@ -2148,10 +2162,34 @@ fn verify_project_workspace_access(
         }
         return Ok(());
     }
-    for pid in [project_id, extract_payload_project_id(payload)]
-        .into_iter()
-        .flatten()
-    {
+    let payload_scoped_pids = extract_payload_scoped_project_ids(payload);
+    let scope_kind = payload
+        .get("scope_kind")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(scope_kind.as_deref(), Some("project" | "repository")) {
+        let has_owned = project_id
+            .into_iter()
+            .chain(payload_scoped_pids.iter().copied())
+            .any(|pid| {
+                guard
+                    .get(&pid)
+                    .is_some_and(|owner| owner == active_workspace)
+            });
+        if !has_owned {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                active_workspace = %active_workspace,
+                scope_kind = ?scope_kind,
+                "Accès refusé : portée project/repository sans projet rattaché au workspace actif (RBH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : portée projet/dépôt hors du périmètre de votre workspace actif.",
+            ));
+        }
+    }
+    for pid in project_id.into_iter().chain(payload_scoped_pids) {
         let allowed = guard
             .get(&pid)
             .is_some_and(|owner| owner == active_workspace);
@@ -2214,8 +2252,7 @@ fn verify_command_workspace_access(
             "Accès refusé : ressource cible hors du périmètre de votre workspace actif.",
         ));
     }
-    let has_explicit_project =
-        project_id.is_some() || extract_payload_project_id(payload).is_some();
+    let has_explicit_project = project_id.is_some();
     if !has_explicit_project && !is_workspace_global_command(op) {
         let aggregate_owned = guard
             .get(&agg_as_project)
@@ -2258,13 +2295,8 @@ async fn require_authenticated_session_with_workspace(
     let (raw_token, snapshot, confined_slug) =
         if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
-            let confined_slug = proxy_auth.config().data_workspace_slug.clone();
-            let authorized_workspaces = confined_slug
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .into_iter()
-                .collect();
+            let confined_slug = persistent_confined_workspace_key(proxy_auth.config());
+            let authorized_workspaces = confined_slug.iter().cloned().collect();
             (
                 String::new(),
                 SessionSnapshot {
@@ -2304,13 +2336,8 @@ async fn require_authenticated_session_for_logout(
     let (raw_token, snapshot, confined_slug) =
         if let AuthRuntime::PersistentConfinedUi(proxy_auth) = &state.auth {
             let verified = proxy_auth.verify_headers(headers)?;
-            let confined_slug = proxy_auth.config().data_workspace_slug.clone();
-            let authorized_workspaces = confined_slug
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .into_iter()
-                .collect();
+            let confined_slug = persistent_confined_workspace_key(proxy_auth.config());
+            let authorized_workspaces = confined_slug.iter().cloned().collect();
             (
                 String::new(),
                 SessionSnapshot {
@@ -3020,7 +3047,10 @@ async fn authorize_query_workspace(
 ) -> Result<Option<ProjectId>, HttpApiError> {
     let needs_refresh = matches!(
         op,
-        OperationName::GetOverview | OperationName::GetSnapshot | OperationName::GetStateSnapshot
+        OperationName::GetOverview
+            | OperationName::GetSnapshot
+            | OperationName::GetStateSnapshot
+            | OperationName::GetActivitySnapshot
     );
     sync_workspace_projects(state, needs_refresh).await;
     if verify_project_workspace_access(
@@ -3045,11 +3075,11 @@ async fn authorize_query_workspace(
             None,
         )?;
     }
-    let scoped_project_id = input
-        .project_id
-        .or_else(|| extract_payload_project_id(&input.payload));
+    // Seule l'enveloppe `input.project_id` est réellement appliquée par `unleashd` (`RBH-002`).
+    let scoped_project_id = input.project_id;
     if scoped_project_id.is_none()
         && !is_workspace_global_query(op)
+        && !is_workspace_mixed_scope_query(op)
         && !is_workspace_multi_project_query(op)
     {
         tracing::warn!(
@@ -3068,6 +3098,7 @@ async fn authorize_query_workspace(
 
 fn sanitize_unscoped_workspace_counters(
     scope: &WorkspaceSseScope,
+    has_untagged_projects: bool,
     op: OperationName,
     result: &mut serde_json::Value,
 ) {
@@ -3075,7 +3106,8 @@ fn sanitize_unscoped_workspace_counters(
         return;
     };
     let owned_projects = scope.count_owned_projects();
-    let suppress_global_counts = owned_projects == 0 || scope.has_foreign_projects();
+    let suppress_global_counts =
+        owned_projects == 0 || scope.has_foreign_projects() || has_untagged_projects;
     match op {
         OperationName::GetOverview => {
             if map.contains_key("projects_count") {
@@ -3118,8 +3150,11 @@ fn filter_query_response_for_workspace(
     result: &mut serde_json::Value,
 ) -> Result<(), HttpApiError> {
     if op == OperationName::ListProjects {
-        let owners = extract_workspace_owners_from_list_projects(result);
+        let (owners, has_untagged) = extract_workspace_owners_from_list_projects(result);
         merge_workspace_owners(state, owners);
+        state
+            .has_untagged_projects
+            .store(has_untagged, Ordering::Release);
         state
             .workspace_projects_hydrated
             .store(true, Ordering::Release);
@@ -3141,6 +3176,22 @@ fn filter_query_response_for_workspace(
         ));
     }
     if is_workspace_global_query(op) {
+        scope.strip_foreign_project_items(result);
+        return Ok(());
+    }
+    if is_workspace_mixed_scope_query(op) {
+        if !scope.filter_mixed_scope_value(result) {
+            tracing::warn!(
+                error_code = "WORKSPACE_SCOPE_FORBIDDEN",
+                actor = %actor_label,
+                operation = op.as_str(),
+                active_workspace = %scope.active_workspace,
+                "Réponse registre mixte ciblant un projet hors workspace refusée en mode fail-closed (RBH-002)"
+            );
+            return Err(HttpApiError::forbidden(
+                "Accès refusé : entrée de registre hors du périmètre de votre workspace actif.",
+            ));
+        }
         return Ok(());
     }
     if scoped_project_id.is_some() {
@@ -3151,7 +3202,12 @@ fn filter_query_response_for_workspace(
         scope.strip_foreign_project_items(result);
     } else {
         scope.filter_projects_value(result);
-        sanitize_unscoped_workspace_counters(&scope, op, result);
+        sanitize_unscoped_workspace_counters(
+            &scope,
+            state.has_untagged_projects.load(Ordering::Acquire),
+            op,
+            result,
+        );
     }
     Ok(())
 }
@@ -3273,9 +3329,13 @@ async fn handle_query_operation(
             );
         }
     };
+    let allowed_payload_workspaces = active_ws.as_ref().map_or(
+        session.authorized_workspaces.as_slice(),
+        std::slice::from_ref,
+    );
     if let Err(err) = verify_payload_workspace_scope(
         &input.payload,
-        &session.authorized_workspaces,
+        allowed_payload_workspaces,
         &session.actor_label,
     ) {
         return build_error_response(&err, peer.is_secure);
@@ -3424,9 +3484,13 @@ async fn handle_command_operation(
             );
         }
     };
+    let allowed_payload_workspaces = active_ws.as_ref().map_or(
+        session.authorized_workspaces.as_slice(),
+        std::slice::from_ref,
+    );
     if let Err(err) = verify_payload_workspace_scope(
         &input.payload,
-        &session.authorized_workspaces,
+        allowed_payload_workspaces,
         &session.actor_label,
     ) {
         return build_error_response(&err, peer.is_secure);
@@ -3511,10 +3575,10 @@ async fn handle_sse_events(
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     let query_ws = req.uri().query().and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            if k == "workspace" && !v.is_empty() {
-                Some(v.to_owned())
+        url::form_urlencoded::parse(q.as_bytes()).find_map(|(k, v)| {
+            let trimmed = v.trim();
+            if k == "workspace" && !trimmed.is_empty() {
+                Some(trimmed.to_owned())
             } else {
                 None
             }

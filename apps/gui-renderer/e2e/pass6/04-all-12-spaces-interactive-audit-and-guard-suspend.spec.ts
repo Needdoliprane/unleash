@@ -242,8 +242,8 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
       suspendBtn.click(),
     ]);
     expect(suspendResp.status()).toBe(200);
-    // Vérifier le retour DOM explicite (non-tautologique)
-    await expect(page.locator('[role="status"], .command-feedback-box').first()).toBeVisible();
+    // Vérifier le retour DOM explicite exact (non-tautologique)
+    await expect(page.getByTestId("settings-command-feedback")).toBeVisible();
 
     // F5 après SuspendSubject + vérification SQLite exacte (+1 suspension & événement SubjectSuspended)
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -256,7 +256,11 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
     expect(policyObj.active_suspensions_count ?? 0).toBe(suspensionsBefore + 1);
     const suspendedEventsRaw = execUnleashOpQuery(profile, "SearchEvents", [
       "--payload",
-      JSON.stringify({ event_type: "SubjectSuspended", limit: 25 }),
+      JSON.stringify({
+        event_type: "SubjectSuspended",
+        aggregate_id: testSubjectId,
+        page_size: 25,
+      }),
     ]);
     const exactSubjectInPolicy = JSON.stringify(suspendedEventsRaw).includes(testSubjectId);
     expect(
@@ -308,6 +312,8 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
     ]);
     expect(saveCapacityResp.status()).toBe(200);
     await expect(page.getByTestId("capacity-gauge-chart")).toBeVisible();
+    const settingsAfterSave = execUnleashOpQuery(profile, "ReadSettings", []);
+    expect(JSON.stringify(settingsAfterSave)).toContain("max_concurrent");
 
     // 12. Paramètres > Système & Sauvegardes : sous-onglets + Sauvegardes
     const systemTs = new Date().toISOString();
@@ -351,11 +357,21 @@ test.describe("Pass 6 · 04 — 12 Espaces Interactifs, SuspendSubject, SetSetti
     await waitUnleashConnected(page2);
     await navigateSpace(page2, /^Rapports$/i);
     await expect(page2.getByRole("button", { name: /^Créer un rapport$/i }).first()).toBeVisible();
-    const s2Status = await page2.evaluate(async () => {
-      const r = await fetch("/api/v1/auth/status", { credentials: "same-origin" });
-      return r.status;
+    const s2Reports = await page2.evaluate(async () => {
+      const st = (await (
+        await fetch("/api/v1/auth/status", { credentials: "same-origin" })
+      ).json()) as { csrf_token: string };
+      const r = await fetch("/api/v1/query/ListReports", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "x-unleash-csrf": st.csrf_token },
+        body: JSON.stringify({ project_id: null, payload: {} }),
+      });
+      return { status: r.status, text: await r.text() };
     });
-    expect(s2Status).toBe(200);
+    expect(s2Reports.status).toBe(200);
+    expect(s2Reports.text).toContain(createdReportId);
+    const s2Status = s2Reports.status;
 
     // 15. M4 — VictoriaLogs corrélation NDJSON + 0 secret
     const vlogs = assertVictoriaLogsCorrelated(profile, {

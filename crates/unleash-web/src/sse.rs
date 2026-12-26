@@ -306,6 +306,97 @@ impl WorkspaceSseScope {
         }
     }
 
+    /// Indique si un objet mixte (rôle, skill, référence secrète) est scopé projet/dépôt
+    /// pour un projet n'appartenant pas au workspace actif (`RBH-002` BLOCKER-1).
+    #[must_use]
+    pub(crate) fn is_foreign_mixed_scope_object(&self, value: &serde_json::Value) -> bool {
+        let Some(obj) = value.as_object() else {
+            return false;
+        };
+        if self.is_foreign_project_object(value) {
+            return true;
+        }
+        let scope_kind = obj
+            .get("scope_kind")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(ref sk) = scope_kind {
+            if matches!(sk.as_str(), "project" | "repository") {
+                let scoped_pid = extract_uuid_project_id(obj.get("project_id"))
+                    .or_else(|| extract_uuid_project_id(obj.get("scope_id")))
+                    .or_else(|| extract_uuid_project_id(obj.get("scope_owner_key")))
+                    .or_else(|| extract_uuid_project_id(obj.get("namespace")));
+                return !scoped_pid.is_some_and(|pid| self.allows_project(pid));
+            }
+            for key in ["scope_id", "scope_owner_key"] {
+                if let Some(pid) = extract_uuid_project_id(obj.get(key))
+                    && !self.allows_project(pid)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for key in ["scope_id", "scope_owner_key"] {
+            if let Some(pid) = extract_uuid_project_id(obj.get(key))
+                && !self.allows_project(pid)
+            {
+                return true;
+            }
+        }
+        if let Some(ns) = obj
+            .get("namespace")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(
+                ns.to_ascii_lowercase().as_str(),
+                "global" | "builtin" | "system" | "default" | "user"
+            ) {
+                return false;
+            }
+            if let Ok(uuid) = Uuid::parse_str(ns) {
+                return !self.allows_project(ProjectId::from_uuid(uuid));
+            }
+            // Portée repository ou propriétaire non-global sans project_id explicite : fail-closed.
+            return true;
+        }
+        false
+    }
+
+    /// Filtre une réponse mixte (global/user + project/repository) en conservant les entrées
+    /// globales/utilisateur/builtin tout en bloquant/retirant toute entrée scopée sur un
+    /// projet étranger (`RBH-002` BLOCKER-1). Retourne `false` si la racine elle-même est
+    /// étrangère (à rejeter en HTTP 403).
+    pub(crate) fn filter_mixed_scope_value(&self, value: &mut serde_json::Value) -> bool {
+        if self.is_foreign_mixed_scope_object(value) {
+            return false;
+        }
+        match value {
+            serde_json::Value::Array(items) => {
+                items.retain_mut(|item| self.filter_mixed_scope_value(item));
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values_mut() {
+                    match child {
+                        serde_json::Value::Array(items) => {
+                            items.retain_mut(|item| self.filter_mixed_scope_value(item));
+                        }
+                        serde_json::Value::Object(_) => {
+                            if !self.filter_mixed_scope_value(child) {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn filter_tenant_array(&self, items: &mut Vec<serde_json::Value>) {
         items.retain_mut(|item| {
             if !item.is_object() {

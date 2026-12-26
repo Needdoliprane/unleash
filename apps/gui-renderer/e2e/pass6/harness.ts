@@ -573,6 +573,7 @@ export class Pass6Session {
 
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private readonly attachedPages = new WeakSet<Page>();
   private readonly secondaryContexts: Array<{ id: string; context: BrowserContext }> = [];
   private readonly requestStartMs = new WeakMap<Request, number>();
 
@@ -600,6 +601,10 @@ export class Pass6Session {
 
   allowHttpError(urlPattern: RegExp, status: number): void {
     this.allowedHttpPatterns.push({ urlPattern, status });
+  }
+
+  clearAllowedHttpErrors(): void {
+    this.allowedHttpPatterns.length = 0;
   }
 
   allowConsolePattern(pattern: RegExp): void {
@@ -659,7 +664,7 @@ export class Pass6Session {
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
       colorScheme: "light",
-      ignoreHTTPSErrors: true,
+      ignoreHTTPSErrors: false,
       recordHar: {
         path: this.harPath,
         mode: "minimal",
@@ -673,6 +678,9 @@ export class Pass6Session {
           }
         : {}),
       ...extraOptions,
+    });
+    context.on("page", (newPage) => {
+      this.attachListeners(newPage);
     });
     const page = await context.newPage();
     this.attachListeners(page);
@@ -696,8 +704,11 @@ export class Pass6Session {
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
       colorScheme: "light",
-      ignoreHTTPSErrors: true,
+      ignoreHTTPSErrors: false,
       ...extraOptions,
+    });
+    context.on("page", (newPage) => {
+      this.attachListeners(newPage);
     });
     const page = await context.newPage();
     this.attachListeners(page);
@@ -706,6 +717,8 @@ export class Pass6Session {
   }
 
   attachListeners(page: Page): void {
+    if (this.attachedPages.has(page)) return;
+    this.attachedPages.add(page);
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
       const text = msg.text();
@@ -849,7 +862,7 @@ export class Pass6Session {
             url?: string;
             headers?: Array<{ name?: string; value?: string }>;
             cookies?: Array<{ name?: string; value?: string }>;
-            postData?: { text?: string };
+            postData?: { text?: string; params?: Array<{ name?: string; value?: string }> };
           };
           response?: {
             headers?: Array<{ name?: string; value?: string }>;
@@ -898,10 +911,14 @@ export class Pass6Session {
         );
       }
       if (typeof entry.request?.postData?.text === "string") {
-        entry.request.postData.text = entry.request.postData.text.replace(
-          /("csrf_token"\s*:\s*")[^"]+(")/gi,
-          "$1[REDACTED_CSRF]$2",
-        );
+        entry.request.postData.text = entry.request.postData.text
+          .replace(/("csrf_token"\s*:\s*")[^"]+(")/gi, "$1[REDACTED_CSRF]$2")
+          .replace(/(\bpassword=)[^&\s]+/gi, "$1[REDACTED_PASSWORD]");
+      }
+      for (const param of entry.request?.postData?.params ?? []) {
+        if (typeof param.name === "string" && /password|secret|token/i.test(param.name)) {
+          param.value = "[REDACTED_PARAM]";
+        }
       }
     }
     const sanitizedHarRaw = JSON.stringify(harDoc, null, 2);

@@ -27,7 +27,7 @@ export default defineConfig({
     locale: "fr-FR",
     timezoneId: "Europe/Paris",
     colorScheme: "light",
-    ignoreHTTPSErrors: true,
+    ignoreHTTPSErrors: false,
     launchOptions: {
       slowMo: Number(process.env.OVPT_SLOW_MO ?? "40"),
     },
